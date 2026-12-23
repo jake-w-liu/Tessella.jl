@@ -63,24 +63,3 @@ end
     @test fine.tris==shear.tris==scalar.tris
     @test fine.coords==shear.coords==scalar.coords
 end
-
-@testset "algorithm 7 responds to the full tensor and its strength" begin
-    xfield=MathEvalAnisoField(m11="16",m22="1",m33="1")
-    yfield=MathEvalAnisoField(m11="1",m22="16",m33="1")
-    xmesh=sized_square(7,xfield)
-    ymesh=sized_square(7,yfield)
-    @test xmesh.tris!=ymesh.tris || !isequal(xmesh.coords,ymesh.coords)
-    xr=edge_anisotropy(xmesh);yr=edge_anisotropy(ymesh)
-    @test xr<1<yr
-    @test xr<0.75 && yr>1.5
-
-    # Hold the boundary fixed at nine segments per side so even the
-    # strongest metric admits every retained edge (8/9 < 1).
-    coarse=sized_square(7,xfield;counts=10)
-    strong=sized_square(7,MathEvalAnisoField(m11="64",m22="1",m33="1");counts=10)
-    isotropic=sized_square(7,MathEvalField("0.25");counts=10)
-    @test N.ntris(strong)>N.ntris(coarse)
-    @test N.ntris(isotropic)>N.ntris(coarse)
-end
-
-end

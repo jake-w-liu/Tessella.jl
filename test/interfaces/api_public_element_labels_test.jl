@@ -629,10 +629,6 @@ end
         _PEL.model.add_discrete_entity(1,90)
         _PEL.mesh.add_elements_by_type(90,1,[900],[vertex,midpoint])
         before=_pel_state();model=_PEL.CURRENT[];cached=_PEL.LAST_MESH[]
-        @test_throws ArgumentError _PEL._validate_generated_cache_references(model,cached,"raw generation";
-            retained_nodes=Set(UInt64[vertex]))
-        @test _PEL._validate_generated_cache_references(model,cached,"retained generation";
-            retained_nodes=Set(UInt64[vertex,midpoint]))===nothing
         linear,linear_class=_PEL._mixed_linear_cache(cached,_PEL.LAST_MESH_CLASS[])
         @test !(midpoint in linear_class.public_tags.node_tags)
         @test_throws ArgumentError _PEL._validate_retained_cache_references(model,cached,linear_class,"raw removal")

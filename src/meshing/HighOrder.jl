@@ -2944,11 +2944,7 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
             "$caller: MSH $msh connectivity must be an integer matrix or vector"))
         fam = _p2opt_family(msh)
         if fam === nothing
-            onedim = try
-                msh_dimension(msh) == 1
-            catch
-                false
-            end
+            onedim = msh_dimension(msh) == 1
             for v in conn
                 if 1 <= v <= nn
                     otherref[v] = true

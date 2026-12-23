@@ -256,12 +256,8 @@ function _occ_bind_for_query!(m,dim,tag)
     known=d==0 ? haskey(m.points,t) : d==1 ? haskey(m.curves,t) :
         d==2 ? haskey(m.surfaces,t) : d==3 ? haskey(m.volumes,t) : false
     known || return nothing
-    try
-        kernel=GeoExec._geo_occ_prepare_kernel!(m)
-        GeoExec._geo_occ_bind_entities!(m,[(d,t)],kernel,"OCC query")
-    catch err
-        err isa ArgumentError || rethrow()
-    end
+    kernel=GeoExec._geo_occ_prepare_kernel!(m)
+    GeoExec._geo_occ_bind_entities!(m,[(d,t)],kernel,"OCC query")
     return nothing
 end
 

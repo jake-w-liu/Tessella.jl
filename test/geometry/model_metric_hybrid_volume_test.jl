@@ -1,8 +1,7 @@
 module ModelMetricHybridVolumeChecks
 # MET02: the native hybrid 3-D inserter's tensor arm — metric-composed
 # queue radius, metric circumcentre births, metric in-sphere cavity growth
-# and normalized-metric close-point admission, mirroring the 2-D
-# `_GmshSurfaceMetricCarrier` contract. Exercises the private helpers
+# and normalized-metric close-point admission. Exercises the private helpers
 # directly, the scoped `refine` entry on a small cube fill, and the public
 # API hybrid Volume production under a `MathEvalAniso` background.
 using Test,Tessella,LinearAlgebra

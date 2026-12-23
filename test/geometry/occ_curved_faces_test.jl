@@ -1,114 +1,186 @@
-# Standalone `mesh_model_surface` on parametric OCC faces.
-#
-# `_model_occ_curved_surface_mesh` tessellates a curved face's (u,v) domain —
-# but previously ran only inside a volume PLC, so `mesh_model_surface` (and
-# `generate(2)`) rejected every curved OCC face at the planar gate, while
-# upstream `meshGFace` takes the parametric path on OCC faces regardless of
-# whether the face bounds a volume. `mesh_model_surface` now routes
-# `_model_occ_curved_surface` faces — analytic Cylinder/Sphere/Cone/Torus
-# records and tensor patches carrying edge pcurves (trimmed NURBS, lofts,
-# materialized shells) — through the same kernel, honoring the shared
-# Mesh.Algorithm admission. Boundary nodes keep their canonical
-# `_periodic_curve_point` coordinates so neighbouring faces still weld
-# bitwise; no boundary writeback is needed (or possible — a seam-welded
-# patch has no conventional edge chain). Ordinary smoothing acts in UV
-# before lifting the surface. A background size field drives the sized fill (see
-# `api_occ_meshing_test.jl`). Faces bounded by degenerate pole/apex
-# edges mesh through a collapsed-row pole fan — see
-# `model_occ_pole_fan_test.jl`.
-
+# Curved OpenCASCADE faces, alone and as the boundary of a solid: every kind of
+# face with every 2-D and 3-D algorithm, poles, trims, recombination, smoothing
+# and embedded entities.
+module OCCCurvedFaces
 using Test
 using Tessella
+using LinearAlgebra: cross, dot, norm
 const M=Tessella.Model
 const MT=Tessella.MeshTypes
 
-# Every mesh node satisfies the analytic cylinder band |ρ|=r, z0≤z≤z1.
-function _on_cylinder(mesh,r,z0,z1;atol=1e-9)
-    for j in axes(mesh.coords,2)
-        abs(hypot(mesh.coords[1,j],mesh.coords[2,j])-r)<=atol || return false
-        z0-atol<=mesh.coords[3,j]<=z1+atol || return false
-    end
-    return true
-end
-
+_error(f)=try;f();nothing catch err;err end
 _coord_bits(mesh,j)=ntuple(i->reinterpret(UInt64,mesh.coords[i,j]),3)
 _coord_set(mesh)=Set(_coord_bits(mesh,j) for j in axes(mesh.coords,2))
 
-_error(f)=try;f();nothing catch err;err end
-
-@testset "standalone curved OCC faces mesh in their (u,v) domain" begin
-    # Materialized cylinder: the lateral is a `:cylinder` face with rim/seam
-    # pcurves; the caps stay planar. Standalone meshing used to reject the
-    # lateral with "Surface[1] is a Cylinder".
+function solid(add!,args...;options...)
     m=GeoModel()
-    M._model_occ_add_cylinder!(m,0.0,0.0,0.0,0.0,0.0,2.0,1.0;tag=1)
+    add!(m,Float64.(args)...;tag=1,options...)
     M._model_occ_synchronize!(m)
-    barrel=findfirst(==(:cylinder),m.surface_types)
-    mesh=M.mesh_model_surface(m,barrel)
-    @test MT.validate(mesh).ok
-    @test MT.ntris(mesh)>0
-    @test _on_cylinder(mesh,1.0,0.0,2.0)
-    # The caps still take the planar path and weld the shared rim nodes
-    # bitwise — `_periodic_curve_point` canonical coordinates on both sides.
-    cap=findfirst(==(:plane),m.surface_types)
-    cmesh=M.mesh_model_surface(m,cap)
-    @test MT.validate(cmesh).ok
-    shared=intersect(_coord_set(mesh),_coord_set(cmesh))
-    @test length(shared)>=4          # rim circle births on both faces
+    return m
+end
+cylinder(;options...)=solid(M._model_occ_add_cylinder!,0,0,0,0,0,2,1;options...)
+sphere(;options...)=solid(M._model_occ_add_sphere!,0,0,0,1;options...)
+face(m,kind)=findfirst(==(kind),m.surface_types)
 
-    # A half-sector lateral (`angle=π`) carries a trimmed uv window with
-    # certified seam edges — the same kernel the volume PLC uses.
-    ms=GeoModel()
-    M._model_occ_add_cylinder!(ms,0.0,0.0,0.0,0.0,0.0,2.0,1.0;
-                               tag=1,angle=pi)
-    M._model_occ_synchronize!(ms)
-    sector=findfirst(==(:cylinder),ms.surface_types)
-    smesh=M.mesh_model_surface(ms,sector)
-    @test MT.validate(smesh).ok
-    @test MT.ntris(smesh)>0
-    @test _on_cylinder(smesh,1.0,0.0,2.0)
-    # The θ∈[0,π] sector spans x∈[-r,r] but stays on the y≥0 half.
-    for j in axes(smesh.coords,2)
-        @test smesh.coords[2,j]>=-1e-9
+on_cylinder(p;atol=1e-9)=abs(hypot(p[1],p[2])-1)<=atol && -atol<=p[3]<=2+atol
+on_sphere(p)=abs(norm(p)-1)<=1e-9
+
+cells(mesh::MT.Mesh)=collect(eachcol(mesh.tris))
+cells(mesh)=[cell for block in mesh.blocks for cell in eachcol(block.nodes)]
+function edges(mesh)
+    count=Dict{NTuple{2,Int32},Int}()
+    for cell in cells(mesh),i in eachindex(cell)
+        edge=minmax(cell[i],cell[mod1(i+1,length(cell))])
+        count[edge]=get(count,edge,0)+1
+    end
+    return count
+end
+# Nodes of the edges with one cell, and the Euler characteristic.
+rim(mesh)=unique(Iterators.flatten(e for (e,n) in edges(mesh) if n==1))
+euler(mesh)=size(mesh.coords,2)-length(edges(mesh))+length(cells(mesh))
+# Every corner of every cell turns the way of `outward` at the cell's middle.
+function faces_outward(mesh,outward)
+    at(i)=mesh.coords[:,i]
+    all(cells(mesh)) do cell
+        middle=sum(at,cell)/length(cell)
+        all(eachindex(cell)) do i
+            a,b,c=(at(cell[mod1(i+k,length(cell))]) for k in 0:2)
+            dot(cross(b-a,c-a),outward(middle))>0
+        end
+    end
+end
+
+@testset "every kind of face with every algorithm" begin
+    away(p)=p;radial(p)=[p[1],p[2],0.]
+    ring(p)=(r=hypot(p[1],p[2]);[p[1]*(1-2/r),p[2]*(1-2/r),p[3]])
+    nurbs=cylinder()
+    M._model_occ_convert_to_nurbs!(nurbs,[(3,1)],"test")
+    M._model_occ_synchronize!(nurbs)
+    # kind, model, on the surface, outward, Euler characteristic, height of the rims
+    for (kind,m,on,outward,chi,heights) in (
+            (:cylinder,cylinder(),on_cylinder,radial,0,(0.,2.)),
+            (:cylinder,nurbs,on_cylinder,radial,0,(0.,2.)),
+            (:cylinder,cylinder(;angle=1.),on_cylinder,radial,1,nothing),
+            (:cone,solid(M._model_occ_add_cone!,0,0,0,0,0,2,1,0),
+                p->abs(hypot(p[1],p[2])-(1-p[3]/2))<1e-9,p->[p[1],p[2],hypot(p[1],p[2])/2],1,(0.,)),
+            (:sphere,sphere(),on_sphere,away,2,()),
+            (:sphere,sphere(;angle3=1.),on_sphere,away,1,nothing),
+            (:torus,solid(M._model_occ_add_torus!,0,0,0,2,.5),
+                p->abs(hypot(hypot(p[1],p[2])-2,p[3])-.5)<1e-9,ring,0,()))
+        t=1
+        poles=[m.points[m.curves[c][1]] for (c,k) in m.curve_types if k===:degenerate]
+        nodes=Int[]
+        for algorithm in (1,2,5,6,7,8)
+            M.set_algorithm!(m,2,t,algorithm)
+            mesh=M.mesh_model_surface(m,t)
+            @test validate(mesh).ok && all(on,eachcol(mesh.coords))
+            @test faces_outward(mesh,outward)
+            @test euler(mesh)==chi && maximum(values(edges(mesh)))==2
+            heights===nothing ||
+                @test Set(mesh.coords[3,i] for i in rim(mesh))==Set(heights)
+            @test all(p->count(==(p),Tuple.(eachcol(mesh.coords)))==1,poles)
+            push!(nodes,size(mesh.coords,2))
+        end
+        # Automatic is MeshAdapt on a curved face, whatever the size field.
+        @test nodes[1]==nodes[2]
+        # The initial mesh has the nodes of the boundary alone.
+        M.set_algorithm!(m,2,t,3)
+        if kind!==:sphere
+            mesh=M.mesh_model_surface(m,t)
+            @test validate(mesh).ok && size(mesh.coords,2)<minimum(nodes)
+        end
+        for algorithm in (9,11)
+            M.set_algorithm!(m,2,t,algorithm)
+            err=_error(()->M.mesh_model_surface(m,t))
+            @test err isa ArgumentError
+            message=sprint(showerror,err)
+            @test occursin("Surface[$t]",message) && occursin("not implemented",message)
+        end
+        # A pole has no line; every other Curve has.
+        @test all(haskey(m.curve_params,c)==(k!==:degenerate) for (c,k) in m.curve_types
+                  if c in keys(m.surface_geometry[t].pcurves))
+    end
+end
+
+@testset "a face and its neighbour share the nodes of their Curve" begin
+    m=cylinder()
+    wall=M.mesh_model_surface(m,face(m,:cylinder));cap=M.mesh_model_surface(m,face(m,:plane))
+    @test length(intersect(_coord_set(wall),_coord_set(cap)))==length(rim(cap))
+end
+
+@testset "solids: every 2-D and 3-D algorithm" begin
+    exact=2pi
+    volume(mesh)=M._model_mesh_volume(mesh,"cylinder")
+    good(mesh)=MT.validate(mesh;require_positive_tets=true).ok
+    for algorithm in (1,2,3,5,6,8)
+        m=cylinder();m.meshing.algorithm_2d=algorithm
+        mesh=M.mesh_model_volume(m,1)
+        @test good(mesh) && .9exact<volume(mesh)<exact
+    end
+    volumes=map((1,3,4,7,9,10)) do algorithm
+        m=cylinder();m.meshing.algorithm_3d=algorithm
+        mesh=M.mesh_model_volume(m,1)
+        @test good(mesh)
+        volume(mesh)
+    end
+    @test all(≈(volumes[1]),volumes)      # one boundary mesh, filled six ways
+    m=cylinder();m.meshing.algorithm_3d=99
+    @test_throws r"not implemented" M.mesh_model_volume(m,1)
+    # a metric on the wall alone
+    m=cylinder();M.set_algorithm!(m,2,face(m,:cylinder),7)
+    @test good(M.mesh_model_volume(m,1;size_field=MathEvalAnisoField(m11="1",m22="1",m33="1")))
+    # the nodes of a ball's boundary lie on the sphere, all others inside
+    mesh=M.mesh_model_volume(sphere(),1)
+    boundary=Set(Iterators.flatten(first(MT.boundary_faces(mesh.tets))))
+    @test good(mesh) && !isempty(boundary)
+    @test all(i->i in boundary ? on_sphere(mesh.coords[:,i]) : norm(mesh.coords[:,i])<1-1e-9,
+              axes(mesh.coords,2))
+end
+
+@testset "direct HXT consumes generated boundary and embedded entities" begin
+    # The synchronized OCC cylinder uses the padded OCC bounds for sizing.
+    # Gmsh 4.15.2, one thread, Mesh.Algorithm=6 and Mesh.Algorithm3D=10.
+    occ=cylinder()
+    occ.meshing.algorithm_2d=6
+    occ.meshing.algorithm_3d=10
+    generated=M.mesh_model_volume(occ,1)
+    @test MT.validate(generated;require_positive_tets=true).ok
+    # OCC's trigonometric kernel differs between the Windows wheel and
+    # other platforms, which can change Delaunay ties on a curved wall.
+    if Sys.iswindows() && Sys.ARCH===:x86_64
+        @test (MT.nnodes(generated),MT.ntets(generated))==(278,908)
+        @test M._model_mesh_volume(generated,"OCC cylinder")≈6.198879758861886 atol=1e-12
+    else
+        @test abs(MT.nnodes(generated)-278)<=14
+        @test abs(MT.ntets(generated)-908)<=55
+        @test 0.98*2pi < M._model_mesh_volume(generated,"OCC cylinder") < 2pi
     end
 
-    # NURBS-converted lateral: `convertToNURBS` rebinds the face to a
-    # quadratic-rational patch and transports every boundary pcurve into
-    # its rational chart. The kernel's `_occ_surface_point` lift evaluates
-    # the patch through `_model_nurbs_surface_d2`.
-    mn=GeoModel()
-    M._model_occ_add_cylinder!(mn,0.0,0.0,0.0,0.0,0.0,2.0,1.0;tag=1)
-    M._model_occ_convert_to_nurbs!(mn,[(3,1)],"test")
-    M._model_occ_synchronize!(mn)
-    nlat=findfirst(==(:cylinder),mn.surface_types)
-    ng=mn.surface_geometry[nlat]
-    @test hasproperty(ng,:patch) && hasproperty(ng,:analytic_chart)
-    nmesh=M.mesh_model_surface(mn,nlat)
-    @test MT.validate(nmesh).ok
-    @test MT.ntris(nmesh)>0
-    @test _on_cylinder(nmesh,1.0,0.0,2.0)
-
-    # A materialized sphere face is bounded by degenerate pole edges whose
-    # pcurves span an entire collapsed uv row — the kernel fans the pole
-    # through the ordinary boundary chain + bitwise weld; the dedicated
-    # coverage lives in `model_occ_pole_fan_test.jl`. A quick reachability
-    # check stays here since this path used to reject outright.
-    mp=GeoModel()
-    M._model_occ_add_sphere!(mp,0.0,0.0,0.0,1.5;tag=1)
-    M._model_occ_synchronize!(mp)
-    sface=findfirst(==(:sphere),mp.surface_types)
-    pmesh=M.mesh_model_surface(mp,sface)
-    @test MT.validate(pmesh).ok
-    @test MT.ntris(pmesh)>0
+    # Two disjoint boxes. The selected Region can require a master face
+    # on the other box, or itself supply the master to an unmeshed slave.
+    # Neither direction should try to generate the unrelated Surface 8.
+    for (slave,master,dx) in ((2,7,-1.0),(7,2,1.0))
+        box=GeoModel()
+        add_box!(box,0.,0.,0.,1.,1.,1.;tag=1)
+        add_box!(box,2.,0.,0.,1.,1.,1.;tag=2)
+        box.meshing.algorithm_3d=10
+        set_periodic!(box,2,[slave],[master],(1.,0.,0.,dx,0.,1.,0.,0.,
+                                             0.,0.,1.,0.,0.,0.,0.,1.))
+        M.set_algorithm!(box,2,8,85)
+        point=(0.2,0.4,0.61)
+        p=add_point!(box,point...;tag=20)
+        embed!(box,0,[p],3,1)
+        mesh=M.mesh_model_volume(box,1;size_field=MathEvalField("0.15"))
+        @test MT.validate(mesh;require_positive_tets=true).ok
+        @test M._model_mesh_volume(mesh,"box")≈1.0 atol=1e-12
+        @test mesh_crc(mesh).bbox==((0.,0.,0.),(1.,1.,1.))
+        @test any(x->Tuple(x)==point,eachcol(mesh.coords))
+        @test haskey(box.periodic,(2,slave))
+        @test box.meshing.mesh_authority===nothing
+    end
 end
 
 @testset "trimmed cylinder band meshes standalone" begin
-    # `addTrimmedSurface` on a curved base: a quad wire on the barrel's
-    # front patch (θ∈[0,½], z∈[2,2.5]) is projected edge-wise — the two
-    # chords become spl2d pcurves and the two axial lines lin2d — and the
-    # record is marked `trimmed` with `vertex_uv`. Constructed at the
-    # kernel/Model level so the check also runs under minimal compilation
-    # (the public arc entry points route through an llvmcall intrinsic).
     m=GeoModel()
     M._model_occ_add_cylinder!(m,0.0,0.0,0.0,0.0,0.0,4.0,1.0;tag=1)
     M._model_occ_synchronize!(m)
@@ -131,7 +203,7 @@ end
     @test MT.validate(mesh).ok
     @test MT.ntris(mesh)>0
     # Every emitted node lies on the barrel inside the trimmed band.
-    @test _on_cylinder(mesh,1.0,2.0,2.5;atol=1e-8)
+    @test all(p->abs(hypot(p[1],p[2])-1)<1e-8 && 2-1e-8<=p[3]<=2.5+1e-8,eachcol(mesh.coords))
     # The source chords stay available to other shapes. The trim has its
     # own lifted edges whose 3-D evaluator agrees with the face chart.
     @test m.curve_types[l1]==m.curve_types[l3]==:line
@@ -150,14 +222,8 @@ end
 
 @testset "OCC smoothing preserves lower entities and the face chart" begin
     for kind in (:cylinder,:sphere)
-        m=GeoModel()
-        if kind===:cylinder
-            M._model_occ_add_cylinder!(m,0.0,0.0,0.0,0.0,0.0,2.0,1.0;tag=1)
-        else
-            M._model_occ_add_sphere!(m,0.0,0.0,0.0,1.0;tag=1)
-        end
-        M._model_occ_synchronize!(m)
-        t=findfirst(==(kind),m.surface_types)
+        m=kind===:cylinder ? cylinder() : sphere()
+        t=1
         m.meshing.native_smoothing=0
         direct=M.mesh_model_surface(m,t)
         production=M.mesh_model_surface(m,t;_return_surface_production=true)
@@ -186,100 +252,67 @@ end
                 if abs(direct.coords[2,i])<1e-12 && direct.coords[1,i]>=0 ||
                    kind===:cylinder && direct.coords[3,i] in (0.0,2.0))
         @test !isempty(rim) && rim ⊆ _coord_set(moved)
-        @test kind===:cylinder ? _on_cylinder(moved,1.0,0.0,2.0) :
-              all(p->abs(hypot(p...)-1)<1e-12,eachcol(moved.coords))
+        @test all(kind===:cylinder ? on_cylinder : on_sphere,eachcol(moved.coords))
     end
 end
 
 @testset "OCC recombination on unparametrized imported nodes" begin
-    m=GeoModel()
-    M._model_occ_add_cylinder!(m,0.,0.,0.,0.,0.,2.,1.;tag=1)
-    M._model_occ_synchronize!(m)
-    t=findfirst(==(:cylinder),m.surface_types)
+    m=cylinder()
+    t=face(m,:cylinder)
     product=M.mesh_model_surface(m,t;_return_surface_production=true)
     curve=findfirst(owner->owner[1]==1,product.node_owners)
-    face=findfirst(owner->owner[1]==2,product.node_owners)
+    inner=findfirst(owner->owner[1]==2,product.node_owners)
     product.node_parameters[curve]=nothing
-    product.node_parameters[face]=nothing
+    product.node_parameters[inner]=nothing
     geometry=m.surface_geometry[t]
     protected=M._occ_recombine_protected(m,t,product,geometry,1.0,"test")
     @test !isempty(protected)
-    @test product.node_parameters[curve]===nothing && product.node_parameters[face]===nothing
-    product.mesh.coords[:,face].=(2.0,0.0,1.0)
+    @test product.node_parameters[curve]===nothing && product.node_parameters[inner]===nothing
+    product.mesh.coords[:,inner].=(2.0,0.0,1.0)
     err=_error(()->M._occ_recombine_protected(m,t,product,geometry,1.0,"test"))
     @test err isa ArgumentError
     @test occursin("cannot be projected onto OCC Surface[$t]",sprint(showerror,err))
 end
 
-function _occ_cell_edges(mesh)
-    edges=Dict{NTuple{2,Int32},Int}()
-    for block in mesh.blocks,cell in eachcol(block.nodes),i in eachindex(cell)
-        edge=minmax(cell[i],cell[mod1(i+1,length(cell))])
-        edges[edge]=get(edges,edge,0)+1
-    end
-    return edges
-end
-
-@testset "OCC recombination preserves the welded surface" begin
-    for kind in (:cylinder,:sphere),algo in (0,1)
-        m=GeoModel()
-        if kind===:cylinder
-            M._model_occ_add_cylinder!(m,0.,0.,0.,0.,0.,2.,1.;tag=1)
-        else
-            M._model_occ_add_sphere!(m,0.,0.,0.,1.;tag=1)
-        end
-        M._model_occ_synchronize!(m)
-        t=findfirst(==(kind),m.surface_types)
-        m.meshing.recombine_algo=algo
+@testset "recombination keeps the surface closed and turned" begin
+    for kind in (:cylinder,:sphere),mode in (0,1),reversed in (false,true)
+        m=kind===:cylinder ? cylinder() : sphere()
+        t=1
+        m.meshing.recombine_algo=mode
         M.set_recombine!(m,2,t)
-        algo==1 && M.set_reverse!(m,2,t,true)
-        for generated in (false,true)
-            result=M.mesh_model_surface(m,t;_return_surface_production=generated)
-            mesh=generated ? result.mesh : result
-            @test validate(mesh).ok
-            @test any(block->block.msh==3 && size(block.nodes,2)>0,mesh.blocks)
-            @test all(block->block.msh in (2,3),mesh.blocks)
-            edges=_occ_cell_edges(mesh)
-            cells=sum(size(block.nodes,2) for block in mesh.blocks)
-            @test size(mesh.coords,2)-length(edges)+cells==(kind===:sphere ? 2 : 0)
-            @test maximum(values(edges))==2
-            if kind===:sphere
-                @test all(==(2),values(edges))
-                @test all(p->abs(hypot(p...)-1)<1e-12,eachcol(mesh.coords))
-                for pole in values(m.points)
-                    row=only(i for i in axes(mesh.coords,2) if Tuple(mesh.coords[:,i])==pole)
-                    @test all(block->block.msh==2 || !(row in block.nodes),mesh.blocks)
-                end
-            else
-                @test _on_cylinder(mesh,1.,0.,2.)
-                @test all(pair->last(pair)==2 || begin
-                    a,b=first(pair)
-                    mesh.coords[3,a]==mesh.coords[3,b] && mesh.coords[3,a] in (0.,2.)
-                end,edges)
-            end
-            # Both diagonal splits of every quad must point toward the
-            # requested side. The cylinder axis and sphere centre are inside.
-            center=kind===:sphere ? (0.,0.,0.) : (0.,0.,1.)
-            sign=algo==1 ? -1 : 1
-            @test all(sign*MT.tet_signed_volume(center,
-                      (Tuple(mesh.coords[:,cell[mod1(i+k,length(cell))]]) for k in 0:2)...)>0
-                      for block in mesh.blocks for cell in eachcol(block.nodes)
-                      for i in eachindex(cell))
-            if generated
-                @test allunique(result.node_tags)
-                @test length(result.element_tags)==cells && allunique(result.element_tags)
-                @test all(i->isequal(M._occ_surface_point(m.surface_geometry[t],
-                           result.node_parameters[i]...),Tuple(mesh.coords[:,i])),
-                          findall(owner->owner[1]==2,result.node_owners))
-                # The meridian is a real Curve even after both sides weld.
-                seam=only(c for (c,v) in m.curves if v[1]!=v[2])
-                rows=findall(==((1,Int32(seam))),result.node_owners)
-                sort!(rows;by=i->result.node_parameters[i][1])
-                @test length(rows)>=2
-                @test all(i->get(edges,minmax(rows[i],rows[i+1]),0)==2,1:length(rows)-1)
-            end
-        end
+        reversed && M.set_reverse!(m,2,t,true)
+        result=M.mesh_model_surface(m,t;_return_surface_production=true)
+        mesh=result.mesh
+        @test validate(mesh).ok && Set(b.msh for b in mesh.blocks)⊆Set((2,3))
+        @test any(b->b.msh==3 && size(b.nodes,2)>0,mesh.blocks)
+        @test isequal(M.mesh_model_surface(m,t).coords,mesh.coords)
+        count=edges(mesh)
+        @test euler(mesh)==(kind===:sphere ? 2 : 0) && maximum(values(count))==2
+        @test all(i->mesh.coords[3,i] in (0.,2.),rim(mesh))
+        @test all(kind===:cylinder ? on_cylinder : on_sphere,eachcol(mesh.coords))
+        sign=reversed ? -1 : 1
+        @test faces_outward(mesh,p->sign*(kind===:sphere ? p : [p[1],p[2],0.]))
+        @test allunique(result.node_tags) && allunique(result.element_tags)
+        @test length(result.element_tags)==length(cells(mesh))
+        inside=findall(owner->owner[1]==2,result.node_owners)
+        @test all(i->isequal(M._occ_surface_point(m.surface_geometry[t],
+            result.node_parameters[i]...),Tuple(mesh.coords[:,i])),inside)
+        # The lines of the seam stay edges of the mesh.
+        seam=only(c for (c,v) in m.curves if v[1]!=v[2])
+        nodes=sort!(findall(==((1,Int32(seam))),result.node_owners);
+                    by=i->result.node_parameters[i][1])
+        @test all(i->get(count,minmax(nodes[i],nodes[i+1]),0)==2,1:length(nodes)-1)
     end
+    # Full-quad modes and embedded entities need a face without period or seam.
+    m=cylinder(;angle=1.);t=face(m,:cylinder)
+    M.set_recombine!(m,2,t)
+    for mode in (2,3,4)
+        m.meshing.recombine_algo=mode
+        @test_throws r"Mesh.RecombinationAlgorithm" M.mesh_model_surface(m,t)
+    end
+    m=cylinder(;angle=1.)
+    m.embeds[(2,t)]=[(0,1)]
+    @test_throws r"embedded" M.mesh_model_surface(m,t)
 end
 
 # recombineIntoQuads runs RelocateVertices, the two-quad and diamond passes and
@@ -335,80 +368,6 @@ end
             @test plain.counts==(algo==0 ? (230,56,225) : (258,0,225))
         end
     end
-end
-
-@testset "generated OCC quadrangles retain curve nodes and face UVs" begin
-    A=Tessella.API
-    try
-        A.initialize()
-        A.model.occ.add_cylinder(0,0,0,0,0,2,1;tag=1)
-        A.model.occ.synchronize()
-        A.mesh.set_recombine(2,1)
-        A.mesh.set_smoothing(2,1,3)
-        A.option("Mesh.Smoothing",3)
-        mesh=A.mesh.generate(2)
-        @test validate(mesh).ok
-        types,tags,connectivity=A.mesh.get_elements(2,1)
-        @test 3 in types && allunique(vcat(tags...))
-        nodes,world,uv=A.mesh.get_nodes(2,1)
-        @test length(uv)==2*length(nodes)>0
-        @test A.model.get_value(2,1,uv)≈world atol=1e-12
-        @test Set(A.mesh.get_nodes(1,2,true)[1]) ⊆ Set(vcat(connectivity...))
-    finally
-        A.finalize()
-    end
-end
-
-@testset "curved surface algorithm and attribute admission" begin
-    function _sector()
-        m=GeoModel()
-        M._model_occ_add_cylinder!(m,0.0,0.0,0.0,0.0,0.0,2.0,1.0;
-                                   tag=1,angle=pi)
-        M._model_occ_synchronize!(m)
-        return m,findfirst(==(:cylinder),m.surface_types)
-    end
-    # Mesh.Algorithm admission is shared with the volume path: 7 (BAMG) is
-    # implemented on curved faces through the metric producer — without an
-    # anisotropic background size field it rejects loudly with the field
-    # requirement rather than a not-implemented claim.
-    m,lat=_sector()
-    M.set_algorithm!(m,2,lat,7)
-    err=_error(()->M.mesh_model_surface(m,lat))
-    @test err isa ArgumentError
-    @test occursin("anisotropic",sprint(showerror,err))
-    m,lat=_sector()
-    m.meshing.algorithm_2d=2   # AUTO resolves to Frontal-Delaunay off-plane
-    amesh=M.mesh_model_surface(m,lat)
-    @test MT.validate(amesh).ok
-    @test MT.ntris(amesh)>0
-    @test _on_cylinder(amesh,1.0,0.0,2.0)
-    # Full-quad subdivision requires new boundary nodes. It is distinct
-    # from the simple and Blossom pairing operations on the existing mesh.
-    m,lat=_sector()
-    m.meshing.recombine_all=true
-    combined=M.mesh_model_surface(m,lat)
-    @test validate(combined).ok
-    @test any(block->block.msh==3,combined.blocks)
-    @test _on_cylinder(combined,1.,0.,2.)
-    # Mesh.Algorithm=3 supplies boundary nodes only. Interior diagonals
-    # between two boundary nodes still pair on a trimmed sector.
-    M.set_algorithm!(m,2,lat,3)
-    initial=M.mesh_model_surface(m,lat)
-    @test validate(initial).ok
-    @test any(block->block.msh==3,initial.blocks)
-    @test _on_cylinder(initial,1.,0.,2.)
-    for mode in (2,3,4)
-        m.meshing.recombine_algo=mode
-        err=_error(()->M.mesh_model_surface(m,lat))
-        @test err isa ArgumentError
-        @test occursin("Mesh.RecombinationAlgorithm",sprint(showerror,err))
-    end
-    # The sector has periodic support even when the trim spans half a turn.
-    m,lat=_sector()
-    m.embeds[(2,lat)]=NTuple{2,Int}[(0,1)]
-    err=_error(()->M.mesh_model_surface(m,lat))
-    @test err isa ArgumentError
-    @test occursin("embedded",sprint(showerror,err))
 end
 
 @testset "Nonperiodic OCC charts preserve real lower chains through recombination" begin
@@ -489,11 +448,10 @@ end
             @test length(unique(vcat(connectivity...)))-length(edges)+sum(length,tags)==1
             if algorithm==7 && mode<0
                 @test types==[2] && !isempty(nodes)
-                # The directional size certificate is evaluated on the
-                # lifted triangles, before optional recombination.
+                # BAMG splits an edge from the metric length 1.4.
                 @test all(keys(edges)) do (a,b)
                     dx,dy,dz=positions[a].-positions[b]
-                    16dx^2+4dy^2+dz^2<=1+1e-12
+                    16dx^2+4dy^2+dz^2<=2.5
                 end
             end
             if point!=0
@@ -584,4 +542,5 @@ end
             A.finalize()
         end
     end
+end
 end

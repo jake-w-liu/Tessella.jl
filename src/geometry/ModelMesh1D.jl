@@ -44,29 +44,19 @@ struct _ModelMesh1DOptions
     optimize_threshold::Float64
     optimize_netgen::Int
     aniso_max::Float64            # Mesh.AnisoMax (1e33 = upstream unbounded)
+    random_factor::Float64        # Mesh.RandomFactor, of the chart diagonal
+    smooth_ratio::Float64         # Mesh.SmoothRatio
+    curvature_isotropic::Bool     # Mesh.MeshSizeFromCurvatureIsotropic
 end
 
-# Older internal callers retain the native generation defaults. A single
-# operation owns this state and shares it among its volume producers.
-_ModelMesh1DOptions(args::Vararg{Any,19}) =
-    _ModelMesh1DOptions(args...,Ref(UInt32(1)),1e-12)
-_ModelMesh1DOptions(args::Vararg{Any,21}) =
-    _ModelMesh1DOptions(args...,1,0.3,0)
-_ModelMesh1DOptions(args::Vararg{Any,24}) =
-    _ModelMesh1DOptions(args...,1e33)
+# The options after the message sinks have Gmsh's defaults.
+_ModelMesh1DOptions(args::Vararg{Any,19}) = _ModelMesh1DOptions(args...,
+    Ref(UInt32(1)),1e-12,1,0.3,0,1e33,1e-9,1.8,false)
 
-# A copy of the bundle with only the background-field slot replaced — the
-# metric surface producer binds its resolved certificate field so lazily
-# graded lower curves see the metric they must satisfy.
-function _mesh1d_options_with_inner_field(o::_ModelMesh1DOptions,field)
-    return _ModelMesh1DOptions(o.ctx_lc,o.lc_min,o.lc_max,o.lc_factor,
-        o.from_points,o.from_curvature,o.integration_precision,
-        o.min_line_nodes,o.min_circle_nodes,o.min_curve_nodes,
-        o.tolerance_edge_length,o.geometry_tolerance,o.mesh_only_empty,
-        o.mesh_only_visible,o.max_retries,field,o.callback,o.warn,
-        o.report_error,o.random_state,o.random_factor3d,o.optimize,
-        o.optimize_threshold,o.optimize_netgen,o.aniso_max)
-end
+# A copy of the options with some of them replaced.
+_mesh1d_options_with(o::_ModelMesh1DOptions;changes...)=
+    _ModelMesh1DOptions((get(changes,name,getfield(o,name))
+        for name in fieldnames(_ModelMesh1DOptions))...)
 
 # meshGEdge's `F_Lc_aniso` dispatch, `CTX::mesh.algo2d == ALGO_2D_BAMG`: the
 # model's algorithm decides, never one set on a single Surface.
@@ -304,7 +294,8 @@ end
 
 # The same for a face. Plane, cylinder and cone faces are bounded through their
 # edges (`CanUseEdges`), which the Curve pass already covers; a sphere is the
-# exact box, a tensor patch its control hull (reported with the gap), and a
+# exact box, a swept face its samples and a tensor patch its control hull (both
+# reported with the gap), and a
 # torus the polygonal box of `BndLib::Add(gp_Torus)`.
 function _model_occ_surface_mesh_bounds(m::GeoModel,id,tag::Int,caller::AbstractString)
     haskey(m.surfaces,tag) || return nothing
@@ -317,15 +308,11 @@ end
 function _model_occ_surface_mesh_bounds_selected(m::GeoModel,id,tag::Int,geometry,
                                                  caller::AbstractString)
     hasproperty(geometry,:occ) || return nothing
-    if _model_nurbs_surface(geometry)
+    if _model_nurbs_surface(geometry) || _model_occ_swept_surface(geometry)
         return _model_entity_bounding_box(m,2,tag,caller)
     elseif geometry.occ===:torus && geometry.r1>=geometry.r2
-        kernel=m.occ_kernel
-        record=kernel.shapes[id].geometry.geometry
-        window=hasproperty(record,:occ) && record.occ===:torus && haskey(record,:pcurves) ?
-            _occ_torus_sector_window(kernel,id,record) : nothing
         return _model_occ_bounds_gap(_occ_torus_polygon_bounds(
-            window===nothing ? geometry : _occ_torus_window_record(record,window)))
+            _occ_trimmed_record(m,geometry)))
     elseif geometry.occ===:sphere || geometry.occ===:torus ||
             hasproperty(geometry,:natural_bounds)
         return _model_occ_bounds_gap(_model_entity_bounding_box(m,2,tag,caller))
@@ -333,19 +320,22 @@ function _model_occ_surface_mesh_bounds_selected(m::GeoModel,id,tag::Int,geometr
     return nothing
 end
 
-# `BndLib::Add(gp_Torus)` over the whole tube: eight parallels (the tube
-# circle sampled every 45 degrees, the diagonal ones at 0.71 of the minor
-# radius), each bounded as an arc by `_occ_arc_polygon_bounds`.
+# `BndLib::Add(gp_Torus,U1,U2,V1,V2)`: the parallels at the multiples of 45
+# degrees from the one at or before V1 to the one after V2 (the diagonal ones
+# at 0.71 of the minor radius), each bounded as an arc by
+# `_occ_arc_polygon_bounds`.
 function _occ_torus_polygon_bounds(g)
     Y=_occ_frame_y(g)
-    diagonal=0.71*g.r2
+    lower,upper=_occ_surface_bounds(g)
+    along=(1.0,0.71,0.0,-0.71,-1.0,-0.71,0.0,0.71)
+    above=(0.0,0.71,1.0,0.71,0.0,-0.71,-1.0,-0.71)
+    octant(v)=trunc(Int,(v+copysign(1e-8,v))/(π/4))
     bounds=_MODEL_EMPTY_BOUNDS
-    for (radius,offset) in ((g.r1+g.r2,0.0),(g.r1+diagonal,diagonal),(g.r1,g.r2),
-                            (g.r1-diagonal,diagonal),(g.r1-g.r2,0.0),
-                            (g.r1-diagonal,-diagonal),(g.r1,-g.r2),
-                            (g.r1+diagonal,-diagonal))
-        origin=ntuple(i->g.center[i]+offset*g.axis[i],3)
-        bounds=_occ_arc_polygon_bounds(bounds,origin,g.X,Y,radius,0.0,Float64(g.angle))
+    for k in octant(lower[2]):octant(upper[2])+1
+        radius=g.r1+along[mod(k,8)+1]*g.r2
+        origin=ntuple(i->g.center[i]+above[mod(k,8)+1]*g.r2*g.axis[i],3)
+        bounds=_occ_arc_polygon_bounds(bounds,origin,g.X,Y,radius,
+            Float64(lower[1]),Float64(upper[1]))
     end
     return bounds
 end
@@ -418,7 +408,7 @@ function _model_default_mesh1d_options(m::GeoModel,caller::AbstractString)
         false,false,10,
         nothing,m.meshing.size_callback,
         nothing,nothing,
-        Ref(UInt32(1)),1e-12,1,0.3,0,m.meshing.aniso_max)
+        Ref(UInt32(1)),1e-12,1,0.3,0,m.meshing.aniso_max,1e-9,1.8,false)
 end
 
 # Curves a `_model_mesh_curve!` `:pending` result may be waiting on — the
@@ -522,16 +512,11 @@ function _model_curve_max_surface_curvature(m::GeoModel,curve::Integer,u::Float6
          geometry.occ===:plane || !hasproperty(geometry,:pcurves)) && continue
         entry=get(geometry.pcurves,Int(curve),nothing)
         entry===nothing && continue
-        curvature=try
-            su,sv=_occ_pcurve_d0(entry.fwd,u)
-            defined,cmax,cmin,_,_=_occ_surface_curvatures(geometry,
-                Float64(su),Float64(sv))
-            # `OCCFace::curvatureMax`: 1e-12 where the curvature is undefined.
-            defined ? max(abs(cmax),abs(cmin)) : 1e-12
-        catch err
-            err isa InterruptException && rethrow()
-            0.0
-        end
+        su,sv=_occ_pcurve_d0(entry.fwd,u)
+        defined,cmax,cmin,_,_=_occ_surface_curvatures(geometry,
+            Float64(su),Float64(sv))
+        # `OCCFace::curvatureMax`: 1e-12 where the curvature is undefined.
+        curvature=defined ? max(abs(cmax),abs(cmin)) : 1e-12
         (isfinite(curvature) && curvature>value) && (value=curvature)
     end
     return value
@@ -818,7 +803,7 @@ function _model_vertex_bgm_metric(m::GeoModel,point::Int,xyz,
     (factor!=0 && factor!=1) &&
         (metric=_metric_scale(metric,inv(factor*factor)))
     # `Mesh.AnisoMax` is no BGM_MeshMetric term: only BAMG bounds a face's
-    # metric with it (`_MetricTangentAnisoBound`). Gmsh 4.15.2 keeps the
+    # metric with it (`_bamg_limit_anisotropy`). Gmsh 4.15.2 keeps the
     # 50/5/50/5 Lines of a 0.02 x 0.2 tensor square under AnisoMax=4.
     return metric
 end
@@ -1914,7 +1899,7 @@ function _model_discrete_curve_grade_params(m::GeoModel,curve::Integer,
     points=_gmsh_curve_integration(evaluate,t0,t1,options.integration_precision,caller)
     local parameters
     try
-        mass=_gmsh_curve_smooth_primitive!(points,caller)
+        mass=_gmsh_curve_smooth_primitive!(points,options.smooth_ratio,caller)
         nedge=_gmsh_edge_count(mass,minimum,10_000_000,caller)
         parameters=_gmsh_curve_parameters(points,nedge+1,caller)
     finally
@@ -2633,9 +2618,8 @@ function _model_surface_boundary_writeback!(m::GeoModel,t::Int,mesh,
         haskey(m.curves,curve) || continue
         a,b=m.curves[curve]
         a==b && continue
-        entries=_model_curve_chain_entries(
-            m,mesh,curve,boundary_eligible(curve),eligible_edges,caller)
-        entries===nothing && continue
+        entries,_=_curve_parameter_nodes(
+            m,mesh,curve,boundary_eligible(curve),eligible_edges,0.0,caller)
         for (_,node) in entries
             protected_nodes[node]=true
         end
@@ -2664,20 +2648,6 @@ function _model_curve_periodic_involved(m::GeoModel,curve::Int)
             return true
     end
     return false
-end
-
-# Soft variant of `_curve_parameter_nodes`: returns `nothing` instead of
-# throwing when the curve has no usable mesh-edge chain.
-function _model_curve_chain_entries(m::GeoModel,mesh,curve::Int,
-                                    eligible_nodes,eligible_edges,
-                                    caller::AbstractString)
-    try
-        entries,_=_curve_parameter_nodes(
-            m,mesh,curve,eligible_nodes,eligible_edges,0.0,caller)
-        return entries
-    catch
-        return nothing
-    end
 end
 
 # Return the original first matching stored index. The lower-bound predicate

@@ -68,6 +68,30 @@ function (form::_GmshRuledFirstForm)(u,v)
     return (Mesh2D._gmsh_dot3(du,du),Mesh2D._gmsh_dot3(dv,du),
             Mesh2D._gmsh_dot3(dv,dv))
 end
+_gmsh_chart_du(form::_GmshRuledFirstForm,u,v)=
+    first(_ruled_jacobian(form.lift,form.lift(u,v),u,v))
+
+# How `refine!` works for the values of Mesh.Algorithm that insert points.
+# BAMG starts from a Delaunay mesh.
+_gmsh_refine_mode(algorithm)=algorithm in (5,7) ? :delaunay : algorithm==8 ? :frontalquad : :frontal
+
+# The cross field of Mesh.Algorithm 8 (`propagateCrossFieldByDistance`): the angle
+# of each boundary line `(node, uv, point), (node, uv, point)` on the surface
+# from the direction of u at its middle, `du(u,v)`. As in Gmsh 4.15.2 the angle
+# has no sign, so lines at 30 and at -30 degrees count alike.
+function _gmsh_surface_cross_field(m::GeoModel,lines,du,caller)
+    m.meshing.cross_field_closest_point || throw(ArgumentError(
+        "$caller: Mesh.Algorithm=8 requires Mesh.CrossFieldClosestPoint=1"))
+    return Mesh2D._gmsh_cross_field(map(lines) do ((a,uva,xa),(b,uvb,xb))
+        along=Mesh2D._gmsh_normalize3(Mesh2D._gmsh_sub3(xb,xa))
+        first=Mesh2D._gmsh_normalize3(du((uva[1]+uvb[1])*0.5,(uva[2]+uvb[2])*0.5))
+        ((a,uva),(b,uvb),atan(Mesh2D._gmsh_norm3(Mesh2D._gmsh_cross3(first,along)),
+            Mesh2D._gmsh_dot3(first,along)))
+    end)
+end
+_gmsh_source_cross_field(m,algorithm,source,du,caller)=algorithm!=8 ? nothing :
+    _gmsh_surface_cross_field(m,[map(row->(Int(row),(source.x[row],source.y[row]),
+        source.world[row]),line) for line in source.boundaries],du,caller)
 
 function _gmsh_ruled_chart(m::GeoModel,tag::Int,caller)
     lift=_ruled_surface_evaluator(m,tag,caller)
@@ -368,9 +392,8 @@ end
 
 # A periodic relation can synchronize an interior parameter onto a curve
 # whose actual lower product has no vertex there — a translated slave copy
-# of a master's embedded split is the common producer. `_surface_pslg`
-# evaluates such forced parameters into PSLG vertices; the native source
-# materializes the same vertices here so the recovered cells carry matching
+# of a master's embedded split is the common producer. The source evaluates
+# such parameters into vertices here, so the recovered cells carry matching
 # slave/master chains. A forced parameter resolving onto a stored Point row
 # reuses that vertex — the same coordinate dedup `_add_surface_curve_point!`
 # performs against model points.
@@ -379,21 +402,9 @@ function _gmsh_native_surface_forced_vertex!(source::_ModelSurfaceSource,m,
         surface_tag,ctx_lc,_periodic_positions=nothing)
     point=_periodic_forced_curve_point(m,curve,parameter,
         _periodic_positions,caller)
-    scale=max(1.0,hypot(point...))
-    tolerance=128eps(Float64)*scale
-    matched=0;matched_tag=0
-    for (point_tag,position) in source.point_positions
-        haskey(m.points,point_tag) || continue
-        candidate=m.points[point_tag]
-        hypot(candidate[1]-point[1],candidate[2]-point[2],
-              candidate[3]-point[3])<=tolerance || continue
-        if matched!=0 && matched!=position
-            throw(ArgumentError(
-                "$caller: Curve[$curve] forced subdivision coincides with " *
-                "Points[$matched_tag] and [$point_tag]"))
-        end
-        matched=position;matched_tag=point_tag
-    end
+    matched=_matched_surface_vertex(m,
+        Dict(tag=>row for (tag,row) in source.point_positions if haskey(m.points,tag)),
+        point,curve,caller)
     matched!=0 && return matched
     u,v=if frame isa _GmshRuledChart
         _gmsh_ruled_source_parameters(m,frame,(1,Int32(curve)),[parameter],
@@ -1088,13 +1099,23 @@ function _model_validate_surface(m,tag,mesh,owners)
     return validate(mesh;_tri_boundary_fans=fans)
 end
 
+# copyMesh runs before orientMeshGFace: the mesh of a periodic master as it is
+# built, with its nodes in space and the winding of its cells; `nothing` for
+# another face.
+function _gmsh_constructor_mesh(m::GeoModel,tag::Int,mesh,physical)
+    any(pair->first(pair)[1]==2 && abs(Int(last(pair).master_entity))==tag,m.periodic) ||
+        return nothing
+    mesh isa Mesh && return Mesh(copy(physical);tris=copy(mesh.tris))
+    return MixedMesh(copy(physical),ElementBlock[ElementBlock(block.msh,
+        copy(block.nodes),copy(block.tags)) for block in mesh.blocks])
+end
+
 function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
                                        high_water,caller;algorithm=3,size_field=nothing,
                                        element_high_water=UInt64(0),
                                        forced=nothing,
                                        _periodic_positions=nothing,
-                                       _retain_constraint_splits::Bool=false,
-                                       _allow_recombine::Bool=true)
+                                       _allow_recombine::Bool=true,edge_bound=nothing)
     _surface_type(m,tag)===:plane || throw(ArgumentError(
         "$caller: native initial Surface[$tag] requires its actual Plane parametrization"))
     authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
@@ -1106,7 +1127,12 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         authority=quad_input.authority
         element_high_water=quad_input.element_high_water
         limit=max(limit,quad_input.node_high_water)
-        quad_input.admitted && (options=_gmsh_fullquad_size_options(options))
+        if quad_input.admitted
+            options=_gmsh_fullquad_size_options(options)
+            # every edge is halved later
+            edge_bound===nothing || (edge_bound=_BamgEdgeBound(edge_bound.field,
+                2edge_bound.length,edge_bound.nodes,edge_bound.cells))
+        end
     end
     # The temporary coarse view consumed each Curve's halved middles; their
     # stored parameters restore through `middles` instead of forcing a
@@ -1126,12 +1152,13 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     # `delaunayizeBDS` swaps the initial mesh in the plane's first form, the
     # queue starts from BDS2GMSH's cells, and `optimalPointFrontalB` solves
     # its world circle against `OCCFace::point`.
-    occ_chart=frame.occ && algorithm in (5,6) && length(source.tags)!=3 &&
+    occ_chart=frame.occ && algorithm in (5,6,7,8) && length(source.tags)!=3 &&
         quad_input===nothing
     occ_geometry=occ_chart ? m.surface_geometry[tag] : nothing
     initial=nothing
     adapt=algorithm==1 && length(source.tags)!=3
-    free_points=_retain_constraint_splits ? nothing :
+    # Under algorithm 7 a Point on an embedded Curve divides its cell.
+    free_points=algorithm==7 ? nothing :
         _gmsh_free_surface_point_tags(source,m,tag,caller)
     if occ_chart
         T,inside,initial=_gmsh_native_ruled_initial(source,tag,
@@ -1164,19 +1191,24 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     occ_chart || adapt || (inside=classify_interior(T))
     numbers=source.tags
     trace=nothing
-    if algorithm in (5,6) && length(source.tags)!=3
+    # The rows of the lines come first in the triangulation.
+    edge_bound===nothing || length(source.tags)<=edge_bound.nodes || throw(ArgumentError(
+        "$caller: the nodes on the lines of Surface[$tag] exceed max_nodes"))
+    if algorithm in (5,6,7,8) && (length(source.tags)!=3 || edge_bound!==nothing)
+        cross=_gmsh_source_cross_field(m,algorithm,source,Returns(frame.first),caller)
         embedded_points,_=_model_surface_embedding_tags(m,tag,caller)
         sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
-        background=_GmshNativeSurfaceBackground(frame,
+        # BAMG starts from the sizes on the lines
+        background=algorithm==7 ? Returns(GMSH_MAX_SIZE) : _GmshNativeSurfaceBackground(frame,
             _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller))
         background_sizes=copy(sizes)
         model_vertices=Int32[]
         for point in embedded_points
             row=source.point_positions[point]
-            background_sizes[row]=background.background(source.world[row]...)
+            background_sizes[row]=background(source.x[row],source.y[row])
             push!(model_vertices,Int32(row))
         end
-        extend=_resolved_extend_from_boundary(m,2,tag)
+        extend=algorithm==7 ? 1 : _resolved_extend_from_boundary(m,2,tag)
         # Algorithms 5 and 6 use the field's scalar value for sizing.
         # The metric here describes only the face parametrization.
         trace=if occ_chart
@@ -1185,22 +1217,25 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
                 background_sizes,extend>0 || extend==-2;
                 temporary_cells=count(inside),
                 metric=Mesh2D._GmshFirstFundamental(_GmshOCCFirstForm(occ_geometry)),
-                initial)
+                initial,cross)
         else
             metric=(Mesh2D._gmsh_dot3(frame.first,frame.first),
                     Mesh2D._gmsh_dot3(frame.first,frame.second),
                     Mesh2D._gmsh_dot3(frame.second,frame.second))
             Mesh2D._gmsh_surface_trace(T,inside,source.world,_GmshNativeSurfaceLift(frame),
                 element_high_water,sizes,background_sizes,extend>0 || extend==-2;
-                temporary_cells=count(inside),metric,initial)
+                temporary_cells=count(inside),metric,initial,cross)
         end
         insertion=refine!(T;min_angle_deg=0,gmsh_insertion=true,
-            gmsh_algorithm=algorithm==5 ? :delaunay : :frontal,
+            gmsh_algorithm=_gmsh_refine_mode(algorithm),
             gmsh_extend_boundary=extend>0 || extend==-2,
             vertex_sizes=sizes,vertex_bgm=background_sizes,bgm_size=background,
             model_vertices=model_vertices,
             gmsh_vertex_numbers=source.tags,gmsh_vertex_high_water=limit,
             return_vertex_numbers=true,_gmsh_surface_trace=trace)
+        algorithm==7 && ((T,insertion)=_gmsh_bamg_remesh!(m,tag,T,trace,source.tags,
+            insertion.vertex_high_water,length(source.tags),frame,options,size_field,caller;
+            bound=edge_bound))
         inside=insertion.interior;numbers=insertion.vertex_numbers
         limit=insertion.vertex_high_water
     end
@@ -1213,6 +1248,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             (_GmshNativeSurfaceLift(frame),(u,v)->metric)
         product,physical=_gmsh_meshadapt_production(m,tag,source,limit,options,caller;
             lift,form,plane=true,size_field,element_high_water,
+            normal=_gmsh_meshadapt_normal(frame),
             background=_GmshMeshAdaptBackground(
                 _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)),
             projection=_gmsh_meshadapt_projection(frame,m,tag,Float64(options.ctx_lc),caller))
@@ -1220,7 +1256,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         product=_gmsh_native_surface_export(T,inside,numbers,source,frame,tag,limit;
             projected=true,trace)
     end
-    if algorithm==3 || length(source.tags)==3
+    if trace===nothing && !adapt
         # meshGenerator first constructs the recovered MTriangles, deletes
         # that temporary GFace mesh, then BDS2GMSH constructs the public cells.
         # Its three-vertex shortcut constructs only the public triangle.
@@ -1245,7 +1281,8 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         end
     end
     adapt || (physical=_gmsh_native_surface_world_rows(product,source,frame))
-    if algorithm in (5,6)
+    # Smoothing would turn the right angles of algorithm 8 into sixty degrees.
+    if algorithm in (5,6) || algorithm==7 && edge_bound===nothing || algorithm==8 && !_model_surface_recombined(m,tag)
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,frame,caller)
         mesh=product.mesh
     end
@@ -1298,16 +1335,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     # declared normal.
     initial_cells && !(quad_input!==nothing && quad_input.admitted) && !pair_reversed &&
         (mesh=_reversed_surface_mesh(mesh,caller,tag))
-    constructor_mesh=if any(pair->first(pair)[1]==2 &&
-            abs(Int(last(pair).master_entity))==tag,m.periodic)
-        # copyMesh runs before orientMeshGFace. Keep this operation's actual
-        # world rows and cell constructor winding for newly meshed masters.
-        mesh isa Mesh ? Mesh(copy(physical);tris=copy(mesh.tris)) :
-            MixedMesh(copy(physical),ElementBlock[ElementBlock(block.msh,
-                copy(block.nodes),copy(block.tags)) for block in mesh.blocks])
-    else
-        nothing
-    end
+    constructor_mesh=_gmsh_constructor_mesh(m,tag,mesh,physical)
     _model_clear_orientation_flip!(m,tag)
     mesh=_gmsh_native_surface_canonical_orientation(m,tag,mesh,physical,caller)
     triangle_count=mesh isa Mesh ? ntris(mesh) :

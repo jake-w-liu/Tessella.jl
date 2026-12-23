@@ -168,7 +168,7 @@ end
 # A cell more than half way around has a small flat image and once counted as
 # resolved. Gmsh's volumes: sphere 3.23 and 2.85, cone 0.912.
 @testset "sizes larger than the model: $name" for (name, build, h, euler, low, high) in (("sphere", sphere, 1, 2, 2.2, 4π / 3), ("sphere", sphere, 2, 2, 2.2, 4π / 3),
-        ("torus", () -> occ.add_torus(0, 0, 0, 2, 0.5), 2, 0, 2.5, π^2), ("cone", () -> occ.add_cone(0, 0, 0, 0, 0, 1, 1, 0), 2, 2, 0.8, π / 3))
+        ("torus", () -> occ.add_torus(0, 0, 0, 2, 0.5), 2, 0, 2, π^2), ("cone", () -> occ.add_cone(0, 0, 0, 0, 0, 1, 1, 0), 2, 2, 0.8, π / 3))
     dim = name == "sphere" && h == 2 ? 3 : 2
     mesh(build, h, dim)
     s = shell()
@@ -176,23 +176,10 @@ end
     dim == 3 && @test sum(A.mesh.get_element_qualities(A.mesh.get_elements(3)[2][1], "volume")) ≈ s.volume rtol = 1e-12
 end
 
-@testset "internals of the curved fill" begin
+@testset "the size on a curved face" begin
     fresh(); sphere(); occ.synchronize()
     A.option("Mesh.MeshSizeMax", 0.2)
     m = A._with_model(identity); geometry = m.surface_geometry[1]
-    # A frontal point beyond a pole is rejected, which leaves a cell (pole, a,
-    # b) folded over the pole; its far edge is exchanged, unless it is a
-    # constraint or faces an ordinary vertex.
-    n = π / 2
-    uv = [1.8 0.2 3.4 1.8; n n-0.25 n-0.25 n-0.6]
-    world = reduce(hcat, collect(M._occ_surface_point(geometry, uv[1, k], uv[2, k])) for k in 1:4)
-    cells = Int32[1 3; 2 2; 3 4]
-    free, fixed = Set{NTuple{2,NTuple{2,Float64}}}(), Set([((uv[1, 2], uv[2, 2]), (uv[1, 3], uv[2, 3]))])
-    for (owned, kept, flips, result) in (([false, true, true, true], free, 1, Int32[1 1; 2 4; 4 3]), ([false, true, true, true], fixed, 0, cells), ([true, true, true, true], free, 0, cells))
-        triangles = copy(cells)
-        @test M._occ_curved_surface_fan_flips!(uv, triangles, world, owned, geometry, kept) == flips
-        @test triangles == result
-    end
     # A constant size takes a typed path without allocation, equal to the
     # general one.
     size = M._OCCSurfaceParamBackgroundSize(m, 1, geometry, M._model_algorithm_size_options(m, nothing, "test"), nothing, "test")

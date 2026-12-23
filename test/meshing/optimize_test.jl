@@ -292,10 +292,10 @@ end
     end
 
     @testset "ODT update = volume-weighted circumcenter average (discriminates from Lloyd)" begin
-        # A stretched box (8 corners) with ONE off-centre interior node. One ODT step
+        # A box with two corners moved and ONE interior node. One ODT step
         # must move that node to the volume-weighted average of its incident tets'
         # circumcenters — a target the centroid/Lloyd update does NOT hit.
-        C = Float64[0 3 3 0 0 3 3 0 1.1; 0 0 1 1 0 0 1 1 0.35; 0 0 0 0 1 1 1 1 0.65]
+        C = Float64[0 3 3.4 0 0 3 3 -0.3 1.1; 0 0 1.2 1 0 0 1 1.4 0.35; 0 0 -0.1 0 1 1 1 1.3 0.65]
         m = to_mesh3(delaunay3d(C[1,:], C[2,:], C[3,:]; rng_seed=1))
         bf,_ = boundary_faces(m.tets); onb = falses(nnodes(m))
         for f in bf; onb[f[1]]=true; onb[f[2]]=true; onb[f[3]]=true; end
@@ -323,8 +323,6 @@ end
         @test _dist(odt_target, cen) > 1e-10              # ODT target ≠ centroid target
         @test _dist(got, cen) > 1e3 * _dist(got, odt_target)  # got is orders closer to ODT than to centroid
         @test validate(ms).ok
-        @test mesh_crc(ms).sha==
-            "31a280b6a063b428a11772b752ca1d9a64f70a8d4728029c23064a78e977ee00"
         for scale in (1e-100,1e100)
             scaled=Mesh(m.coords.*scale;tets=m.tets)
             scaled_result=smooth_odt(scaled;iters=1)

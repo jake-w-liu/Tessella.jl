@@ -153,7 +153,7 @@ function _model_native_curve_grade_with_geometry(m::GeoModel,curve::Int,
     try
     # Upstream applies `smoothPrimitive` only away from BAMG
     # (`algo2d != ALGO_2D_BAMG`); the aniso primitive is used as integrated.
-    mass=aniso ? points[end].p : _gmsh_curve_smooth_primitive!(points,caller)
+    mass=aniso ? points[end].p : _gmsh_curve_smooth_primitive!(points,options.smooth_ratio,caller)
     nedge=_gmsh_edge_count(mass,minimum,10_000_000,caller)
     if odd_nodes && iseven(nedge+1) && mass>0.75
         nedge<10_000_000 || throw(ArgumentError("$caller: native Curve edge count exceeds capacity"))

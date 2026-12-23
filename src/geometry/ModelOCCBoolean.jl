@@ -1834,10 +1834,11 @@ end
 
 # A result that contradicts its operands' volumes is an engine failure, not
 # a model: fuse lies between the largest operand and their sum, intersect
-# below the smallest, cut between the object less the tools and the object,
-# and each fragmented operand is the sum of its pieces. A fuse of two
-# crossed cylinders once returned one of them unchanged; this raises
-# instead. Volumes that cannot be measured are not checked.
+# below the sum of either group, cut between the largest object less the tools
+# and the sum of the objects (the operands of a group may overlap), and each
+# fragmented operand is the sum of its pieces. A fuse of two crossed cylinders
+# once returned one of them unchanged; this raises instead. Volumes that cannot
+# be measured are not checked.
 function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
                                    caller;obounds=Any[])
     all(isfinite,omass) || return nothing
@@ -1857,13 +1858,13 @@ function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
     scale=max(floatmin(Float64),maximum(abs,omass;init=0.0))
     tol=1e-6*scale
     M=sum(rmass;init=0.0)
+    mo=sum(omass[1:nobj]);mt=sum(omass[nobj+1:end];init=0.0)
     ok=if op===:union
         maximum(omass)-tol<=M<=sum(omass)+tol
     elseif op===:intersection
-        M<=minimum(omass)+tol
+        M<=min(mo,mt)+tol
     elseif op===:difference
-        mo=sum(omass[1:nobj]);mt=sum(omass[nobj+1:end];init=0.0)
-        mo-mt-tol<=M<=mo+tol
+        maximum(omass[1:nobj])-mt-tol<=M<=mo+tol
     else
         good=true
         for (i,im) in enumerate(img_ids)
@@ -1876,22 +1877,24 @@ function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
         end
         good && M<=sum(omass)+tol && M>=maximum(omass)-tol
     end
-    # a fuse (an intersection) as large (small) as one operand alone needs
-    # every other operand inside (around) it: one operand's box must hold
-    # the other's
+    # a fuse as large as one operand needs every other operand inside it, and an
+    # intersection as large as a group's only operand needs the other group
+    # around it: the one's box must hold the other's
     btol=1e-7*cbrt(scale)
-    inbox(a,b)=a!==nothing && b!==nothing &&
-        all(a[k]>=b[k]-btol && a[k+3]<=b[k+3]+btol for k in 1:3)
-    if ok && length(obounds)==length(omass) &&
+    inbox(a,b)=all(a[k]>=b[k]-btol && a[k+3]<=b[k+3]+btol for k in 1:3)
+    if ok && length(obounds)==length(omass) && !any(isnothing,obounds) &&
             (op===:union || op===:intersection)
+        objects=1:nobj;tools=nobj+1:length(omass)
         for i in eachindex(omass)
             abs(M-omass[i])<=tol || continue
-            for j in eachindex(omass)
-                j==i && continue
-                fits=op===:union ? inbox(obounds[j],obounds[i]) :
-                                   inbox(obounds[i],obounds[j])
-                (obounds[i]===nothing || obounds[j]===nothing || fits) ||
-                    (ok=false)
+            if op===:union
+                ok&=all(b->inbox(b,obounds[i]),obounds)
+            else
+                own,other=i<=nobj ? (objects,tools) : (tools,objects)
+                length(own)==1 || continue
+                hull=ntuple(k->(k<=3 ? minimum : maximum)(
+                    obounds[j][k] for j in other),6)
+                ok&=inbox(obounds[i],hull)
             end
         end
     end

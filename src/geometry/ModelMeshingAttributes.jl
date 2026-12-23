@@ -2502,7 +2502,7 @@ end
 
 # Triangulate `vcat(boundary, interior)` in a supplied (u,v) embedding with
 # the boundary loops as constrained segments. Returns the produced
-# triangles in the caller's index space, or `nothing` on any failure.
+# triangles in the caller's index space, or `nothing` when the loops cross.
 function _model_embedded_domain_remesh(
     xs::Vector{Float64},ys::Vector{Float64},
     segments::Vector{NTuple{2,Int32}},boundary_count::Int)
@@ -2511,11 +2511,11 @@ function _model_embedded_domain_remesh(
         interior_mask=classify_interior(triangulation)
         to_mesh(triangulation;interior=interior_mask)
     catch error
-        error isa InterruptException && rethrow()
+        # constraints that cross in this plane
+        error isa Union{ArgumentError,ErrorException} || rethrow()
         return nothing
     end
-    size(embedded.tris,2)>0 ||
-        (return nothing)
+    size(embedded.tris,2)>0 || return nothing
     # `dedup_points` canonicalizes signed zeros; match that for the lookup.
     canon(value)=value==0.0 ? 0.0 : value
     index=Dict{NTuple{2,Float64},Int32}()
@@ -2847,12 +2847,6 @@ end
 # entity holding its representative chain and wrapping it in a physical
 # group. The native integer backend retains oriented cellular boundaries and computes
 # integral representatives relative to the subdomain closure.
-
-# Boundary faces (sorted tuples, one vertex dropped each) of a simplex cell.
-function _cell_faces(cell::Tuple)
-    n=length(cell)
-    return Tuple[Tuple(cell[k] for k in 1:n if k!=j) for j in 1:n]
-end
 
 """
     compute_homology!(model, cells; requests=meshing.homology_requests)

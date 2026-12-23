@@ -1,0 +1,170 @@
+module SurfaceCountsGmshTests
+# Mesh.Algorithm 1 is Gmsh's MeshAdapt (`refineMeshBDS`): split, swap, collapse
+# and smooth passes on the mesh of the parameter plane until the edges are
+# between 0.7 and 1.4 sizes long. Mesh.Algorithm 8 places its points for right
+# triangles along the cross field. The counts are Gmsh 4.15.2's.
+using Test, Tessella, LinearAlgebra
+const A = Tessella.API
+const occ = A.model.occ
+const FULL = 2pi
+
+function session(f, size; options...)
+    A.initialize()
+    try
+        A.option("General.Terminal", 0); A.option("Mesh.Algorithm", 1)
+        A.option("Mesh.MeshSizeMax", size)
+        for (name, value) in options
+            A.option("Mesh.$name", value)
+        end
+        return f()
+    finally
+        A.finalize()
+    end
+end
+
+geo(text) = mktempdir() do directory
+    path = joinpath(directory, "model.geo"); write(path, text); A.open(path)
+end
+square(z) = geo("""
+Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,1,$z};Point(4)={0,1,0};
+Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+Curve Loop(1)={1,2,3,4};$(z == 0 ? "Plane Surface" : "Surface")(1)={1};""")
+spline(points...) = occ.add_spline([occ.add_point(p...) for p in points])
+revolve(curve, angle) = occ.revolve([(1, curve)], 0, 0, 0, 0, 0, 1, angle)
+arc(x, z, r, a, b) = occ.add_circle(x, 0, z, r; angle1 = a, angle2 = b, zAxis = [0, -1, 0], xAxis = [1, 0, 0])
+
+holed() = occ.cut([(2, occ.add_rectangle(0, 0, 0, 2, 1))], [(2, occ.add_disk(1, .5, 0, .2, .2))])
+
+# Numbers of nodes and triangles; checks what holds on every face.
+function surface_mesh(build, closed)
+    build(); occ.synchronize()
+    A.mesh.generate(1)
+    tags, xyz, _ = A.mesh.get_nodes()
+    lower = Dict(tag => xyz[3i-2:3i] for (i, tag) in enumerate(tags))
+    A.mesh.generate(2)
+    tags, xyz, _ = A.mesh.get_nodes()
+    point = Dict(tag => xyz[3i-2:3i] for (i, tag) in enumerate(tags))
+    @test all(point[tag] == p for (tag, p) in lower)
+    _, nodes = A.mesh.get_elements_by_type(2)
+    cells = collect(eachcol(reshape(nodes, 3, :)))
+    uses = Dict{Tuple{UInt64,UInt64},Int}()
+    for cell in cells, i in 1:3
+        edge = minmax(cell[i], cell[mod1(i + 1, 3)])
+        uses[edge] = get(uses, edge, 0) + 1
+    end
+    @test all(closed ? ==(2) : in(1:2), values(uses))
+    @test all(cells) do cell
+        a, b, c = (point[tag] for tag in cell)
+        norm(cross(b - a, c - a)) > 0
+    end
+    for (_, face) in A.model.get_entities(2)
+        inner, coordinates, parameters = A.mesh.get_nodes(2, face, false, true)
+        isempty(inner) && continue
+        @test maximum(abs, A.model.get_value(2, face, parameters) .- coordinates) < 1e-9
+    end
+    return length(tags), length(cells)
+end
+
+@testset "counts of Gmsh: $name" for (name, size, options, closed, counts, build) in [
+        ("plane", .1, (;), false, (165, 288), () -> square(0)),
+        ("ruled", .1, (;), false, (169, 294), () -> square(.4)),
+        ("ellipse", .2, (;), false, (118, 201), () -> occ.add_disk(0, 0, 0, 1.3, .7)),
+        ("cylinder", .25, (;), true, (215, 426), () -> occ.add_cylinder(0, 0, 0, 0, 0, 1, .5)),
+        ("cone", .25, (;), true, (155, 306), () -> occ.add_cone(0, 0, 0, 0, 0, 1, .6, .2)),
+        ("cone with apex", .3, (;), true, (131, 258), () -> occ.add_cone(0, 0, 0, 0, 0, .8, .6, 0)),
+        ("sphere", .2, (;), true, (289, 574), () -> occ.add_sphere(0, 0, 0, .8)),
+        ("sphere, one step", .2, (; RefineSteps = 1), true, (347, 690), () -> occ.add_sphere(0, 0, 0, .8)),
+        ("torus", .25, (;), true, (361, 722), () -> occ.add_torus(0, 0, 0, 1, .4)),
+        ("box", .3, (;), true, (284, 564), () -> occ.add_box(0, 0, 0, 1, 1, 1)),
+        ("spline of revolution", .3, (;), false, (173, 306),
+            () -> revolve(spline((1, 0, 0), (1.3, 0, .5), (.8, 0, 1.1)), FULL)),
+        ("spline turned partly", .3, (;), false, (80, 131),
+            () -> revolve(spline((1, 0, 0), (1.3, 0, .5), (.8, 0, 1.1)), 2.2)),
+        ("hyperboloid", .3, (;), false, (125, 202),
+            () -> revolve(occ.add_line(occ.add_point(1, -.5, 0), occ.add_point(1, .5, 1)), FULL)),
+        ("extruded elliptic arc", .3, (;), false, (59, 88),
+            () -> occ.extrude([(1, occ.add_ellipse(0, 0, 0, 1.3, .7; angle1 = .4, angle2 = 2.5))], 0, 0, .8)),
+        ("part of a torus", .3, (;), false, (82, 127), () -> revolve(arc(2, 0, .5, .4, 2.5), 1.9)),
+        ("part of a sphere", .3, (;), false, (103, 176), () -> revolve(arc(0, .3, .9, -1, 1), 1.9)),
+        ("sphere cut by a box", .3, (;), true, (225, 446),
+            () -> (occ.add_sphere(0, 0, 0, 1); occ.add_box(.2, .3, -2, 4, 4, 4);
+                   occ.cut([(3, 1)], [(3, 2)]))),
+        ("rectangle, algorithm 8", .1, (; Algorithm = 8), false, (231, 400), () -> occ.add_rectangle(0, 0, 0, 2, 1)),
+        ("hole, algorithm 8", .1, (; Algorithm = 8), false, (235, 397), holed),
+        ("cylinder, algorithm 8", .1, (; Algorithm = 8), true, (793, 1582), () -> occ.add_cylinder(0, 0, 0, 0, 0, 2, .5)),
+        ("cone, algorithm 8", .3, (; Algorithm = 8), true, (119, 234), () -> occ.add_cone(0, 0, 0, 0, 0, 1, 1, .4)),
+        ("torus, algorithm 8", .3, (; Algorithm = 8), true, (189, 378), () -> occ.add_torus(0, 0, 0, 1, .3)),
+    ]
+    session(size; options...) do
+        result = surface_mesh(build, closed)
+        # fused multiply-adds decide ties differently on other processors
+        Sys.ARCH === :x86_64 ? (@test result == counts) :
+            (@test all(abs.(result .- counts) .<= 4 .+ counts .÷ 20))
+    end
+end
+
+# Its right triangles pair into quadrangles without a triangle left.
+@testset "algorithm 8 recombines $name" for (name, counts, build) in [
+        ("a rectangle", (231, 200), () -> occ.add_rectangle(0, 0, 0, 2, 1)),
+        ("a box", (602, 600), () -> occ.add_box(0, 0, 0, 1, 1, 1))]
+    session(.1; Algorithm = 8, RecombineAll = 1) do
+        build(); occ.synchronize(); A.mesh.generate(2)
+        @test (length(A.mesh.get_nodes()[1]), length(A.mesh.get_elements_by_type(3)[1])) == counts
+        @test isempty(A.mesh.get_elements_by_type(2)[1])
+    end
+end
+
+# A closed face coarser than its own girth: two edges between the same nodes run
+# along either side of it, and triangles repeat across the seam. Gmsh returns
+# such meshes, or never returns; Tessella splits those edges.
+@testset "faces coarser than their girth, algorithm $algorithm" for algorithm in (1, 5, 6)
+    for (size, volume, build) in [
+            (1.0, 2pi^2 * .4 * .15^2, () -> occ.add_torus(0, 0, 0, .4, .15)),
+            (.3, nothing, () -> occ.add_torus(0, 0, 0, 1, .05)),
+            (1.0, nothing, () -> occ.add_sphere(0, 0, 0, .3)),
+            (.3, pi * .1^2, () -> occ.add_cylinder(0, 0, 0, 0, 0, 1, .1)),
+            (.05, pi / 3 * .2^2, () -> occ.add_cone(0, 0, 0, 0, 0, 1, .2, 0)),
+            (.5, pi / 3 * .2^2, () -> occ.add_cone(0, 0, 0, 0, 0, 1, 0, .2))]
+        session(size; MeshSizeMin = size, MeshSizeExtendFromBoundary = 0, Algorithm = algorithm) do
+            surface_mesh(build, true)
+            # several radii coarse, the straight triangles cross each other;
+            # otherwise they cut across the solid but bound a volume
+            volume === nothing && return
+            A.mesh.generate(3)
+            filled = sum(A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]), "volume"))
+            @test 0 < filled < volume
+        end
+    end
+end
+
+# The first five nodes that Gmsh creates in the unit square. It projects a
+# smoothed node iteratively, so positions agree to about 1e-12.
+@testset "positions of Gmsh" begin
+    session(.1) do
+        square(0); A.mesh.generate(2)
+        _, xyz, _ = A.mesh.get_nodes(2, 1)
+        @test xyz[1:15] ≈ [0.2893905361706618, 0.840444501530364, 0,
+            0.20463024340034047, 0.8426998206168165, 0, 0.22757289436208716, 0.771199335204294, 0,
+            0.14986999440936855, 0.8021521622030434, 0, 0.8379665044099315, 0.7080796157376115, 0] atol = 1e-9
+    end
+end
+
+@testset "a recombined plane keeps its embedded Curve" begin
+    session(.35; RecombinationAlgorithm = 0) do
+        square(0)
+        a, b = A.model.geo.add_point(.25, .5, 0), A.model.geo.add_point(.75, .5, 0)
+        line = A.model.geo.add_line(a, b); A.model.geo.synchronize()
+        A.mesh.set_transfinite_curve(line, 3)
+        A.mesh.embed(1, [line], 2, 1); A.mesh.set_recombine(2, 1)
+        A.mesh.generate(2)
+        kinds, labels, nodes = A.mesh.get_elements(2, 1)
+        @test 3 in kinds
+        edges = Set{Tuple{UInt64,UInt64}}()
+        for (kind, connected) in zip(kinds, nodes), cell in eachcol(reshape(connected, kind == 3 ? 4 : 3, :))
+            foreach(i -> push!(edges, minmax(cell[i], cell[mod1(i + 1, length(cell))])), eachindex(cell))
+        end
+        @test all(e -> minmax(e...) in edges, eachcol(reshape(only(A.mesh.get_elements(1, line)[3]), 2, :)))
+        @test sum(A.mesh.get_element_qualities(reduce(vcat, labels), "volume")) ≈ 1
+    end
+end
+end

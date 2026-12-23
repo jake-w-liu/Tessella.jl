@@ -168,7 +168,7 @@ function _model_native_hybrid_periodic_boundary_certificate(m,tag,constructor,pa
             affine,constraint.atol,caller)
         curve_map=Dict(master_curve=>slave_curve for (slave_curve,master_curve) in curve_pairs)
         coefficients,translation=_periodic_affine_3x4(affine)
-        scale=max(1.0,maximum(abs,source.coords;init=0.0),maximum(abs,target.coords;init=0.0))
+        scale=max(maximum(abs,source.coords;init=0.0),maximum(abs,target.coords;init=0.0))
         for (row,uid) in enumerate(sd.external_node_tags)
             target_row=target_rows[mapping[uid]];owner=sd.node_entities[row]
             expected=owner[1]==0 ? (0,Int32(get(point_map,Int(owner[2]),0))) :

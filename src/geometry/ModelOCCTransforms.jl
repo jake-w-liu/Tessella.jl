@@ -61,13 +61,11 @@ end
 # Ratio the surface's `v` coordinate stretches by. Planar frames absorb the
 # stretch into their stored (un-normalized) basis; spheres and tori
 # parametrize in angles; cylinders and cones carry physical length in `v`.
-# A reflected torus runs its tube angle backwards.
 function _model_occ_pcurve_vscale(old,new,t)
     haskey(old,:occ) || return 1.0
     # Tensor-pole transforms preserve their knot coordinates, including the
     # linear height coordinate of a converted cylinder or cone.
     _model_nurbs_surface(old) && return 1.0
-    old.occ===:torus && return _linear_det(t.linear)<0 ? -1.0 : 1.0
     old.occ===:cylinder && return new.height/old.height
     old.occ===:cone || return 1.0
     sl=_occ_cone_slant(old.height,old.r2-old.r1)
@@ -82,7 +80,11 @@ function _model_occ_scale_pcurve(pc,vscale)
         scaled = [(u, vscale * v) for (u, v) in poles]
         return merge(pc, (spl2d=(knots, degree, scaled),))
     end
-    haskey(pc,:lin2d) || return pc
+    haskey(pc,:neg2d) &&
+        return (neg2d=(_model_occ_scale_pcurve(pc.neg2d[1],vscale),),)
+    haskey(pc,:lin2d) || throw(ArgumentError(
+        "OCC transform: a $(join(keys(pc),", ")) curve on a cylinder or cone " *
+        "cannot be stretched along the axis"))
     p0,dir=pc.lin2d
     return (lin2d=((p0[1],vscale*p0[2]),(dir[1],vscale*dir[2])),)
 end
@@ -276,12 +278,12 @@ function _model_occ_transform_geometry(m::GeoModel,shape,t,caller,what;
 end
 
 # Does a reflection turn this face's natural normal against the mapped one?
-# Sphere, cylinder and cone frames are mapped vector by vector and become
-# left-handed; a plane carries its normal along and the torus record negates
-# its axis instead, so those two keep their sense.
+# The quadrics' frames are mapped vector by vector and become left-handed; a
+# plane carries its normal along and keeps its sense.
 function _model_occ_reflection_flips(face::_ModelOCCShape)
     rec=face.geometry.geometry
-    return rec isa NamedTuple && get(rec,:occ,nothing) in (:sphere,:cylinder,:cone)
+    return rec isa NamedTuple && 
+        get(rec,:occ,nothing) in (:sphere,:cylinder,:cone,:torus)
 end
 
 # Remap `(child_id, reverse)` use lists and plain child references to the new

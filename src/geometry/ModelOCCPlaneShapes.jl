@@ -479,14 +479,14 @@ end
 
 # Newell's vector has units of area. Scale the length tolerance by the
 # wire extent so a small, well-resolved face can be imported and swept.
-function _model_occ_wire_axis(pts,message)
-    length(pts)>=3 || throw(ArgumentError(message))
+# `nothing` for points on a line.
+function _model_occ_wire_axis(pts)
+    length(pts)>=3 || return nothing
     origin=first(pts)
     extent=maximum(p->_occ_modulus(_arc_sub(p,origin)),pts)
     normal=BRep._newell_normal(pts)
     magnitude=_occ_modulus(normal)
-    isfinite(magnitude) && magnitude>_OCC_CONFUSION*extent ||
-        throw(ArgumentError(message))
+    isfinite(magnitude) && magnitude>_OCC_CONFUSION*extent || return nothing
     return _occ_dir(normal)
 end
 
@@ -622,6 +622,15 @@ function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
                                         find_surface::Bool=false,
                                         orient=nothing,center_uses=nothing,
                                         by_wire::Bool=false)
+    geometry=_model_occ_wire_plane_geometry(shape_of,tag_of,uses_per_wire,caller;
+        find_surface,orient,center_uses,by_wire)
+    geometry===nothing && throw(ArgumentError("$caller: Could not create surface"))
+    return geometry
+end
+
+# The same, or `nothing` when the wires do not lie in one plane.
+function _model_occ_wire_plane_geometry(shape_of,tag_of,uses_per_wire,caller;
+        find_surface=false,orient=nothing,center_uses=nothing,by_wire=false)
     # BRepBuilderAPI_MakeFace requires each wire closed on its sewn ends.
     for uses in uses_per_wire
         first_edge=shape_of(first(uses)[1]); last_edge=shape_of(last(uses)[1])
@@ -634,7 +643,8 @@ function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
             "$caller: Could not create surface"))
     end
     outer=_model_occ_wire_samples(shape_of,first(uses_per_wire),caller)
-    axis=_model_occ_wire_axis(outer,"$caller: Could not create surface")
+    axis=_model_occ_wire_axis(outer)
+    axis===nothing && return nothing
     # `find_surface`: the face of a wire (addPlaneSurface, addRectangle),
     # whose plane BRepLib_FindSurface fits; it meets the edges in the wire's
     # stored order (`center_uses`), which need not be the traversal
@@ -653,8 +663,7 @@ function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
     end
     tolerance=max(_OCC_CONFUSION,1e-11*scale)
     for p in samples
-        abs(_dot3(_arc_sub(p,center),axis))<=tolerance || throw(ArgumentError(
-            "$caller: Could not create surface"))
+        abs(_dot3(_arc_sub(p,center),axis))<=tolerance || return nothing
     end
     # Conic normals must agree with the face axis; a unanimous disagreement
     # flips the fit, a mixed set cannot be projected into a `circ2d`/

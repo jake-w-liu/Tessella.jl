@@ -316,6 +316,9 @@ end
 # store. The higher-dimensional generator must not read a live API session.
 function _model_generation_settings(settings,order;optimize_pyramids=0.0)
     return (;algorithm_switch_on_failure=settings.algorithm_switch_on_failure,
+        refine_steps=settings.refine_steps,
+        check_surface_normal_validity=settings.check_surface_normal_validity,
+        cross_field_closest_point=settings.cross_field_closest_point,
         algorithm_2d=settings.algorithm_2d,algorithm_3d=settings.algorithm_3d,
         flexible_transfinite=settings.flexible_transfinite,
         lc_factor=settings.lc_factor,recombine_all=settings.recombine_all,
@@ -519,8 +522,7 @@ end
 # first-order skeleton — every elevated cell reduced to its family's corner
 # support. Rows an elevated cell references only through a non-corner slot
 # (midnodes) leave the skeleton; rows no cell references (owned orphan
-# vertices) stay bound. Returns `nothing` when an elevated block has no
-# first-order projection.
+# vertices) stay bound.
 function _model_mesh_first_order_layout(nrows::Integer,blocks)
     any(block->msh_spec(block.msh).order>1,blocks) || return nothing,blocks
     primary=falses(nrows);incident=falses(nrows);elevated=ElementBlock[]
@@ -530,12 +532,7 @@ function _model_mesh_first_order_layout(nrows::Integer,blocks)
             incident[node]=true
         end
         if spec.order>1
-            lin=try
-                Elements.msh_type(spec.family,1)
-            catch err
-                err isa ArgumentError || rethrow()
-                return nothing,nothing
-            end
+            lin=Elements.msh_type(spec.family,1)
             width=msh_num_nodes(lin)
             for node in @view block.nodes[1:width,:]
                 primary[node]=true
@@ -561,8 +558,6 @@ function _model_mesh_first_order_skeleton(actual::MixedMesh,caller)
     data=actual.entity_data
     data===nothing && return actual
     keep,blocks=_model_mesh_first_order_layout(nnodes(actual),actual.blocks)
-    blocks===nothing && throw(ArgumentError(
-        "$caller: Surface constructor input requires actual linear Surface cells"))
     keep===nothing && return actual
     rows=keep
     metadata=Elements._native_mixed_entity_data(data.entities;
@@ -615,8 +610,6 @@ function _model_mesh_product(authority::_ModelMeshAuthority,dim::Int,tag::Int;
     blocks=product.blocks
     if first_order
         keep,blocks=_model_mesh_first_order_layout(length(rows),blocks)
-        blocks===nothing && throw(ArgumentError(
-            "$caller: actual entity $(product.owner) lacks a first-order projection"))
         keep===nothing || (rows=rows[keep])
     end
     produced=producer_order ? get(authority.producer_rows,product.owner,nothing) : nothing

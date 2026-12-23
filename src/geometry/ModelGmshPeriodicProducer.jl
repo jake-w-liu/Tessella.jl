@@ -67,16 +67,19 @@ function _gmsh_periodic_curve(nodes::_GmshPeriodicNodes,m::GeoModel,geometry,inp
         pa=get(nodes.points,a,0)
         if pa==0
             mesh=_model_mesh_product(input,0,a;caller)
-            mesh!==nothing && mesh.entity_data!==nothing || return nothing
+            mesh!==nothing && mesh.entity_data!==nothing || throw(ArgumentError(
+                "$caller: Point[$a] has no mesh"))
             pa=_gmsh_periodic_node!(nodes,mesh,1,caller)
         end
         append!(rows,(pa,pa));append!(params,(t0,t1))
     else
         mesh,curve_rows,blocks=_gmsh_native_surface_curve_rows(input,curve,caller)
-        mesh.entity_data===nothing && return nothing
+        mesh.entity_data===nothing && throw(ArgumentError(
+            "$caller: the mesh of Curve[$curve] does not say which entity owns each node"))
         visited=Int32[]
         for block in blocks
-            block.msh==1 || return nothing
+            block.msh==1 || throw(ArgumentError(
+                "$caller: the mesh of Curve[$curve] has elements that are not two-node lines"))
             append!(visited,vec(block.nodes))
         end
         unique!(visited)
@@ -91,13 +94,16 @@ function _gmsh_periodic_curve(nodes::_GmshPeriodicNodes,m::GeoModel,geometry,inp
                 Int(owner[2])==b && (last_row=position)
             elseif owner==(1,Int32(curve))
                 parameter=nodes.parameters[position]
-                (parameter===nothing || isempty(parameter)) && return nothing
+                (parameter===nothing || isempty(parameter)) && throw(ArgumentError(
+                    "$caller: a node of Curve[$curve] has no parameter"))
                 push!(interior,(parameter[1],position))
             else
-                return nothing
+                throw(ArgumentError(
+                    "$caller: the mesh of Curve[$curve] has a node of entity $owner"))
             end
         end
-        (first_row==0 || last_row==0) && return nothing
+        (first_row==0 || last_row==0) && throw(ArgumentError(
+            "$caller: the mesh of Curve[$curve] does not reach its ends"))
         sort!(interior;by=first)
         push!(rows,first_row);push!(params,t0)
         for (t,position) in interior
@@ -217,23 +223,24 @@ function _native_smoothing_neighbor(c::_GmshPeriodicChart,s,neighbor,here)
     return best
 end
 
-function _gmsh_native_periodic_admitted(m::GeoModel,tag::Int,algorithm)
-    algorithm in (1,5,6) || return false
-    geometry=get(m.surface_geometry,tag,nothing)
-    (geometry!==nothing && hasproperty(geometry,:occ) && hasproperty(geometry,:pcurves) &&
-     geometry.occ in (:sphere,:cylinder,:cone,:torus,:tensor_bspline,:tensor_bezier)) ||
-        return false
-    # A patch without period and seam belongs to `meshGenerator`.
-    _model_nurbs_surface(geometry) && _brep_uperiod(geometry)==0 &&
-        _brep_vperiod(geometry)==0 && !_gmsh_periodic_has_seam(m,tag) && return false
-    # A natural face (no bounding wire) has no boundary to walk.
-    hasproperty(geometry,:natural_bounds) && return false
-    isempty(geometry.pcurves) && return false
-    haskey(m.periodic,(2,tag)) && return false
-    any(pair->first(pair)[1]==2 && abs(Int(last(pair).master_entity))==tag,
-        m.periodic) && return false
-    isempty(get(m.embeds,(2,tag),NTuple{2,Int}[])) || return false
-    return true
+# Whether `meshGeneratorPeriodic` meshes the OpenCASCADE face `tag`; a patch
+# without period and seam belongs to `meshGenerator`. A face without a wire has
+# the sides of its parameter rectangle as its boundary.
+function _gmsh_periodic_face(m::GeoModel,tag::Int)
+    geometry=m.surface_geometry[tag]
+    return hasproperty(geometry,:natural_bounds) || !_model_nurbs_surface(geometry) ||
+        _model_occ_angular_chart(geometry) || _brep_uperiod(geometry)>0 ||
+        _brep_vperiod(geometry)>0 || _gmsh_periodic_has_seam(m,tag)
+end
+
+# `Geom_Surface::IsUPeriodic`/`IsVPeriodic` of a swept surface: a parameter
+# that is an angle is periodic, however little of the turn the face covers.
+function _model_occ_angular_chart(geometry)
+    maps=get(geometry,:reparam,nothing)
+    maps===nothing && return false
+    angular(map)=map isa _ModelOCCScaledReparam ? angular(map.base) :
+        map isa _ModelOCCConicReparam
+    return angular(maps.u) || angular(maps.v)
 end
 
 # Whether the loops of Surface `tag` pass a Curve twice.
@@ -258,8 +265,8 @@ end
 
 # The parameters `getAllParameters` lists for node `row` when it lies on a
 # seam (both sides), or none.
-function _gmsh_periodic_alternates(m::GeoModel,tag::Int,geometry,nodes,row,lc,caller)
-    owner=nodes.owners[row]
+function _gmsh_periodic_alternates(m::GeoModel,tag::Int,geometry,sheet,row,lc,caller)
+    nodes=sheet.nodes;owner=nodes.owners[row]
     list=NTuple{2,Float64}[]
     if owner[1]==1
         curve=Int(owner[2])
@@ -287,6 +294,10 @@ function _gmsh_periodic_alternates(m::GeoModel,tag::Int,geometry,nodes,row,lc,ca
                 push!(list,_occ_edge_reparam_on_face(m,geometry,ct,Float64(rec.t1),1,lc,caller))
             end
         end
+    else
+        # on a side of a face without a wire: every copy of the node
+        copies=findall(==(row),sheet.node)
+        length(copies)>1 && append!(list,((sheet.u[q],sheet.v[q]) for q in copies))
     end
     return list
 end
@@ -297,6 +308,9 @@ function _gmsh_periodic_default_parameters(m::GeoModel,tag::Int,geometry,nodes,r
     if owner[1]==1
         return _occ_edge_reparam_on_face(m,geometry,Int(owner[2]),
             nodes.parameters[row][1],1,lc,caller)
+    elseif owner[1]==2
+        p=nodes.parameters[row]
+        return (p[1],p[2])
     end
     return _occ_vertex_reparam_on_face(m,tag,geometry,Int(owner[2]),1,lc)
 end
@@ -324,7 +338,7 @@ end
 # with `GFace::normal` there; a disagreement reverses the face mesh. Gmsh does
 # this after Mesh3D, so the flip is recorded for the volume pass as the plane
 # producer does.
-function _gmsh_periodic_orientation(m,tag,geometry,mesh,physical,owners,caller)
+function _gmsh_periodic_orientation(m,tag,geometry,mesh,physical,inside,caller)
     ntris(mesh)==0 && return mesh
     function element_normal(column)
         a,b,c=mesh.tris[1,column],mesh.tris[2,column],mesh.tris[3,column]
@@ -336,7 +350,7 @@ function _gmsh_periodic_orientation(m,tag,geometry,mesh,physical,owners,caller)
     for column in axes(mesh.tris,2)
         for slot in 1:3
             row=mesh.tris[slot,column]
-            owners[row]==(2,Int32(tag)) || continue
+            inside(row) || continue
             nf=_occ_surface_normal(geometry,mesh.coords[1,row],mesh.coords[2,row])
             orient=Mesh2D._gmsh_dot3(element_normal(column),nf)>0.0 ? 1 : -1
             break
@@ -357,45 +371,40 @@ function _gmsh_periodic_orientation(m,tag,geometry,mesh,physical,owners,caller)
     return _reversed_surface_mesh(mesh,caller,tag)
 end
 
-"""
-    _gmsh_native_periodic_surface(m, tag, options, input, high_water, caller; ...)
+# A line of the 1-D mesh around a face: its two nodes, their parameters on the
+# face as the line's Curve gives them, and whether that Curve is a seam.
+const _GmshPeriodicLine=@NamedTuple{nodes::NTuple{2,Int},uv::NTuple{2,NTuple{2,Float64}},seam::Bool}
 
-`meshGeneratorPeriodic` with Frontal-Delaunay (or Delaunay) on the OCC face
-`tag`, or with MeshAdapt (`algorithm` 1); `nothing` when its boundary cannot be walked or recovered here (the
-caller then keeps its previous producer), and `:invalid` when the mesh fails
-`isMeshValid` (the caller then remeshes the face with MeshAdapt, as
-`meshGFace` does under Mesh.AlgorithmSwitchOnFailure).
-"""
-function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_water,
-                                       caller;algorithm=6,size_field=nothing,
-                                       element_high_water=UInt64(0))
-    authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
-    geometry=m.surface_geometry[tag]
-    chart=_GmshOCCChart(geometry,_GmshOCCLift(geometry),_GmshOCCFirstForm(geometry),tag,true)
-    lc=Float64(options.ctx_lc)
-    lo,hi=_occ_face_uv_bounds(m,geometry)
-    du=hi[1]-lo[1];dv=hi[2]-lo[2]
-    LC2D=sqrt(du*du+dv*dv)
-    nodes=_GmshPeriodicNodes()
+# The boundary of face `tag` in the parameter plane and the triangulation that
+# `meshGeneratorPeriodic` starts from. Point `p` of the plane is a copy of node
+# `node[p]`: a seam node has one per side, a pole one per end of its curve.
+struct _GmshPeriodicSheet
+    nodes::_GmshPeriodicNodes
+    u::Vector{Float64}
+    v::Vector{Float64}
+    ids::Vector{Int}
+    node::Vector{Int}
+    loops::Vector{Vector{Int32}}
+    lines::Vector{_GmshPeriodicLine}  # each once, Curve by Curve
+    bds::Mesh2D._GmshBDS
+    lo::NTuple{2,Float64}
+    hi::NTuple{2,Float64}
+    boundary_tag::UInt64              # largest node tag so far
+end
+
+# buildConsecutiveListOfVertices per loop, with growing tolerances: the points
+# of the plane, their nodes and the loops.
+function _gmsh_periodic_walk(m::GeoModel,tag::Int,geometry,nodes,authority,LC2D,lc,caller)
     # Non-degenerate curves first, so a pole finds its node among their ends.
-    loop_curves=Vector{Vector{Int}}()
-    for loop in m.surfaces[tag]
-        push!(loop_curves,Int[abs(c) for c in m.loops[loop]])
-    end
+    loop_curves=[Int[abs(c) for c in m.loops[loop]] for loop in m.surfaces[tag]]
     curves=Dict{Int,_GmshPeriodicCurve}()
+    degenerate(c)=get(m.curve_geometry[c],:occ,nothing)===:degenerate
     for pass in 1:2,sequence in loop_curves,c in sequence
-        haskey(curves,c) && continue
-        degenerate=get(m.curve_geometry[c],:occ,nothing)===:degenerate
-        (pass==1)==degenerate && continue
-        record=_gmsh_periodic_curve(nodes,m,geometry,authority,c,lc,caller)
-        record===nothing && return nothing
-        curves[c]=record
+        haskey(curves,c) || (pass==1)==degenerate(c) ||
+            (curves[c]=_gmsh_periodic_curve(nodes,m,geometry,authority,c,lc,caller))
     end
-    # buildConsecutiveListOfVertices per loop, with growing tolerances.
-    u=Float64[];v=Float64[];ids=Int[];deg=Int8[];etag=Int[];bds_node=Int[]
+    u=Float64[];v=Float64[];ids=Int[];node_of=Int[]
     loops=Vector{Vector{Int32}}()
-    box_lo=(typemax(Float64),typemax(Float64),typemax(Float64))
-    box_hi=(-typemax(Float64),-typemax(Float64),-typemax(Float64))
     total=0
     for sequence in loop_curves
         list=_GmshPeriodicCurve[curves[c] for c in sequence]
@@ -407,49 +416,85 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
             found=_gmsh_periodic_consecutive(list,tol,true)
             found===nothing || break
         end
-        found===nothing && return nothing
+        found===nothing && throw(ArgumentError(
+            "$caller: the Curves of Surface[$tag] do not form a closed loop in its parameter plane"))
         coords,verts=found
-        result=Int32[];count=0
-        for i in eachindex(verts)
-            node=verts[i];pp=0
+        result=Int32[]
+        for (i,node) in enumerate(verts)
+            pp=0
             if nodes.owners[node][1]==0
                 # A point already placed by an earlier loop of this face.
-                for q in sortperm(ids)
-                    bds_node[q]==node || continue
-                    if _gmsh_periodic_distance(coords[i],(u[q],v[q]))<tol
-                        pp=q;break
-                    end
-                end
+                pp=something(findfirst(q->node_of[q]==node &&
+                    _gmsh_periodic_distance(coords[i],(u[q],v[q]))<tol,eachindex(node_of)),0)
             end
             if pp==0
-                U,V=coords[i]
-                push!(u,U);push!(v,V);push!(ids,count+total)
-                owner=nodes.owners[node]
-                push!(deg,Int8(owner[1]));push!(etag,Int(owner[2]));push!(bds_node,node)
+                push!(u,coords[i][1]);push!(v,coords[i][2]);push!(ids,total+i-1);push!(node_of,node)
                 pp=length(u)
-                box_lo=(min(box_lo[1],U),min(box_lo[2],V),min(box_lo[3],0.0))
-                box_hi=(max(box_hi[1],U),max(box_hi[2],V),max(box_hi[3],0.0))
             end
             push!(result,Int32(pp))
-            count+=1
         end
-        total+=count
+        total+=length(verts)
         push!(loops,result)
     end
+    lines=_GmshPeriodicLine[]
+    for c in unique(reduce(vcat,loop_curves))
+        (;rows,p,seam)=curves[c]
+        degenerate(c) || append!(lines,((nodes=(rows[k],rows[k+1]),uv=(p[k],p[k+1]),seam)
+            for k in 1:length(rows)-1))
+    end
+    return u,v,ids,node_of,loops,lines,total
+end
+
+# The same for a face without a wire. Its nodes belong to the face; two points
+# of the plane at one place in space are copies of one node.
+function _gmsh_periodic_natural_walk(m::GeoModel,tag::Int,geometry,nodes,options,limit,caller)
+    u=Float64[];v=Float64[];node_of=Int[]
+    at=Dict{NTuple{3,Float64},Int}()
+    _occ_natural_surface_scaffold!(m,tag,geometry,options,caller) do uv,world
+        push!(u,uv[1]);push!(v,uv[2])
+        push!(node_of,get!(at,world) do
+            push!(nodes.tags,limit+UInt64(length(nodes.tags)+1))
+            push!(nodes.owners,(2,Int32(tag)));push!(nodes.parameters,NodeParameter(uv...))
+            push!(nodes.world,world)
+            length(nodes.tags)
+        end)
+    end
     n=length(u)
-    total<=3 && return nothing
+    copies=Dict{NTuple{2,Int},Int}()
+    around=[(p,mod1(p+1,n)) for p in 1:n]
+    edge((p,q))=minmax(node_of[p],node_of[q])
+    for line in around
+        copies[edge(line)]=get(copies,edge(line),0)+1
+    end
+    lines=_GmshPeriodicLine[(nodes=(node_of[p],node_of[q]),uv=((u[p],v[p]),(u[q],v[q])),
+        seam=copies[edge((p,q))]>1) for (p,q) in unique(edge,around) if node_of[p]!=node_of[q]]
+    return u,v,collect(0:n-1),node_of,[Int32.(1:n)],lines,n
+end
+
+function _gmsh_periodic_sheet(m::GeoModel,tag::Int,geometry,options,authority,limit,caller)
+    lc=Float64(options.ctx_lc)
+    lo,hi=NTuple{2,Float64}.(_occ_face_uv_bounds(m,geometry))
+    du=hi[1]-lo[1];dv=hi[2]-lo[2]
+    LC2D=sqrt(du*du+dv*dv)
+    nodes=_GmshPeriodicNodes()
+    natural=hasproperty(geometry,:natural_bounds)
+    u,v,ids,node_of,loops,lines,total=natural ?
+        _gmsh_periodic_natural_walk(m,tag,geometry,nodes,options,limit,caller) :
+        _gmsh_periodic_walk(m,tag,geometry,nodes,authority,LC2D,lc,caller)
+    total>=3 || throw(ArgumentError(
+        "$caller: Surface[$tag] has only $total nodes on its boundary"))
+    n=length(u)
     # _periodicCounterpart: consecutive BDS points (by number) of one node.
-    by_id=sortperm(ids)
     counterpart=zeros(Int32,n)
     last_point=Dict{Int,Int}()
-    for p in by_id
-        q=get(last_point,bds_node[p],0)
+    for p in sortperm(ids)
+        q=get(last_point,node_of[p],0)
         q==0 || (counterpart[p]=Int32(q);counterpart[q]=Int32(p))
-        last_point[bds_node[p]]=p
+        last_point[node_of[p]]=p
     end
     # DocRecord points, perturbed in loop order, and the box.
     random=Mesh2D._GmshCrtRand(options.random_state[])
-    factor=1e-9
+    factor=options.random_factor
     doc_h=Float64[];doc_v=Float64[];doc_data=Int[]
     for loop in loops,p in loop
         XX=factor*LC2D*Float64(Mesh2D._gmsh_crt_rand!(random))/Mesh2D._GMSH_RAND_MAX
@@ -457,25 +502,66 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
         push!(doc_h,u[p]+XX);push!(doc_v,v[p]+YY);push!(doc_data,Int(p))
     end
     options.random_state[]=random.state
-    box=_gmsh_periodic_box(box_lo,box_hi,du,dv)
+    box=_gmsh_periodic_box((minimum(u),minimum(v),0.0),(maximum(u),maximum(v),0.0),du,dv)
     for ip in 1:4
         push!(doc_h,box[ip][1]);push!(doc_v,box[ip][2]);push!(doc_data,n+ip)
     end
-    bds=Mesh2D._gmsh_periodic_initial_bds(u,v,ids,deg,etag,loops,counterpart,
-        doc_h,doc_v,doc_data,box)
-    bds===nothing && return nothing
+    # the class of a point: on a Point or on a line
+    class=Int8[min(nodes.owners[k][1],1) for k in node_of]
+    bds=Mesh2D._gmsh_periodic_initial_bds(u,v,ids,class,Int[Int(nodes.owners[k][2]) for k in node_of],
+        loops,counterpart,doc_h,doc_v,doc_data,box)
+    bds===nothing && throw(ArgumentError("$caller: the boundary mesh of Surface[$tag] " *
+        "crosses itself in the parameter plane; use a smaller mesh size"))
+    return _GmshPeriodicSheet(nodes,u,v,ids,node_of,loops,lines,bds,lo,hi,
+        natural ? limit+UInt64(length(nodes.tags)) : limit)
+end
+
+# The Delaunay triangles of the sheet: as the BDS mesh lists them, and turned
+# counterclockwise in the plane.
+function _gmsh_periodic_sheet_cells!(sheet::_GmshPeriodicSheet,metric)
+    Mesh2D._gmsh_bds_delaunayize!(sheet.bds,metric)
+    faces=Mesh2D._gmsh_bds_faces(sheet.bds)
+    at(p)=(sheet.u[p],sheet.v[p])
+    return faces,NTuple{3,Int32}[orient2(at(a),at(b),at(c))>0 ? (a,b,c) : (a,c,b)
+                                 for (a,b,c) in faces]
+end
+
+"""
+    _gmsh_native_periodic_surface(m, tag, options, input, high_water, caller; ...)
+
+`meshGeneratorPeriodic` with Frontal-Delaunay (or Delaunay) on the OCC face
+`tag`, or with MeshAdapt (`algorithm` 1); `:invalid` when the mesh fails
+`isMeshValid` (the caller then remeshes the face with MeshAdapt, as
+`meshGFace` does under Mesh.AlgorithmSwitchOnFailure).
+"""
+function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_water,
+                                       caller;algorithm=6,size_field=nothing,
+                                       element_high_water=UInt64(0))
+    authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
+    geometry=m.surface_geometry[tag]
+    chart=_GmshOCCChart(geometry,_GmshOCCLift(geometry),_GmshOCCFirstForm(geometry),tag,true)
+    lc=Float64(options.ctx_lc)
+    sheet=_gmsh_periodic_sheet(m,tag,geometry,options,authority,limit,caller)
+    (;nodes,u,v,loops,bds,lo,hi)=sheet
+    bds_node=sheet.node;limit=sheet.boundary_tag
+    by_id=sortperm(sheet.ids);n=length(u)
+    # Gmsh takes three boundary nodes as the one triangle of the face
+    n==3 && (algorithm=3)
     ground=chart.form
     background=_gmsh_chart_background(chart,m,tag,options,size_field,caller)
     # trueBoundary: 300 samples of every curve, both sides of a seam.
     domain=NTuple{2,Float64}[]
-    if algorithm!=5
-        for c in sort!(unique!(reduce(vcat,loop_curves)))
+    if algorithm in (1,6)
+        for c in sort!(unique!(Int[abs(c) for loop in m.surfaces[tag] for c in m.loops[loop]]))
             rec=m.curve_geometry[c]
             r0=Float64(rec.t0);r1=Float64(rec.t1)
             for side in (_gmsh_periodic_seam(geometry,c) ? (0,1) : (0,))
                 _gmsh_periodic_true_boundary!(domain,m,geometry,c,r0,r1,side,lc,caller)
             end
         end
+        # without a wire: the parameter rectangle
+        hasproperty(geometry,:natural_bounds) && append!(domain,
+            (lo,(hi[1],lo[2]),(hi[1],lo[2]),hi,hi,(lo[1],hi[2]),(lo[1],hi[2]),lo))
     end
     if algorithm==1
         for q in 1:n
@@ -486,16 +572,16 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
             q->nodes.world[node[q]],Int[],options,caller;lift=chart.lift,form=ground,
             background=_GmshMeshAdaptChartBackground(background),
             projection=_gmsh_meshadapt_projection(chart,m,tag,lc,caller),
-            plane=false,size_field,domain,far=(hi[1]+1.21982512,hi[2]+1.8635436432))
+            plane=false,normal=_gmsh_meshadapt_normal(chart),size_field,domain,
+            far=(hi[1]+1.21982512,hi[2]+1.8635436432))
         rows=[(tag=nodes.tags[r],owner=nodes.owners[r],parameter=nodes.parameters[r],
-            retained=true,uv=_gmsh_periodic_default_parameters(m,tag,geometry,nodes,r,lc,caller),
+            retained=nodes.owners[r][1]<2,uv=_gmsh_periodic_default_parameters(m,tag,geometry,nodes,r,lc,caller),
             world=nodes.world[r]) for r in eachindex(nodes.tags)]
         product,physical=_gmsh_meshadapt_product(tag,bds,node,cells,rows,limit,
             element_high_water)
-        return _gmsh_periodic_finish(m,tag,geometry,product,physical,caller)
+        return _gmsh_periodic_finish(m,tag,geometry,product,physical,limit,caller)
     end
-    Mesh2D._gmsh_bds_delaunayize!(bds,ground)
-    faces=Mesh2D._gmsh_bds_faces(bds)
+    faces,cells=_gmsh_periodic_sheet_cells!(sheet,ground)
     # Equivalence: the first BDS point (by number) of a node keeps it; every
     # later one is a temporary vertex with a node number of its own.
     numbers=Vector{UInt64}(undef,n)
@@ -515,20 +601,12 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
         end
     end
     world=NTuple{3,Float64}[nodes.world[bds_node[p]] for p in 1:n]
-    cells=NTuple{3,Int32}[]
-    for (a,b,c) in faces
-        pa=(u[a],v[a]);pb=(u[b],v[b]);pc=(u[c],v[c])
-        push!(cells,orient2(pa,pb,pc)>0 ? (a,b,c) : (a,c,b))
-    end
     boundaries=Tuple{Int32,Int32}[]
     for loop in loops,j in eachindex(loop)
         push!(boundaries,(loop[j],loop[mod1(j+1,length(loop))]))
     end
-    T=Mesh2D._gmsh_cells_triangulation(u,v,cells,boundaries)
-    inside=trues(length(T.alive))
-    for t in eachindex(T.alive)
-        Mesh2D._is_ghost_tri(T,t) && (inside[t]=false)
-    end
+    initial_mesh=Mesh2D._gmsh_cells_triangulation(u,v,cells,boundaries)
+    inside=[!Mesh2D._is_ghost_tri(initial_mesh,t) for t in eachindex(initial_mesh.alive)]
     # setLcs: shortest incident edge, skipping a node's own copy; then the
     # half-length floor of the 1-D mesh on each node's first copy.
     sizes=fill(-1.0,n)
@@ -539,32 +617,40 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
         (sizes[i]<0 || sizes[i]>d) && (sizes[i]=d)
         (sizes[j]<0 || sizes[j]>d) && (sizes[j]=d)
     end
-    for (c,record) in curves
-        get(m.curve_geometry[c],:occ,nothing)===:degenerate && continue
-        rows=record.rows
-        for k in 1:length(rows)-1
-            ra=first_row[rows[k]];rb=first_row[rows[k+1]]
-            half=0.5*Mesh2D._gmsh_norm3(Mesh2D._gmsh_sub3(world[ra],world[rb]))
-            sizes[ra]<half && (sizes[ra]=half)
-            sizes[rb]<half && (sizes[rb]=half)
-        end
+    for line in sheet.lines
+        ra,rb=map(node->first_row[node],line.nodes)
+        half=0.5*Mesh2D._gmsh_norm3(Mesh2D._gmsh_sub3(world[ra],world[rb]))
+        sizes[ra]<half && (sizes[ra]=half)
+        sizes[rb]<half && (sizes[rb]=half)
     end
-    all(s->isfinite(s) && s>0,sizes) || return nothing
+    all(s->isfinite(s) && s>0,sizes) || throw(ArgumentError(
+        "$caller: the boundary mesh of Surface[$tag] has an edge without length"))
     far=(hi[1]+(hi[1]-lo[1]),hi[2]+(hi[2]-lo[2]))
     extend=_resolved_extend_from_boundary(m,2,tag)
     extend_boundary=extend>0 || extend==-2
     initial=Tuple{Int32,NTuple{3,Int32}}[(Int32(i),faces[i]) for i in eachindex(faces)]
-    trace=Mesh2D._gmsh_surface_trace(T,inside,world,chart.lift,element_high_water,
+    cross=nothing
+    if algorithm==8
+        cross=_gmsh_surface_cross_field(m,[tuple.(line.nodes,line.uv,
+                map(node->nodes.world[node],line.nodes)) for line in sheet.lines if !line.seam],
+            (p,q)->_gmsh_chart_du(ground,p,q),caller)
+    end
+    trace=Mesh2D._gmsh_surface_trace(initial_mesh,inside,world,chart.lift,element_high_water,
         sizes,copy(sizes),extend_boundary;temporary_cells=0,
         metric=Mesh2D._GmshFirstFundamental(ground),initial,
-        domain,far)
-    insertion=refine!(T;min_angle_deg=0,gmsh_insertion=true,
-        gmsh_algorithm=algorithm==5 ? :delaunay : :frontal,
+        domain,far,cross)
+    # Algorithm 3 keeps the initial mesh and BAMG starts from it.
+    T,insertion=algorithm==3 ? (initial_mesh,(interior=inside,vertex_numbers=numbers,
+        vertex_high_water=next_number)) :
+      algorithm==7 ? _gmsh_bamg_remesh!(m,tag,initial_mesh,trace,numbers,next_number,n,ground,
+        options,size_field,caller) :
+      (initial_mesh,refine!(initial_mesh;min_angle_deg=0,gmsh_insertion=true,
+        gmsh_algorithm=_gmsh_refine_mode(algorithm),
         gmsh_extend_boundary=extend_boundary,
         vertex_sizes=sizes,vertex_bgm=copy(sizes),bgm_size=background,
         model_vertices=Int32[],
         gmsh_vertex_numbers=numbers,gmsh_vertex_high_water=next_number,
-        return_vertex_numbers=true,_gmsh_surface_trace=trace)
+        return_vertex_numbers=true,_gmsh_surface_trace=trace))
     interior=insertion.interior;labels=insertion.vertex_numbers
     node_high_water=insertion.vertex_high_water
     # transferDataStructure: AllTris order, one orientation in the parameter
@@ -591,72 +677,163 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
         elseif reference*s<0
             b,c=c,b
         end
-        a=a<=n ? Int32(real_row[a]) : a
-        b=b<=n ? Int32(real_row[b]) : b
-        c=c<=n ? Int32(real_row[c]) : c
-        (a!=b && a!=c && b!=c) && push!(triangles,(a,b,c))
+        push!(triangles,(a,b,c))
     end
-    element_max=trace.element_high_water
-    births=UInt64[element_max+UInt64(k) for k in eachindex(triangles)]
-    element_max+=UInt64(length(triangles))
-    # The product: retained boundary nodes and the inserted interior ones.
-    used=falses(T.nreal)
-    for t in triangles,q in t
-        used[q]=true
-    end
-    rows=findall(used);mapping=zeros(Int32,T.nreal)
-    mapping[rows]=Int32.(1:length(rows))
-    N=length(rows)
-    coords=Matrix{Float64}(undef,3,N);physical=Matrix{Float64}(undef,3,N)
-    owners=Vector{Tuple{Int,Int32}}(undef,N)
-    parameters=NodeParameterColumn(undef,N)
-    tags=Vector{UInt64}(undef,N);retained=falses(N)
-    alternates=Vector{Vector{NTuple{2,Float64}}}(undef,N)
+    # vertices `_gmsh_fold_simple!` adds, numbered after those of `T`
+    added=NTuple{2,Float64}[];added_world=NTuple{3,Float64}[]
+    place(q)=q<=T.nreal ? (T.x[q],T.y[q]) : added[q-T.nreal]
+    point(q)=q<=T.nreal ? NTuple{3,Float64}(trace.world[q]) : added_world[q-T.nreal]
+    folded(q)=q<=n ? Int32(real_row[q]) : q
     # Interior nodes have no seam copy; they share one empty list (the lists
     # are only read, by `_native_smoothing_neighbor`).
     no_alternates=NTuple{2,Float64}[]
-    for (k,row) in enumerate(rows)
-        if row<=n
-            node=bds_node[row]
-            uv=_gmsh_periodic_default_parameters(m,tag,geometry,nodes,node,lc,caller)
-            coords[1,k]=uv[1];coords[2,k]=uv[2];coords[3,k]=0.0
-            physical[:,k].=nodes.world[node]
-            owners[k]=nodes.owners[node];parameters[k]=nodes.parameters[node]
-            tags[k]=nodes.tags[node];retained[k]=true
-            alternates[k]=_gmsh_periodic_alternates(m,tag,geometry,nodes,node,lc,caller)
-        else
-            coords[1,k]=T.x[row];coords[2,k]=T.y[row];coords[3,k]=0.0
-            physical[:,k].=trace.world[row]
-            owners[k]=(2,Int32(tag));parameters[k]=NodeParameter(T.x[row],T.y[row])
-            tags[k]=labels[row]
-            alternates[k]=no_alternates
+    # The smoothed product: retained boundary nodes and the interior ones.
+    function assemble(plane)
+        welded=filter!(allunique,[folded.(t) for t in plane])
+        used=falses(T.nreal+length(added))
+        for t in welded,q in t
+            used[q]=true
         end
+        rows=findall(used);mapping=zeros(Int32,length(used))
+        mapping[rows]=Int32.(1:length(rows))
+        N=length(rows);high=UInt64(node_high_water)
+        coords=Matrix{Float64}(undef,3,N);world_rows=Matrix{Float64}(undef,3,N)
+        owners=Vector{Tuple{Int,Int32}}(undef,N)
+        parameters=NodeParameterColumn(undef,N)
+        tags=Vector{UInt64}(undef,N);retained=falses(N)
+        alternates=Vector{Vector{NTuple{2,Float64}}}(undef,N)
+        for (k,row) in enumerate(rows)
+            if row<=n
+                node=bds_node[row]
+                uv=_gmsh_periodic_default_parameters(m,tag,geometry,nodes,node,lc,caller)
+                world_rows[:,k].=nodes.world[node]
+                owners[k]=nodes.owners[node];parameters[k]=nodes.parameters[node]
+                tags[k]=nodes.tags[node];retained[k]=owners[k][1]<2
+                alternates[k]=_gmsh_periodic_alternates(m,tag,geometry,sheet,node,lc,caller)
+            else
+                uv=place(row)
+                world_rows[:,k].=point(row)
+                owners[k]=(2,Int32(tag));parameters[k]=NodeParameter(uv...)
+                tags[k]=row<=T.nreal ? labels[row] : (high+=UInt64(1))
+                alternates[k]=no_alternates
+            end
+            coords[1,k]=uv[1];coords[2,k]=uv[2];coords[3,k]=0.0
+        end
+        cells_matrix=Matrix{Int32}(undef,3,length(welded))
+        for (column,t) in enumerate(welded),slot in 1:3
+            cells_matrix[slot,column]=mapping[t[slot]]
+        end
+        births=UInt64[trace.element_high_water+UInt64(k) for k in eachindex(welded)]
+        folded_product=_ModelSurfaceProduction(Mesh(coords;tris=cells_matrix),tags,owners,
+            parameters,retained,high,births,
+            trace.element_high_water+UInt64(length(welded)))
+        algorithm==3 && return folded_product,world_rows
+        return _gmsh_native_surface_smooth(m,tag,folded_product,world_rows,
+            _GmshPeriodicChart(chart,alternates),caller)
     end
-    cells_matrix=Matrix{Int32}(undef,3,length(triangles))
-    for (column,t) in enumerate(triangles),slot in 1:3
-        cells_matrix[slot,column]=mapping[t[slot]]
-    end
-    product=_ModelSurfaceProduction(Mesh(coords;tris=cells_matrix),tags,owners,
-        parameters,retained,UInt64(node_high_water),births,element_max)
-    smoothing_chart=_GmshPeriodicChart(chart,alternates)
-    product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,smoothing_chart,caller)
+    product,physical=assemble(triangles)
     # meshGFace's isMeshValid: Gmsh remeshes the face with MeshAdapt when some,
     # but not all, triangles face against the surface normal (a torus at a
     # size above its tube, a cone with a small top radius). Without
     # Mesh.AlgorithmSwitchOnFailure it keeps the mesh.
-    m.meshing.algorithm_switch_on_failure &&
+    algorithm!=3 && m.meshing.algorithm_switch_on_failure &&
         !_gmsh_periodic_mesh_valid(geometry,product.mesh,physical) && return :invalid
-    return _gmsh_periodic_finish(m,tag,geometry,product,physical,caller)
+    _gmsh_fold_simple!(triangles,folded,(a,b)->begin
+        push!(added,0.5 .*(place(a).+place(b)))
+        push!(added_world,chart.lift(added[end]...))
+        Int32(T.nreal+length(added))
+    end,(a,b)->_gmsh_fold_deviation(chart.lift,place(a),place(b),point(a),point(b)))
+    isempty(added) || ((product,physical)=assemble(triangles))
+    return _gmsh_periodic_finish(m,tag,geometry,product,physical,limit,caller)
 end
 
-# orientMeshGFace and the nodes' places in space.
-function _gmsh_periodic_finish(m::GeoModel,tag::Int,geometry,product,physical,caller)
+# The triangles `cells` of the parameter plane become a surface mesh once the
+# copies of each seam node are one node (`node(q)` of vertex `q`). That mesh is
+# valid only if no two of its edges join the same nodes. A face coarser than its
+# own girth, such as a torus with a tube thinner than the mesh size, breaks this:
+# two edges between one pair of nodes run along either side of the tube, and two
+# triangles can cover the same three nodes. Gmsh 4.15.2 returns such meshes. Here
+# every edge too many is split at its middle, the one that leaves the straight
+# line farthest first (`deviation`), so the mesh is refined only where the size
+# cannot represent the face. `middle!(a,b)` adds the new vertex, a node of its own.
+function _gmsh_fold_simple!(cells::Vector{NTuple{3,Int32}},node,middle!,deviation)
+    first_copy=Dict{Int,Int32}();copied=Set{Int}()
+    for c in cells,q in c
+        get!(first_copy,Int(node(q)),q)==q || push!(copied,Int(node(q)))
+    end
+    isempty(copied) && return cells
+    Edge=NTuple{2,Int32}
+    users=Dict{Edge,Vector{Int}}();groups=Dict{NTuple{2,Int},Vector{Edge}}()
+    pair(e)=minmax(Int(node(e[1])),Int(node(e[2])))
+    watched(e)=node(e[1]) in copied || node(e[2]) in copied
+    function use!(a,b,t)
+        e=minmax(a,b);watched(e) || return
+        list=get!(users,e) do
+            push!(get!(Vector{Edge},groups,pair(e)),e)
+            Int[]
+        end
+        push!(list,t)
+        return
+    end
+    for (t,c) in enumerate(cells),i in 1:3
+        use!(c[i],c[mod1(i+1,3)],t)
+    end
+    # a side of the plane whose ends are one node is a pole; every edge between
+    # its copies has no length
+    poles=Set{Int}(pair(e)[1] for (e,ts) in users if length(ts)==1 && allequal(pair(e)))
+    area(t)=allunique(node.(cells[t]))
+    function split!(e)
+        a,b=e;m=middle!(a,b)
+        filter!(!=(e),groups[pair(e)])
+        touched=NTuple{2,Int}[]
+        for t in pop!(users,e)
+            c=cells[t];o=only(q for q in c if q!=a && q!=b)
+            cells[t]=map(q->q==b ? m : q,c)
+            push!(cells,map(q->q==a ? m : q,c));s=length(cells)
+            far=get(users,minmax(b,o),nothing)
+            far===nothing || replace!(far,t=>s)
+            use!(a,m,t);use!(m,b,s);use!(m,o,t);use!(m,o,s)
+            # splitting an edge between two copies of a node turns a cell
+            # without area into two with one, which now count on these edges
+            push!(touched,pair((m,o)),pair((a,o)),pair((b,o)))
+        end
+        push!(touched,pair((a,m)),pair((m,b)))
+        return touched
+    end
+    queue=sort!(collect(keys(groups)))
+    while !isempty(queue)
+        key=popfirst!(queue)
+        allequal(key) && key[1] in poles && continue
+        while true
+            group=get(groups,key,Edge[])
+            inner=filter(e->length(users[e])==2,group)
+            if !allequal(key)
+                sum(e->count(area,users[e]),group;init=0)>2 || break
+                filter!(e->any(area,users[e]),inner)
+            end
+            isempty(inner) && break
+            append!(queue,split!(argmax(e->(deviation(e...),e),inner)))
+        end
+    end
+    return cells
+end
+
+# How far the surface leaves the straight line between two of its points,
+# measured at the middle of the parameter segment.
+_gmsh_fold_deviation(lift,uva,uvb,a,b)=Mesh2D._gmsh_norm3(Mesh2D._gmsh_sub3(
+    lift(0.5*(uva[1]+uvb[1]),0.5*(uva[2]+uvb[2])),0.5 .*(a.+b)))
+
+# orientMeshGFace and the nodes' places in space. The nodes up to `boundary_tag`
+# are those of the boundary.
+function _gmsh_periodic_finish(m::GeoModel,tag::Int,geometry,product,physical,
+                               boundary_tag::UInt64,caller)
     # The record holds the parity of every reversal orientMeshGFace applies
     # after Mesh3D — the normal's flip and the Reverse constraint — for this
     # production of the face only.
     _model_clear_orientation_flip!(m,tag)
+    constructor_mesh=_gmsh_constructor_mesh(m,tag,product.mesh,physical)
     mesh=_gmsh_periodic_orientation(m,tag,geometry,product.mesh,physical,
-        product.node_owners,caller)
+        row->product.node_tags[row]>boundary_tag,caller)
     if get(m.meshing.reverse,(2,tag),false)
         mesh=_reversed_surface_mesh(mesh,caller,tag)
         _model_record_orientation_flip!(m,tag)
@@ -672,7 +849,7 @@ function _gmsh_periodic_finish(m::GeoModel,tag::Int,geometry,product,physical,ca
         "$caller: invalid native periodic Surface[$tag] — "*join(diagnostic.messages,"; ")))
     return _ModelSurfaceProduction(mesh,product.node_tags,product.node_owners,
         product.node_parameters,product.retained_nodes,product.node_high_water,
-        product.element_tags,product.element_high_water,product.birth_rows,nothing,
+        product.element_tags,product.element_high_water,product.birth_rows,constructor_mesh,
         product.source_node_updates,product.native_recombine_events,
         Dict{Int32,Vector{UInt64}}())
 end

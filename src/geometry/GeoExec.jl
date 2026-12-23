@@ -5354,26 +5354,19 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
     # normals amplify into displaced tops that no longer coincide with the
     # generated entities. Seed the stage copy's stored parameters with the
     # same native grading the mesh pass will produce so the eager kernel
-    # lands on the final top row; a curve the native pass cannot grade yet
-    # (deferred periodic copies) keeps the lazy chain, exactly the fallback
-    # `_extrude_curve_nodes` runs today.
+    # lands on the final top row; a periodic copy waits for its master's
+    # mesh and keeps the lazy chain.
     mesh1d=_geo_mesh_1d_options(working,context,caller)
-    for (d,c) in entities
-        d==1 || continue
-        src=abs(c)
-        haskey(working.curve_params,src) && continue
-        graded=try
-            Model._model_mesh_curve!(working,src,mesh1d,caller;
-                                     _native_producer=true)
-        catch err
-            err isa InterruptException && rethrow()
-            err isa ArgumentError || rethrow()
-            nothing
-        end
-        graded isa Vector{Float64} &&
-            (working.curve_params[src]=graded)
+    function grade!(src)
+        (haskey(working.curve_params,src) || haskey(m.periodic,(1,src))) && return
+        graded=Model._model_mesh_curve!(working,src,mesh1d,caller;_native_producer=true)
+        graded isa Vector{Float64} && (working.curve_params[src]=graded)
         graded isa Model._ModelNativeCurveGrade &&
             (working.curve_params[src]=Float64.(graded.parameters))
+        return
+    end
+    for (d,c) in entities
+        d==1 && haskey(m.curves,abs(c)) && grade!(abs(c))
     end
     # A surface generatrix stages its boundary curves the same way — the
     # eager wall kernels read `working`'s stored chains.
@@ -5382,20 +5375,7 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         stag=abs(e)
         haskey(m.surfaces,stag) || continue
         for l in m.surfaces[stag],c in m.loops[l]
-            src=abs(c)
-            haskey(working.curve_params,src) && continue
-            graded=try
-                Model._model_mesh_curve!(working,src,mesh1d,caller;
-                                         _native_producer=true)
-            catch err
-                err isa InterruptException && rethrow()
-                err isa ArgumentError || rethrow()
-                nothing
-            end
-            graded isa Vector{Float64} &&
-                (working.curve_params[src]=graded)
-            graded isa Model._ModelNativeCurveGrade &&
-                (working.curve_params[src]=Float64.(graded.parameters))
+            grade!(abs(c))
         end
     end
     # Statement walls plus every earlier boundary-layer spec — upstream's
@@ -5968,14 +5948,9 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
         # `Plane Surface` under the OpenCASCADE factory is `addPlaneSurface`:
         # the face's plane is the one its (bound) wires lie in, whatever
         # their curves (a Bezier side, a circular hole).
-        g=try
-            Model._model_occ_plane_face_geometry(id->kernel.shapes[id],
-                id->Model._model_occ_shape_tag(kernel,id,caller),
-                [kernel.shapes[w].geometry.uses for w in wire_ids],caller)
-        catch err
-            err isa ArgumentError || rethrow()
-            nothing
-        end
+        g=Model._model_occ_plane_face_geometry(id->kernel.shapes[id],
+            id->Model._model_occ_shape_tag(kernel,id,caller),
+            [kernel.shapes[w].geometry.uses for w in wire_ids],caller)
     end
     # a built-in Plane Surface (an OCC-factory `Box` is built from them) is
     # an OpenCASCADE plane face whose natural normal follows its wire
@@ -10813,6 +10788,15 @@ function _geo_sync_mesh_algorithms!(m::GeoModel,context::_GeoNumericContext)
     m.meshing.algorithm_switch_on_failure=!iszero(_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"AlgorithmSwitchOnFailure"),1.0),
         "execute_geo: Mesh.AlgorithmSwitchOnFailure"))
+    m.meshing.refine_steps=_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"RefineSteps"),10.0),
+        "execute_geo: Mesh.RefineSteps")
+    m.meshing.check_surface_normal_validity=!iszero(_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"CheckSurfaceNormalValidity"),1.0),
+        "execute_geo: Mesh.CheckSurfaceNormalValidity"))
+    m.meshing.cross_field_closest_point=!iszero(_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"CrossFieldClosestPoint"),1.0),
+        "execute_geo: Mesh.CrossFieldClosestPoint"))
     return nothing
 end
 
@@ -11062,7 +11046,9 @@ function _geo_mesh_1d_options(m::GeoModel,context::_GeoNumericContext,
         iopt("Optimize",1.0),
         something(opt("OptimizeThreshold"),0.3),
         iopt("OptimizeNetgen",0.0),
-        m.meshing.aniso_max)
+        m.meshing.aniso_max,
+        something(opt("RandomFactor"),1e-9),something(opt("SmoothRatio"),1.8),
+        !iszero(something(opt("MeshSizeFromCurvatureIsotropic"),0.0)))
 end
 
 # `Mesh n;` — mesh every live entity up to `dim`, merging entity parts into a

@@ -137,38 +137,22 @@ end
 # the `Geometry.OldRuledSurface` runtime selector, native plane frames and
 # discrete surfaces).  A face that cannot supply finite bounds — or whose
 # evaluator cannot lift the stored parameter to a finite point — leaves
-# the node fixed; mid-evaluation failures degrade to rejected probes
-# rather than aborting the pass.
+# the node fixed.
 function _high_order_optimize_surface_support(model, tag::Int, stored)
     stored isa AbstractVector{Float64} || return nothing
     length(stored) == 2 || return nothing
     (isfinite(stored[1]) && isfinite(stored[2])) || return nothing
-    bounds = try
-        Model.model_parametrization_bounds(model, 2, tag)
-    catch err
-        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
-        nothing
-    end
-    bounds === nothing && return nothing
-    lower, upper = bounds
-    (length(lower) == 2 && length(upper) == 2) || return nothing
+    _surface_optimize_discrete(model, tag) === missing && return nothing
+    lower, upper = Model.model_parametrization_bounds(model, 2, tag)
     for i in 1:2
         (isfinite(lower[i]) && isfinite(upper[i]) &&
          lower[i] <= stored[i] <= upper[i]) || return nothing
     end
     lift = let m = model, face = tag
         function (u)
-            values = try
-                Model.model_value(m, 2, face, u;
-                    old_ruled_surface =
-                        !iszero(OPTIONS["Geometry.OldRuledSurface"]))
-            catch err
-                (err isa InterruptException || err isa OutOfMemoryError) &&
-                    rethrow()
-                return nothing
-            end
-            (length(values) == 3 && all(isfinite, values)) ||
-                return nothing
+            values = Model.model_value(m, 2, face, u;
+                old_ruled_surface = !iszero(OPTIONS["Geometry.OldRuledSurface"]))
+            all(isfinite, values) || return nothing
             return (values[1], values[2], values[3])
         end
     end
@@ -683,18 +667,14 @@ function _surface_optimize_uv(model,class,tag,node,coords,params)
     point=(coords[1,node],coords[2,node],coords[3,node])
     discrete=_surface_optimize_discrete(model,tag)
     discrete===missing && return nothing
-    value=discrete===nothing ? try
-        Model.model_parametrization(model,2,tag,collect(point))
-    catch err
-        (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
-        return nothing
-    end : Model._discrete_face_par_from_point(discrete,point)
+    value=discrete===nothing ? Model.model_parametrization(model,2,tag,collect(point)) :
+        Model._discrete_face_par_from_point(discrete,point)
     (value===nothing||length(value)<2||!isfinite(value[1])||!isfinite(value[2]))&&
         return nothing
     return NodeParameter(value[1],value[2])
 end
 
-# `gf->point(uv)`: lift through `model_value`; nothing on evaluator failure.
+# `gf->point(uv)`: lift through `model_value`; nothing without a parametrization.
 function _surface_optimize_lift(model,tag,uv)
     discrete=_surface_optimize_discrete(model,tag)
     discrete===missing && return nothing
@@ -702,14 +682,9 @@ function _surface_optimize_lift(model,tag,uv)
         point,found=Model._discrete_face_point(discrete,Float64(uv[1]),Float64(uv[2]))
         return found ? point : nothing
     end
-    values=try
-        Model.model_value(model,2,tag,Float64[uv[1],uv[2]];
-            old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
-    catch err
-        (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
-        return nothing
-    end
-    (length(values)==3&&all(isfinite,values))||return nothing
+    values=Model.model_value(model,2,tag,Float64[uv[1],uv[2]];
+        old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
+    all(isfinite,values)||return nothing
     return (values[1],values[2],values[3])
 end
 
@@ -720,14 +695,8 @@ function _surface_optimize_metric(model,tag,uv)
     if discrete!==nothing
         du,dv=Model._discrete_face_first_derivatives(discrete,Float64(uv[1]),Float64(uv[2]))
     else
-        values=try
-            Model.model_derivative(model,2,tag,Float64[uv[1],uv[2]];
-                old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
-        catch err
-            (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
-            return nothing
-        end
-        length(values)>=6 || return nothing
+        values=Model.model_derivative(model,2,tag,Float64[uv[1],uv[2]];
+            old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
         du=(values[1],values[2],values[3]);dv=(values[4],values[5],values[6])
     end
     e=du[1]^2+du[2]^2+du[3]^2
@@ -976,13 +945,7 @@ function _surface_optimize_closest(model,tag,point)
         closest,_,triangle=Model._discrete_face_closest_point(discrete,point)
         return triangle==0 ? nothing : closest
     end
-    closest,_=try
-        Model.model_closest_point(model,2,tag,collect(point))
-    catch err
-        (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
-        return nothing
-    end
-    (length(closest)>=3 && all(isfinite,@view(closest[1:3]))) || return nothing
+    closest,_=Model.model_closest_point(model,2,tag,collect(point))
     return (closest[1],closest[2],closest[3])
 end
 

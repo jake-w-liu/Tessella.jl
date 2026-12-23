@@ -530,7 +530,7 @@ function _occ_import_project_pcurve(m,kernel,face_g,eid,hint,rev,caller)
     end
     a0,aN=uvs[1],uvs[end]
     du=(aN[1]-a0[1])/(t1-t0),(aN[2]-a0[2])/(t1-t0)
-    scale=max(1.0,maximum(abs(u[1]-a0[1]) for u in uvs),
+    scale=max(maximum(abs(u[1]-a0[1]) for u in uvs),
               maximum(abs(u[2]-a0[2]) for u in uvs))
     lin=true
     for i in 2:ns-1
@@ -698,7 +698,7 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
             umin=min(umin,u); umax=max(umax,u)
             vmin=min(vmin,v); vmax=max(vmax,v)
         end
-        pad=1e-6*max(1.0,umax-umin,vmax-vmin)
+        pad=1e-6*max(umax-umin,vmax-vmin)
         base_g=merge(base_g,(uvb=([umin-pad,vmin-pad],
                                   [umax+pad,vmax+pad]),))
     end

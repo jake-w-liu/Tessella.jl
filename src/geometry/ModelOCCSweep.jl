@@ -198,37 +198,52 @@ function _model_occ_extrude_curved_lateral!(sw::_ModelOCCSweep,kernel,edge_id,
     end
 end
 
+# A profile edge as the generatrix of a swept surface: its rational form over
+# the edge's own range, and the map from the edge's parameter to the form's
+# where they differ (a conic is parametrized by its angle).
+function _model_occ_sweep_generatrix(g,caller)
+    if g.occ===:line
+        return _model_occ_nurbs_line(g,caller).curve,nothing
+    elseif g.occ===:circle || g.occ===:ellipse
+        return _model_occ_nurbs_conic(g,caller).curve,_model_occ_conic_chart(g.t0,g.t1)
+    end
+    g.occ===:copied_curve && hasproperty(g,:curve) || throw(ArgumentError(
+        "$caller: unsupported edge curve kind $(g.occ)"))
+    angle=g.curve isa _ModelOCCNURBSCurve ? nothing : g.curve.reparam
+    # The part of the curve under the edge: the knots of a closed spline run
+    # past both ends. The map keeps its own knots.
+    s0,s1=(angle===nothing || t in angle.knots ? t : first(_occ_conic_reparam(angle,t))
+           for t in (g.t0,g.t1))
+    return _occ_iges_nurbs_segment(g.curve.curve,s0,s1),angle
+end
+
 # The face a curved edge sweeps, with the wire `uses`; `faces_back(du,dv)` says
 # from the patch derivatives at its middle whether the face is reversed.
 function _model_occ_extrude_curved_face!(faces_back,sw::_ModelOCCSweep,kernel,edge_id,
                                          la,lb,top,uses,caller)
     g=kernel.shapes[edge_id].geometry.geometry
-    nc,um=_loft_edge_nc(g,false,caller)
-    # The part of the curve under the edge: the knots of a closed spline run
-    # past both ends.
-    u0,u1=map((g.t0,g.t1)) do t
-        u=first(_occ_pcurve_d0(_loft_umap_pcurve(um,0.0),t))
-        knot=argmin(k->abs(k-u),nc.knots)
-        abs(knot-u)<=1e-12 ? knot : u
-    end
-    nc=_occ_iges_nurbs_segment(nc,u0,u1)
+    # `BRepSweep_Translation` gives a `Geom_SurfaceOfLinearExtrusion` against
+    # the sweep: u is the edge's parameter, v runs from 0 at the edge to minus
+    # the length at its copy.
+    nc,angle=_model_occ_sweep_generatrix(g,caller)
+    u0,u1=g.t0,g.t1;top_v=-_occ_modulus(sw.d)
     nu=length(nc.controls)
     ctrl=Matrix{NTuple{3,Float64}}(undef,nu,2)
     wts=Matrix{Float64}(undef,nu,2)
     for i in 1:nu
         p=nc.controls[i]
-        ctrl[i,1]=p; ctrl[i,2]=_occ3_add(p,sw.d)
+        ctrl[i,1]=_occ3_add(p,sw.d); ctrl[i,2]=p
         wts[i,1]=nc.weights[i]; wts[i,2]=nc.weights[i]
     end
     patch=_ModelNURBSSurface(:bspline,NURBS.NURBSSurface(nc.degree,1,
-        nc.knots,Float64[0.0,0.0,1.0,1.0],ctrl,wts))
+        nc.knots,Float64[top_v,top_v,0.0,0.0],ctrl,wts))
     tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
     pc=Dict{Int,NamedTuple}()
-    pc[tag_of(edge_id)]=(fwd=_loft_umap_pcurve(um,0.0),rev=nothing)
-    pc[tag_of(top)]=(fwd=_loft_umap_pcurve(um,1.0),rev=nothing)
+    pc[tag_of(edge_id)]=(fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),rev=nothing)
+    pc[tag_of(top)]=(fwd=(lin2d=((0.0,top_v),(1.0,0.0)),),rev=nothing)
     for (sid,u_side,reversed_use) in ((la,u0,true),(lb,u1,false))
         rec=sw.shapes[sid].geometry.geometry
-        pcv=_loft_seam_pcurve(u_side,rec.t0,rec.t1,0.0,1.0)
+        pcv=_loft_seam_pcurve(u_side,rec.t0,rec.t1,0.0,top_v)
         ent=get(pc,tag_of(sid),(fwd=nothing,rev=nothing))
         pc[tag_of(sid)]=reversed_use ? (fwd=ent.fwd,rev=pcv) :
                                        (fwd=pcv,rev=ent.rev)
@@ -237,10 +252,11 @@ function _model_occ_extrude_curved_face!(faces_back,sw::_ModelOCCSweep,kernel,ed
     ta_id,tb_id=sw.shapes[top].children
     vuv=Dict{Int,NTuple{2,Float64}}()
     for (vid,uv) in ((a_id,(u0,0.0)),(b_id,(u1,0.0)),
-                     (ta_id,(u0,1.0)),(tb_id,(u1,1.0)))
+                     (ta_id,(u0,top_v)),(tb_id,(u1,top_v)))
         haskey(vuv,tag_of(vid)) || (vuv[tag_of(vid)]=uv)
     end
-    _,du,dv=_occ_surface_d1((patch=patch,),(u0+u1)/2,0.5)
+    chart=(patch=patch,reparam=angle===nothing ? nothing : (u=angle,v=nothing))
+    _,du,dv=_model_nurbs_surface_d1(chart,(u0+u1)/2,top_v/2)
     reversed=faces_back(du,dv)
     wire_id=_model_occ_sweep_id!(sw,kernel)
     wire_tag=_model_occ_sweep_tag!(sw,kernel,-1)
@@ -255,9 +271,9 @@ function _model_occ_extrude_curved_face!(faces_back,sw::_ModelOCCSweep,kernel,ed
         _occ_modulus(_occ_cross(_occ_dir(sw.d),g.n))<=_OCC_ANGULAR ?
         "Cylinder" : "Unknown"
     _model_occ_sweep_bind!(sw,2,face_tag,face_id,
-        _ModelOCCShape(2,(kind=:tensor_bspline,geometry=(occ=:tensor_bspline,
-            patch=patch,pcurves=_brep_pc_slots(pc),vertex_uv=vuv,reversed=reversed,
-            native_type=native,ruled_bounds=true)),
+        _ModelOCCShape(2,(kind=:tensor_bspline,geometry=(;occ=:tensor_bspline,
+            chart...,pcurves=_brep_pc_slots(pc),vertex_uv=vuv,reversed=reversed,
+            native_type=native,ruled_bounds=native=="Cylinder")),
             UInt64[wire_id]))
     sw.smap[face_id]=edge_id
     return face_id,face_tag,reversed
@@ -323,7 +339,7 @@ function _model_occ_extrude_curve!(sw::_ModelOCCSweep,kernel,src_id,xp,caller)
                            (lb,true),(src_id,true)]
     if source.geometry.kind!==:line
         # the patch of a curve runs along it and then along d: d×dE is its back
-        face_id,face_tag,_=_model_occ_extrude_curved_face!(Returns(true),sw,kernel,
+        face_id,face_tag,_=_model_occ_extrude_curved_face!(Returns(false),sw,kernel,
             src_id,la,lb,top,uses,caller)
         _model_occ_sweep_prism_explorer!(xp,sw,kernel,face_id,src_id,top)
         return sw.tags[top],face_tag,[sw.tags[la],sw.tags[lb]]
@@ -478,11 +494,14 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,
     src_normal=g.axis
     shape_of=id->_model_occ_sweep_shape_of(sw,kernel,id)
     tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
-    outer=_model_occ_wire_samples(
-        shape_of,kernel.shapes[first(source.children)].geometry.uses,
-        caller)
-    outer_normal=_model_occ_wire_axis(outer,
-        "$caller: face boundary has no consistent normal")
+    function wire_normal(wire_id)
+        axis=_model_occ_wire_axis(_model_occ_wire_samples(
+            shape_of,kernel.shapes[wire_id].geometry.uses,caller))
+        axis===nothing && throw(ArgumentError(
+            "$caller: face boundary has no consistent normal"))
+        return axis
+    end
+    outer_normal=wire_normal(first(source.children))
     laterals=Tuple{UInt64,Int}[]
     curved_rev=Dict{UInt64,Bool}()
     # each edge's use flag and side of the material
@@ -496,10 +515,7 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,
         # the right. Every hole was taken for the latter, which turned the
         # walls of a cut face's hole into the material (a 4x4 square less a
         # 2x2 hole swept by 1 measured 17.33, Gmsh 4.15.2: 12).
-        material_right=windex>1 && _dot3(_model_occ_wire_axis(
-            _model_occ_wire_samples(shape_of,wire.geometry.uses,caller),
-            "$caller: face boundary has no consistent normal"),
-            outer_normal)>0
+        material_right=windex>1 && _dot3(wire_normal(wire_id),outer_normal)>0
         for (edge_id,rev) in wire.geometry.uses
             use_of[edge_id]=(rev,material_right)
         end
@@ -1278,16 +1294,17 @@ _model_occ_revol_spline_profile(g)=get(g,:occ,nothing)===:copied_curve &&
 # the start rim forward and the end rim reversed, at opposite v limits.
 function _model_occ_revol_rim_trace!(pcurves,tag,trace)
     previous=get(pcurves,tag,nothing)
-    pcurves[tag]=(fwd=previous===nothing ? trace : previous.fwd,rev=trace)
+    pcurves[tag]=previous===nothing ? (fwd=trace,rev=nothing) :
+        (fwd=previous.fwd,rev=trace)
 end
 
 # Surface of revolution of a spline profile. Revolving a rational curve
 # about an axis is exact as a tensor product: every pole of the profile
 # sweeps the rational quadratic circle of its own radius, so the surface is
 # the circle's pole ring (degree 2 in u) through each profile pole, with the
-# profile's knots in v and the two weights multiplied. u is the circle's
-# rational parameter, equal to the angle at the knots; v is the profile's
-# own parameter. Edge layout and face orientation are OpenCASCADE's
+# profile's knots in v and the two weights multiplied. u is the angle, which
+# `reparam` maps to the circle's rational parameter; v is the profile's own
+# parameter. Edge layout and face orientation are OpenCASCADE's
 # (`BRepPrimAPI_MakeRevol`): start-vertex rim, the profile at u = a, the
 # end-vertex rim reversed, the profile reversed at u = 0; the normal
 # Su x Sv points away from the axis where the profile runs along it.
@@ -1321,7 +1338,7 @@ function _model_occ_revol_spline!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
     # hyperboloid.geo), as for the conic profiles below
     geometry=(occ=:tensor_bspline,patch=patch,pcurves=pcurves,
               vertex_uv=Dict{Int,NTuple{2,Float64}}(),reversed=false,
-              native_type="Surface of Revolution")
+              reparam=(u=urep,v=nothing),native_type="Surface of Revolution")
     # Tags in OpenCASCADE's order: the edge swept by the start vertex, the
     # one swept by the end vertex (a rim, or the collapsed parallel of a
     # vertex on the axis), then the rotated copy of the profile.
@@ -1331,16 +1348,11 @@ function _model_occ_revol_spline!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
         if rho<=_OCC_CONFUSION
             # the collapsed parallel of a profile end on the axis
             eid=_model_occ_revol_apex!(sw,kernel,vid,geometry,a,caller)
-            trace=(lin2d=((0.0,v),(1.0,0.0)),)
         else
-            # a rim circle runs in its angle, the patch in the rational
-            # parameter of its pole ring
             eid=_model_occ_revol_rim!(sw,kernel,vid,p,n,a,Ma,loca,spec,caller)
-            trace=(brep_conversion2d=((lin2d=((0.0,v),(1.0,0.0)),),nothing,
-                                      (u=urep,v=nothing)),)
         end
         _model_occ_revol_rim_trace!(pcurves,
-            _model_occ_sweep_tag_of(sw,kernel,eid,caller),trace)
+            _model_occ_sweep_tag_of(sw,kernel,eid,caller),(lin2d=((0.0,v),(1.0,0.0)),))
         push!(rims,eid)
     end
     rot_id=full ? src_id :
@@ -1350,9 +1362,9 @@ function _model_occ_revol_spline!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
     if full
         pcurves[seam_tag]=(fwd=at_end,rev=at_start)
     else
-        pcurves[seam_tag]=(fwd=at_start,rev=at_start)
+        pcurves[seam_tag]=(fwd=at_start,rev=nothing)
         pcurves[_model_occ_sweep_tag_of(sw,kernel,rot_id,caller)]=
-            (fwd=at_end,rev=at_end)
+            (fwd=at_end,rev=nothing)
     end
     wire=Tuple{UInt64,Bool}[(rims[1],false),(rot_id,false),(rims[2],true),
                             (src_id,true)]
@@ -1386,35 +1398,37 @@ function _model_occ_revol_native_type(g,p,n)
     return d>g.r ? "Torus" : "Surface of Revolution"
 end
 
-# The profile edge's trace on its surface of revolution: u fixed at the
-# seam's angle, v the profile's normalized parameter (`_loft_umap_pcurve`
-# with the two coordinates exchanged).
-function _occ_revol_seam_pcurve(umap,u_side)
-    umap[1]===:lin && return (lin2d=((u_side,umap[2]),(0.0,umap[3])),)
-    return (tan2dv=(umap[2],u_side,umap[3],umap[4]),)
+# The sphere or torus OpenCASCADE replaces the revolution of a circle by, or
+# its tensor form for every other curve: the shape's kind, the record without
+# pcurves and the offset from the edge's parameter to the surface's v. On the
+# canonical surfaces v runs along the arc from the outward direction, so an arc
+# that runs against the axis has a left-handed frame; the range starts in
+# [0,2π) on a torus and lies in [-π/2,π/2] on a sphere.
+function _model_occ_revol_surface(g,p,n,a,caller)
+    native=_model_occ_revol_native_type(g,p,n)
+    native in ("Sphere","Torus") || return :tensor_bspline,
+        merge(_model_occ_revol_tensor(g,p,n,a,caller),(native_type=native,)),0.0
+    sphere=native=="Sphere"
+    distance,height,out=_model_occ_revol_rh(g.center,p,n)
+    middle=(g.t0+g.t1)/2
+    sphere && ((_,_,out)=_model_occ_revol_rh(_occ_circle_point(g,middle),p,n))
+    X=_occ_dir(out);Y=_occ_cross(n,X)
+    axis=_dot3(_occ_cross(g.n,X),n)>0 ? n : _occ3_scale(n,-1.0)
+    offset=atan(_dot3(g.X,axis),_dot3(g.X,X))
+    offset-=_OCC_TWO_PI*(sphere ? round((middle+offset)/_OCC_TWO_PI) :
+        floor((g.t0+offset+_OCC_PCONFUSION)/_OCC_TWO_PI))
+    frame=(center=_occ3_add(p,_occ3_scale(n,height)),axis=axis,X=X,Y=Y,angle=a)
+    sphere || return :torus,merge((occ=:torus,r1=distance,r2=g.r),frame),offset
+    return :sphere,merge((occ=:sphere,radius=g.r,lat1=max(g.t0+offset,-π/2),
+        lat2=min(g.t1+offset,π/2)),frame),offset
 end
 
-# Surface of revolution of a conic (or other NURBS-convertible) profile edge
-# that is not itself a B-spline record: the exact tensor product of each
+# Surface of revolution of a profile edge: the exact tensor product of each
 # pole's rational circle (u, the ring's parameter, equal to the angle at its
-# knots) and the edge's rational form (v, on the normalized parameter the
-# loft uses). The profile edge and its rotated copy are v-traces through the
-# conic chart, the rims u-traces through the ring's. Wire as for the B-spline
-# profiles: start-vertex rim, the rotated copy, the end-vertex rim reversed,
-# the profile reversed; a full turn uses the profile on both u sides. Gmsh's
-# getType names the face "Surface of Revolution".
-function _model_occ_revol_curved!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
-    haskey(sw.fmap,src_id) && return sw.fmap[src_id]
-    source=kernel.shapes[src_id]
-    g=source.geometry.geometry
-    profile,um=_loft_edge_nc(g,false,caller)
-    a_id,b_id=source.children
-    full=a==_OCC_TWO_PI
-    # OpenCASCADE's `Geom_SurfaceOfRevolution` layout, as for the B-spline
-    # profiles above: u the angle (the ring's rational parameter), v the
-    # profile's (normalized) parameter. Profile-major u/v made the face's
-    # normal and parametrization the transpose of Gmsh's (examples/boolean/
-    # shell_sewing.geo then sewed its shell the other way round).
+# knots) and the edge's rational form (v). `reparam` makes u the angle and v
+# the edge's own parameter, as in OpenCASCADE's `Geom_SurfaceOfRevolution`.
+function _model_occ_revol_tensor(g,p,n,a,caller)
+    profile,angle=_model_occ_sweep_generatrix(g,caller)
     vals,qs,ws,U,urep=_occ_nurbs_conic_axis(0.0,a)
     nu,nv=length(vals),length(profile.controls)
     controls=Matrix{NTuple{3,Float64}}(undef,nu,nv)
@@ -1432,36 +1446,45 @@ function _model_occ_revol_curved!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
     end
     patch=_ModelNURBSSurface(:bspline,NURBS.NURBSSurface(
         2,profile.degree,U,copy(profile.knots),controls,W))
+    return (occ=:tensor_bspline,patch=patch,reversed=false,reparam=(u=urep,v=angle),
+            vertex_uv=Dict{Int,NTuple{2,Float64}}())
+end
+
+# The face a conic edge sweeps. Wire as for the B-spline profiles: start-vertex
+# rim, the rotated copy, the end-vertex rim reversed, the profile reversed; a
+# full turn uses the profile on both u sides.
+function _model_occ_revol_curved!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
+    haskey(sw.fmap,src_id) && return sw.fmap[src_id]
+    source=kernel.shapes[src_id]
+    g=source.geometry.geometry
+    a_id,b_id=source.children
+    full=a==_OCC_TWO_PI
+    kind,surface,offset=_model_occ_revol_surface(g,p,n,a,caller)
     pcurves=Dict{Int,NamedTuple}()
-    geometry=(occ=:tensor_bspline,patch=patch,pcurves=pcurves,
-              vertex_uv=Dict{Int,NTuple{2,Float64}}(),reversed=false,
-              native_type=_model_occ_revol_native_type(g,p,n))
+    geometry=merge(surface,(pcurves=pcurves,))
     rims=UInt64[]
-    for (vid,vside) in ((a_id,0.0),(b_id,1.0))
+    for (vid,v) in ((a_id,g.t0+offset),(b_id,g.t1+offset))
         rho,_,_=_model_occ_revol_rh(kernel.shapes[vid].geometry.point,p,n)
         if rho<=_OCC_CONFUSION
             eid=_model_occ_revol_apex!(sw,kernel,vid,geometry,a,caller)
-            trace=(lin2d=((0.0,vside),(1.0,0.0)),)
         else
             eid=_model_occ_revol_rim!(sw,kernel,vid,p,n,a,Ma,loca,spec,caller)
-            trace=(brep_conversion2d=((lin2d=((0.0,vside),(1.0,0.0)),),
-                                      nothing,(u=urep,v=nothing)),)
         end
         _model_occ_revol_rim_trace!(pcurves,
-            _model_occ_sweep_tag_of(sw,kernel,eid,caller),trace)
+            _model_occ_sweep_tag_of(sw,kernel,eid,caller),(lin2d=((0.0,v),(1.0,0.0)),))
         push!(rims,eid)
     end
     rot_id=full ? src_id :
         _model_occ_revol_top_edge!(sw,kernel,src_id,p,n,Ma,loca,spec,caller)
-    at_start=_occ_revol_seam_pcurve(um,0.0)
-    at_end=_occ_revol_seam_pcurve(um,a)
+    at_start=(lin2d=((0.0,offset),(0.0,1.0)),)
+    at_end=(lin2d=((a,offset),(0.0,1.0)),)
     src_tag=_model_occ_sweep_tag_of(sw,kernel,src_id,caller)
     if full
         pcurves[src_tag]=(fwd=at_end,rev=at_start)
     else
-        pcurves[src_tag]=(fwd=at_start,rev=at_start)
+        pcurves[src_tag]=(fwd=at_start,rev=nothing)
         pcurves[_model_occ_sweep_tag_of(sw,kernel,rot_id,caller)]=
-            (fwd=at_end,rev=at_end)
+            (fwd=at_end,rev=nothing)
     end
     wire=Tuple{UInt64,Bool}[(rims[1],false),(rot_id,false),(rims[2],true),
                             (src_id,true)]
@@ -1472,7 +1495,7 @@ function _model_occ_revol_curved!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
     face_id=_model_occ_sweep_id!(sw,kernel)
     face_tag=_model_occ_sweep_tag!(sw,kernel,2)
     _model_occ_sweep_bind!(sw,2,face_tag,face_id,
-        _ModelOCCShape(2,(kind=:tensor_bspline,geometry=geometry),
+        _ModelOCCShape(2,(kind=kind,geometry=geometry),
                        UInt64[wire_id]))
     sw.fmap[src_id]=face_id
     return face_id
@@ -1834,16 +1857,18 @@ function _model_occ_revol_planar!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
         # keeps its binding
         fresh=!haskey(sw.fmap,edge_id)
         if ekind!==:line
-            # a curved profile edge: its tensor surface of revolution, the
-            # use flag from the swept normal at the middle of the edge
+            # a curved profile edge: the use flag from the swept normal at
+            # the middle of the edge
             fid=_model_occ_revol_curved!(sw,kernel,edge_id,p,n,a,Ma,loca,
                                          spec,caller)
             rec=_model_occ_sweep_shape_of(sw,kernel,fid).geometry.geometry
-            # (u the angle, v the profile's normalized parameter)
-            pm,du,dv=_occ_surface_d1(rec,a/2,0.5)
+            eg=kernel.shapes[edge_id].geometry.geometry
+            _,vm=_occ_pcurve_d0(rec.pcurves[_model_occ_sweep_tag_of(
+                sw,kernel,edge_id,caller)].fwd,(eg.t0+eg.t1)/2)
+            _,du,dv=_occ_surface_d1(rec,a/2,vm)
             # outward at the profile point: the in-plane outward of the
             # edge's traversal, rotated with the sweep
-            _,_,pdu=_occ_surface_d1(rec,0.0,0.5)
+            _,_,pdu=_occ_surface_d1(rec,0.0,vm)
             o_edge=_occ_crossed(_occ_dir(rev ? _occ3_scale(pdu,-1.0) : pdu),
                                 face_axis)
             # rotate o_edge by a/2 about the axis
@@ -2116,11 +2141,21 @@ function _model_occ_revol_check_line(kernel,src_id,p,n,caller)
         # (the swept face then self-intersects; Gmsh 4.15.2: "Could not
         # revolve")
         geo=g.geometry
-        abs(_dot3(geo.n,n))<=1.0e-10 || throw(ArgumentError(
-            "$caller: revolve profile is not planar with the revolution axis"))
-        abs(_dot3(_arc_sub(geo.center,p),geo.n))<=_OCC_CONFUSION &&
-            _model_occ_revol_conic_side(geo,p,_occ_dir(_occ_cross(geo.n,n)))==0 &&
-            throw(ArgumentError("$caller: cannot revolve a conic arc that " *
+        tilt=_dot3(geo.n,n)
+        height=_dot3(_arc_sub(geo.center,p),geo.n)
+        meets=if abs(tilt)>1.0e-10
+            # the one point of the axis in the conic's plane
+            q=_occ3_add(p,_occ3_scale(n,height/tilt))
+            r=_arc_sub(q,geo.center)
+            rx,ry=geo.occ===:circle ? (geo.r,geo.r) : (geo.rx,geo.ry)
+            t=geo.t0+mod(atan(_dot3(r,geo.Y)/ry,_dot3(r,geo.X)/rx)-geo.t0,_OCC_TWO_PI)
+            geo.t0<t<geo.t1 && _occ_modulus(_arc_sub(q,(geo.occ===:circle ?
+                _occ_circle_point : _occ_ellipse_point)(geo,t)))<=_OCC_CONFUSION
+        else
+            abs(height)<=_OCC_CONFUSION &&
+                _model_occ_revol_conic_side(geo,p,_occ_dir(_occ_cross(geo.n,n)))==0
+        end
+        meets && throw(ArgumentError("$caller: cannot revolve a conic arc that " *
                                 "meets the revolution axis between its ends"))
         return :conic
     end
@@ -2135,13 +2170,16 @@ function _model_occ_revol_check_line(kernel,src_id,p,n,caller)
     len=_occ_modulus(_arc_sub(pb,pa))
     ra>_OCC_CONFUSION || rb>_OCC_CONFUSION || throw(ArgumentError(
         "$caller: cannot revolve a line lying on the revolution axis"))
-    if ra>_OCC_CONFUSION && rb>_OCC_CONFUSION
-        _dot3(_occ_dir(rd_a),_occ_dir(rd_b))>1.0-1.0e-10 ||
-            throw(ArgumentError(
-                "$caller: revolve profile is not planar with the " *
-                "revolution axis (endpoints in different meridian " *
-                "planes or the profile crosses the axis)"))
+    # `GeomAdaptor_SurfaceOfRevolution::GetType`: a line in the plane of the
+    # axis sweeps a cone or a cylinder, any other a hyperboloid.
+    if abs(_dot3(_arc_sub(pa,p),_occ_cross(_occ_dir(_arc_sub(pb,pa)),n)))>_OCC_CONFUSION
+        abs(hb-ha)<=_OCC_CONFUSION*len && throw(ArgumentError(
+            "$caller: cannot revolve a line perpendicular to the revolution " *
+            "axis that passes beside it: the swept annulus overlaps itself"))
+        return :conic
     end
+    ra>_OCC_CONFUSION && rb>_OCC_CONFUSION && _dot3(rd_a,rd_b)<0 &&
+        throw(ArgumentError("$caller: revolve profile crosses the revolution axis"))
     return abs(hb-ha)<=_OCC_CONFUSION*len ? :annulus : :meridian
 end
 

@@ -297,16 +297,6 @@ function _metric_coarsest_size(m::Metric3)
         maximum(_metric_principal_sizes_big(m))
 end
 
-@noinline function _metric_aniso_cap_extreme(m::Metric3,amax)
-    values,vectors=_metric_big_spectrum(m)
-    return setprecision(BigFloat,max(256,maximum(precision,values))) do
-        smallest=argmin(values);cap=values[smallest]*BigFloat(amax)^2
-        maximum(values)<=cap && return m
-        bounded=ntuple(i->i==smallest ? values[i] : min(values[i],cap),3)
-        return _metric_from_big_spectrum(bounded,vectors)
-    end
-end
-
 function metric_from_axes(λ1,λ2,λ3,v1,v2,v3)
     # M = Σ λ_i v_i v_iᵀ with unit axes
     n1=_norm3(v1); n2=_norm3(v2); n3=_norm3(v3)
@@ -325,36 +315,6 @@ function metric_from_axes(λ1,λ2,λ3,v1,v2,v3)
     m13=a*e1[1]*e1[3]+b*e2[1]*e2[3]+c*e3[1]*e3[3]
     m23=a*e1[2]*e1[3]+b*e2[2]*e2[3]+c*e3[2]*e3[3]
     return Metric3(m11,m22,m33,m12,m13,m23)
-end
-
-"""
-    metric_aniso_cap(m::Metric3, aniso_max) -> Metric3
-
-Bound `m`'s physical anisotropy `hmax/hmin = sqrt(λmax/λmin)` — `Mesh.AnisoMax`
-in the BGM metric — to `aniso_max` by coarsening the over-fine directions:
-eigenvalues larger than `λmin·aniso_max²` are clamped down to that cap while
-`λmin` is unchanged, so the capped metric never exceeds the coarsest
-requested size and never refines. Returns `m` unchanged when `aniso_max` is
-non-finite, `<= 0` or `>= 1e33` (the upstream unbounded default), when
-`λmin <= 0` (the positive-definiteness check stays with callers), or when `m`
-is already within the bound.
-"""
-function metric_aniso_cap(m::Metric3,aniso_max::Real)
-    amax=Float64(aniso_max)
-    (isfinite(amax) && amax>0 && amax<1e33) || return m
-    values,vectors=_sym3_eigh(m.m11,m.m22,m.m33,m.m12,m.m13,m.m23)
-    (any(!isfinite,values) || minimum(values)<floatmin(Float64) ||
-        minimum(values)<=4096eps(Float64)*maximum(abs,values)) &&
-        return _metric_aniso_cap_extreme(m,amax)
-    order=sortperm(collect(values))
-    λmin=values[order[1]]
-    λmin>0 || return m
-    cap=λmin*amax*amax
-    values[order[3]]<=cap && return m
-    return metric_from_axes(λmin,min(values[order[2]],cap),
-                            min(values[order[3]],cap),
-                            vectors[order[1]],vectors[order[2]],
-                            vectors[order[3]])
 end
 
 function _metric_from_raw_axes(λ1::Float64,λ2::Float64,λ3::Float64,
@@ -3113,162 +3073,6 @@ function _pv_scheme_monomial_range(kind::UInt8,e::NTuple{3,Float64})
     signed=kind==1 ? odd1 : kind==4 ? odd1 || odd2 || odd3 :
         kind==5 ? odd3 : (kind==6 || kind==7) ? odd1 || odd2 : false
     return signed ? (-1,1) : (0,1)
-end
-
-# The map evaluates normalized offsets, coefficient/monomial products and
-# node-by-node FMAs. Grouping coefficients for tighter real-polynomial bounds
-# changes that evaluation order. Enclose its floating roundoff separately,
-# including normalization, basis products, accumulation, and final rescaling.
-function _pv_scheme_roundoff(cell,ranges)
-    nodes,terms=size(cell.coefgeo)
-    operations=nextfloat(32.0+nextfloat(8.0*nextfloat(Float64(nodes)*Float64(terms))))
-    for exponent in cell.expgeo,degree in exponent
-        operations=nextfloat(operations+nextfloat(16.0*degree))
-    end
-    mu=nextfloat(operations*(eps(Float64)/2))
-    isfinite(mu) && mu<0.5 || return nothing
-    gamma=nextfloat(mu/prevfloat(1.0-mu))
-    masses=zeros(Float64,nodes)
-    for node in 1:nodes,term in 1:terms
-        ranges[term]==(0,0) && continue
-        masses[node]=nextfloat(masses[node]+abs(cell.coefgeo[node,term]))
-    end
-    all(isfinite,masses) || return nothing
-    return (;operations,gamma,masses,scale=_pv_scheme_scale(cell))
-end
-
-function _pv_scheme_axis_bounds(cell,axis,ranges,roundoff)
-    extent=floatmax(Float64)
-    full=(-extent,extent)
-    base=cell.coords[axis,1]
-    lo=base;hi=base
-    for term in eachindex(cell.expgeo)
-        range=ranges[term]
-        range==(0,0) && continue
-        alpha_lo=0.0;alpha_hi=0.0
-        for node in axes(cell.coords,2)
-            coefficient=cell.coefgeo[node,term]
-            iszero(coefficient) && continue
-            coordinate=cell.coords[axis,node]
-            coordinate==base && continue
-            delta=coordinate-base
-            isfinite(delta) || return full
-            delta_lo=prevfloat(delta);delta_hi=nextfloat(delta)
-            product_lo=prevfloat(coefficient*(coefficient>0 ? delta_lo : delta_hi))
-            product_hi=nextfloat(coefficient*(coefficient>0 ? delta_hi : delta_lo))
-            alpha_lo=prevfloat(alpha_lo+product_lo)
-            alpha_hi=nextfloat(alpha_hi+product_hi)
-            isfinite(alpha_lo) && isfinite(alpha_hi) || return full
-        end
-        if range==(-1,1)
-            radius=max(abs(alpha_lo),abs(alpha_hi))
-            term_lo=-radius;term_hi=radius
-        elseif range==(1,1)
-            term_lo=alpha_lo;term_hi=alpha_hi
-        else
-            term_lo=min(0.0,alpha_lo);term_hi=max(0.0,alpha_hi)
-        end
-        lo=prevfloat(lo+term_lo);hi=nextfloat(hi+term_hi)
-        isfinite(lo) && isfinite(hi) || return full
-    end
-    magnitude=0.0;mass=0.0
-    for node in axes(cell.coords,2)
-        coordinate=cell.coords[axis,node]
-        # A zero offset is represented exactly and contributes no map error.
-        coordinate==base && continue
-        coefficient_mass=roundoff.masses[node]
-        coordinate_mass=nextfloat(abs(coordinate)+abs(base))
-        magnitude=nextfloat(magnitude+nextfloat(coordinate_mass*coefficient_mass))
-        mass=nextfloat(mass+coefficient_mass)
-    end
-    isfinite(magnitude) && isfinite(mass) || return full
-    # Include absolute subnormal errors, especially a normalized offset that
-    # underflows before multiplication by a very large cell scale.
-    tiny=nextfloat(0.0)
-    floor=nextfloat(tiny*max(1.0,roundoff.scale))
-    floor=nextfloat(floor*roundoff.operations)
-    floor=nextfloat(floor*nextfloat(mass+1.0))
-    envelope=nextfloat(nextfloat(roundoff.gamma*magnitude)+floor)
-    isfinite(envelope) || return full
-    lo=prevfloat(lo-envelope);hi=nextfloat(hi+envelope)
-    return isfinite(lo) && isfinite(hi) ? (lo,hi) : full
-end
-
-# Bound the same rebased floating program used by the inverse. Each
-# coefficient conversion is enclosed by one outward ulp; the separate
-# arithmetic envelope covers monomials, FMAs, rescaling and origin addition.
-function _pv_rebased_geometry_bounds(cell)
-    geometry=cell.geometry
-    extent=floatmax(Float64);full=((-extent,-extent,-extent),(extent,extent,extent))
-    ranges=Tuple{Int,Int}[]
-    operations=32.0+8.0*length(geometry.exponents)
-    for e in geometry.exponents
-        range=_pv_scheme_monomial_range(cell.kind,e)
-        range===nothing && return full
-        push!(ranges,range)
-        for degree in e;operations=nextfloat(operations+nextfloat(16.0*degree));end
-    end
-    mu=nextfloat(operations*(eps(Float64)/2))
-    isfinite(mu) && mu<0.5 || return full
-    gamma=nextfloat(mu/prevfloat(1.0-mu))
-    roundoff_operations=operations
-    bounds=ntuple(3) do axis
-        if all(term->iszero(geometry.coefficients[axis,term]),axes(geometry.coefficients,2))
-            value=geometry.origin[axis]
-            return (value,value)
-        end
-        lo=0.0;hi=0.0;mass=0.0
-        for term in eachindex(ranges)
-            range=ranges[term];range==(0,0) && continue
-            c=geometry.coefficients[axis,term]
-            iszero(c) && continue
-            lower=prevfloat(c);upper=nextfloat(c)
-            if range==(-1,1)
-                radius=max(abs(lower),abs(upper));lower=-radius;upper=radius
-            elseif range!=(1,1)
-                lower=min(0.0,lower);upper=max(0.0,upper)
-            end
-            lo=prevfloat(lo+lower);hi=nextfloat(hi+upper)
-            mass=nextfloat(mass+abs(c))
-        end
-        norm_floor=nextfloat(nextfloat(0.0)*roundoff_operations)
-        norm_floor=nextfloat(norm_floor*nextfloat(mass+1.0))
-        norm_error=nextfloat(nextfloat(gamma*mass)+norm_floor)
-        lo=prevfloat(lo-norm_error);hi=nextfloat(hi+norm_error)
-        scale=geometry.scale;origin=geometry.origin[axis]
-        lo=prevfloat(origin+prevfloat(scale*lo));hi=nextfloat(origin+nextfloat(scale*hi))
-        # Account for query normalization too, including large physical
-        # translations perpendicular to an otherwise very thin element.
-        magnitude=nextfloat(abs(origin)+nextfloat(scale*mass))
-        floor=nextfloat(nextfloat(0.0)*max(1.0,scale))
-        floor=nextfloat(nextfloat(floor*roundoff_operations)*nextfloat(mass+1.0))
-        error=nextfloat(nextfloat(gamma*magnitude)+floor)
-        lower=prevfloat(lo-error);upper=nextfloat(hi+error)
-        return isfinite(lower) && isfinite(upper) ? (lower,upper) : (-extent,extent)
-    end
-    return (ntuple(axis->bounds[axis][1],3),ntuple(axis->bounds[axis][2],3))
-end
-
-function _pv_scheme_geometry_bounds(cell)
-    cell.geometry===nothing || return _pv_rebased_geometry_bounds(cell)
-    ranges=Tuple{Int,Int}[]
-    for exponent in cell.expgeo
-        range=_pv_scheme_monomial_range(cell.kind,exponent)
-        # Non-polynomial user schemes need a conservative candidate box too;
-        # final inversion/domain certificates continue to decide membership.
-        if range===nothing
-            extent=floatmax(Float64)
-            return ((-extent,-extent,-extent),(extent,extent,extent))
-        end
-        push!(ranges,range)
-    end
-    roundoff=_pv_scheme_roundoff(cell,ranges)
-    if roundoff===nothing
-        extent=floatmax(Float64)
-        return ((-extent,-extent,-extent),(extent,extent,extent))
-    end
-    bounds=ntuple(axis->_pv_scheme_axis_bounds(cell,axis,ranges,roundoff),3)
-    return (ntuple(axis->bounds[axis][1],3),ntuple(axis->bounds[axis][2],3))
 end
 
 include("PostViewCertificateBounds.jl")
@@ -6100,11 +5904,6 @@ function _auto_closest_triangle(p,a,b,c)
         return _auto_closest_triangle_exact(p,a,b,c)
     end
     return result
-end
-
-function _auto_closest_point_triangle(p,a,b,c)
-    distance,point,_=_auto_closest_triangle(p,a,b,c)
-    return distance,point
 end
 
 @inline function _auto_scaled_tangent(edge)

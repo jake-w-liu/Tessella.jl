@@ -90,7 +90,7 @@ function _model_hxt_volume(m::GeoModel,t::Int,caller;size_field=nothing,
         # carry the same born node IDs as in a session. Nothing from this
         # single-volume request belongs in the session's group cache.
         grading=options.inner_field===nothing && size_field!==nothing ?
-            _mesh1d_options_with_inner_field(options,size_field) : options
+            _mesh1d_options_with(options;inner_field=size_field) : options
         plan=_model_mesh_generate_higher(m,nothing,Tuple{Int,Int,Mesh}[],
             Vector{Int32}[],Tuple{Int,Int32}[],2,grading,caller;
             generation_meshing=_model_generation_settings(m.meshing,1),

@@ -454,16 +454,8 @@ end
     @test capids ⊆ tetnodes
     @test ==(_bl_interface_faces(m,ntris(cube))...)
 
-    # Recovery feature tests must use cap identities after volume node sorting.
     cap=Mesh(m.coords[:,2nv+1:3nv];tris=cube.tris)
     core=Mesh(m.coords;tets=tets.nodes)
-    permutation=reverse(1:size(core.coords,2))
-    shuffled=Mesh(core.coords[:,permutation];tets=invperm(permutation)[core.tets])
-    @test Tessella.BoundaryLayer._tet_edge_set(core,cap)==
-          Tessella.BoundaryLayer._tet_edge_set(shuffled,cap)
-    @test Tessella.BoundaryLayer._tet_face_set(core,cap)==
-          Tessella.BoundaryLayer._tet_face_set(shuffled,cap)
-
     # A valid refined core has the same volume and cap area, but its boundary
     # midpoint nodes cannot meet the unchanged first-order prism caps.
     refined=Tessella.Refine.refine_uniform(core)

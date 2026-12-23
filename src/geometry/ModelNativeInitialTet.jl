@@ -1276,21 +1276,15 @@ function _model_volume_wb_parent_physical(mesh,face,dropped_cells)
     return dropped_cells[1].physical
 end
 
-# Parameter for a recovery-born vertex: the declared parametrization first,
-# then barycentric interpolation inside a containing declared cell (Surface)
+# Parameter for a recovery-born vertex: the declared parametrization or, on a
+# discrete entity, barycentric interpolation inside a containing declared cell (Surface)
 # or along the lost cell's segment (Curve) when the authority supplies
 # product parameters.
 function _model_volume_wb_param(m,volume,owner,row,mesh,authority,
                                 surface_cells,curve_cells,caller)
     owner[1] in (1,2) || return nothing
-    point=collect(_pt3(mesh,row))
-    value=try
-        model_parametrization(m,owner[1],Int(owner[2]),point)
-    catch err
-        err isa InterruptException && rethrow()
-        nothing
-    end
-    value!==nothing && all(isfinite,value) && return Float64.(value)
+    haskey(m.discrete,(owner[1],Int(owner[2]))) || return Float64.(
+        model_parametrization(m,owner[1],Int(owner[2]),collect(_pt3(mesh,row))))
     authority===nothing && return nothing
     if owner[1]==2
         surface=Int(owner[2])

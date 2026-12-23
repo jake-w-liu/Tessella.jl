@@ -10,6 +10,10 @@ const K=Tessella.Mesh2D
 # only the new vertex's star, and the search examines only the subsegments
 # whose adjacent cells changed. Both must agree with the full computation at
 # every step.
+# The answer the candidate heap must give: the first encroached key of all.
+first_encroached(T)=(i=findfirst(s->K._subseg_encroached(T,s...),K._sorted_segs(T));
+                     i===nothing ? nothing : K._sorted_segs(T)[i])
+
 @testset "refinement keeps interior flags and encroachment candidates incrementally" begin
     # A square with a square hole and one embedded segment, so boundary
     # constraints (which change side) and internal ones (which do not) both
@@ -36,7 +40,7 @@ const K=Tessella.Mesh2D
     while steps<3000
         steps+=1
         enc=K._find_encroached!(T,candidates)
-        @test enc==K._find_encroached(T)
+        @test enc==first_encroached(T)
         if enc!==nothing
             internal_splits+=K._skey(enc...) in T.internal
             K._split_subsegment!(T,enc[1],enc[2],interior,pointids,candidates,
@@ -65,7 +69,7 @@ const K=Tessella.Mesh2D
     @test steps<3000
     @test splits>=8 && internal_splits>0
     @test agrees()
-    @test K._find_encroached(T)===nothing
+    @test first_encroached(T)===nothing
     # The hole stays a hole.
     mesh=K.to_mesh(T;interior)
     covered=sum(abs((mesh.coords[1,mesh.tris[2,t]]-mesh.coords[1,mesh.tris[1,t]])*

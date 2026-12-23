@@ -206,17 +206,9 @@ end
         scale=power>=0 ? (big(1)<<power)//big(1) : big(1)//(big(1)<<(-power))
         for value in (values...,-nextfloat(0.),-floatmin(Float64),-floatmax(Float64))
             @test contains(HO._p2_jac_interval_scaled_value(value,power),Q(value)*scale)
-            point=HO._P2JacInterval(value,value)
-            @test contains(HO._p2_jac_interval_ldexp(point,power),Q(value)*scale)
         end
         for a in values,b in values
             @test contains(HO._p2pyr_interval_difference(a,b,power),(Q(a)-Q(b))*scale)
-        end
-        for (lo,hi) in ((-nextfloat(0.),nextfloat(0.)),
-                        (-floatmax(Float64),floatmax(Float64)),(-2.,.5))
-            scaled=HO._p2_jac_interval_ldexp(HO._P2JacInterval(lo,hi),power)
-            @test contains(scaled,Q(lo)*scale)
-            @test contains(scaled,Q(hi)*scale)
         end
     end
 end

@@ -189,10 +189,8 @@ end
             matrix=Diagonal([metric[1],metric[5],metric[9]])
             lengths=metric_edge_lengths(cells,xyz,matrix)
             @test !isempty(cells) && !isempty(lengths)
-            # Conforming bisection bound: every edge satisfies
-            # metric_edge_length <= 1 (boundary included — the retained lower
-            # Curve cells are discretized at the field's directional size).
-            @test maximum(lengths)<=1.0+1e-9
+            # BAMG splits an edge from the metric length 1.5.
+            @test maximum(lengths)<=1.5+1e-9
             push!(meshes,(xyz,cells))
         end
     end
@@ -226,10 +224,9 @@ end
         view=tensor_view!(_TRI,diag3(16,1,1))
         postview_background(view)
         plain_options!()
-        A.option("Mesh.Algorithm",7)
         before=(A.model.get_entities(),A.mesh.get_nodes(),A.mesh.get_elements(),
                 A.mesh.get_max_node_tag(),A.mesh.get_max_element_tag())
-        @test_throws r"retained boundary exceeds max_metric_edge" A.mesh.generate(2)
+        @test_throws r"longer than max_metric_edge" A.mesh.generate_metric_surface(1)
         @test (A.model.get_entities(),A.mesh.get_nodes(),A.mesh.get_elements(),
                A.mesh.get_max_node_tag(),A.mesh.get_max_element_tag())==before
     end

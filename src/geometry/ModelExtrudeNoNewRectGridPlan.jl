@@ -195,19 +195,3 @@ function _extrude_nonew_rect_grid_plan(source::_ExtrudeNoNewRectGridSource,
     return _ExtrudeNoNewRectGridCatalog(source,top_states,picks,cell_counts,
         total_faces÷2,diagonals,recombined,levels,refs)
 end
-
-@inline function _extrude_nonew_rect_grid_template(catalog::_ExtrudeNoNewRectGridCatalog,cell,interval)
-    return _extrude_nonew_templates()[Int(catalog.template_indices[cell,interval])]
-end
-
-@inline _extrude_nonew_rect_grid_faces(catalog::_ExtrudeNoNewRectGridCatalog,cell,interval)=
-    _extrude_nonew_rect_grid_template(catalog,cell,interval).faces
-
-@inline function _extrude_nonew_rect_grid_edge_state(catalog::_ExtrudeNoNewRectGridCatalog,edge,interval)
-    source=catalog.source
-    cell=Int(source.edge_cells[edge][1])
-    side=Int(source.edge_sides[edge][1])
-    state=_extrude_nonew_rect_grid_faces(catalog,cell,interval)[side]
-    return source.source_cells[cell][side]==source.edges[edge][1] ? state :
-        _extrude_nonew_rect_grid_reverse(state)
-end

@@ -40,9 +40,6 @@ const F=Tessella.SizeField
     for triangle in ((a,b,c),(b,c,a),(c,a,b),(a,c,b),(c,b,a),(b,a,c))
         field=F.DistanceField(;triangles=[triangle])
         @test F.field_value(field,p...)≈1.
-        distance,point=F._auto_closest_point_triangle(p,triangle...)
-        @test distance≈1.
-        @test all(isapprox.(point,(-.25,.25,0.);rtol=8eps(Float64),atol=0.))
     end
 end
 

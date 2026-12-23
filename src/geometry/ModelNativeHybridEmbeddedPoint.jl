@@ -133,8 +133,8 @@ end
 # genuinely on the boundary and rejects there.
 function _model_native_hybrid_shell_inside(point,panels,coordinate,caller,label)
     bounds=[coordinate(uid) for panel in panels for uid in panel.nodes]
-    span=max(1.0,maximum(maximum(b[axis] for b in bounds)-
-                         minimum(b[axis] for b in bounds) for axis in 1:3))
+    span=maximum(maximum(b[axis] for b in bounds)-
+                 minimum(b[axis] for b in bounds) for axis in 1:3)
     directions=((1.0,0.37139067635410372,0.19518001458970673),
                 (0.41421356237309503,1.0,0.27182818284590454),
                 (0.23606797749978981,0.57735026918962584,1.0),

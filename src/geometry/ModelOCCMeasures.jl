@@ -1100,7 +1100,7 @@ function _model_occ_trimmed_face_cdt(kernel,id,shape,rec)
         # terminal sample and the first use's start are one vertex —
         # reuse the first index so the polygon's final real edge ends
         # there and the degenerate closing edge drops out below.
-        scale=max(1.0,hi[1]-lo[1],hi[2]-lo[2])
+        scale=max(hi[1]-lo[1],hi[2]-lo[2])
         hypot(xs[loop_idx[end]]-xs[loop_idx[1]],
               ys[loop_idx[end]]-ys[loop_idx[1]])<=1e-9*scale &&
             (loop_idx[end]=loop_idx[1])
@@ -1580,7 +1580,7 @@ function _occ_quadric_window_wire(kernel,shape,rec,u0,u1,v0,v1)
     length(shape.children)==1 || return false
     uses=kernel.shapes[shape.children[1]].geometry.uses
     length(uses)==4 || return false
-    tol=1e-9*max(1.0,abs(u1-u0),abs(v1-v0))
+    tol=1e-9*max(abs(u1-u0),abs(v1-v0))
     corner(uv)=(abs(uv[1]-u0)<=tol || abs(uv[1]-u1)<=tol) &&
                (abs(uv[2]-v0)<=tol || abs(uv[2]-v1)<=tol)
     for (eid,rev) in uses
@@ -1942,7 +1942,10 @@ function _model_occ_torus_face_div(kernel,id;origin=(0.0,0.0,0.0))
         w=(wi==1 ? 1.0 : -1.0)*(raw>=0 ? 1.0 : -1.0)
         J+=w*j
     end
-    return J/3
+    # `Igv` takes the outward tube normal; ∂u×∂v of a left-handed frame (a
+    # mirrored torus) points inwards
+    h=_dot3(_occ_cross(X,Y),Z)>=0 ? 1.0 : -1.0
+    return h*J/3
 end
 
 # The Pappus sector shortcut in `_model_occ_solid_measure` is exact only
@@ -1960,7 +1963,7 @@ function _occ_torus_sector_window(kernel,fid,rec)
     haskey(rec,:pcurves) || return nothing
     uses=kernel.shapes[first(shape.children)].geometry.uses
     lo_b,hi_b=_occ_surface_bounds(rec)
-    vtol=1e-9*max(1.0,hi_b[1]-lo_b[1],hi_b[2]-lo_b[2])
+    vtol=1e-9*max(hi_b[1]-lo_b[1],hi_b[2]-lo_b[2])
     boxes=NTuple{2,Float64}[]
     umin=vmin=Inf; umax=vmax=-Inf
     for (eid,rev) in uses
@@ -2002,17 +2005,6 @@ function _occ_torus_sector_window(kernel,fid,rec)
         end
     end
     return (umin,umax)
-end
-
-# The carrier record re-framed onto a sector window: X at azimuth `umin`,
-# sweep `umax-umin` — the form the canonical-sector helpers expect.
-function _occ_torus_window_record(rec,win)
-    u0,u1=win
-    (u0==0.0 && u1==rec.angle) && return rec
-    s,c=_gm_sincos(u0)
-    Y=_occ_frame_y(rec)
-    return merge(rec,(X=ntuple(i->c*rec.X[i]+s*Y[i],3),
-                      Y=ntuple(i->c*Y[i]-s*rec.X[i],3),angle=u1-u0))
 end
 
 # Divergence moments belong in a nearby coordinate frame. Integrating

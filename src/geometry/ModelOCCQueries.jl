@@ -54,6 +54,29 @@ _model_occ_controls_box(controls)=_model_occ_pad_box(_model_occ_box_points(contr
     (bounds[1]-1e-7,bounds[2]-1e-7,bounds[3]-1e-7,
      bounds[4]+1e-7,bounds[5]+1e-7,bounds[6]+1e-7)
 
+# Whether OpenCASCADE holds the face's surface as one swept from a curve
+# (`Geom_SurfaceOfLinearExtrusion`, which Gmsh types Unknown, or
+# `Geom_SurfaceOfRevolution`), whatever exact form the record has.
+function _model_occ_swept_surface(g)
+    native=get(g,:native_type,nothing)
+    return native=="Unknown" || native=="Surface of Revolution"
+end
+
+# `BndLib_AddSurface::Add` has no rule for a swept surface: its box is that of
+# 33 by 33 points over the face's parameter bounds, enlarged by the tolerance.
+# It can be smaller than the face; `_model_occ_surface_enclosure` cannot.
+function _model_occ_swept_bbox(g)
+    lo,hi=_occ_surface_bounds(g)
+    u0,v0=Float64(lo[1]),Float64(lo[2]);du,dv=Float64(hi[1])-u0,Float64(hi[2])-v0
+    return _model_occ_pad_box(_model_occ_box_points(
+        _occ_surface_point(g,u0+du*i/32,v0+dv*j/32) for i in 0:32 for j in 0:32))
+end
+
+# A box that contains the whole face, for culling: the control hull of a
+# tensor patch, or else `bbox()`, exact for the analytic surfaces.
+_model_occ_surface_enclosure(bbox,g)=_model_nurbs_surface(g) ?
+    _model_occ_controls_box(g.patch.surface.controls) : bbox()
+
 # A partial sphere patch (records carrying `lat1`/`lat2`/`angle`) can
 # reach an axis-aligned extremum in the patch interior — the point whose
 # radial direction is exactly ±ê — which no boundary edge contains. The
@@ -160,6 +183,8 @@ function _model_occ_shape_bbox(kernel,id)
         return _model_occ_copied_curve_bbox(rec)
     elseif d==2
         rec=g.geometry
+        _model_occ_swept_surface(rec) && return _model_occ_swept_bbox(
+            _occ_trimmed_record(kernel,shape,rec))
         hasproperty(rec,:natural_bounds) && return _occ_natural_surface_bbox(rec)
         rec.occ===:sphere && (haskey(rec,:lat1) || haskey(rec,:lat2) ||
             haskey(rec,:angle)) && return _occ_sphere_face_bbox(kernel,shape,rec)
@@ -172,12 +197,8 @@ function _model_occ_shape_bbox(kernel,id)
             rec.center[3]-rec.radius,
             rec.center[1]+rec.radius,rec.center[2]+rec.radius,
             rec.center[3]+rec.radius)
-        if rec.occ===:torus
-            win=haskey(rec,:pcurves) ?
-                _occ_torus_sector_window(kernel,id,rec) : nothing
-            return _occ_torus_bounding_box(win===nothing ? rec :
-                _occ_torus_window_record(rec,win))
-        end
+        rec.occ===:torus &&
+            return _occ_torus_bounding_box(_occ_trimmed_record(kernel,shape,rec))
         haskey(rec,:patch) && !get(rec,:ruled_bounds,false) &&
             return _model_occ_controls_box(rec.patch.surface.controls)
         # Plane faces and ruled rim faces (cylinder, cone) reach every

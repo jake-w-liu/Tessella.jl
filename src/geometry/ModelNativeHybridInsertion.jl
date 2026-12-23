@@ -165,16 +165,13 @@ function native_sizes(mesh,node_uids,triangles,caller;minimize=false,seeds=nothi
 end
 
 # ── Tensor arm: metric-composed cavity/admission ─────────────────────────
-# The 3-D counterpart of the 2-D `_GmshSurfaceMetricCarrier` contract: when
-# `refine` receives a resolved `AbstractAnisoField`, the queue radius reads
+# When `refine` receives a resolved `AbstractAnisoField`, the queue radius reads
 # the metric-normalized circumradius `sqrt(RᵀMR)`, the candidate point is
 # the metric circumcentre, cavity growth uses the metric in-sphere test,
 # and the `.05` close-point admission reads `sqrt(dᵀMd)` in units of the
 # floored local tensor. Scalar vertex `sizes`/`background`, the orient3
 # star-shapedness certificate, barycentric containment, weights and all
-# element/node bookkeeping keep their Euclidean semantics — the same
-# split the 2-D arm keeps between `vsize`/`vbgm` scalars and the carrier
-# tensor. Every metric solve that cannot produce a finite positive result
+# element/node bookkeeping keep their Euclidean semantics. Every metric solve that cannot produce a finite positive result
 # falls back to the established Euclidean predicate so certificates stay
 # total.
 const SF=parentmodule(M.metric_at)
@@ -185,30 +182,19 @@ const SF=parentmodule(M.metric_at)
 # `entity===nothing` resolves through the four-argument `metric_at`
 # overload; a `(3,tag)` entity selects the Region-restricted evaluation
 # exactly like the scalar region background's `background_size(x,y,z,tag)`.
-# A field sample that cannot yield a finite SPD tensor — a MathEvalAniso
-# coordinate singularity or a non-positive-definite evaluation — returns
-# `nothing` so every consumer takes its established Euclidean fallback,
-# the same totality contract `native_metric_center` gives a singular solve.
+# A point without finite coordinates (the centre of a flat cell) has none.
 @inline function _native_metric_at(metric::M.AbstractAnisoField,x,y,z,entity)
     all(isfinite,(x,y,z)) || return nothing
-    value=try
-        M.metric_at(metric,x,y,z,entity)
-    catch err
-        err isa InterruptException && rethrow()
-        return nothing
-    end
-    value isa M.Metric3 || return nothing
-    return value
+    return M.metric_at(metric,x,y,z,entity)
 end
 
-# The 3-D `_gmsh_metric_floor` analogue: a scalar local bound `h` folds
+# A scalar local bound `h` folds
 # into a resolved SPD metric through the canonical metric intersection —
 # every eigendirection whose directional size exceeds `h` takes the
 # eigenvalue floor `1/h²` (`λᵢ′ = max(λᵢ, 1/h²)`), the metric-space
 # `min(lc_bgm, lc_vsize)` of the scalar arm's `extend_boundary`
 # composition. Isotropic inputs therefore keep an isotropic result, and
-# stronger eigendirections keep the field's anisotropy exactly like the
-# 2-D floor.
+# stronger eigendirections keep the field's anisotropy.
 function native_metric_floor(metric::M.Metric3,h::Float64)
     (isfinite(h) && h>0) || return metric
     floor_=inv(h*h)

@@ -66,6 +66,21 @@ function (projection::_GmshRuledProjection)(x,guess)
     return (uv...,xyz...)
 end
 
+# `GFace::normal`, up to its sign. Built-in surfaces have no use for it.
+struct _GmshSurfaceNormal{D}
+    derivatives::D
+end
+function (normal::_GmshSurfaceNormal)(u,v)
+    du,dv=normal.derivatives(u,v)
+    n=_occ_cross(du,dv);l=sqrt(Mesh2D._gmsh_dot3(n,n))
+    return l==0 ? n : n./l
+end
+_gmsh_meshadapt_normal(frame::_GmshNativePlaneFrame)=
+    frame.occ ? _GmshSurfaceNormal((u,v)->(frame.first,frame.second)) : nothing
+_gmsh_meshadapt_normal(::_GmshRuledChart)=nothing
+_gmsh_meshadapt_normal(chart::_GmshOCCChart)=
+    _GmshSurfaceNormal((u,v)->_occ_surface_d1(chart.geometry,Float64(u),Float64(v))[2:3])
+
 # How `minimizeTutteEnergyProj` puts a point on the face: it samples B-spline,
 # Bezier and unknown surfaces, and projects on every other one.
 _gmsh_meshadapt_projection(frame::_GmshNativePlaneFrame,m,tag,lc,caller)=
@@ -73,7 +88,9 @@ _gmsh_meshadapt_projection(frame::_GmshNativePlaneFrame,m,tag,lc,caller)=
 _gmsh_meshadapt_projection(::_GmshRuledChart,m,tag,lc,caller)=
     _GmshRuledProjection(m,tag,String(caller))
 _gmsh_meshadapt_projection(chart::_GmshOCCChart,m,tag,lc,caller)=
-    _model_nurbs_surface(chart.geometry) ? Mesh2D._GmshKernelProjection() :
+    _model_nurbs_surface(chart.geometry) &&
+        get(chart.geometry,:native_type,nothing)!="Surface of Revolution" ?
+        Mesh2D._GmshKernelProjection() :
         _GmshOCCProjection(chart.geometry,lc)
 
 # `refineMeshBDS` twice on the BDS mesh `bds`, whose point `v` is the model
@@ -82,7 +99,8 @@ _gmsh_meshadapt_projection(chart::_GmshOCCChart,m,tag,lc,caller)=
 # winding; `embedded` are the embedded Points' BDS points.
 function _gmsh_meshadapt_cells!(m::GeoModel,tag::Int,bds,node::Vector{Int},owner,world,
         embedded,options,caller;lift,form,background,projection,plane::Bool,
-        discrete::Bool=false,size_field=nothing,domain=NTuple{2,Float64}[],far=(0.0,0.0))
+        discrete::Bool=false,normal=nothing,size_field=nothing,
+        domain=NTuple{2,Float64}[],far=(0.0,0.0))
     # The characteristic lengths of the model's nodes; the nodal size field
     # replaces them but on embedded points.
     for v in eachindex(node)
@@ -99,14 +117,20 @@ function _gmsh_meshadapt_cells!(m::GeoModel,tag::Int,bds,node::Vector{Int},owner
     extend=_resolved_extend_from_boundary(m,2,tag)
     face=Mesh2D._GmshMeshAdaptFace(;lift,bgm=background,project=projection,plane,discrete,
         extend=extend>0 || extend==-2,curvature=options.from_curvature>0,
-        from_points=options.from_points,domain,far)
-    steps=10
+        from_points=options.from_points,domain,far,
+        normal=m.meshing.check_surface_normal_validity ? normal : nothing)
+    steps=m.meshing.refine_steps
     Mesh2D._gmsh_bds_refine!(bds,face,steps,true)
     Mesh2D._gmsh_bds_refine!(bds,face,steps,false)
     # Folding the copies of a seam or pole node leaves cells without area.
     image(q)=q<=length(node) && node[q]!=0 ? node[q] : -Int(q)
-    return NTuple{3,Int32}[c for c in Mesh2D._gmsh_bds_faces(bds)
-                           if allunique(image.(c))]
+    cells=NTuple{3,Int32}[c for c in Mesh2D._gmsh_bds_faces(bds)]
+    isempty(domain) || _gmsh_fold_simple!(cells,image,(a,b)->begin
+        U=0.5*(bds.u[a]+bds.u[b]);V=0.5*(bds.v[a]+bds.v[b])
+        Int32(Mesh2D._gmsh_bds_add_point!(bds,bds.maxpoint+1,U,V,lift(U,V)...))
+    end,(a,b)->_gmsh_fold_deviation(lift,(bds.u[a],bds.v[a]),(bds.u[b],bds.v[b]),
+        (bds.X[a],bds.Y[a],bds.Z[a]),(bds.X[b],bds.Y[b],bds.Z[b])))
+    return filter!(c->allunique(image.(c)),cells)
 end
 
 # The product of those cells in the parameter plane, and its nodes in space.
@@ -154,6 +178,7 @@ end
 # `source`.
 function _gmsh_meshadapt_production(m::GeoModel,tag::Int,source,limit::UInt64,options,
         caller;lift,form,background,projection,plane::Bool,discrete::Bool=false,
+        normal=nothing,
         size_field=nothing,element_high_water=UInt64(0))
     (;inside,p,row_of,ids,interior_faces,constrained,owners)=
         _gmsh_native_bds_input(source,tag)
@@ -164,7 +189,7 @@ function _gmsh_meshadapt_production(m::GeoModel,tag::Int,source,limit::UInt64,op
     node=Int[ids[v]<0 ? 0 : Int(row_of[v]) for v in eachindex(p.x)]
     cells=_gmsh_meshadapt_cells!(m,tag,bds,node,v->source.owners[node[v]],
         v->source.world[node[v]],[v for v in eachindex(node) if node[v] in embedded_rows],
-        options,caller;lift,form,background,projection,plane,discrete,size_field)
+        options,caller;lift,form,background,projection,plane,discrete,normal,size_field)
     rows=[(tag=source.tags[r],owner=source.owners[r],parameter=source.parameters[r],
         retained=!(r in source.forced_rows),uv=(source.x[r],source.y[r]),
         world=source.world[r]) for r in eachindex(source.tags)]

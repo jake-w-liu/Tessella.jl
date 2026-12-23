@@ -88,16 +88,6 @@ end
     volume=M._model_mesh_volume(mixed,"warm")
     @test volume≈1 atol=1e-12
     @test (@allocations M._model_mesh_volume(mixed,"count"))<200
-    # An interior face the fill already contains: the pass counts only it.
-    counts=Dict{NTuple{3,Int32},Int}()
-    for column in axes(tets,2),skip in 1:4
-        key=M._tet_face_key(tets,column,skip);counts[key]=get(counts,key,0)+1
-    end
-    face=first(key for (key,count) in counts if count==2)
-    constraints=(embedded_faces=[(0,0,face)],)
-    mesh=Tessella.MeshTypes.Mesh(coords;tets=tets)
-    @test M._model_native_embedded_face_graft(mesh,constraints,nothing)===mesh
-    @test (@allocations M._model_native_embedded_face_graft(mesh,constraints,nothing))<200
 end
 
 @testset "Model bounds read each Curve's geometry once" begin

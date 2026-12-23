@@ -1030,18 +1030,24 @@ function _occ_pcurve_fillbndbox(pc,f::Float64,l::Float64)
     return (umin,vmin),(umax,vmax)
 end
 
+# The parameter range of a Curve. An untyped line (a Boolean scratch model's
+# verbatim operand edge) carries no record: its range is the segment's own.
+_occ_curve_range(m::GeoModel)=curve->begin
+    rec=get(m.curve_geometry,curve,nothing)
+    rec===nothing ? Base.tail(_brep_edge_curve(m,curve)) : (rec.t0,rec.t1)
+end
+
 # `ShapeAnalysis::GetFaceUVBounds` — the union of `FillBndBox` boxes over
 # every wire pcurve. Each dict entry carries the forward pcurve and, for a
 # seam occurrence on a closed surface, the reverse one (`PCurve2`); both are
 # boxed since `TopExp_Explorer` yields the seam twice. `f,l` are the edge
 # parameter ranges (`BRep_Tool::CurveOnSurface` out-parameters).
-function _occ_face_uv_bounds(m::GeoModel,g)
+_occ_face_uv_bounds(m::GeoModel,g)=_occ_face_uv_bounds(_occ_curve_range(m),g)
+
+function _occ_face_uv_bounds(range::Function,g)
     umin=vmin=Inf; umax=vmax=-Inf; found=false
     for (ct,e) in g.pcurves
-        # an untyped line (a Boolean scratch model's verbatim operand edge)
-        # carries no record: its range is the segment's own
-        rec=get(m.curve_geometry,ct,nothing)
-        t0,t1=rec===nothing ? Base.tail(_brep_edge_curve(m,ct)) : (rec.t0,rec.t1)
+        t0,t1=range(ct)
         for pc in (e.fwd,e.rev)
             pc===nothing && continue
             found=true
@@ -1059,11 +1065,19 @@ end
 # `OCCFace` takes `GetFaceUVBounds`; the record keeps the extent of its
 # primitive, of which a Boolean operation or an import can leave a part. A
 # face that covers its primitive keeps the exact values of the record.
-function _occ_trimmed_record(m::GeoModel,g)
+_occ_trimmed_record(m::GeoModel,g)=_occ_trimmed_record(_occ_curve_range(m),g)
+
+function _occ_trimmed_record(kernel,shape,g)
+    edges=Dict(kernel.shape_tags[edge][2]=>kernel.shapes[edge].geometry.geometry
+        for wire in shape.children for edge in kernel.shapes[wire].children)
+    return _occ_trimmed_record(curve->(edges[curve].t0,edges[curve].t1),g)
+end
+
+function _occ_trimmed_record(range::Function,g)
     g.occ in (:cylinder,:sphere,:cone,:torus) && !hasproperty(g,:natural_bounds) &&
         hasproperty(g,:pcurves) && !isempty(g.pcurves) || return g
     lo,hi=_occ_surface_bounds(g)
-    box=_occ_face_uv_bounds(m,g)
+    box=_occ_face_uv_bounds(range,g)
     whole=all(1:2) do axis
         close=1e-9*max(1.0,abs(lo[axis]),abs(hi[axis]))
         abs(box[1][axis]-lo[axis])<=close && abs(box[2][axis]-hi[axis])<=close
@@ -1097,15 +1111,9 @@ function _occ_edge_reparam_on_face(m::GeoModel, face_g, edge_tag::Int,
                 edge.face.patch===face_g.patch
             return _model_surface_iso_uv(edge,epar)
         end
-        # A projection onto a seam cannot distinguish the two sides of
-        # the parameter rectangle. Select the oriented trace explicitly.
-        if hasproperty(face_g,:pcurves)
-            traces=get(face_g.pcurves,edge_tag,nothing)
-            if traces!==nothing && traces.fwd!==nothing &&
-                    traces.rev!==nothing && traces.fwd!==traces.rev
-                return _occ_pcurve_d0(which==1 ? traces.fwd : traces.rev,epar)
-            end
-        end
+        pc=hasproperty(face_g,:pcurves) ?
+            _occ_edge_pcurve_on_face(face_g,edge_tag,which) : nothing
+        pc===nothing || return _occ_pcurve_d0(pc,epar)
         project=_model_nurbs_surface_project(face_g,
             _model_curve_point(m,edge_tag,epar,caller))
         return project[1],project[2]
@@ -1271,7 +1279,7 @@ _occ_geometry(::Nothing) = nothing
 function _occ_endpoints_satisfied(m::GeoModel, tag::Int, g)
     a,b=m.curves[tag]
     pa,pb=m.points[a],m.points[b]
-    scale=max(1.0,maximum(abs,pa),maximum(abs,pb))
+    scale=max(maximum(abs,pa),maximum(abs,pb),get(g,:r,0.0))
     tol=1e-9*scale
     if g.occ===:circle
         a==b && begin
@@ -1475,7 +1483,7 @@ function _materialized_cylinder_consistent(m::GeoModel, tag::Int, rec)
     h=rec.height
     n=(rec.axis[1]/h,rec.axis[2]/h,rec.axis[3]/h)
     top=rec.center .+ rec.axis
-    scale=max(1.0,rec.radius,
+    scale=max(rec.radius,
               maximum(abs,rec.center),maximum(abs,rec.axis))
     tol=1e-9*scale
     circles,seams,degenerates=_materialized_boundary_records(m,tag)
@@ -1501,7 +1509,7 @@ function _materialized_cylinder_consistent(m::GeoModel, tag::Int, rec)
 end
 
 function _materialized_sphere_consistent(m::GeoModel, tag::Int, rec)
-    scale=max(1.0,rec.radius,maximum(abs,rec.center))
+    scale=max(rec.radius,maximum(abs,rec.center))
     tol=1e-9*scale
     circles,seams,degenerates=_materialized_boundary_records(m,tag)
     (length(circles)==1 && isempty(seams) && length(degenerates)==2) ||
@@ -1524,7 +1532,7 @@ function _materialized_cone_consistent(m::GeoModel, tag::Int, rec)
     h=rec.height
     n=(rec.axis[1]/h,rec.axis[2]/h,rec.axis[3]/h)
     top=rec.center .+ rec.axis
-    scale=max(1.0,rec.r1,rec.r2,
+    scale=max(rec.r1,rec.r2,
               maximum(abs,rec.center),maximum(abs,rec.axis))
     tol=1e-9*scale
     circles,seams,degenerates=_materialized_boundary_records(m,tag)
@@ -4055,7 +4063,7 @@ function _occ_extpe2d_ellips(P,E,Tol,Uinf,Usup)
     o,x,a,b=E; y=(-x[2],x[1])
     rel=_sub2(P,o)
     qx,qy=_dot2(rel,x),_dot2(rel,y)
-    scale=max(1.0,a,b,abs(qx),abs(qy))
+    scale=max(a,b,abs(qx),abs(qy))
     f(t)=let (s,c)=_gm_sincos(t); (b*b-a*a)*s*c+a*qx*s-b*qy*c end
     fp(t)=let (s,c)=_gm_sincos(t); (b*b-a*a)*(c*c-s*s)+a*qx*c+b*qy*s end
     raw=Float64[]
@@ -4937,7 +4945,7 @@ function _occ_extpe_ellipse(g,P,uinf,usup)
     C,X,Y,a,b=g.center,g.X,g.Y,g.rx,g.ry
     rel=_arc_sub(P,C)
     qx,qy=_dot3(rel,X),_dot3(rel,Y)
-    scale=max(1.0,a,b,abs(qx),abs(qy))
+    scale=max(a,b,abs(qx),abs(qy))
     f(t)=let (s,c)=_gm_sincos(t); (b*b-a*a)*s*c+a*qx*s-b*qy*c end
     fp(t)=let (s,c)=_gm_sincos(t); (b*b-a*a)*(c*c-s*s)+a*qx*c+b*qy*s end
     raw=Float64[]
@@ -5456,59 +5464,30 @@ function _arc_closest(g,q::NTuple{3,Float64})
     return t,_arc_point(g,t)
 end
 
-# Exact axis-aligned box of a (possibly partial) torus face. Along coordinate
+# Exact axis-aligned box of a torus over its parameter bounds. Along coordinate
 # axis i the surface coordinate is
-#   C_i + r1·w_i(u) + r2·(w_i(u)·cos v + n_i·sin v),  w_i(u) = ρ_i·cos(u−φ_i)
+#   C_i + r1·c + r2·(c·cos v + n_i·sin v),  c = ρ_i·cos(u−φ_i)
 # with ρ_i = √(1−n_i²) the in-plane projection of axis i and φ_i the azimuth
-# that aligns R(u)·X with axis i. Maximizing over v at fixed u leaves the
-# one-variable function f(θ) = r1·ρ·cosθ + r2·√(1−ρ²·sin²θ) on
-# θ ∈ [−φ_i, angle−φ_i]; the lower box side is the same maximization shifted
-# by π. Interior extrema sit at θ = kπ or at the spindle-torus stationary
-# points given by the closed-form root below.
+# that aligns R(u)·X with axis i. It is linear in c at a fixed v, so an extremum
+# has c at an end of its range, and there v follows one sinusoid.
 function _occ_torus_bounding_box(g)
     Y=_occ_frame_y(g)
-    lo=Vector{Float64}(undef,3); hi=Vector{Float64}(undef,3)
-    for i in 1:3
-        n_i=g.axis[i]
-        rho2=max(0.0,1.0-n_i*n_i)
-        rho=sqrt(rho2)
-        if rho<=1e-15
-            lo[i]=g.center[i]-g.r2*abs(n_i)
-            hi[i]=g.center[i]+g.r2*abs(n_i)
-            continue
+    lower,upper=_occ_surface_bounds(g)
+    side(i,s)=begin
+        n=s*g.axis[i]
+        rho=hypot(g.X[i],Y[i]);phi=_gm_atan2(s*Y[i],s*g.X[i])
+        best=-Inf
+        for c in (rho*_cosine_maximum(lower[1]-phi,upper[1]-phi),
+                  -rho*_cosine_maximum(lower[1]-phi+π,upper[1]-phi+π))
+            psi=_gm_atan2(n,c)
+            best=max(best,g.r1*c+
+                g.r2*hypot(c,n)*_cosine_maximum(lower[2]-psi,upper[2]-psi))
         end
-        phi=_gm_atan2(Y[i],g.X[i])
-        fmax=_occ_torus_axis_max(g.r1,g.r2,rho,-phi,g.angle-phi)
-        fmin=_occ_torus_axis_max(g.r1,g.r2,rho,-phi+π,g.angle-phi+π)
-        lo[i]=g.center[i]-fmin
-        hi[i]=g.center[i]+fmax
+        best
     end
-    return (lo[1],lo[2],lo[3],hi[1],hi[2],hi[3])
+    return (ntuple(i->g.center[i]-side(i,-1.0),3)...,
+            ntuple(i->g.center[i]+side(i,1.0),3)...)
 end
 
-# max over θ∈[a,b] of r1·ρ·cosθ + r2·√(1−ρ²·sin²θ). The candidate set is
-# exact: interval endpoints, every kπ in the range (θ=0 is the outer-equator
-# maximum, θ=π the opposite-side extremum), and the stationary roots
-# cosθ = −r1·√(1−ρ²·s)/(r2·ρ), sin²θ = s = (r1²−r2²ρ²)/(ρ²(r1²−r2²)), which
-# only exist for self-intersecting spindles (r1 < r2, ρ ≤ r1/r2).
-function _occ_torus_axis_max(r1::Float64, r2::Float64, rho::Float64,
-                             a::Float64, b::Float64)
-    f(θ)=let (sθ,cθ)=_gm_sincos(θ); r1*rho*cθ+r2*sqrt(max(0.0,1.0-rho*rho*sθ*sθ)) end
-    best=max(f(a),f(b))
-    lo_k=ceil(Int,a/π-1e-12); hi_k=floor(Int,b/π+1e-12)
-    for k in lo_k:hi_k
-        best=max(best,f(k*π))
-    end
-    if r1!=r2
-        s=(r1*r1-r2*r2*rho*rho)/(rho*rho*(r1*r1-r2*r2))
-        if 0.0<=s<1.0
-            root=_gm_acos(-sqrt(1.0-s))
-            for base in (root,-root), k in -1:1
-                θ=base+2k*π
-                a-1e-12<=θ<=b+1e-12 || continue
-                best=max(best,f(clamp(θ,a,b)))
-            end
-        end
-    end
-    return best
-end
+# The greatest cosine over [a,b].
+_cosine_maximum(a,b)=2π*ceil(a/2π)<=b ? 1.0 : max(_gm_cos(a),_gm_cos(b))

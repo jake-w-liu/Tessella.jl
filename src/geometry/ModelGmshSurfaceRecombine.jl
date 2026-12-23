@@ -41,18 +41,6 @@ _native_smoothing_metric(frame::_GmshNativePlaneFrame)=
 @inline _native_smoothing_neighbor(frame,s,neighbor,here)=
     (s.uv[1,neighbor],s.uv[2,neighbor])
 
-# The parametric-front variant: the state's relocation lift is the chart's own
-# `lift(u,v)` — a built-in ruled patch carries no plane frame to wrap. Node
-# relocations stay on the face through the same `s.lift` contract.
-function _native_recombine_state_lift(product,world,lift,caller)
-    mesh=product.mesh
-    return _NativeSurfaceRecombine(copy(world),copy(mesh.coords[1:2,:]),
-        copy(product.node_owners),copy(product.node_tags),
-        NTuple{3,Int32}[Tuple(mesh.tris[:,i]) for i in axes(mesh.tris,2)],
-        copy(product.element_tags),NTuple{4,Int32}[],UInt64[],trues(nnodes(mesh)),
-        product.element_high_water,lift,String(caller))
-end
-
 _native_recombine_node_order(s)=sortperm(s.node_tags)
 
 @inline _native_recombine_point(s,node)=
@@ -1146,7 +1134,7 @@ function _finish_occ_surface(m,tag,product,options,caller,return_production)
             rec.node_tags,rec.node_owners,rec.node_parameters,rec.retained_nodes,
             rec.node_high_water,rec.element_tags,rec.element_high_water,
             Int32[index[row] for row in product.birth_rows if state.alive[row]],
-            product.constructor_mesh,product.source_node_updates,
+            nothing,product.source_node_updates,
             product.native_recombine_events,product.curve_chains)
     end
     if constrained!==nothing && !isempty(constrained)

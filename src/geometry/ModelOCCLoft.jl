@@ -1126,12 +1126,7 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
         ends=Any[]
         for (j,L) in ((1,L_first),(nsec,L_last))
             samples=_model_occ_wire_samples(shape_of,uses_per_wire[j],caller)
-            N=try
-                _model_occ_wire_axis(samples,"")
-            catch err
-                err isa ArgumentError || rethrow()
-                nothing
-            end
+            N=_model_occ_wire_axis(samples)
             j==1 ? (N_first=N) : (N_last=N)
             N===nothing && continue
             push!(ends,(samples,_dot3(L,N)/max(_occ_modulus(L),floatmin())))
@@ -1193,12 +1188,8 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
             # degree-1×1 gate is exact: a bilinear patch is planar iff its
             # boundary is, and higher-degree patches can bow out of a
             # coplanar boundary's plane.
-            plangeo=patch.degree_u==1 && patch.degree_v==1 ? try
-                _model_occ_plane_face_geometry(
-                    shape_of,tag_of,[uses],caller)
-            catch err
-                err isa ArgumentError ? nothing : rethrow()
-            end : nothing
+            plangeo=patch.degree_u==1 && patch.degree_v==1 ?
+                _model_occ_wire_plane_geometry(shape_of,tag_of,[uses],caller) : nothing
             if plangeo!==nothing
                 planar_rev=false
                 if make_solid
@@ -1565,11 +1556,7 @@ function _model_occ_surface_filling(m::GeoModel,tag,wire_tag;
         "$caller: filling wire must have at least 3 edges"))
     shape_of=id->kernel.shapes[id]
     tag_of=id->_model_occ_shape_tag(kernel,id,caller)
-    geometry=try
-        _model_occ_plane_face_geometry(shape_of,tag_of,[uses],caller)
-    catch err
-        err isa ArgumentError ? nothing : rethrow()
-    end
+    geometry=_model_occ_wire_plane_geometry(shape_of,tag_of,[uses],caller)
     if geometry===nothing
         length(uses)==4 || throw(ArgumentError(
             "$caller: non-planar filling requires a 4-edge wire"))
@@ -2002,7 +1989,7 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
     # chord — a straight uv trace needs d·t linear in the edge parameter.
     u0,uN=uvs[1],uvs[end]
     du=(uN[1]-u0[1])/(t1-t0),(uN[2]-u0[2])/(t1-t0)
-    scale=max(1.0,maximum(abs(u[1]-u0[1]) for u in uvs),
+    scale=max(maximum(abs(u[1]-u0[1]) for u in uvs),
               maximum(abs(u[2]-u0[2]) for u in uvs))
     lin=true
     for i in 2:ns-1
@@ -3493,7 +3480,7 @@ end
 # is the material-inward unit normal of the profile at the rim.
 function _occ_fillet_rim_profile(sg,σ,axis,o,R,et,caller)
     rim=(R,0.0)
-    tol=1e-7*max(1.0,R)
+    tol=1e-7*R
     function onaxis(p)
         d=_arc_sub(p,o)
         _occ_modulus(_arc_sub(d,_occ3_scale(axis,_dot3(d,axis))))<tol
@@ -3534,7 +3521,7 @@ function _occ_fillet_rim_profile(sg,σ,axis,o,R,et,caller)
             "$caller: Curve[$et] touches a sphere that is not coaxial " *
             "with the edge"))
         hz=_dot3(_arc_sub(sg.center,o),axis)
-        abs(R*R+hz*hz-sg.radius*sg.radius)<tol*max(1.0,sg.radius) ||
+        abs(R*R+hz*hz-sg.radius*sg.radius)<1e-7*sg.radius*sg.radius ||
             throw(ArgumentError(
                 "$caller: Curve[$et] is not a rim of its incident sphere"))
         return (kind=:circ,P=rim,O=(0.0,hz),rad=sg.radius,
@@ -3544,7 +3531,7 @@ function _occ_fillet_rim_profile(sg,σ,axis,o,R,et,caller)
             "$caller: Curve[$et] touches a torus that is not coaxial " *
             "with the edge"))
         hc=_dot3(_arc_sub(sg.center,o),axis); dr=R-sg.r1
-        abs(dr*dr+hc*hc-sg.r2*sg.r2)<tol*max(1.0,sg.r2) || throw(
+        abs(dr*dr+hc*hc-sg.r2*sg.r2)<1e-7*sg.r2*sg.r2 || throw(
             ArgumentError(
                 "$caller: Curve[$et] is not a rim of its incident torus"))
         return (kind=:circ,P=rim,O=(sg.r1,hc),rad=sg.r2,
@@ -3561,7 +3548,7 @@ end
 # wedge where both inward normals apply) and with its tangent feet on the
 # domain side of each rim. Nearest valid candidate to the rim wins.
 function _occ_fillet_meridian(pA,pB,R,ρ,et,caller)
-    rim=(R,0.0); tol=1e-9*max(1.0,R,ρ)
+    rim=(R,0.0); tol=1e-9*max(R,ρ)
     nA,nB=pA.nin,pB.nin
     cands=NTuple{2,Float64}[]
     if pA.kind===:line && pB.kind===:line
@@ -3680,7 +3667,7 @@ end
 # landing exactly on the tangent circle would leave a degenerate remnant.
 function _occ_fillet_overrun(kernel,fid,rim_eid,p,rim,nother,leg,extra_ms,
                              axis,o,face_wires,et,caller)
-    tol=1e-8*max(1.0,leg)
+    tol=1e-8*leg
     counts=Dict{UInt64,Int}()
     for wid in face_wires[fid], (u,_) in kernel.shapes[wid].geometry.uses
         counts[u]=get(counts,u,0)+1
@@ -3715,7 +3702,7 @@ function _occ_fillet_overrun(kernel,fid,rim_eid,p,rim,nother,leg,extra_ms,
             abs(_dot3(g2.n,axis))>1-1e-9 && begin
             dc=_arc_sub(g2.center,o)
             _occ_modulus(_arc_sub(dc,_occ3_scale(axis,_dot3(dc,axis))))<
-                1e-7*max(1.0,_occ_modulus(dc))
+                1e-7*max(leg,_occ_modulus(dc))
         end
         if coaxial
             check((g2.r,_dot3(_arc_sub(g2.center,o),axis)))
@@ -3755,7 +3742,7 @@ function _occ_fillet_circle_plan(kernel,eg,eid,fids,frev_of,vert_pos,
     pB=_occ_fillet_rim_profile(sgB,σB,axis,o,R,et,caller)
     C2,TA,TB,legA,legB=_occ_fillet_meridian(pA,pB,R,r,et,caller)
     r_c,z_c=C2
-    sc=max(1.0,R,r)
+    sc=max(R,r)
     r_c>1e-7*sc || throw(ArgumentError(
         "$caller: fillet on Curve[$et] has its tube centre on the " *
         "axis — spindle fillets are unsupported"))
@@ -4152,7 +4139,7 @@ end
 # solution (continuation) or the profile seed.
 function _occ_fillet_sweep_station(o,axis,rh,R,ρ,infoA,infoB,x,et,caller)
     s,z,uA,vA,uB,vB=x
-    ftol=1e-11*max(1.0,ρ)
+    ftol=1e-11*max(R,ρ)
     for it in 1:80
         P1,Su1,Sv1,Suu1,Svv1,Suv1=_occ_surface_d2(infoA.sg,uA,vA)
         P2,Su2,Sv2,Suu2,Svv2,Suv2=_occ_surface_d2(infoB.sg,uB,vB)
@@ -4321,7 +4308,7 @@ function _occ_fillet_sweep_stations(kernel,o,axis,X,Y,eg,R,ρ,infoA,
             info.perdim==2 && (uvR=(uvR[1],uvT[2]))
             iud=_fillet_sub2(info.ctr,uvR)
             leg=_fillet_dot2(_fillet_sub2(uvT,uvR),iud)
-            leg>1e-9*max(1.0,_fillet_norm2(iud)) || throw(ArgumentError(
+            leg>1e-9*_fillet_norm2(iud) || throw(ArgumentError(
                 "$caller: Curve[$et] fillet tangent leaves the face " *
                 "domain — no rolling-ball fit"))
             (info.lo[1]-1e-9<=rawu<=info.hi[1]+1e-9 &&
@@ -4330,7 +4317,7 @@ function _occ_fillet_sweep_stations(kernel,o,axis,X,Y,eg,R,ρ,infoA,
                     "$caller: Curve[$et] fillet tangent overruns the " *
                     "face domain"))
         end
-        sc=max(1.0,R,ρ)
+        sc=max(R,ρ)
         R+s>1e-7*sc || throw(ArgumentError(
             "$caller: fillet on Curve[$et] has its tube centre on " *
             "the axis — spindle fillets are unsupported"))
@@ -4401,7 +4388,7 @@ function _occ_fillet_sweep_overrun(kernel,fid,eid,spec,others,wires_of,
         inside(qq) && throw(ArgumentError(
             "$caller: Curve[$et] fillet overruns $what of " *
             "Surface[$ftag]"))
-        stripd(qq)<=1e-9*max(1.0,spec.R) && throw(ArgumentError(
+        stripd(qq)<=1e-9*spec.R && throw(ArgumentError(
             "$caller: Curve[$et] fillet tangent lands on $what of " *
             "Surface[$ftag]"))
     end

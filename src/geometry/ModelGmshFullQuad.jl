@@ -391,11 +391,8 @@ function _gmsh_fullquad_restored_chains(m,source,grown,quad_input,caller)
     return restored
 end
 
-function _gmsh_fullquad_size_options(options::_ModelMesh1DOptions)
-    names=fieldnames(_ModelMesh1DOptions)
-    return _ModelMesh1DOptions((name===:lc_factor ? 2.0*getfield(options,name) :
-        getfield(options,name) for name in names)...)
-end
+_gmsh_fullquad_size_options(options::_ModelMesh1DOptions)=
+    _mesh1d_options_with(options;lc_factor=2.0*options.lc_factor)
 
 function _gmsh_fullquad_append_node!(state,tag,owner,parameter,point,uv,
                                     parameters,retained,caller;keep=owner[1]<2)
@@ -417,28 +414,22 @@ function _gmsh_fullquad_append_node!(state,tag,owner,parameter,point,uv,
     return Int32(length(state.node_tags))
 end
 
-# Owned-boundary middle UV resolution for the planar/OCC fronts — the
-# reparamOnFace transport `_gmsh_native_surface_add_source!` applies to the
-# same Curve/Point payloads: a Curve-owned middle maps through its stored
-# Curve parameter (`_occ_edge_reparam_on_face` on an OCC frame, the curve
-# sample projected onto the mean Plane otherwise), a Point-owned middle
-# projects its restored world position. Parametric fronts supply their own
-# `middle_uv_of` instead (e.g. the ruled patch's `_ruled_curve_parameters`).
-function _gmsh_fullquad_boundary_middle_uv(m,tag,frame,payload,point,ctx_lc,caller)
-    if payload.owner[1]==1
-        value=payload.parameter===nothing || isempty(payload.parameter) ?
-            0.0 : payload.parameter[1]
-        return frame.occ ? _occ_edge_reparam_on_face(m,m.surface_geometry[tag],
-            Int(payload.owner[2]),value,1,ctx_lc,caller) :
-            _gmsh_native_surface_parameters(frame,
-                _gmsh_native_curve_sample(m,Int(payload.owner[2]),value,caller))
-    end
-    return _gmsh_native_surface_parameters(frame,point)
+# The parameters on the face of a boundary middle, as its lower node has them.
+function _gmsh_fullquad_boundary_middle_uv(m,tag,frame,payload,ctx_lc,caller)
+    frame isa _GmshRuledChart && return _gmsh_ruled_source_parameters(m,frame,
+        payload.owner,payload.parameter,payload.world,caller)
+    payload.owner[1]==1 || return _gmsh_native_surface_parameters(frame,payload.world)
+    value=payload.parameter===nothing || isempty(payload.parameter) ?
+        0.0 : payload.parameter[1]
+    curve=Int(payload.owner[2])
+    return frame.occ ?
+        _occ_edge_reparam_on_face(m,m.surface_geometry[tag],curve,value,1,ctx_lc,caller) :
+        _gmsh_native_surface_parameters(frame,_gmsh_native_curve_sample(m,curve,value,caller))
 end
 
 function _gmsh_fullquad_subdivide!(state,m,tag,middles,parameters,retained,
                                   node_high_water,frame,caller;ctx_lc=0.0,
-                                  middle_uv_of=nothing,point_lift=nothing)
+                                  point_lift=nothing)
     high_water=Ref(UInt64(node_high_water))
     owner=(2,Int32(tag))
     edge_rows=Dict{Tuple{UInt64,UInt64},Int32}()
@@ -481,10 +472,7 @@ function _gmsh_fullquad_subdivide!(state,m,tag,middles,parameters,retained,
         payload=get(middles,key,nothing)
         middle_uv=ntuple(axis->0.5*(state.uv[axis,a]+state.uv[axis,b]),2)
         if payload!==nothing && payload.owner[1] in (0,1)
-            middle_uv=middle_uv_of===nothing ?
-                _gmsh_fullquad_boundary_middle_uv(m,tag,frame,payload,
-                    payload.world,ctx_lc,caller) :
-                middle_uv_of(payload,payload.world)
+            middle_uv=_gmsh_fullquad_boundary_middle_uv(m,tag,frame,payload,ctx_lc,caller)
         end
         # Interior edge middles and parametric middles store `middle_uv` on
         # the face; the world row is the chord midpoint on a planar frame and
@@ -545,13 +533,8 @@ function _gmsh_fullquad_subdivide!(state,m,tag,middles,parameters,retained,
 end
 
 function _gmsh_native_surface_fullquad(m,tag,product,world,protected,frame,input,caller;
-                                      reverse_initial::Bool=false,lift=nothing,
-                                      middle_uv_of=nothing,point_lift=nothing)
-    # The planar/OCC fronts relocate through the frame's lift; parametric
-    # fronts (the ruled patch's own chart) hand in `lift` plus the boundary
-    # maps `middle_uv_of`/`point_lift` since no plane frame exists.
-    state=lift===nothing ? _native_recombine_state(product,world,frame,caller) :
-        _native_recombine_state_lift(product,world,lift,caller)
+                                      reverse_initial::Bool=false,point_lift=nothing)
+    state=_native_recombine_state(product,world,frame,caller)
     # The initial-only producer stores recovered UV triangles CCW. Native
     # subdivision consumes the already constructed GFace winding, so perform
     # that conversion before pairing and subdivision can allocate new cells.
@@ -565,7 +548,7 @@ function _gmsh_native_surface_fullquad(m,tag,product,world,protected,frame,input
     # uncoarsened-Curve middles, so fresh births cannot reuse them.
     node_high_water=_gmsh_fullquad_subdivide!(state,m,tag,input.middles,parameters,retained,
         max(product.node_high_water,input.node_high_water),frame,caller;
-        ctx_lc=input.ctx_lc,middle_uv_of,point_lift)
+        ctx_lc=input.ctx_lc,point_lift)
     # Restored Curve line segments remain protected in the second stage.
     restored=Set{Tuple{Int32,Int32}}()
     positions=Dict(uid=>Int32(row) for (row,uid) in enumerate(state.node_tags))

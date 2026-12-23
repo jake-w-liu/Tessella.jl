@@ -398,14 +398,7 @@ function _assert_operable(T::Triangulation,caller::AbstractString)
         for (a,b) in constraints
             (@inbounds T.vtri[a]!=0&&T.vtri[b]!=0) || throw(ArgumentError(
                 "$caller: $kind constraint ($a,$b) has an uninserted endpoint"))
-            present=try
-                _edge_between(T,a,b)[1]!=0
-            catch err
-                err isa InterruptException && rethrow()
-                err isa ErrorException || rethrow()
-                false
-            end
-            present || throw(ArgumentError(
+            _edge_between(T,a,b)[1]!=0 || throw(ArgumentError(
                 "$caller: $kind constraint ($a,$b) is absent from the triangulation"))
         end
     end
@@ -1833,6 +1826,7 @@ include("Mesh2DGmshInitialOrder.jl")
 include("Mesh2DGmshInitial.jl")
 include("Mesh2DGmshInitialConversion.jl")
 include("Mesh2DGmshInsertion.jl")
+include("Mesh2DBamg.jl")
 
 """
     refine!(T; min_angle_deg=25.0, max_area=Inf, size=nothing,
@@ -1876,7 +1870,8 @@ background evaluator assigned to inserted vertices — upstream's
 (`min_angle_deg=0` disables them for the pure upstream R/lc criterion), while
 `size`, `size_radius`, and `edge_metric` must be left unset.
 `gmsh_algorithm=:delaunay` uses maximum normalized-circumradius priority.
-`:frontal` uses the active front and Rebay off-center points. These modes
+`:frontal` uses the active front and Rebay off-center points. `:frontalquad`,
+the Model's algorithm id 8, places right triangles along a cross field. These modes
 require `vertex_sizes`, `gmsh_insertion=true`, and disabled angle/area bounds.
 `gmsh_extend_boundary=false` selects the background sizes for triangle radius
 and active-edge point placement. Model supplies finite background evaluations
@@ -1913,8 +1908,11 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
     maxsteps > 0 || throw(ArgumentError("refine!: maxsteps must be positive (got $maxsteps)"))
     maxsteps<=typemax(Int) || throw(ArgumentError("refine!: maxsteps exceeds the platform Int limit"))
     nsteps=Int(maxsteps)
-    gmsh_algorithm in (:legacy,:delaunay,:frontal) || throw(ArgumentError(
-        "refine!: gmsh_algorithm must be :legacy, :delaunay or :frontal"))
+    gmsh_algorithm in (:legacy,:delaunay,:frontal,:frontalquad) || throw(ArgumentError(
+        "refine!: gmsh_algorithm must be :legacy, :delaunay, :frontal or :frontalquad"))
+    gmsh_algorithm!==:frontalquad || _gmsh_surface_trace isa _GmshSurfaceTrace &&
+        _gmsh_surface_trace.cross!==nothing || throw(ArgumentError(
+        "refine!: :frontalquad requires a Surface with a cross field"))
     if gmsh_algorithm!==:legacy
         gmsh_insertion && vertex_sizes!==nothing || throw(ArgumentError(
             "refine!: native Delaunay/Frontal modes require " *
@@ -2006,18 +2004,13 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
             "refine!: model_vertices requires gmsh_insertion=true"))
     end
     llsrc=size_radius===nothing ? size : size_radius
-    circle_test=gmsh_algorithm===:legacy ? _in_circumcircle :
-                _GmshSurfaceCircleTest(_gmsh_surface_trace)
-    queue=gmsh_algorithm===:legacy ? nothing : _gmsh_queue_init(
-        T,interior,skipped,gsizes,gmsh_algorithm,gmsh_extend_boundary,
-        numbers,vertex_high_water)
-    # The native Delaunay/Frontal queue has its own loop. In this function
-    # the queue, the sizes and the trace are each `nothing` or a record, and
-    # the loop below serves every combination, so each step boxed the sizes
-    # record, the shell resolver and the keyword tuple of the accept test.
-    queue===nothing || return _refine_gmsh_queue!(T,queue,gsizes,
-        _gmsh_surface_trace,circle_test,interior,skipped,onmodel,pointids,
-        gmsh_algorithm,gmsh_extend_boundary,nsteps,return_vertex_numbers)
+    if gmsh_algorithm!==:legacy
+        queue=_gmsh_queue_init(T,interior,skipped,gsizes,gmsh_algorithm,
+            gmsh_extend_boundary,numbers,vertex_high_water)
+        return _refine_gmsh_queue!(T,queue,gsizes,_gmsh_surface_trace,
+            _GmshSurfaceCircleTest(_gmsh_surface_trace),interior,skipped,onmodel,
+            pointids,gmsh_algorithm,gmsh_extend_boundary,nsteps,return_vertex_numbers)
+    end
     encpending=gmsh_insertion ? nothing : _enc_candidates(T)
     diskidx=gmsh_insertion ? nothing : _DiskIndex(T)
     workspace=(cavity=Int32[],incav=Set{Int32}(),
@@ -2034,43 +2027,17 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
             continue
         end
         # (2) pick a triangle that violates the angle/area/size criteria
-        t,active_edge=queue===nothing ?
-            (_find_bad(T,interior,B,area,size,edge_metric,size_radius,
-                       gmsh_insertion ? skipped : nothing,gsizes),0) :
-            _gmsh_queue_select!(queue,T,interior,skipped,gsizes,
-                                gmsh_algorithm,gmsh_extend_boundary)
+        t=_find_bad(T,interior,B,area,size,edge_metric,size_radius,
+                    gmsh_insertion ? skipped : nothing,gsizes)
         if t==0
-            if queue!==nothing && _gmsh_surface_second_pass!(
-                    _gmsh_surface_trace,T,interior,skipped)
-                queue=_gmsh_queue_init(T,interior,skipped,gsizes,
-                    gmsh_algorithm,gmsh_extend_boundary,
-                    queue.vertex_numbers,queue.vertex_high_water)
-                continue
-            end
             _assert_operable(T,"refine! result")
-            return _gmsh_surface_insertion_result(interior,queue,return_vertex_numbers)
+            return interior
         end
-        a,b,c=_gmsh_surface_triangle_nodes(T,t,_gmsh_surface_trace)
-        candidate=gmsh_algorithm===:frontal ?
-            _gmsh_frontal_point(T,t,active_edge,gsizes,gmsh_extend_boundary) :
-            gmsh_algorithm===:delaunay ?
-                _gmsh_surface_delaunay_point(T,a,b,c,_gmsh_surface_trace) :
-                _circumcenter2(_pt(T,a),_pt(T,b),_pt(T,c))
-        if candidate===nothing
-            push!(skipped,_trikey(T,t))
-            continue
-        end
-        cc=candidate
+        a=_vert(T,t,1);b=_vert(T,t,2);c=_vert(T,t,3)
+        cc=_circumcenter2(_pt(T,a),_pt(T,b),_pt(T,c))
         if gmsh_insertion
             # Upstream `insertAPoint`: the point is placed first (the exact
             # predicates need its coordinates), the cavity grows from `worst`
-            if false && circle_test isa _GmshSurfaceCircleTest
-                # recurFindCavityAniso's `metricb` overload: the whole cavity
-                # is grown against the candidate's seed-metric, not fresh
-                # per-member tensors.
-                circle_test.metric[]=_gmsh_surface_metric(_gmsh_surface_trace,
-                    _pt(T,a),_pt(T,b),_pt(T,c))
-            end
             # while the point is strictly inside its circumcircle and
             # otherwise from the triangle actually containing it (`ptin`),
             # and `insertVertexB` then rejects on a single-triangle cavity,
@@ -2078,86 +2045,48 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
             # too-close shell edge — leaving `worst` out of the queue.
             key=(cc[1]==0 ? 0.0 : cc[1],cc[2]==0 ? 0.0 : cc[2])
             vid=Int32(0);ptin=Int32(0);lc1=NaN;bg=Inf
-            stored_point_key=false
-            number=UInt64(0)
             cavity=nothing;boundary=nothing
             ok=false
             try
-                if isfinite(cc[1]) && isfinite(cc[2]) &&
-                   (queue!==nothing || !haskey(pointids,key))
-                    queue===nothing && gsizes!==nothing &&
-                        (bg=_gmsh_bgm(gsizes,cc))
+                if isfinite(cc[1]) && isfinite(cc[2]) && !haskey(pointids,key)
                     vid=_add_vertex!(T,cc[1],cc[2])
-                    if !haskey(pointids,key)
-                        pointids[key]=vid
-                        stored_point_key=true
-                    end
-                    if circle_test(T,t,vid)
-                        cavity,boundary=queue===nothing ? _delaunay_cavity(
-                            T,t,vid,true;circle_test) : _gmsh_delaunay_cavity(T,t,vid,_gmsh_surface_trace)
-                        ptin=_cavity_container(T,cavity,cc;native_semantics=queue!==nothing,
-                                               trace=_gmsh_surface_trace)
+                    pointids[key]=vid
+                    if _in_circumcircle(T,t,vid)
+                        cavity,boundary=_delaunay_cavity(T,t,vid,true)
+                        ptin=_cavity_container(T,cavity,cc)
                     else
-                        tc=if queue===nothing
-                            try
-                                locate(T,cc[1],cc[2],vid)
-                            catch err
-                                err isa InterruptException && rethrow()
-                                Int32(0)
-                            end
-                        else
-                            _gmsh_locate_surface(T,cc,interior,t)
-                        end
+                        tc=locate(T,cc[1],cc[2],vid)
                         if tc!=0 && tc<=length(interior) && interior[tc] &&
                            !_is_ghost_tri(T,tc)
                             ptin=tc
-                            cavity,boundary=queue===nothing ? _delaunay_cavity(
-                                T,ptin,vid,true;circle_test) : _gmsh_delaunay_cavity(T,ptin,vid,_gmsh_surface_trace)
+                            cavity,boundary=_delaunay_cavity(T,ptin,vid,true)
                         end
                     end
                     if ptin!=0 && gsizes!==nothing
-                        # Native MFaceVertex allocation and BGM evaluation occur
-                        # only after finding a containing actual Surface triangle.
-                        # A rejected insertion still consumes its birth label.
-                        if queue!==nothing
-                            number=_gmsh_next_vertex_number!(queue)
-                            bg=_gmsh_bgm(gsizes,cc;allow_failure=false)
-                        end
-                        ta,tb,td=_gmsh_surface_triangle_nodes(T,ptin,_gmsh_surface_trace)
-                        w=queue===nothing ?
-                            _barycentric2(_pt(T,ta),_pt(T,tb),_pt(T,td),cc) :
-                            _gmsh_barycentric2(_pt(T,ta),_pt(T,tb),_pt(T,td),cc)
+                        bg=_gmsh_bgm(gsizes,cc)
+                        ta=_vert(T,ptin,1);tb=_vert(T,ptin,2);td=_vert(T,ptin,3)
+                        w=_barycentric2(_pt(T,ta),_pt(T,tb),_pt(T,td),cc)
                         lc1 = w===nothing ? NaN :
                             w[1]*gsizes.vsize[ta]+w[2]*gsizes.vsize[tb]+
                             w[3]*gsizes.vsize[td]
                     end
                 end
-                if ptin!=0 && gsizes!==nothing && isfinite(lc1) && lc1>0
-                    _gmsh_surface_trace_children!(_gmsh_surface_trace,T,cavity,boundary,
-                        vid,gsizes.vsize,gsizes.vbgm,lc1,bg)
-                end
                 ok = ptin!=0 &&
                      (gsizes===nothing || (isfinite(lc1) && lc1>0)) &&
                      _gmsh_cavity_accept(T,cavity,boundary,cc,onmodel,
-                         queue===nothing ? _ShellLL(T,cc,llsrc,gsizes,lc1,bg) :
-                                           _GmshShellLL(gsizes,lc1,bg);
-                         native_semantics=queue!==nothing,
-                         trace=_gmsh_surface_trace,
-                         verify_star_shapeness=gmsh_algorithm!==:delaunay)
+                         _ShellLL(T,cc,llsrc,gsizes,lc1,bg))
             finally
                 # Candidate evaluation has not changed topology. Roll back
                 # its coordinate on rejection and on callback/geometry errors.
                 if !ok && vid!=0
                     pop!(T.x);pop!(T.y);pop!(T.vtri);T.nreal-=1
-                    stored_point_key && delete!(pointids,key)
+                    delete!(pointids,key)
                 end
             end
             if !ok
-                # `forceRadius(0)`/`forceRadius(-1)`: drop the point, keep the
-                # triangle out of the queue.
+                # `forceRadius(-1)`: drop the point, keep the triangle out of
+                # the queue.
                 push!(skipped,_trikey(T,t))
-                _gmsh_surface_trace isa _GmshSurfaceTrace &&
-                    (_gmsh_surface_trace.radii[t]=ptin==0 ? 0.0 : -1.0)
                 continue
             end
             # A failure past this point is a structural invariant break (a
@@ -2166,17 +2095,9 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
             for ct in cavity; _killtri!(T,ct); end
             newt=Int32[]
             _retriangulate_cavity!(T,boundary,vid,newt)
-            _gmsh_surface_trace isa _GmshSurfaceTrace && gsizes!==nothing &&
-                _gmsh_surface_trace_bind!(_gmsh_surface_trace,newt)
             for nt in newt; _setflag!(interior,nt,true); end
             gsizes===nothing ||
                 (push!(gsizes.vsize,lc1);push!(gsizes.vbgm,bg))
-            queue===nothing || push!(queue.vertex_numbers,number)
-            _gmsh_surface_trace===nothing || push!(_gmsh_surface_trace.world,
-                _gmsh_surface_trace.lift(cc...))
-            queue===nothing || _gmsh_queue_update!(
-                queue,T,newt,interior,skipped,gsizes,
-                gmsh_algorithm,gmsh_extend_boundary)
             continue
         end
         # (3) if the circumcenter encroaches subsegments, split those instead
@@ -2195,13 +2116,11 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
     enc = encpending===nothing ? nothing : _find_encroached!(T,encpending)
     T.bad_scan_from=Int32(1)
     _reset_bad_pending!(T)
-    bad=queue===nothing ? _find_bad(T,interior,B,area,size,edge_metric,
-        size_radius,gmsh_insertion ? skipped : nothing,gsizes) :
-        first(_gmsh_queue_select!(queue,T,interior,skipped,gsizes,
-                                  gmsh_algorithm,gmsh_extend_boundary))
+    bad=_find_bad(T,interior,B,area,size,edge_metric,
+        size_radius,gmsh_insertion ? skipped : nothing,gsizes)
     if enc===nothing&&bad==0
         _assert_operable(T,"refine! result")
-        return _gmsh_surface_insertion_result(interior,queue,return_vertex_numbers)
+        return interior
     end
     remaining = enc === nothing ? "a triangle still violates a quality/area/size bound" :
                                   "constrained segment $(enc) remains encroached"
@@ -2236,22 +2155,21 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
         t,active_edge=_gmsh_queue_select!(queue,T,interior,skipped,gsizes,
                                           algorithm,extend_boundary)
         if t==0
-            if _gmsh_surface_second_pass!(trace,T,interior,skipped)
-                queue=_gmsh_queue_init(T,interior,skipped,gsizes,
-                    algorithm,extend_boundary,
-                    queue.vertex_numbers,queue.vertex_high_water)
-                continue
-            end
             _assert_operable(T,"refine! result")
             return _gmsh_surface_insertion_result(interior,queue,return_vertex_numbers)
         end
         a,b,c=_gmsh_surface_triangle_nodes(T,t,trace)
         candidate=algorithm===:frontal ?
             _gmsh_frontal_point(T,t,active_edge,gsizes,extend_boundary) :
+            algorithm===:frontalquad ?
+            _gmsh_frontal_quad_point(T,t,active_edge,gsizes,extend_boundary) :
             _gmsh_surface_delaunay_point(T,a,b,c,trace)
         # insertAPoint's `metricb`: on a curved chart every cavity test of
-        # this candidate reads the seed cell's tensor.
-        seed=_gmsh_seed_metric(trace,T,a,b,c)
+        # this candidate reads the seed cell's tensor, or that of the active
+        # edge's middle for a point of `:frontalquad`.
+        seed=algorithm===:frontalquad ?
+            _gmsh_edge_metric(trace,_pt.(Ref(T),_edge(T,t,active_edge))...) :
+            _gmsh_seed_metric(trace,T,a,b,c)
         circle_test.metric[]=seed
         if candidate===nothing || (algorithm===:frontal &&
                                    !_gmsh_surface_candidate_inside(trace,candidate))
@@ -2298,7 +2216,7 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
                     # only after finding a containing actual Surface triangle.
                     # A rejected insertion still consumes its birth label.
                     number=_gmsh_next_vertex_number!(queue)
-                    bg=_gmsh_bgm(gsizes,cc;allow_failure=false)
+                    bg=_gmsh_bgm(gsizes,cc)
                     ta,tb,td=_gmsh_surface_triangle_nodes(T,ptin,trace)
                     w=_gmsh_barycentric2(_pt(T,ta),_pt(T,tb),_pt(T,td),cc)
                     lc1 = w===nothing ? NaN :
@@ -2314,7 +2232,7 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
                  _gmsh_cavity_accept(T,cavity,boundary,cc,onmodel,
                      _GmshShellLL(gsizes,lc1,bg);
                      native_semantics=true,trace=trace,
-                     verify_star_shapeness=algorithm!==:delaunay)
+                     verify_star_shapeness=algorithm===:frontal)
         finally
             # Candidate evaluation has not changed topology. Roll back
             # its coordinate on rejection and on callback/geometry errors.
@@ -2381,17 +2299,8 @@ end
 function _gmsh_edge_ll(T,u,v,cc,llsrc)
     d3=hypot(_pt(T,v)[1]-_pt(T,u)[1],_pt(T,v)[2]-_pt(T,u)[2])
     llsrc===nothing && return d3
-    values=try
-        (llsrc(_pt(T,u)[1],_pt(T,u)[2]),
-         llsrc(_pt(T,v)[1],_pt(T,v)[2]),
-         llsrc(cc[1],cc[2]))
-    catch err
-        err isa InterruptException && rethrow()
-        # An out-of-domain candidate has no interpolated size — upstream
-        # drops it (`forceRadius(0)`); returning Inf forces the reject.
-        return Inf
-    end
-    sizes=map(values) do raw
+    sizes=map((_pt(T,u),_pt(T,v),cc)) do p
+        raw=llsrc(p[1],p[2])
         raw isa Real || throw(ArgumentError(
             "refine!: size callback must return a real size (got $(typeof(raw)))"))
         value=_mesh2_float(raw,"size callback result")
@@ -2525,19 +2434,11 @@ end
 end
 
 # `BGM_MeshSize` for a candidate point — the background evaluator when one is
-# installed, otherwise Inf so `min(lc, lcBGM)` keeps the propagated side.
-# The generic legacy path permits an unavailable out-of-domain background
-# value. Native Delaunay/Frontal modes evaluate only after containment and set
-# allow_failure=false so actual evaluator and callback errors propagate.
-function _gmsh_bgm(gsizes::_GmshVertexSizes,cc;allow_failure::Bool=true)
+# installed, otherwise Inf so `min(lc, lcBGM)` keeps the propagated side. The
+# size of a point is asked only once a triangle of the domain contains it.
+function _gmsh_bgm(gsizes::_GmshVertexSizes,cc)
     gsizes.bgm===nothing && return Inf
-    raw=try
-        gsizes.bgm(cc[1],cc[2])
-    catch err
-        err isa InterruptException && rethrow()
-        allow_failure || rethrow()
-        return Inf
-    end
+    raw=gsizes.bgm(cc[1],cc[2])
     raw isa Real || throw(ArgumentError(
         "refine!: bgm_size callback must return a real size " *
         "(got $(typeof(raw)))"))
@@ -2566,13 +2467,6 @@ function _sorted_segs(T::Triangulation)
         T.sorted_segs_valid=true
     end
     return T.sorted_segs
-end
-
-function _find_encroached(T::Triangulation)
-    for (a, b) in _sorted_segs(T)
-        _subseg_encroached(T, a, b) && return (a, b)
-    end
-    return nothing
 end
 
 function _reset_bad_pending!(T::Triangulation)
@@ -2738,14 +2632,7 @@ function _insert_steiner!(T::Triangulation,p,interior::Vector{Bool},pointids;fal
     end
     vid = _add_vertex!(T, p[1], p[2])
     pointids[key]=vid
-    # `locate` may fail on numerically degenerate cavity shells; the point is
-    # uninsertable then, exactly like a landing outside the domain.
-    tc = try
-        locate(T, p[1], p[2], vid)
-    catch err
-        err isa InterruptException && rethrow()
-        Int32(0)
-    end
+    tc = locate(T, p[1], p[2], vid)
     if tc == 0 || _is_ghost_tri(T, tc) || tc > length(interior) || !interior[tc]
         pop!(T.x); pop!(T.y); pop!(T.vtri); T.nreal -= 1;delete!(pointids,key)     # undo
         fallback===nothing &&
@@ -2862,14 +2749,7 @@ function is_constrained_delaunay(T::Triangulation)
             missing+=1
             continue
         end
-        present=try
-            _edge_between(T,a,b)[1]!=0
-        catch err
-            err isa InterruptException && rethrow()
-            err isa ErrorException || rethrow()
-            false
-        end
-        !present && (missing+=1)
+        _edge_between(T,a,b)[1]==0 && (missing+=1)
     end
     viol = 0
     @inbounds for t in eachindex(T.alive)

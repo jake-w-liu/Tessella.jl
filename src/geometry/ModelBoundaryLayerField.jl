@@ -414,8 +414,44 @@ function _model_surface_bl_specs(m::GeoModel,t::Int;report_error=nothing)
     return isempty(specs) ? nothing : (specs,drops)
 end
 
-# `_surface_pslg` twin that additionally records the ordered wire vertex
-# lists and each boundary segment's source curve — the wall-run extraction
+# The same two rows of `_add_surface_point!` and `_add_surface_curve_point!`
+# in a ruled patch's own (u,v).
+function _add_ruled_surface_point!(xs,ys,mesh_sizes,index,canonical,m::GeoModel,
+                                   t::Int,pid::Int,lc::Float64,caller)
+    haskey(index,pid) && return index[pid]
+    haskey(m.points,pid) || throw(ArgumentError("$caller: unknown Point[$pid]"))
+    silent=Returns(nothing)
+    u,v=_ruled_vertex_parameters(m,t,pid,lc,false,silent,silent,caller,false)
+    (isfinite(u) && isfinite(v)) || throw(ArgumentError(
+        "$caller: Point[$pid] has no finite parameter on Surface[$t]"))
+    push!(xs,u);push!(ys,v)
+    push!(mesh_sizes,get(m.point_size,pid,0.0))
+    canonical[_surface_size_key(u,v)]=m.points[pid]
+    return index[pid]=length(xs)
+end
+
+function _add_ruled_surface_curve_point!(xs,ys,mesh_sizes,index,canonical,
+        m::GeoModel,t::Int,point,mesh_size::Float64,curve::Int,
+        parameter::Float64,lc::Float64,caller)
+    matched=_matched_surface_vertex(m,index,point,curve,caller)
+    if matched!=0
+        _tighten_surface_vertex!(mesh_sizes,matched,mesh_size)
+        return matched
+    end
+    silent=Returns(nothing)
+    u,v=_ruled_curve_parameters(m,t,curve,parameter,lc,false,silent,silent,
+                                caller,false)
+    (isfinite(u) && isfinite(v)) || throw(ArgumentError(
+        "$caller: Curve[$curve] subdivision has no finite parameter on " *
+        "Surface[$t]"))
+    push!(xs,u);push!(ys,v);push!(mesh_sizes,mesh_size)
+    canonical[_surface_size_key(u,v)]=point
+    return length(xs)
+end
+
+# The boundary and embedded entities of Surface `t` as a planar straight-line
+# graph, with the ordered wire vertex lists and each boundary segment's source
+# curve — the wall-run extraction
 # below needs the curve ownership of every boundary segment.
 function _bl_surface_pslg(m::GeoModel,t::Int,forced,caller::AbstractString;
                           param_sizes::Dict{Tuple{Int,Float64},Float64}=
@@ -1677,7 +1713,7 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     for node in 1:nnodes(fill)
         fill_to_pool[node]=new_to_pool[fill_vid[node]]
     end
-    snap_tol=1e-9*max(1.0,maximum(xs)-minimum(xs),
+    snap_tol=1e-9*max(maximum(xs)-minimum(xs),
                       maximum(ys)-minimum(ys))
     strip_to_pool=Vector{Int32}(undef,length(strip_coords))
     for i in eachindex(strip_coords)
@@ -1830,8 +1866,7 @@ function _bl_periodic_curve_chains!(product,m,constraints,caller)
     return nothing
 end
 
-# `_occ_curved_surface_production` for `Mesh|MixedMesh` strip output —
-# boundary vertices reuse the consumed lower product's actual UIDs
+# The production of `Mesh|MixedMesh` strip output: boundary vertices reuse the consumed lower product's actual UIDs
 # (matched by owning entity and bitwise coordinate, like upstream's
 # `meshGFace` vertex reassociation) while strip/fill interiors mint fresh
 # labels from the authority's high water.

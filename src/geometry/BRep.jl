@@ -3626,14 +3626,14 @@ function _iges_torus120(types,params,bad,transforms,de,ring,caller)
         "$caller: arc #$gde is non-finite"))
     rl=hypot(x1-xc,y1-yc)
     rl>0 || throw(ArgumentError("$caller: arc #$gde has a zero radius"))
-    hypot(x1-x2,y1-y2)<=1e-9*max(1.0,rl) || throw(ArgumentError(
+    hypot(x1-x2,y1-y2)<=1e-9*max(rl,abs(xc),abs(yc)) || throw(ArgumentError(
         "$caller: revolution #$de generatrix #$gde is not a full circle"))
     gxf=_iges_de_transform(types,params,bad,transforms,gde,caller)
     C=_iges_xf_apply(gxf,(xc,yc,zl),true)
     n=_iges_xf_apply(gxf,(0.0,0.0,1.0),false)
     all(isfinite,C) || throw(ArgumentError("$caller: arc #$gde is non-finite"))
     n=_brep_vunit(n,caller)
-    tol=1e-7*max(1.0,rl,sqrt(_brep_vdot(C,C)))
+    tol=1e-7*max(rl,sqrt(_brep_vdot(C,C)))
     # A torus generatrix circle lies in a plane through the revolution axis:
     # the axis direction is parallel to the circle plane and the axis itself
     # satisfies the plane equation.
@@ -3658,7 +3658,7 @@ function _iges_torus120(types,params,bad,transforms,de,ring,caller)
         av=_brep_vdot(d,axis)
         rv=_brep_vsub(d,(axis[1]*av,axis[2]*av,axis[3]*av))
         rho=sqrt(_brep_vdot(rv,rv))
-        abs((rho-R)^2+av*av-r2)<=1e-7*max(1.0,R*R,r2) && throw(ArgumentError(
+        abs((rho-R)^2+av*av-r2)<=1e-7*max(R*R,r2) && throw(ArgumentError(
             "$caller: trimmed surface-of-revolution faces are not " *
             "supported (full torus only)"))
     end

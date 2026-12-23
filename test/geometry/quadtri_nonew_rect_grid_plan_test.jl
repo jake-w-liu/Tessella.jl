@@ -191,12 +191,6 @@ end
         @test plan.cell_counts==counts
         @test plan.face_capacity==faces
         @test plan.diagonal_count==diagonals
-        for edge in eachindex(source.edges),interval in 1:N
-            c=Int(source.edge_cells[edge][1]);s=Int(source.edge_sides[edge][1])
-            state=Tuple(UInt8.(EXPORTED[Int(picks[c,interval])]["states"]))[s]
-            want=source.source_cells[c][s]==source.edges[edge][1] ? state : state==0 ? UInt8(0) : UInt8(3-state)
-            @test M._extrude_nonew_rect_grid_edge_state(plan,edge,interval)==want
-        end
     end
 end
 

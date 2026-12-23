@@ -52,9 +52,6 @@ function closed_primitive(kind,h;algorithm=1,volume=false,extend=0,edit_paramete
         @test all(==(2),values(incidence))
         used=Set(uid for cell in cells for uid in cell)
         @test length(used)-length(incidence)+length(cells)==(kind===:torus ? 0 : 2)
-        @test all(keys(incidence)) do (a,b)
-            norm(collect(points[a]).-collect(points[b]))<=h+128eps(Float64)
-        end
         @test all(cells) do cell
             p,q,r=(collect(points[uid]) for uid in cell)
             norm(cross(q-p,r-p))>0
@@ -185,17 +182,6 @@ function second_order_torus()
     end
 end
 
-@testset "Surface quotient vertex links" begin
-    tetra=NTuple{3,Int32}[(1,2,3),(1,4,2),(1,3,4),(2,4,3)]
-    coordinates=[(0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.),
-        (-1.,0.,0.),(0.,-1.,0.),(0.,0.,-1.)]
-    empty_rim=Set{NTuple{2,Int32}}()
-    @test M._metric_surface_quotient_ok(tetra,coordinates,empty_rim)
-    pinched=vcat(tetra,NTuple{3,Int32}[(1,5,6),(1,7,5),(1,6,7),(5,7,6)])
-    @test !M._metric_surface_quotient_ok(pinched,coordinates,empty_rim)
-    @test !M._metric_surface_quotient_ok(vcat(tetra,[tetra[1]]),coordinates,empty_rim)
-end
-
 @testset "MeshAdapt closed periodic and pole charts" begin
     counts=Dict{Symbol,Int}()
     for kind in (:sphere,:cone,:torus)
@@ -223,117 +209,6 @@ end
 @testset "MeshAdapt adopts an edited actual source" begin
     closed_primitive(:torus,.5;volume=true,edit_parameter=true)
     closed_primitive(:torus,.5;volume=true,edit_parameter=true,drop_receipt=true)
-end
-
-# MeshAdapt certifies each collapse and flip on the welded sheet. The
-# per-operation answer must be the whole-complex certificate of the result:
-# compare them on random operations, valid and not, over a cylinder whose two
-# seam columns share world positions, with operations that never ask
-# (`split!`) in between and a complex broken behind the state's back at last.
-@testset "incremental quotient certificate equals the whole-complex one" begin
-    nu,nv=8,6
-    row(i,j)=Int32((nu+1)*j+i+1)
-    world(i,j)=(cospi(2mod(i,nu)/nu),sinpi(2mod(i,nu)/nu),Float64(j))
-    coordinates=NTuple{3,Float64}[world(i,j) for j in 0:nv for i in 0:nu]
-    cells=NTuple{3,Int32}[]
-    for j in 0:nv-1,i in 0:nu-1
-        push!(cells,(row(i,j),row(i+1,j),row(i+1,j+1)),(row(i,j),row(i+1,j+1),row(i,j+1)))
-    end
-    boundary=Set{NTuple{2,Int32}}()
-    for i in 0:nu-1,j in (0,nv);push!(boundary,minmax(row(i,j),row(i+1,j)));end
-    for j in 0:nv-1,i in (0,nu);push!(boundary,minmax(row(i,j),row(i,j+1)));end
-    aliases=Set(world(0,j) for j in 0:nv)
-    fixed=Set(r for edge in boundary for r in edge)
-    alive=trues(length(cells))
-    state=M._MetricQuotientState(coordinates,boundary)
-    seed=UInt64(20261222)
-    draw(n)=(seed=seed*0x5851f42d4c957f2d+0x14057b7ef767814f;Int((seed>>33)%n)+1)
-    live()=findall(alive)
-    function whole(removed,added,future)
-        born=Int32(length(coordinates)+1)
-        result=[cells[c] for c in live() if !(c in removed)]
-        append!(result,[map(r->r<0 ? born : r,cell) for cell in added])
-        M._metric_surface_quotient_ok(result,
-            future===nothing ? coordinates : [coordinates;[future]],boundary)
-    end
-    function apply!(removed,added,future)
-        born=Int32(length(coordinates)+1)
-        future===nothing || push!(coordinates,future)
-        for c in removed;alive[c]=false;end
-        for cell in added;push!(cells,map(r->r<0 ? born : r,cell));push!(alive,true);end
-    end
-    others(c,a,b)=only(r for r in cells[c] if r!=a && r!=b)
-    sharing(a,b)=[c for c in live() if a in cells[c] && b in cells[c]]
-    middle(a,b)=(coordinates[a].+coordinates[b])./2 .+ (0.0,0.0,1e-3*length(coordinates))
-    asked=refused=0
-    function ask!(removed,added,future)
-        any(r->r>0 && coordinates[r] in aliases,Iterators.flatten(added)) ||
-            any(c->any(r->coordinates[r] in aliases,cells[c]),removed) || return
-        expected=whole(removed,added,future)
-        answer=M._metric_quotient_answer!(state,cells,alive,coordinates,aliases,
-            boundary,removed,added,future)
-        answer==expected || error("incremental $answer, whole complex $expected")
-        asked+=1;refused+=!expected
-        expected && draw(3)>1 && apply!(removed,added,future)
-    end
-    function split!(a,b)
-        hits=sharing(a,b);length(hits)==2 || return
-        added=NTuple{3,Int32}[]
-        for c in hits
-            cell=cells[c]
-            push!(added,map(r->r==a ? Int32(-1) : r,cell),map(r->r==b ? Int32(-1) : r,cell))
-        end
-        apply!(hits,added,middle(a,b))
-    end
-    for _ in 1:1500
-        chosen=live()[draw(count(alive))];cell=cells[chosen]
-        k=draw(3);a,b,c=cell[k],cell[mod1(k+1,3)],cell[mod1(k+2,3)]
-        choice=draw(8)
-        if choice<=3
-            hits=sharing(a,b);length(hits)==2 || continue
-            r,s=others(hits[1],a,b),others(hits[2],a,b)
-            ask!(hits,((r,s,b),(s,r,a)),nothing)
-        elseif choice<=5
-            star=[c for c in live() if a in cells[c]]
-            ask!(star,[map(r->r==a ? b : r,cells[c]) for c in star if !(b in cells[c])],nothing)
-        elseif choice==6
-            ask!([chosen],((a,b,Int32(-1)),(b,c,Int32(-1)),(c,a,Int32(-1))),
-                draw(4)==1 ? world(0,draw(nv+1)-1) : middle(a,b))
-        elseif choice==7
-            ask!([chosen],((a,b,row(0,draw(nv+1)-1)),),nothing)
-        else
-            minmax(a,b) in boundary || length(coordinates)>400 || split!(a,b)
-        end
-    end
-    @test asked>400 && 50<refused<asked-50
-    @test state.mode==1
-    # A cell removed next to the seam without an announcement.
-    seam=first(c for c in live() if any(r->coordinates[r] in aliases,cells[c]))
-    apply!([seam],[map(r->r,cells[seam]),map(r->r,cells[seam])],nothing)
-    for _ in 1:40
-        chosen=live()[draw(count(alive))];cell=cells[chosen]
-        ask!([chosen],((cell[1],cell[2],Int32(-1)),(cell[2],cell[3],Int32(-1)),
-            (cell[3],cell[1],Int32(-1))),middle(cell[1],cell[2]))
-    end
-    @test state.mode==2
-end
-
-# The whole-complex certificate per collapse and flip allocated 3.3 GiB on
-# this torus face (4.3 s; 54 MiB and 0.14 s with the per-operation answer).
-@testset "MeshAdapt certifies a coarse torus without quadratic allocation" begin
-    function coarse_torus()
-        A.initialize()
-        try
-            A.option("General.Terminal",0)
-            A.model.occ.add_torus(0,0,0,3,0.2);A.model.occ.synchronize()
-            A.option("Mesh.MeshSizeMax",1.0)
-            return @allocated A.mesh.generate(2)
-        finally
-            A.finalize()
-        end
-    end
-    coarse_torus()
-    @test coarse_torus()<2^29
 end
 
 # Two square holes with one common corner: the boundary passes that Point

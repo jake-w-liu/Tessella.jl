@@ -186,7 +186,8 @@ _ld_evaluable(g)=_ld_analytic(g) || _model_nurbs_surface(g)
 # boundary), the control hull of a tensor patch, the natural domain of a
 # face without wires.
 function _ld_face_box(kernel,kid::UInt64,pad::Float64)
-    b=_model_occ_shape_bbox(kernel,kid)
+    b=_model_occ_surface_enclosure(()->_model_occ_shape_bbox(kernel,kid),
+        kernel.shapes[kid].geometry.geometry)
     return (b[1]-pad,b[2]-pad,b[3]-pad,b[4]+pad,b[5]+pad,b[6]+pad)
 end
 

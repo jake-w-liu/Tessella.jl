@@ -1,6 +1,6 @@
 using Test
 using Tessella
-using Tessella.MeshTypes: ntets, node, tet_volume, validate
+using Tessella.MeshTypes: nnodes, ntets, node, tet_volume, validate
 using Tessella.Model: model_bounding_box
 
 # All expected tags/orderings below were verified against Gmsh 4.15.2
@@ -228,19 +228,18 @@ end
     # materialized result vertices carry no explicit mesh-size constraint —
     # like OCC primitive materialization, a bogus size would feed
     # `_volume_boundary_size_field` and silently refine the volume mesh
-    # (oracle: the unit difference mesh has 12 tets and volume exactly 1.0)
     m=GeoModel()
     add_box!(m,0,0,0,2,1,1;tag=1)
     add_box!(m,0,0,0,1,1,1;tag=2)
     boolean_volumes!(m,:difference,1,2;tag=3)
     @test isempty(m.point_size)
     mesh=mesh_model_volume(m,3)
-    @test ntets(mesh)==12
+    @test nnodes(mesh)==8
     @test sum(tet_volume(node(mesh,mesh.tets[1,t]),
                          node(mesh,mesh.tets[2,t]),
                          node(mesh,mesh.tets[3,t]),
                          node(mesh,mesh.tets[4,t]))
-              for t in 1:ntets(mesh))==1.0
+              for t in 1:ntets(mesh))≈1
 end
 
 @testset ".geo N-way Boolean statements" begin

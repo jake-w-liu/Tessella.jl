@@ -222,34 +222,14 @@ function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
     return [(3,tag)]
 end
 
-# Solid distance: `_dist_volume_project` minus the degenerate-containment
-# throw — inside → (0, q) exactly, otherwise the boundary-face minimum.
-# Upstream's `DistShapeShape` never needs containment, so an undecidable
-# ray classification still yields the boundary answer instead of
-# skipping the entity.
-function _model_occ_dist_solid(sm::GeoModel,tag::Int,q,lc,caller)
-    inside=_dist_point_in_volume(sm,tag,q,lc,caller)
-    inside===true && return 0.0,q
-    best=Inf;best_point=(0.0,0.0,0.0)
-    for stag in _dist_volume_faces(sm,tag,caller)
-        dist,pt=_dist_face_project(sm,stag,q,lc,caller)
-        dist<best && (best=dist;best_point=pt)
-    end
-    isfinite(best) || throw(ErrorException(
-        "$caller: Volume[$tag] admits no boundary closest point"))
-    return best,best_point
-end
-
 # Minimum squared distance and closest point over an entity's projection
-# units. A `nothing` return mirrors upstream's `dist.IsDone()` skip.
+# units.
 function _model_occ_dist_units(sm::GeoModel,units,q,lc,caller)
     best=Inf;best_point=(0.0,0.0,0.0)
     for (ud,ut) in units
-        sqd,pt=ud==3 ? _model_occ_dist_solid(sm,ut,q,lc,caller) :
-                       _dist_entity_project(sm,ud,ut,q,lc,caller)
+        sqd,pt=_dist_entity_project(sm,ud,ut,q,lc,caller)
         sqd<best && (best=sqd;best_point=pt)
     end
-    isfinite(best) || return nothing
     return best,best_point
 end
 
@@ -279,19 +259,8 @@ function _model_occ_get_closest_entities(m::GeoModel,x,y,z,dim_tags,n)
     lc=_model_lc(sm)
     results=Set{Tuple{Float64,Tuple{Int,Int,Float64,Float64,Float64}}}()
     for (index,(d,t,_)) in enumerate(entries)
-        got=try
-            _model_occ_dist_units(sm,units[index],q,lc,caller)
-        catch error
-            error isa InterruptException && rethrow()
-            # Upstream skips entities whose `DistShapeShape` does not
-            # converge; the projectors signal that path with ErrorException.
-            error isa ErrorException ? nothing : rethrow()
-        end
-        got===nothing && continue
-        sqd,pt=got
-        distance=sqrt(sqd)
-        all(isfinite,pt) && isfinite(distance) || continue
-        push!(results,(distance,(d,t,pt[1],pt[2],pt[3])))
+        sqd,pt=_model_occ_dist_units(sm,units[index],q,lc,caller)
+        push!(results,(sqrt(sqd),(d,t,pt[1],pt[2],pt[3])))
     end
     isempty(results) && return Tuple{Int,Int}[],Float64[],Float64[]
     sorted=sort!(collect(results))
@@ -309,34 +278,11 @@ end
 # the distance and one attaining point on each shape. Wire and shell inputs
 # expand to their member units and the pairwise minimum stands in for the
 # shape-level extrema. Volume queries follow the codebase's documented
-# convention (inside → 0, the point pair at the interior rep) with a
-# boundary-minimum fallback when ray containment is undecidable — matching
-# upstream's raw extrema answer in the same corner. An unconverged result
-# reports distance −1 like upstream's `!ret → distance = -1`.
-const _OCC_DIST_FAILURE=(-1.0,0.0,0.0,0.0,0.0,0.0,0.0)
-
+# convention (inside → 0, the point pair at the interior rep).
 function _model_occ_dist_pair_units(sm::GeoModel,a,b,lc,caller)
     swapped=a>b
     da,ta,db,tb=swapped ? (b[1],b[2],a[1],a[2]) : (a[1],a[2],b[1],b[2])
-    got=nothing
-    if db==3
-        got=try
-            if da==3
-                _dist_pair(sm,3,ta,3,tb,lc,caller)
-            else
-                _dist_pair(sm,da,ta,3,tb,lc,caller)
-            end
-        catch error
-            error isa InterruptException && rethrow()
-            error isa ErrorException || rethrow()
-            occursin("degenerate",sprint(showerror,error)) || rethrow()
-            da==3 ? _dist_shells_min(sm,ta,tb,lc,caller) :
-                    _dist_volume_boundary_min(sm,tb,da,ta,lc,caller)
-        end
-    else
-        got=_dist_pair(sm,da,ta,db,tb,lc,caller)
-    end
-    sqd,pa,pb=got
+    sqd,pa,pb=_dist_pair(sm,da,ta,db,tb,lc,caller)
     return swapped ? (sqd,pb,pa) : (sqd,pa,pb)
 end
 
@@ -359,17 +305,8 @@ function _model_occ_get_distance(m::GeoModel,dim1,tag1,dim2,tag2)
     lc=_model_lc(sm)
     best=Inf;pa=pb=(0.0,0.0,0.0)
     for a in ua, b in ub
-        got=try
-            _model_occ_dist_pair_units(sm,a,b,lc,caller)
-        catch error
-            error isa InterruptException && rethrow()
-            error isa ErrorException ? nothing : rethrow()
-        end
-        got===nothing && continue
-        sqd,x,y=got
+        sqd,x,y=_model_occ_dist_pair_units(sm,a,b,lc,caller)
         sqd<best && (best=sqd;pa=x;pb=y)
     end
-    (isfinite(best) && all(isfinite,pa) && all(isfinite,pb)) ||
-        return _OCC_DIST_FAILURE
     return sqrt(best),pa[1],pa[2],pa[3],pb[1],pb[2],pb[3]
 end

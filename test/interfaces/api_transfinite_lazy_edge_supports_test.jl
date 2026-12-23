@@ -36,28 +36,6 @@ function _tf_block(op)
     end
 end
 
-@testset "Lazy edge support tables build once, as the eager merge would" begin
-    API = Tessella.API
-    K = NTuple{2,Int32}; V = Tuple{Int,Int32}
-    first = Dict{K,V}((Int32(1), Int32(2)) => (3, Int32(5)), (Int32(2), Int32(3)) => (2, Int32(7)))
-    second = Dict{K,V}((Int32(1), Int32(2)) => (1, Int32(4)))
-    builds = Ref(0)
-    lazy = API._LazySupportTable(() -> (builds[] += 1; copy(first)))
-    remaps = Any[Int32[3, 1, 2], Int32[3, 1]]
-    merged = API._merged_edge_supports(Any[lazy, second], remaps)
-    @test merged isa API._LazySupportTable && API._support_unbuilt(merged)
-    @test builds[] == 0 && API._support_unbuilt(lazy)
-    eager = API._merge_edge_tables(Any[first, second], remaps)
-    @test Dict(merged) == eager
-    @test eager[(Int32(1), Int32(3))] == (1, Int32(4))  # the lower dimension owns it
-    @test builds[] == 1 && length(merged) == 2 && length(lazy) == 2 && builds[] == 1
-    # Two owners of one dimension: the build raises the eager merge's error.
-    clash = Dict{K,V}((Int32(1), Int32(2)) => (3, Int32(9)))
-    pending = API._merged_edge_supports(Any[API._LazySupportTable(() -> copy(first)), clash],
-                                        Any[Int32[1, 2, 3], Int32[1, 2]])
-    @test_throws ArgumentError length(pending)
-end
-
 @testset "Transfinite block edge owners after refine and set_order" begin
     @test _tf_block(:refine) == (343, [(5, 216)], 125)
     @test _tf_block(:order2) == (343, [(12, 27)], 125)

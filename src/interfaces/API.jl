@@ -257,6 +257,9 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Mesh.Algorithm"=>6.0,
     "Mesh.Algorithm3D"=>1.0,
     "Mesh.AlgorithmSwitchOnFailure"=>1.0,
+    "Mesh.RefineSteps"=>10.0,
+    "Mesh.CheckSurfaceNormalValidity"=>1.0,
+    "Mesh.CrossFieldClosestPoint"=>1.0,
     "Mesh.Optimize"=>1.0,
     "Mesh.OptimizeThreshold"=>0.3,
     "Mesh.OptimizeNetgen"=>0.0,
@@ -315,6 +318,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Mesh.TransfiniteTri"=>0.0,
     "Mesh.MeshSizeFromPoints"=>1.0,
     "Mesh.MeshSizeFromCurvature"=>0.0,
+    "Mesh.MeshSizeFromCurvatureIsotropic"=>0.0,
     "Mesh.LcIntegrationPrecision"=>1.0e-9,
     "Mesh.MinLineNodes"=>2.0,
     "Mesh.MinCircleNodes"=>7.0,
@@ -338,7 +342,9 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Mesh.MeshOnlyVisible"=>0.0,
     "Mesh.MaxRetries"=>10.0,
     "Mesh.RandomSeed"=>1.0,
+    "Mesh.RandomFactor"=>1e-9,
     "Mesh.RandomFactor3D"=>1e-12,
+    "Mesh.SmoothRatio"=>1.8,
     "Mesh.Renumber"=>1.0,
     "Mesh.SaveAll"=>0.0,
     "Mesh.ReadGroupsOfElements"=>1.0,
@@ -1049,7 +1055,8 @@ function option(name::AbstractString, value::Real)
                         "Mesh.ReadGroupsOfElements","Mesh.SaveGroupsOfElements",
                         "Mesh.SaveGroupsOfNodes","Mesh.StlOneSolidPerSurface",
                         "Mesh.Algorithm","Mesh.Algorithm3D","Mesh.SecondOrderLinear",
-                        "Mesh.AlgorithmSwitchOnFailure",
+                        "Mesh.AlgorithmSwitchOnFailure","Mesh.RefineSteps",
+                        "Mesh.CheckSurfaceNormalValidity","Mesh.CrossFieldClosestPoint",
                         "Mesh.SubdivisionAlgorithm",
                         "Mesh.SecondOrderIncomplete","Mesh.RecombineOptimizeTopology",
                         "Mesh.Recombine3DAll","Mesh.Recombine3DLevel",
@@ -1105,10 +1112,12 @@ function option(name::AbstractString, value::Real)
             # Free finite doubles — the relocation band requires min < max,
             # enforced where the pass runs.
             v=_geo_option_store_value("Mesh",String(last(split(key,'.'))),v,"API.option")
+        elseif key=="Mesh.MeshSizeFromCurvatureIsotropic"
+            v=_geo_option_store_value("Mesh","MeshSizeFromCurvatureIsotropic",v,"API.option")
         elseif key=="Mesh.RandomSeed"
             v=_geo_option_store_value("Mesh","RandomSeed",v,"API.option")
-        elseif key=="Mesh.RandomFactor3D"
-            # Native storage retains this finite double, including zero.
+        elseif key in ("Mesh.RandomFactor","Mesh.RandomFactor3D","Mesh.SmoothRatio")
+            # Native storage retains these finite doubles.
         elseif key=="Mesh.OptimizePyramids"
             # Native storage retains this finite double; negative values select
             # normal-offset Pyramid births instead of Pyramid relocation.
@@ -2556,38 +2565,6 @@ struct _RemapEdgeBuild
 end
 (build::_RemapEdgeBuild)()=_api_remap_edge_supports(build.table,build.mesh,build.primary_map)
 
-# The edge table of merged classified parts: part `i`'s edges through
-# `remaps[i]`, inserted part by part. Unbuilt when a part's table is.
-function _merge_edge_tables(tables,remaps)
-    edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
-    conflicts=Set{NTuple{2,Int32}}()
-    capacity=0
-    for table in tables
-        capacity=Base.checked_add(capacity,length(table))
-    end
-    sizehint!(edges,capacity)
-    for (table,remap) in zip(tables,remaps)
-        for (key,owner) in table
-            _api_support_insert!(edges,conflicts,minmax(remap[key[1]],remap[key[2]]),owner)
-        end
-    end
-    _api_check_support_conflicts(conflicts,(),())
-    return edges
-end
-
-struct _MergedEdgeBuild
-    tables::Vector{Any}
-    remaps::Vector{Any}
-end
-(build::_MergedEdgeBuild)()=_merge_edge_tables(build.tables,build.remaps)
-
-function _merged_edge_supports(tables::Vector{Any},remaps::Vector{Any})
-    for table in tables
-        _support_unbuilt(table) && return _LazySupportTable(_MergedEdgeBuild(tables,remaps))
-    end
-    return _merge_edge_tables(tables,remaps)
-end
-
 function _api_rebind_class(class,mesh::Mesh;
         node_entities=class.node_entities,seg_entities=class.seg_entities,
         tri_entities=class.tri_entities,tet_entities=class.tet_entities,
@@ -2606,13 +2583,8 @@ end
 
 function _classify_cached_mesh(m::GeoModel,mesh::Mesh,dim::Int,tag::Int,
                                cache::Mesh;_extrude_scope=nothing,_mesh_input=nothing)
-    classified=try
-        dim==2 ? model_to_mixed(m,mesh,tag;_extrude_scope=_extrude_scope) :
-                 model_to_mixed(m,mesh,dim,tag;_extrude_scope=_extrude_scope,_mesh_input)
-    catch err
-        err isa InterruptException && rethrow()
-        return nothing
-    end
+    classified=dim==2 ? model_to_mixed(m,mesh,tag;_extrude_scope=_extrude_scope) :
+        model_to_mixed(m,mesh,dim,tag;_extrude_scope=_extrude_scope,_mesh_input)
     data=classified.entity_data
     data===nothing && return nothing
     length(data.node_entities)==nnodes(mesh) || return nothing
@@ -3116,6 +3088,9 @@ function _generation_meshing_options(order::Int)
     return (algorithm_2d=Int(OPTIONS["Mesh.Algorithm"]),
         algorithm_3d=Int(OPTIONS["Mesh.Algorithm3D"]),
         algorithm_switch_on_failure=!iszero(OPTIONS["Mesh.AlgorithmSwitchOnFailure"]),
+        refine_steps=Int(OPTIONS["Mesh.RefineSteps"]),
+        check_surface_normal_validity=!iszero(OPTIONS["Mesh.CheckSurfaceNormalValidity"]),
+        cross_field_closest_point=!iszero(OPTIONS["Mesh.CrossFieldClosestPoint"]),
         flexible_transfinite=!iszero(OPTIONS["Mesh.FlexibleTransfinite"]),
         lc_factor=OPTIONS["Mesh.MeshSizeFactor"],
         recombine_all=!iszero(OPTIONS["Mesh.RecombineAll"]),
@@ -3141,6 +3116,9 @@ function _apply_generation_meshing_options!(m::GeoModel,settings)
     m.meshing.algorithm_2d=settings.algorithm_2d
     m.meshing.algorithm_3d=settings.algorithm_3d
     m.meshing.algorithm_switch_on_failure=settings.algorithm_switch_on_failure
+    m.meshing.refine_steps=settings.refine_steps
+    m.meshing.check_surface_normal_validity=settings.check_surface_normal_validity
+    m.meshing.cross_field_closest_point=settings.cross_field_closest_point
     m.meshing.flexible_transfinite=settings.flexible_transfinite
     m.meshing.lc_factor=settings.lc_factor
     m.meshing.recombine_all=settings.recombine_all
@@ -4887,42 +4865,6 @@ function _model_mesh_record(m::GeoModel,dim::Int,tag::Int)
     record===nothing && return nothing
     _cache_covers_record(public,dim,tag) || return record
     return _record_uncovered_view(public,record)
-end
-
-# A cache-only node reference in a surviving record has no record coordinate
-# authority after higher-dimensional regeneration. Fresh labels prevent a
-# collision, but cannot establish a retained-node identity for that reference.
-function _validate_generated_cache_references(model,previous,caller;retained_nodes=Set{UInt64}())
-    previous===nothing && return nothing
-    public=_mesh_public_tags(previous)
-    if public===nothing
-        overlay=_high_order_overlay(previous)
-        count=overlay===nothing ? nnodes(previous) : nnodes(overlay)
-        public=_cache_public_tags(previous;node_count=count)
-    end
-    records=Model._discrete_mesh_records_model(model)
-    # Only tags owned by a record outright survive a regeneration. Record
-    # entries that merely mirror cache-published labels do not establish
-    # record identity, and elements already mirrored in the cache are
-    # rebuilt from the new cells rather than validated as raw records.
-    owned=Set{UInt64}()
-    for (_,record) in records, tag in record.node_tags
-        external=UInt64(tag)
-        haskey(public.node_indices,external) || push!(owned,external)
-    end
-    for ((dim,tag),record) in records,position in eachindex(record.element_nodes)
-        haskey(public.element_indices,UInt64(record.element_tags[position])) && continue
-        for node in record.element_nodes[position]
-            external=UInt64(node)
-            external in owned && continue
-            external in retained_nodes && continue
-            haskey(public.node_indices,external) || continue
-            throw(ArgumentError(
-                "$caller: surviving record ($dim,$tag) references prior cache-only " *
-                "node tag $node; regeneration has no retained-node identity for it"))
-        end
-    end
-    return nothing
 end
 
 # Removing a cache row must not leave a surviving raw cell without coordinates.
@@ -10382,30 +10324,6 @@ function _entity_record(m::GeoModel,dim::Int,tag::Int)
     return get(m.meshing.attached,(dim,tag),nothing)
 end
 
-function _entity_tri_elements(m::GeoModel,cached,class,dim::Int,tag::Int)
-    entries=Tuple{UInt64,Vector{UInt64}}[]
-    cache_cols=Int[]
-    # The P2 overlay publishes MSH9; its linear skeleton is not MSH2 input.
-    if cached isa Mesh && class!==nothing && _high_order_overlay(cached)===nothing
-        triangle_offset,_,_=_mesh_element_offsets(cached)
-        for column in eachindex(class.tri_entities)
-            class.tri_entities[column]==tag || continue
-            element=_cache_element_tag(class.public_tags,triangle_offset+column)
-            nodes=_cache_node_tags(class.public_tags,cached.tris[:,column])
-            push!(cache_cols,column)
-            push!(entries,(element,nodes))
-        end
-    end
-    record=_entity_record(m,dim,tag)
-    if record!==nothing
-        for index in eachindex(record.element_types)
-            record.element_types[index]==2 || continue
-            push!(entries,(record.element_tags[index],copy(record.element_nodes[index])))
-        end
-    end
-    return entries,cache_cols,record
-end
-
 # Global coordinates for public tag-addressed connectivity, including actual
 # native overlay rows and records that reference cache-owned nodes.
 function _mesh_node_coords(m::GeoModel,cached,tag::Integer)
@@ -10477,23 +10395,6 @@ function _recombine()
             _native_lookup_invalidate_locked!()
         return nothing
     end
-end
-
-# Corner-angle quality of a quadrangle in [0,1]: 1 for a rectangle, 0 when a
-# corner collapses. Each corner scores min(θ, π-θ)·2/π.
-function _quad_quality(coords::NTuple{4,NTuple{3,Float64}})
-    worst=1.0
-    for k in 1:4
-        a=coords[mod1(k-1,4)];b=coords[k];c=coords[mod1(k+1,4)]
-        u=(a[1]-b[1],a[2]-b[2],a[3]-b[3])
-        v=(c[1]-b[1],c[2]-b[2],c[3]-b[3])
-        nu=sqrt(u[1]^2+u[2]^2+u[3]^2);nv=sqrt(v[1]^2+v[2]^2+v[3]^2)
-        (nu>0 && nv>0) || return 0.0
-        cosine=clamp((u[1]*v[1]+u[2]*v[2]+u[3]*v[3])/(nu*nv),-1.0,1.0)
-        theta=acos(cosine)
-        worst=min(worst,min(theta,pi-theta)*2/pi)
-    end
-    return worst
 end
 
 include("APIQuadSplit.jl")
@@ -11920,12 +11821,7 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false,root::Int=BACKGR
                      OPTIONS["Mesh.MeshSizeFactor"],0,
                      Dict{Tuple{Int,Int},String}(),specs,
                      root,copy(BOUNDARY_LAYER_FIELDS[]))
-    bounds=try
-        model_bounding_box(m,-1,-1)
-    catch err
-        err isa InterruptException && rethrow()
-        nothing
-    end
+    bounds=isempty(model_entities(m)) ? nothing : model_bounding_box(m,-1,-1)
     function context_fields(spec,config,entities,_params)
         kind=lowercase(spec.kind)
         if kind=="postview"
@@ -12044,7 +11940,9 @@ function _session_mesh1d_options(m::GeoModel,caller::AbstractString)
         Ref(Model._model_native_random_seed(Int(OPTIONS["Mesh.RandomSeed"]))),
         OPTIONS["Mesh.RandomFactor3D"],Int(OPTIONS["Mesh.Optimize"]),
         OPTIONS["Mesh.OptimizeThreshold"],Int(OPTIONS["Mesh.OptimizeNetgen"]),
-        OPTIONS["Mesh.AnisoMax"])
+        OPTIONS["Mesh.AnisoMax"],OPTIONS["Mesh.RandomFactor"],
+        OPTIONS["Mesh.SmoothRatio"],
+        !iszero(OPTIONS["Mesh.MeshSizeFromCurvatureIsotropic"]))
 end
 
 # Decode the public blocked-coordinate layout through the same checked owned
@@ -12128,19 +12026,17 @@ generate(dim::Integer)=_generate(dim)
     generate_metric_surface(tag; max_metric_edge=1.0,
                             max_nodes=10_000_000, max_triangles=20_000_000)
 
-Mesh the model's single linear Plane Surface using its selected tensor-valued
-background field. This Tessella endpoint uses conforming interior-edge bisection
-and certifies each actual edge against the full metric at its endpoints and
-midpoint. Existing straight boundary Curve cells must already satisfy the bound;
-they are retained rather than split. Mesh size bounds and factor are applied once
-by the selected background wrapper. Mesh.Renumber and Mesh.SaveAll retain their
-usual publication semantics.
+Mesh the model's only Surface, a planar one, so that no edge is longer than
+`max_metric_edge` in the metric of the background field, read at both ends and at
+the middle of the edge. The method is that of Mesh.Algorithm 7, BAMG; edges still
+too long are then halved. The size limits and the size factor apply once.
 
-The first scope excludes Regions, transfinite or recombined Surfaces, extrusion,
-periodicity, embeddings, explicit Surface smoothing, and MeshOnlyEmpty/OnlyVisible.
-ElementOrder and held input cells must be first order. Failed production leaves
-the mesh, classifications and UID clocks unchanged. This endpoint does not
-select or implement native BAMG algorithm 7.
+Curves keep the Lines they have, which must meet the bound. Holes, embedded
+Points and Curves, and recombination are supported; with recombination the bound
+holds for the triangles before it. Regions, transfinite and extruded Surfaces,
+periodic slaves, elements above first order, MeshOnlyEmpty and MeshOnlyVisible
+are refused. Mesh.Renumber and Mesh.SaveAll have their usual meaning. If the call
+fails, the mesh and its tags are unchanged.
 """
 generate_metric_surface(tag;kwargs...)=_generate_metric_surface(tag;kwargs...)
 """Get a detached copy of the current mesh. Generated simplex meshes use the same node order as `generate`."""

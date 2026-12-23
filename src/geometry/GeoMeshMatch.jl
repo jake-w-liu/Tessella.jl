@@ -174,22 +174,6 @@ function _geo_match_box_score(a::NTuple{6,Float64},b::NTuple{6,Float64})
     return sqrt(s)
 end
 
-function _geo_match_model_box(m::GeoModel,dim::Int,tag::Int)
-    return try
-        Model._model_entity_bounding_box(m,dim,tag,"GeomMeshMatcher")
-    catch err
-        err isa InterruptException && rethrow();nothing
-    end
-end
-
-function _geo_match_model_boundary(m::GeoModel,dim::Int,tag::Int)
-    return try
-        Model.model_boundary(m,[(dim,tag)])
-    catch err
-        err isa InterruptException && rethrow();nothing
-    end
-end
-
 # Model point position — native points store their coordinate; discrete
 # points store their first node.
 function _geo_match_point_pos(m::GeoModel,tag::Int)
@@ -201,16 +185,14 @@ function _geo_match_point_pos(m::GeoModel,tag::Int)
     return (rec.node_coords[1,1],rec.node_coords[2,1],rec.node_coords[3,1])
 end
 
-# Lowest-scoring candidate, or the lowest tag on a score tie — deterministic
-# even when boxes are unavailable.
+# Lowest-scoring candidate, or the lowest tag on a score tie.
 function _geo_match_pick(candidates::Set{Int32},m::GeoModel,dim::Int,gtag::Int,
                          entities)
     length(candidates)==1 && return first(candidates)
-    box=_geo_match_model_box(m,dim,gtag)
+    box=Model._model_entity_bounding_box(m,dim,gtag,"GeomMeshMatcher")
     best=Inf;pick=Int32(0)
     for mtag in sort!(collect(candidates))
-        score=box===nothing ? 0.0 :
-            _geo_match_box_score(box,entities[(dim,mtag)].bbox)
+        score=_geo_match_box_score(box,entities[(dim,mtag)].bbox)
         (score<best || (score==best && (pick==0 || mtag<pick))) &&
             (best=score;pick=mtag)
     end
@@ -269,8 +251,7 @@ function _geo_match_entities(m::GeoModel,incoming::MixedMesh,tol::Float64,
     end
     e2e=Dict{Int,Int32}();matched_curves=0
     for gtag in model_baskets[2]
-        boundary=_geo_match_model_boundary(m,1,gtag)
-        boundary===nothing && continue
+        boundary=Model.model_boundary(m,[(1,gtag)])
         ep=Int[abs(p[2]) for p in boundary if p[1]==0]
         candidates=Set{Int32}()
         if isempty(ep) || allequal(ep)
@@ -292,8 +273,7 @@ function _geo_match_entities(m::GeoModel,incoming::MixedMesh,tol::Float64,
     # transferred) — mirror with a warning ──
     f2f=Dict{Int,Int32}();matched_faces=0
     for gtag in model_baskets[3]
-        boundary=_geo_match_model_boundary(m,2,gtag)
-        boundary===nothing && continue
+        boundary=Model.model_boundary(m,[(2,gtag)])
         required=Set{Int32}();complete=true
         for (bd,bt) in boundary
             bd==1 || continue
@@ -321,8 +301,7 @@ function _geo_match_entities(m::GeoModel,incoming::MixedMesh,tol::Float64,
     (isempty(model_baskets[4]) || isempty(bydim[4])) && return pairs
     matched_regions=0
     for gtag in model_baskets[4]
-        boundary=_geo_match_model_boundary(m,3,gtag)
-        boundary===nothing && continue
+        boundary=Model.model_boundary(m,[(3,gtag)])
         required=Set{Int32}();complete=true
         for (bd,bt) in boundary
             bd==2 || continue

@@ -309,12 +309,7 @@ function _discrete_face_linear_solve(n,rows,columns,values,rhs_u,rhs_v)
         for k in eachindex(values)
             A[rows[k],columns[k]]+=values[k]
         end
-        factor=try
-            LinearAlgebra.lu(A)
-        catch error
-            error isa InterruptException && rethrow()
-            return nothing
-        end
+        factor=LinearAlgebra.lu(A;check=false)
         LinearAlgebra.issuccess(factor) || return nothing
         return factor\rhs_u,factor\rhs_v
     end
@@ -421,12 +416,7 @@ function _discrete_face_check_planar(xyz,triangles,tolerance)
         lo=min.(lo,p);hi=max.(hi,p)
     end
     length(samples)>=3 || return nothing
-    frame=try
-        _gmsh_native_plane_small_svd_frame(samples)
-    catch error
-        error isa InterruptException && rethrow()
-        return nothing
-    end
+    frame=_gmsh_native_plane_small_svd_frame(samples)
     center=zeros(3)
     for point in samples,axis in 1:3
         center[axis]+=point[axis]
@@ -804,6 +794,8 @@ function (form::_DiscreteFaceForm)(u,v)
     du,dv=_discrete_face_first_derivatives(form.param,Float64(u),Float64(v))
     return (Mesh2D._gmsh_dot3(du,du),Mesh2D._gmsh_dot3(dv,du),Mesh2D._gmsh_dot3(dv,dv))
 end
+_gmsh_chart_du(form::_DiscreteFaceForm,u,v)=
+    first(_discrete_face_first_derivatives(form.param,Float64(u),Float64(v)))
 
 const _DiscreteFaceChart=_GmshRuledChart{_DiscreteFaceLift,_DiscreteFaceForm}
 
@@ -914,6 +906,7 @@ function _discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;
                                   size_field,element_high_water)
     product,physical=_gmsh_meshadapt_production(m,tag,source,limit,options,caller;
         lift=chart.lift,form=chart.form,plane=false,discrete=true,
+        normal=_GmshSurfaceNormal((u,v)->_discrete_face_first_derivatives(P,u,v)),
         background=_GmshMeshAdaptBackground(
             _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)),
         projection=_DiscreteFaceProjection(P),size_field,element_high_water)
@@ -929,10 +922,10 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
     P=_discrete_face_param(m,tag)
     P===nothing && throw(ArgumentError(
         "$caller: discrete Surface[$tag] has no parametrization"))
-    algorithm in (1,3,5,6) || throw(ArgumentError(
+    algorithm in (1,3,5,6,7,8) || throw(ArgumentError(
         "$caller: mesh algorithm $algorithm on parametrized discrete Surface[$tag] " *
         "is not implemented; supported: 1 (MeshAdapt), 3 (initial mesh only), " *
-        "5 (Delaunay), 6 (Frontal-Delaunay)"))
+        "5 (Delaunay), 6 (Frontal-Delaunay), 7 (BAMG), 8 (Frontal-Delaunay for Quads)"))
     authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
     chart=_discrete_face_chart(m,tag,P)
     source=_discrete_face_source(m,tag,authority,chart,caller)
@@ -951,21 +944,25 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
     trace=nothing
     if length(source.tags)!=3 && algorithm!=3
         sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,Int[])
-        background=_GmshRuledSurfaceBackground(chart,
+        background=algorithm==7 ? Returns(GMSH_MAX_SIZE) : _GmshRuledSurfaceBackground(chart,
             _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller))
         background_sizes=copy(sizes)
-        extend=_resolved_extend_from_boundary(m,2,tag)
+        extend=algorithm==7 ? 1 : _resolved_extend_from_boundary(m,2,tag)
         trace=Mesh2D._gmsh_surface_trace(T,inside,source.world,chart.lift,
             element_high_water,sizes,background_sizes,extend>0 || extend==-2;
             temporary_cells=count(inside),
-            metric=Mesh2D._GmshFirstFundamental(ground),initial)
+            metric=Mesh2D._GmshFirstFundamental(ground),initial,
+            cross=_gmsh_source_cross_field(m,algorithm,source,
+                (u,v)->_gmsh_chart_du(ground,u,v),caller))
         insertion=refine!(T;min_angle_deg=0,gmsh_insertion=true,
-            gmsh_algorithm=algorithm==5 ? :delaunay : :frontal,
+            gmsh_algorithm=_gmsh_refine_mode(algorithm),
             gmsh_extend_boundary=extend>0 || extend==-2,
             vertex_sizes=sizes,vertex_bgm=background_sizes,bgm_size=background,
             model_vertices=Int32[],
             gmsh_vertex_numbers=source.tags,gmsh_vertex_high_water=limit,
             return_vertex_numbers=true,_gmsh_surface_trace=trace)
+        algorithm==7 && ((T,insertion)=_gmsh_bamg_remesh!(m,tag,T,trace,source.tags,
+            insertion.vertex_high_water,length(source.tags),ground,options,size_field,caller))
         inside=insertion.interior;numbers=insertion.vertex_numbers
         limit=insertion.vertex_high_water
     end

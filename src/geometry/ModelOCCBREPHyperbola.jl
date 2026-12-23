@@ -42,10 +42,12 @@ function _occ_hyperbolic_full_map(mapping::_ModelOCCHyperbolicReparam)
     return _ModelOCCHyperbolicReparam(Float64[lo,hi],Float64[tanh((hi-lo)/4)])
 end
 
-function _occ_hyperbolic_surface_maps(geometry)
-    mappings=get(geometry,:reparam,(u=nothing,v=nothing))
-    return (u=mappings.u isa _ModelOCCHyperbolicReparam ? _occ_hyperbolic_full_map(mappings.u) : nothing,
-        v=mappings.v isa _ModelOCCHyperbolicReparam ? _occ_hyperbolic_full_map(mappings.v) : nothing)
+# From a swept surface's chart to the parameters of its B-spline form.
+function _occ_rational_surface_maps(geometry)
+    mappings=get(geometry,:reparam,nothing)
+    mappings===nothing && return (u=nothing,v=nothing)
+    full(map)=map isa _ModelOCCHyperbolicReparam ? _occ_hyperbolic_full_map(map) : map
+    return (u=full(mappings.u),v=full(mappings.v))
 end
 
 function _occ_hyperbolic_surface_axis(surface,axis,mapping,caller)
@@ -78,18 +80,17 @@ function _occ_hyperbolic_surface_axis(surface,axis,mapping,caller)
         surface.knots_u,full_knots,controls,weights)
 end
 
-function _model_occ_hyperbolic_surface_nurbs(geometry,caller)
+# The B-spline form of a surface with a chart: `GeomConvert` leaves the
+# rational parameters, on a single span along a hyperbola.
+function _model_occ_rational_surface_record(geometry,caller)
     mappings=geometry.reparam
     surface=geometry.patch.surface
     mappings.u isa _ModelOCCHyperbolicReparam &&
         (surface=_occ_hyperbolic_surface_axis(surface,1,mappings.u,caller))
     mappings.v isa _ModelOCCHyperbolicReparam &&
         (surface=_occ_hyperbolic_surface_axis(surface,2,mappings.v,caller))
-    remaining=(u=mappings.u isa _ModelOCCHyperbolicReparam ? nothing : mappings.u,
-        v=mappings.v isa _ModelOCCHyperbolicReparam ? nothing : mappings.v)
-    out=merge(geometry,(patch=_ModelNURBSSurface(:bspline,surface),))
-    return remaining==(u=nothing,v=nothing) ? Base.structdiff(out,(reparam=nothing,)) :
-        merge(out,(reparam=remaining,))
+    return merge(Base.structdiff(geometry,(reparam=nothing,)),
+        (patch=_ModelNURBSSurface(:bspline,surface),))
 end
 
 function _occ_pcurve_d2(pc::NamedTuple{(:brep_conversion2d,)},t::Float64)

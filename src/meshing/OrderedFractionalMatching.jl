@@ -196,14 +196,6 @@ function _fractional_singleton_state(g::_OrderedGraph)
     return s
 end
 
-function _fractional_singleton_perfect(g::_OrderedGraph)
-    s=_fractional_singleton_state(g)
-    s===nothing && return nothing
-    any(!iszero,s.cycle_owner) && return nothing
-    _certificate(g,s.mate,s.dual)
-    return s.mate
-end
-
 # Round each retained half-cycle onto the alternating parity its directed
 # ring stores: the vertex just before the smallest member in the published
 # orientation stays free and the remaining positions pair through the stored

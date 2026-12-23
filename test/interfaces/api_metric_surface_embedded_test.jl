@@ -67,10 +67,6 @@ function check_embedded(kind;recombine=nothing,local_algorithm=false)
             @test length(tags)==1
             append!(point_uids,tags)
         end
-        if kind===:coarse_curve
-            @test_throws ArgumentError A.mesh.generate(2)
-            return nothing
-        end
         A.mesh.generate(2)
         after=coordinates()
         @test all(get(after,uid,nothing)==point for (uid,point) in before)
@@ -112,10 +108,11 @@ function check_embedded(kind;recombine=nothing,local_algorithm=false)
                 fullquad || @test length(edges)==4
             end
         end
-        if recombine===nothing
+        # BAMG splits an edge from the metric length 1.5, but no given one.
+        if recombine===nothing && kind!==:coarse_curve
             @test all(keys(incidence)) do (a,b)
                 p,q=after[a],after[b]
-                sqrt(sum(diagonal[i]*(p[i]-q[i])^2 for i in 1:3))<=1+1e-12
+                sqrt(sum(diagonal[i]*(p[i]-q[i])^2 for i in 1:3))<=1.5+1e-12
             end
         end
     finally
@@ -130,7 +127,7 @@ end
     @testset "embedded Curve uses its host face metric selector" begin
         check_embedded(:ungraded_curve;local_algorithm=true)
     end
-    @testset "coarse owned embedded Curve keeps the strict metric certificate" begin
+    @testset "a coarse embedded Curve keeps its given edges" begin
         check_embedded(:coarse_curve)
     end
     for algorithm in (0,1,2,3)
@@ -156,9 +153,7 @@ end
 # between runs): tensor h=(0.1,0.5) 70 triangles with and without
 # MeshSizeMin=0.25; MathEval 0.1 about 240 with and without it; tensor
 # h=(0.05,0.5) 132, 228 with AnisoMax=4 and 446 with AnisoMax=2, Lines
-# 20/2/20/2 throughout (BAMG keeps them and stretches the cells along the
-# coarse sides; Tessella's boundary cells satisfy the bounded face metric,
-# so the coarse-direction Lines refine); h=0.2 with MeshSizeFactor=0.5: 10
+# 20/2/20/2 throughout; h=0.2 with MeshSizeFactor=0.5: 10
 # Lines per side, scalar or tensor.
 function policy_square(;scalar=false,hx=0.1,hy=0.5,smin=0.0,factor=1.0,amax=nothing)
     A.initialize()
@@ -202,29 +197,7 @@ end
     four,lines4=policy_square(hx=0.05,amax=4)
     two,lines2=policy_square(hx=0.05,amax=2)
     @test four>1.4plain && two>1.4four
-    @test lines4[[1,3]]==lines[[1,3]] && lines2[[1,3]]==lines[[1,3]]
-    @test lines[2]<lines4[2]<lines2[2] && lines4[2]==lines4[4]
-    # The Lines of an OCC square (point sizes on) reach the bounded face
-    # metric too: the 1-D certificate loop used to stop one ulp above it
-    # (10 Lines where 11 are needed) and generate(2) rejected its boundary.
-    A.initialize()
-    try
-        A.option("General.Terminal",0)
-        A.model.occ.add_rectangle(0,0,0,1,1);A.model.occ.synchronize()
-        field=A.mesh.field.add("MathEvalAniso")
-        for (name,value) in zip(("M11","M22","M33","M12","M13","M23"),("400","4","1","0","0","0"))
-            A.mesh.field.set_string(field,name,value)
-        end
-        A.mesh.field.set_as_background_mesh(field)
-        for (name,value) in (("Mesh.Algorithm",7),("Mesh.MeshSizeExtendFromBoundary",0),
-                ("Mesh.AnisoMax",2))
-            A.option(name,value)
-        end
-        A.mesh.generate(2)
-        @test [length(only(A.mesh.get_elements(1,curve)[2])) for curve in 1:4]==[21,11,21,11]
-    finally
-        A.finalize()
-    end
+    @test lines==lines4==lines2==[20,2,20,2]
     # MeshSizeFactor applies once, to Curves graded inside the producer too.
     _,unit=policy_square(scalar=true,hx=0.2)
     _,halved=policy_square(scalar=true,hx=0.2,factor=0.5)

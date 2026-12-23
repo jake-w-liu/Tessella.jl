@@ -190,15 +190,13 @@ SP(1,0,0){2};
             "-optimize","-optimize_netgen","-optimize_threshold","0.5",
             "-degree","2","-v","3","-nt","1","-nopopup","-o",algo_out])
         @test Tessella.validate(E.read_mixed_msh(algo_out)).ok
-        # `-algo bamg` selects the anisotropic (BAMG, `Mesh.Algorithm=7`)
-        # surface mesher — a real consumer since the metric-surface
-        # producer landed, and BAMG itself ships in Gmsh 4.15.2 (`BAMG
-        # succeeded` meshes the same square upstream). `delquad` (8)
-        # still has no implementation anywhere.
-        bamg_out=joinpath(directory,"bamg.msh")
-        Tessella.CLI.main([square_geo,"-2","-algo","bamg","-o",bamg_out])
-        @test Tessella.validate(E.read_mixed_msh(bamg_out)).ok
-        @test_throws ArgumentError Tessella.CLI.main([square_geo,"-2","-algo","delquad"])
+        # The anisotropic and the quad-aligned surface algorithms (7 and 8).
+        for name in ("bamg","delquad")
+            named_out=joinpath(directory,name*".msh")
+            Tessella.CLI.main([square_geo,"-2","-algo",name,"-o",named_out])
+            @test Tessella.validate(E.read_mixed_msh(named_out)).ok
+        end
+        @test_throws ArgumentError Tessella.CLI.main([square_geo,"-2","-algo","nosuch"])
 
         # -bin/-vmsh/-f route through the writer.
         bin_out=joinpath(directory,"bin.msh")

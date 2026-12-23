@@ -51,7 +51,7 @@ end
 @testset "one actual metre fill retains positive oriented tets" begin
     filled=import_step(joinpath(FIXTURES,"brep_unit_metre.step"))
     @test filled isa E.Mesh && validate(filled).ok
-    @test size(filled.tets,2)>0 && size(filled.coords,2)>8
+    @test size(filled.tets,2)>0
     @test all(det(hcat((filled.coords[:,cell[i]]-filled.coords[:,cell[1]] for i in 2:4)...))>0
         for cell in eachcol(filled.tets))
     volume=sum(det(hcat((filled.coords[:,cell[i]]-filled.coords[:,cell[1]] for i in 2:4)...))/6

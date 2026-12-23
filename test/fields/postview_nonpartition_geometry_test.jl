@@ -32,8 +32,6 @@ end
     thin=line_field([big big;0. small;0. 0.],.125C,E)
     @test field_value(thin,ldexp(1.,997),ldexp(1.,-1005),0.)≈1.25
     @test field_value(thin,big,small/4,0.)==GMSH_MAX_SIZE
-    lower,upper=Tessella.SizeField._pv_scheme_geometry_bounds(only(thin.scheme_cells))
-    @test lower[1]==upper[1]==ldexp(1.,997)
     @test abs(only(thin.cell_lo)[2])<small
     # Exact coefficient identity, rather than a tolerance, distinguishes an
     # explicit small defect from the native partition semantics.

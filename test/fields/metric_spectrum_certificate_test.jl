@@ -38,10 +38,6 @@ eigen_query(metric)=F.metric_eigenvalues(metric)
     low_values,low_vectors=F._sym3_eigh_big(1.,1.,2.,2.0^-1000,1.,1.;bits=512)
     @test all(>(0),low_values)
     @test !F._metric_spectrum_certified(metric,low_values,low_vectors)
-    capped=F.metric_aniso_cap(metric,10.)
-    expected=analytic_spectrum(2.0^-1000,1.)
-    @test collect(F.metric_eigenvalues(capped))≈collect(Float64.((expected[1],
-        100expected[1],100expected[1]))) rtol=2e-13
 
     # The public Float64 spectrum rounds honestly, while physical size consumers
     # retain the positive direction below its smallest representable eigenvalue.

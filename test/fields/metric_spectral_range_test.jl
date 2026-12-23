@@ -53,11 +53,6 @@ end
     @test F.directional_size(bounded,(0.,0.,0.),(1.,1.,1.))≈expected rtol=8eps(Float64)
     coarse_bounded=F.BoundedSize(field;size_min=1e-154)
     @test F.directional_size(coarse_bounded,(0.,0.,0.),(1.,1.,1.))≈1e-154 rtol=8eps(Float64)
-    smallest=R(a)-R(b);cap=smallest*R(4.5)^2
-    capped=F.metric_aniso_cap(metric,4.5)
-    @test capped.m11≈Float64((cap+2smallest)/3) rtol=8eps(Float64)
-    @test F.directional_size(FixedMetric(capped),(0.,0.,0.),(1.,1.,1.))≈physical_size(cap) rtol=8eps(Float64)
-    @test F.directional_size(FixedMetric(capped),(0.,0.,0.),(1.,-1.,0.))≈physical_size(smallest) rtol=8eps(Float64)
     @test_throws ArgumentError F.Metric3(a,a,a,1.1e308,1.1e308,1.1e308)
 end
 

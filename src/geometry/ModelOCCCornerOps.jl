@@ -104,7 +104,7 @@ function _occ_2df_line_circle(A,d,radius,c,ρ)
     rel=_arc_sub(A,c)
     λc=_dot3(rel,d)
     q2=_dot3(rel,rel)-λc*λc
-    q2>ρ*ρ+1e-12*max(1.0,ρ*ρ) && return out
+    q2>ρ*ρ+1e-12*ρ*ρ && return out
     h=sqrt(max(0.0,ρ*ρ-q2))
     for sgn in (1.0,-1.0)
         push!(out,_occ3_add(A,_occ3_scale(d,sgn*h-λc)))
@@ -120,7 +120,7 @@ function _occ_2df_circle_circle(c1,ρ1,c2,ρ2,n)
     e=_occ3_scale(dvec,1.0/d)
     a=(d*d+ρ1*ρ1-ρ2*ρ2)/(2d)
     h2=ρ1*ρ1-a*a
-    h2<-1e-12*max(1.0,ρ1*ρ1) && return out
+    h2<-1e-12*ρ1*ρ1 && return out
     h=sqrt(max(0.0,h2))
     base=_occ3_add(c1,_occ3_scale(e,a))
     m=_occ_cross(n,e)

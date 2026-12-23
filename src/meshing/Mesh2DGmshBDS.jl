@@ -50,11 +50,13 @@ mutable struct _GmshBDS
     # `degenerated`: a point that is a whole side of the parameter plane, along
     # u (1) or v (2): the pole of a sphere or the apex of a cone. 0 otherwise.
     degenerated::Vector{Int8}
+    # `config_modified`, read only while `_gmsh_bds_repair_normals!` runs.
+    modified::BitVector
 end
 _GmshBDS()=_GmshBDS(Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
     Float64[],Int[],Int8[],Int[],Vector{Int32}[],falses(0),Int32[],Int32[],
     Vector{Int32}[],falses(0),Int8[],NTuple{3,Int32}[],falses(0),falses(0),
-    Int32[],Int32[],Dict{Int,Int32}(),typemin(Int),Int32[],Int8[])
+    Int32[],Int32[],Dict{Int,Int32}(),typemin(Int),Int32[],Int8[],falses(0))
 
 struct _GmshBDSResult
     faces::Vector{NTuple{3,Int32}}
@@ -66,7 +68,7 @@ function _gmsh_bds_add_point!(m::_GmshBDS,id::Int,u,v,X,Y,Z;deg=Int8(-1),tag=0)
     push!(m.lc,_GMSH_BDS_MAX_LC);push!(m.lcbgm,_GMSH_BDS_MAX_LC);push!(m.id,id)
     push!(m.pdeg,Int8(deg));push!(m.ptag,tag);push!(m.pedges,Int32[])
     push!(m.pdeleted,false);push!(m.counterpart,Int32(0))
-    push!(m.degenerated,Int8(0))
+    push!(m.degenerated,Int8(0));push!(m.modified,true)
     p=Int32(length(m.u));m.by_id[id]=p
     m.maxpoint=max(m.maxpoint,id)
     return p
@@ -230,8 +232,11 @@ end
 
 # `BDS_Mesh::swap_edge`. `quality` selects `BDS_SwapEdgeTestQuality(true)`
 # (delaunayizeBDS asks with `false`); the small-triangle guard and the
-# parametric convexity test always apply.
-function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool;recover::Bool=false)
+# parametric convexity test always apply. With `normal`, the surface normal in
+# the mesh's `orientation`, it is `BDS_SwapEdgeTestNormals`: the swap has to
+# turn the worse of the two triangles toward the normal.
+function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool;recover::Bool=false,
+                         normal=nothing,orientation::Float64=1.0)
     m.edge_deleted[e] && return false
     faces=m.edge_faces[e]
     length(faces)==2 || return false
@@ -240,15 +245,23 @@ function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool;recover::Bool=false)
     f0=faces[1];f1=faces[2]
     pts1=_gmsh_bds_nodes(m,f0)
     op0=_gmsh_bds_opposite(m,f0,p1,p2);op1=_gmsh_bds_opposite(m,f1,p1,p2)
-    orientation=0
+    direction=0
     for i in 1:3
         if pts1[i]==p1
-            orientation=pts1[mod1(i+1,3)]==p2 ? 1 : -1
+            direction=pts1[mod1(i+1,3)]==p2 ? 1 : -1
             break
         end
     end
-    if quality
-        qa1,qa2,qb1,qb2=orientation==1 ?
+    if normal!==nothing
+        any(p->m.modified[p],(p1,p2,op0,op1)) || return false
+        value(a,b,c)=orientation*_gmsh_bds_gamma(m,a,b,c)*
+            _gmsh_bds_normal_cosine(m,normal,a,b,c)
+        old,new=direction==1 ?
+            (min(value(p1,p2,op0),value(p2,p1,op1)),min(value(p1,op1,op0),value(op1,p2,op0))) :
+            (min(value(p2,p1,op0),value(p1,p2,op1)),min(value(p1,op0,op1),value(op1,op0,p2)))
+        old<0.5 && old<new || return false
+    elseif quality
+        qa1,qa2,qb1,qb2=direction==1 ?
             (_gmsh_bds_gamma(m,p1,p2,op0),_gmsh_bds_gamma(m,p2,p1,op1),
              _gmsh_bds_gamma(m,p1,op1,op0),_gmsh_bds_gamma(m,op1,p2,op0)) :
             (_gmsh_bds_gamma(m,p2,p1,op0),_gmsh_bds_gamma(m,p1,p2,op1),
@@ -261,15 +274,17 @@ function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool;recover::Bool=false)
         Predicates.orient2(q1,(m.u[p1],m.v[p1]),q2)*
             Predicates.orient2(q1,q2,(m.u[p2],m.v[p2]))>0 || return false
     else
-        for p in (p1,p2)
-            d=m.pdeg[p];n=length(m.pedges[p])
-            d==2 && n<=4 && return false
-            0<=d<2 && n<=3 && return false
+        if normal===nothing
+            for p in (p1,p2)
+                d=m.pdeg[p];n=length(m.pedges[p])
+                d==2 && n<=4 && return false
+                0<=d<2 && n<=3 && return false
+            end
+            # BDS_SwapEdgeTestQuality: the new edge may not join two seam
+            # points or two degenerated ones.
+            (m.degenerated[op0]!=0 && m.degenerated[op1]!=0) && return false
+            (m.counterpart[op0]!=0 && m.counterpart[op1]!=0) && return false
         end
-        # BDS_SwapEdgeTestQuality: the new edge may not join two seam points
-        # or two degenerated ones.
-        (m.degenerated[op0]!=0 && m.degenerated[op1]!=0) && return false
-        (m.counterpart[op0]!=0 && m.counterpart[op1]!=0) && return false
         s1=abs(_gmsh_bds_area(m,p1,p2,op0));s2=abs(_gmsh_bds_area(m,p1,p2,op1))
         s3=abs(_gmsh_bds_area(m,p1,op0,op1));s4=abs(_gmsh_bds_area(m,p2,op0,op1))
         abs(s1+s2-s3-s4)>1e-12*(s3+s4) && return false
@@ -285,7 +300,7 @@ function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool;recover::Bool=false)
     ge=m.edge_deg[e]
     _gmsh_bds_del_edge!(m,e)
     new=_gmsh_bds_new_edge!(m,op0,op1)
-    if orientation==1
+    if direction==1
         _gmsh_bds_new_face!(m,p1_op1,p1_op2,new,g1)
         _gmsh_bds_new_face!(m,new,op2_p2,op1_p2,g2)
     else
@@ -293,6 +308,9 @@ function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool;recover::Bool=false)
         _gmsh_bds_new_face!(m,op2_p2,new,op1_p2,g2)
     end
     m.edge_deg[new]=ge
+    for p in (p1,p2,op0,op1)
+        m.modified[p]=true
+    end
     return true
 end
 
@@ -418,10 +436,11 @@ end
 # (BGM_MeshSize), its `closestPoint` as `project(x,guess)` (a
 # `_GmshKernelProjection` where Gmsh samples the ring instead), whether it is a
 # plane (edge lengths are chords) or discrete, Mesh.MeshSizeExtendFromBoundary,
-# whether Mesh.MeshSizeFromCurvature is on, and Mesh.MeshSizeFromPoints. A face
+# whether Mesh.MeshSizeFromCurvature is on, Mesh.MeshSizeFromPoints, and the
+# surface's `normal(u,v)` where Mesh.CheckSurfaceNormalValidity applies. A face
 # with a period or a seam also has its sampled boundary `domain` (segment ends)
 # and a point `far` outside it.
-Base.@kwdef struct _GmshMeshAdaptFace{L,B,P}
+Base.@kwdef struct _GmshMeshAdaptFace{L,B,P,N}
     lift::L
     bgm::B
     project::P
@@ -430,6 +449,7 @@ Base.@kwdef struct _GmshMeshAdaptFace{L,B,P}
     extend::Bool
     curvature::Bool=false
     from_points::Bool=true
+    normal::N=nothing
     domain::Vector{NTuple{2,Float64}}=NTuple{2,Float64}[]
     far::NTuple{2,Float64}=(0.0,0.0)
 end
@@ -939,8 +959,12 @@ function _gmsh_bds_project!(m::_GmshBDS,face,p::Int32,ring,kernel,E_unmoved)
     return false
 end
 
+# `BDS_Mesh::points`, in the order of their numbers.
+_gmsh_bds_points(m::_GmshBDS)=
+    sort!(Int32[q for q in eachindex(m.id) if !m.pdeleted[q]];by=q->m.id[q])
+
 function _gmsh_bds_smooth_pass!(m::_GmshBDS,face)
-    for p in sort!(Int32[q for q in eachindex(m.id) if !m.pdeleted[q]];by=q->m.id[q])
+    for p in _gmsh_bds_points(m)
         _gmsh_bds_smooth!(m,face,p,0.5)
     end
     return nothing
@@ -1007,6 +1031,58 @@ function _gmsh_bds_split_degenerated!(m::_GmshBDS,face)
     return m
 end
 
+# `_cos_N`: the cosine between a triangle and the surface at its barycenter.
+function _gmsh_bds_normal_cosine(m::_GmshBDS,normal,a::Int32,b::Int32,c::Int32)
+    n=_gmsh_bds_normal(m,a,b,c)
+    N=normal((m.u[a]+m.u[b]+m.u[c])/3.0,(m.v[a]+m.v[b]+m.v[c])/3.0)
+    return N[1]*n[1]+N[2]*n[2]+N[3]*n[3]
+end
+
+# `BDS_Face_Validity`.
+function _gmsh_bds_face_validity(m::_GmshBDS,normal,f)
+    a,b,c=_gmsh_bds_nodes(m,f)
+    (m.degenerated[a]!=0)+(m.degenerated[b]!=0)+(m.degenerated[c]!=0)<2 || return 1.0
+    return _gmsh_bds_gamma(m,a,b,c)*_gmsh_bds_normal_cosine(m,normal,a,b,c)
+end
+
+_gmsh_bds_neighboring_modified(m::_GmshBDS,p::Int32)=m.modified[p] ||
+    any(e->m.modified[_gmsh_bds_other(m,e,p)],m.pedges[p])
+
+# The last part of `refineMeshBDS`: up to nine rounds of swaps toward the
+# surface normal and smoothing around the triangles that lean away from it.
+function _gmsh_bds_repair_normals!(m::_GmshBDS,face)
+    invalid=count(f->_gmsh_bds_face_validity(m,face.normal,f)<0,m.triangles)
+    orientation=invalid>length(m.triangles)÷2 ? -1.0 : 1.0
+    for _ in 1:9
+        for f in m.triangles,p in _gmsh_bds_nodes(m,f)
+            m.modified[p]=false
+        end
+        bad=false
+        for f in m.triangles
+            orientation*_gmsh_bds_face_validity(m,face.normal,f)<=0.2 || continue
+            bad=true
+            for p in _gmsh_bds_nodes(m,f)
+                m.modified[p]=true
+            end
+        end
+        bad || break
+        original=length(m.edges);index=1
+        while index<=2*original && index<=length(m.edges)
+            e=m.edges[index];index+=1
+            m.edge_deleted[e] && continue
+            (_gmsh_bds_neighboring_modified(m,m.edge_p1[e]) ||
+             _gmsh_bds_neighboring_modified(m,m.edge_p2[e])) &&
+                _gmsh_bds_swap!(m,e,true;normal=face.normal,orientation)
+        end
+        _gmsh_bds_cleanup!(m)
+        for p in _gmsh_bds_points(m)
+            _gmsh_bds_neighboring_modified(m,p) &&
+                _gmsh_bds_smooth!(m,face,p,0.5) && (m.modified[p]=true)
+        end
+    end
+    return m
+end
+
 function _gmsh_bds_refine!(m::_GmshBDS,face,NIT::Int,nodal::Bool)
     MAXNP=m.maxpoint
     if nodal
@@ -1042,5 +1118,6 @@ function _gmsh_bds_refine!(m::_GmshBDS,face,NIT::Int,nodal::Bool)
         IT+=1
         (nb_split==0 && nb_collapse==0) && break
     end
+    face.normal===nothing || _gmsh_bds_repair_normals!(m,face)
     return nothing
 end

@@ -506,16 +506,7 @@ function _mixed_require_linear_cad(m,class,caller)
             if kind in (:ruled,:tric) && all(loop->
                     all(curve->get(m.curve_types,abs(curve),:line) in
                         (:line,:degenerate),m.loops[loop]),m.surfaces[tag])
-                planar=try
-                    parentmodule(@__MODULE__).Model._model_surface_plane(
-                        m,tag,caller;allow_ruled=true)
-                    true
-                catch err
-                    err isa InterruptException && rethrow()
-                    err isa ArgumentError || rethrow()
-                    false
-                end
-                planar && continue
+                Model._model_surface_plane_admission(m,tag,caller)===nothing || continue
             end
             throw(ArgumentError("$caller: native mixed quadratic CAD placement is not " *
                 "implemented for Surface[$tag] ($kind); curved surface and " *

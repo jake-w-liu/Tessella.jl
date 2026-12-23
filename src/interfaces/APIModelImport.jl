@@ -296,6 +296,9 @@ function _model_import_prepare_result(result,path,options,diagnostics;legacy=fal
     if extension==".geo"
         for (name,field) in (("Mesh.Algorithm",:algorithm_2d),("Mesh.Algorithm3D",:algorithm_3d),
                 ("Mesh.AlgorithmSwitchOnFailure",:algorithm_switch_on_failure),
+                ("Mesh.RefineSteps",:refine_steps),
+                ("Mesh.CheckSurfaceNormalValidity",:check_surface_normal_validity),
+                ("Mesh.CrossFieldClosestPoint",:cross_field_closest_point),
                 ("Mesh.Recombine3DAll",:recombine_3d_all),
                 ("Mesh.Recombine3DLevel",:recombine_3d_level),
                 ("Mesh.Recombine3DConformity",:recombine_3d_conformity),

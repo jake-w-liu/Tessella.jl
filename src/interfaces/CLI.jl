@@ -101,9 +101,10 @@ tetrahedra on 3-D models), matching Gmsh 4.15.2. -0 writes the executed
 model's unrolled .geo script to <stem>.geo_unrolled (or -o), matching Gmsh
 4.15.2 — periodic constraints and non-built-in entity kinds are dropped.
 Use -0 -o solid.step for closed, straight-edged planar solids in millimetres.
--aniso_max stores Mesh.AnisoMax (caps the 1-D background-mesh metric);
--rand/-smooth_ratio store Mesh.RandomFactor/Mesh.SmoothRatio; -clcurviso
-stores Mesh.MeshSizeFromCurvatureIsotropic; -ignore_periodicity stores
+-aniso_max sets Mesh.AnisoMax, the largest ratio of the sizes of a face mesh
+under a tensor field; -rand and -smooth_ratio set Mesh.RandomFactor and
+Mesh.SmoothRatio, the growth of the size along a Curve; -clcurviso sets
+Mesh.MeshSizeFromCurvatureIsotropic; -ignore_periodicity stores
 Mesh.IgnorePeriodicity. -bgm merges a .pos view file and uses its last view
 as the PostView background-mesh field.
 -combine combines input views with identical names into multi-time-step views
@@ -137,12 +138,8 @@ const _NUMERIC_FLAGS=Dict(
     "-degree"=>("Mesh.ElementOrder",:order),
     "-tol"=>("Geometry.Tolerance",:positive),
     "-clcurv"=>("Mesh.MeshSizeFromCurvature",:nonnegative),
-    # `Mesh.AnisoMax` is consumed by `metric_aniso_cap` on the 1-D BGM metric.
     "-aniso_max"=>("Mesh.AnisoMax",:finite),
     "-anisoMax"=>("Mesh.AnisoMax",:finite),
-    # `Mesh.RandomFactor`/`Mesh.SmoothRatio` are option stores upstream: the
-    # only documented consumer is the absent BAMG backend, so the flag's whole
-    # observable contract is the stored value.
     "-rand"=>("Mesh.RandomFactor",:finite),
     "-smooth_ratio"=>("Mesh.SmoothRatio",:finite),
     "-smoothRatio"=>("Mesh.SmoothRatio",:finite),
@@ -181,9 +178,6 @@ const _BOOLEAN_FLAGS=Dict(
     # reads; the flag stores 1 (the documented and compiled-in default).
     "-ignore_periodicity"=>"Mesh.IgnorePeriodicity",
     "-ignorePeriodicity"=>"Mesh.IgnorePeriodicity",
-    # `MeshSizeFromCurvatureIsotropic` forces isotropic curvature sizing —
-    # the only variant the 1-D curvature estimator computes, so the stored
-    # option is consistent with the produced grading.
     "-clcurviso"=>"Mesh.MeshSizeFromCurvatureIsotropic",
     "-term"=>"General.Terminal",
     # `-savePartTopology` writes `<name>_topology.pro` beside a partitioned
@@ -1920,7 +1914,7 @@ function _geo_stat_report(path::String,mode::Symbol,result,dim::Int,
         part=try
             geo_entity_mesh(result,2,tag)
         catch err
-            err isa InterruptException && rethrow()
+            err isa ArgumentError || rethrow()    # not meshed
             nothing
         end
         # Every cell of an entity part belongs to `tag` regardless of the

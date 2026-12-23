@@ -15,7 +15,7 @@ using Tessella.MeshTypes: Mesh, ntris, ntets, nnodes, validate, tet_volume, node
     @test validate(mesh).ok
     before=deepcopy(mesh)
     resolve(input)=Tessella.Model._model_projection_embedded_point_node(
-        model,input,10,1e-12,"test")
+        model,input,10,"test";atol=1e-12)
     @test resolve(mesh)==1
     @test mesh_crc(mesh)==mesh_crc(before)
     @test reinterpret(UInt64,vec(mesh.coords))==reinterpret(UInt64,vec(before.coords))

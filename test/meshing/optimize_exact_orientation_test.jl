@@ -54,7 +54,7 @@ end
     state = Ref(UInt64(5))
     draw() = (state[] = state[] * 6364136223846793005 + 1442695040888963407; (state[] >> 11) / 2.0^53)
     xs = [draw() for _ in 1:300]; ys = [draw() for _ in 1:300]; zs = [draw() for _ in 1:300]
-    T = M3.delaunay3d(xs, ys, zs; perturb=false)
+    T = M3.delaunay3d(xs, ys, zs)
     @test M3.optimize_flips!(T; passes=2) > 0
     holds(t, w) = any(k -> M3._vert(T, t, k) == w, 1:4)
     solid(t) = T.alive[t] && !M3._is_ghost_tet(T, t)

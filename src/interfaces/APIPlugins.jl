@@ -2686,7 +2686,7 @@ function _plugin_exec_matheval(spec::_PluginSpec,caller::AbstractString)
         return pgroup in try
             model_physical_groups_for_entity(slot.model,entity[1],entity[2])
         catch err
-            err isa InterruptException && rethrow()
+            err isa ArgumentError || rethrow()    # an entity of the mesh alone
             Int[]
         end
     end
@@ -3404,6 +3404,16 @@ function _plugin_exec_makesimplex(spec::_PluginSpec,caller::AbstractString)
     return nothing
 end
 
+# `GModel::bounds()`, or the box of the nodes for a mesh without geometry.
+function _plugin_bounds(slot,mesh)
+    if slot.model!==nothing && !isempty(model_entities(slot.model))
+        box=model_bounding_box(slot.model,-1,-1)
+        return collect(Float64,box[1:3]),collect(Float64,box[4:6])
+    end
+    size(mesh.coords,2)==0 && return fill(Inf,3),fill(-Inf,3)
+    return vec(minimum(mesh.coords;dims=2)),vec(maximum(mesh.coords;dims=2))
+end
+
 # ---- ModifyComponents -----------------------------------------------------------------
 
 # Evaluate the nine ModifyComponents expressions at one node; upstream
@@ -3729,14 +3739,12 @@ function _plugin_exec_field_from_amplitude_phase(spec::_PluginSpec,
     _plugin_check_single_mesh(aview,"FieldFromAmplitudePhase") || return nothing
     _plugin_check_single_mesh(pview,"FieldFromAmplitudePhase") || return nothing
     set_entity_visibility!(cslot.model,model_entities(cslot.model),0)
-    mixed=try
-        Elements.read_mixed_msh(meshfile)
-    catch err
-        err isa InterruptException && rethrow()
+    if !isfile(meshfile)
         _native_mesh_input_error_locked(
             "Unable to open file '$meshfile'")
         return nothing
     end
+    mixed=Elements.read_mixed_msh(meshfile)
     uslot=_new_slot(isempty(name_model) ? "fine" : name_model)
     uslot.mesh=mixed
     push!(MODEL_SLOTS,uslot)
@@ -4749,12 +4757,8 @@ function _plugin_exec_eigenvectors(spec::_PluginSpec,caller::AbstractString)
             for i in 1:3,j in 1:3
                 m[i,j]=element.vals[(s-1)*va*9+(node-1)*9+3*(i-1)+j]
             end
-            F=try
-                LinearAlgebra.eigen(m)
-            catch err
-                err isa InterruptException && rethrow()
-                ok=false;break
-            end
+            all(isfinite,m) || (ok=false;break)
+            F=LinearAlgebra.eigen(m)
             vals=F.values;vecs=F.vectors
             if any(v->imag(v)!=0,vals)
                 nbcomplex+=1
@@ -4894,25 +4898,7 @@ function _plugin_exec_meshvolume(spec::_PluginSpec,caller::AbstractString)
     _native_diagnostic_emit_locked(:info,
         "Mesh volume (physical $physical | dimension $dim): $vol")
     # Upstream writes the point at `GModel::current()->bounds().center()`.
-    lo=fill(Inf,3);hi=fill(-Inf,3)
-    if slot.model!==nothing
-        try
-            bbox=model_bounding_box(slot.model,-1,-1)
-            for a in 1:3
-                lo[a]=bbox[a];hi[a]=bbox[3+a]
-            end
-        catch err
-            err isa InterruptException && rethrow()
-        end
-    end
-    if any(!isfinite,lo)
-        lo=fill(Inf,3);hi=fill(-Inf,3)
-        for i in axes(mesh.coords,2),a in 1:3
-            v=mesh.coords[a,i]
-            v<lo[a] && (lo[a]=v)
-            v>hi[a] && (hi[a]=v)
-        end
-    end
+    lo,hi=_plugin_bounds(slot,mesh)
     center=any(!isfinite,lo) ? (0.0,0.0,0.0) : Tuple((lo.+hi)./2)
     _plugin_publish_list_view!("MeshVolume",["SP"],Dict("SP"=>1),
         Dict("SP"=>[center...,vol]),Float64[];caller)
@@ -5735,13 +5721,7 @@ function _plugin_exec_discerr(spec::_PluginSpec,caller::AbstractString)
         return x,y,z
     end
     function face_dist(entity,x,y,z)
-        closest,_=try
-            model_closest_point(model,2,entity,[x,y,z])
-        catch err
-            err isa InterruptException && rethrow()
-            return nothing
-        end
-        length(closest)>=3 || return nothing
+        closest,_=model_closest_point(model,2,entity,[x,y,z])
         return hypot(closest[1]-x,closest[2]-y,closest[3]-z)
     end
     for ent in sort!(collect(keys(byent)))
@@ -6407,21 +6387,16 @@ function _plugin_exec_homologypost(spec::_PluginSpec,caller::AbstractString)
             "and $(strings["PhysicalGroupsOfOperatedChains2"]) is the " *
             "indentity matrix")
         n=isqrt(length(matrix))
-        # determinant via Float64 LU like upstream fullMatrix<double>
-        detv=LinearAlgebra.det(_hompp_int_matrix(matrix,n))
+        factor=LinearAlgebra.lu(_hompp_int_matrix(matrix,n);check=false)
+        detv=LinearAlgebra.det(factor)
         det_i=Int(trunc(detv))
         (det_i==1 || det_i==-1) || _native_diagnostic_emit_locked(:warning,
             "Incidence matrix is not unimodular (det = $det_i)")
-        inverted=try
-            LinearAlgebra.inv(_hompp_int_matrix(matrix,n))
-        catch err
-            err isa InterruptException && rethrow()
-            nothing
-        end
-        inverted===nothing && begin
+        if !LinearAlgebra.issuccess(factor)
             _native_mesh_input_error_locked("Matrix is not unimodular")
             return nothing
         end
+        inverted=LinearAlgebra.inv(factor)
         # Truncate the Float64 inverse back into the integer matrix like
         # upstream `matrix.at(i*n+j) = m(i,j)`.
         for i in 1:n, j in 1:n
@@ -6910,7 +6885,7 @@ function _plugin_exec_nearfarfield(spec::_PluginSpec,caller::AbstractString)
             end
             ok=true
         catch err
-            err isa InterruptException && rethrow()
+            err isa Union{SystemError,Base.IOError} || rethrow()
         end
         ok || _native_mesh_input_error_locked(
             "Could not open file '$outfile'")
@@ -7546,24 +7521,7 @@ function _plugin_simple_partition_exec(spec::_PluginSpec,caller::AbstractString)
         "$caller: Plugin(SimplePartition) requires a mesh"))
     # Model bounds like upstream `m->bounds()`; pure meshes fall back to the
     # mesh coordinate extents.
-    lo=fill(Inf,3);hi=fill(-Inf,3)
-    bounds=try
-        model_bounding_box(slot.model,-1,-1)
-    catch err
-        err isa InterruptException && rethrow()
-        nothing
-    end
-    if bounds!==nothing
-        # Flat (xmin,ymin,zmin,xmax,ymax,zmax) like upstream `m->bounds()`.
-        for a in 1:3
-            lo[a]=bounds[a];hi[a]=bounds[3+a]
-        end
-    else
-        for i in axes(mesh.coords,2),a in 1:3
-            v=mesh.coords[a,i]
-            v<lo[a] && (lo[a]=v);v>hi[a] && (hi[a]=v)
-        end
-    end
+    lo,hi=_plugin_bounds(slot,mesh)
     # Upstream `mathEvaluator` binds variable `t`; the Tessella evaluator
     # binds `x`, so `t` rewrites to `x` (`u`/`v` stay illegal like upstream).
     progs=NTuple{3,Any}(SizeField.parse_matheval(
@@ -7675,12 +7633,7 @@ function _plugin_exec_gausspoints(spec::_PluginSpec,caller::AbstractString)
             get(public.element_tags,index,UInt64(index))
         spec_rec=msh_spec(Int(rec.element_type))
         spec_rec.family===:trih && continue
-        gauss=try
-            mesh_integration_points(Int(rec.element_type),"Gauss$order")
-        catch err
-            err isa InterruptException && rethrow()
-            continue
-        end
+        gauss=mesh_integration_points(Int(rec.element_type),"Gauss$order")
         # `pnt` points arrive flattened `[u1 v1 w1 u2 ...]`; evaluate the
         # element's own nodal basis there (upstream `e->pnt(u,v,w,p)`).
         pnt=gauss[1]
@@ -8582,17 +8535,10 @@ function _cbd_emit_edge!(data,m,class,n1::Int,n2::Int,mid::Int,ctag::Int,
     u_mid=_cbd_curve_parameter(m,class,mid,ctag,coords,caller)
     ua,ub=u1,u2
     if u_mid!==nothing
-        bounds=try
-            model_parametrization_bounds(m,1,ctag)
-        catch err
-            err isa InterruptException && rethrow()
-            nothing
-        end
         # bounds are per-dimension vectors; a curve's range is bounds[1][1]
         # …bounds[2][1].
-        if bounds!==nothing && length(bounds)>=2 &&
-                !isempty(bounds[1]) && !isempty(bounds[2]) &&
-                bounds[2][1]>bounds[1][1]
+        bounds=model_parametrization_bounds(m,1,ctag)
+        if bounds[2][1]>bounds[1][1]
             base=bounds[1][1]
             period=bounds[2][1]-bounds[1][1]
             l1=mod(u1-base,period)+base
@@ -8699,7 +8645,7 @@ function _plugin_exec_curvedbnddist(spec::_PluginSpec,caller::AbstractString)
         coords=mesh.coords
         for (msh,dim,_,cells,owners) in _cache_catalog(mesh,class)
             dim==2 || continue
-            spec2=try msh_spec(Int(msh)) catch; continue; end
+            spec2=msh_spec(Int(msh))
             spec2.order==2 || continue
             slots=_cbd_o2_edge_slots(spec2.family,Int(msh),caller)
             isempty(slots) && continue

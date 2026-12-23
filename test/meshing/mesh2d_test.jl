@@ -572,7 +572,7 @@ end
     # Ruppert loop its answer must equal an independent full scan over all
     # slots, and the cached sorted-constraint list must equal a fresh sort.
     using Tessella.Mesh2D: Triangulation, constrained_delaunay, classify_interior
-    using Tessella.Mesh2D: _find_bad, _find_encroached, _split_subsegment!
+    using Tessella.Mesh2D: _find_bad, _find_encroached!, _enc_candidates, _split_subsegment!
     using Tessella.Mesh2D: _needs_refine, _is_ghost_tri, _circumcenter2
     using Tessella.Mesh2D: _encroached_by_point, _insert_steiner!
     using Tessella.Mesh2D: _sorted_segs, _setflag!
@@ -599,7 +599,7 @@ end
     while steps<2000
         steps+=1
         @test _sorted_segs(T)==sort!(vcat(collect(T.seg),collect(T.internal)))
-        enc=_find_encroached(T)
+        enc=_find_encroached!(T,_enc_candidates(T))
         if enc!==nothing
             _split_subsegment!(T,enc[1],enc[2],interior,pointids)
             continue
@@ -630,7 +630,7 @@ end
     # of the sorted constraints is the oracle at every step and for probes in
     # and around the domain (including points outside the grid).
     using Tessella.Mesh2D: constrained_delaunay, classify_interior, _DiskIndex
-    using Tessella.Mesh2D: _find_bad, _find_encroached, _split_subsegment!
+    using Tessella.Mesh2D: _find_bad, _find_encroached!, _enc_candidates, _split_subsegment!
     using Tessella.Mesh2D: _circumcenter2, _encroached_by_point, _insert_steiner!
     xs=[0.0,3.0,3.0,0.0,1.0,1.4,1.4,1.0];ys=[0.0,0.0,2.0,2.0,0.5,0.5,1.2,1.2]
     T=constrained_delaunay(xs,ys,[(1,2),(2,3),(3,4),(4,1),(5,8),(8,7),(7,6),(6,5)])
@@ -647,7 +647,7 @@ end
             probe=(4.0*_nf(r)-0.5,3.0*_nf(r)-0.5)
             agree&=_encroached_by_point(T,probe)==_encroached_by_point(T,probe,index)
         end
-        enc=_find_encroached(T)
+        enc=_find_encroached!(T,_enc_candidates(T))
         if enc!==nothing
             _split_subsegment!(T,enc[1],enc[2],interior,pointids,nothing,nothing,Int32[],index)
             continue

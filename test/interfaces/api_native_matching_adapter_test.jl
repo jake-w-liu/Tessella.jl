@@ -112,15 +112,6 @@ end
     @test result.edges == [(1,1,100000),(2,1,100000)]
     @test result.selected == [2]
     @test result.physical_count == 0
-    @test M._native_recombine_matching(2,NamedTuple[],[(1,0),(2,0)],"safe null loop") == [(2,1)]
-    @test M._native_recombine_matching(0,NamedTuple[],Tuple{Int,Int}[],"empty") == Tuple{Int,Int}[]
-    @test M._native_recombine_matching(3,NamedTuple[],Tuple{Int,Int}[],"odd") === nothing
-    @test M._native_recombine_matching(4,[(first=1,second=2,cost=0)],
-        Tuple{Int,Int}[],"uncovered") === nothing
-    @test_throws ArgumentError M._native_recombine_matching(2,
-        [(first=1,second=3,cost=0)],Tuple{Int,Int}[],"invalid endpoint")
-    @test_throws ArgumentError M._native_recombine_matching(2,
-        [(first=1,second=2,cost=typemax(Int))],Tuple{Int,Int}[],"invalid cost")
 end
 
 function matching_measure(n)

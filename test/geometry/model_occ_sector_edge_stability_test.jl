@@ -49,9 +49,9 @@ end
     end
 end
 
-@testset "OCC sector: native plane boundary shares curved-kernel nodes bitwise" begin
+@testset "OCC sector: plane and curved faces share their rim nodes bitwise" begin
     m=_sector_model(3)
-    curved=M._model_occ_curved_surface_mesh(m,1,"test";initial_only=true)
+    curved=M.mesh_model_surface(m,1)
     cap=M.mesh_model_surface(m,2)
     shared=intersect(_coord_set(curved),_coord_set(cap))
     # Six arc parameters bound both faces at the top rim.

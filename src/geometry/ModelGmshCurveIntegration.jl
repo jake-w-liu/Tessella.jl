@@ -60,8 +60,11 @@ function _gmsh_curve_integration(evaluate,t0::Float64,t1::Float64,
     return points
 end
 
-function _gmsh_curve_smooth_primitive!(points,caller)
-    alpha=sqrt(1.8)
+# `smoothPrimitive`: the size may grow along the Curve by the square root of
+# `Mesh.SmoothRatio` per edge.
+function _gmsh_curve_smooth_primitive!(points,ratio::Float64,caller)
+    ratio>1 || throw(ArgumentError("$caller: Mesh.SmoothRatio must be above 1"))
+    alpha=sqrt(ratio)
     @inbounds for _ in 1:2001
         changed=false
         for i in 2:length(points)
@@ -226,7 +229,7 @@ function _model_native_line_grade_params(m::GeoModel,curve::Int,
     try
     # Upstream applies `smoothPrimitive` only away from BAMG (`algo2d !=
     # ALGO_2D_BAMG`); the aniso primitive is used as integrated.
-    mass=aniso ? points[end].p : _gmsh_curve_smooth_primitive!(points,caller)
+    mass=aniso ? points[end].p : _gmsh_curve_smooth_primitive!(points,options.smooth_ratio,caller)
     nedge=_gmsh_edge_count(mass,minimum,10_000_000,caller)
     if odd_nodes && iseven(nedge+1) && mass>0.75
         nedge<10_000_000 || throw(ArgumentError("$caller: native Line edge count exceeds capacity"))
@@ -298,7 +301,7 @@ function _model_occ_line_grade_params(m::GeoModel,curve::Int,occ,
     end
     points=_gmsh_curve_integration(evaluate,t0,t1,options.integration_precision,caller)
     try
-        mass=_gmsh_curve_smooth_primitive!(points,caller)
+        mass=_gmsh_curve_smooth_primitive!(points,options.smooth_ratio,caller)
         nedge=_gmsh_edge_count(mass,minimum,10_000_000,caller)
         if odd_nodes && iseven(nedge+1) && mass>0.75
             nedge<10_000_000 || throw(ArgumentError("$caller: OpenCASCADE Line edge count exceeds capacity"))

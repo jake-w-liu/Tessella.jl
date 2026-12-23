@@ -153,7 +153,7 @@ function _model_occ_convert_to_nurbs!(m::GeoModel,dim_tags,caller;
             hasproperty(converted,:native_type) &&
                 (converted=Base.structdiff(converted,(native_type=nothing,)))
             staged[id]=merge(record,(geometry=converted,))
-            mappings=get(converted,:analytic_chart,_occ_hyperbolic_surface_maps(record.geometry))
+            mappings=get(converted,:analytic_chart,_occ_rational_surface_maps(record.geometry))
             mappings==(u=nothing,v=nothing) || (surface_maps[id]=mappings)
         end
     end
@@ -451,9 +451,8 @@ end
 function _model_occ_nurbs_surface_record(geometry,caller)
     occ=get(geometry,:occ,nothing)
     if hasproperty(geometry,:patch)
-        mappings=_occ_hyperbolic_surface_maps(geometry)
-        mappings==(u=nothing,v=nothing) ||
-            return _model_occ_hyperbolic_surface_nurbs(geometry,caller)
+        _model_nurbs_reparametrized(geometry) &&
+            return _model_occ_rational_surface_record(geometry,caller)
         # Already-NURBS tensor record: a bezier patch renormalizes to a
         # B-spline like `GeomConvert`; anything else passes through.
         geometry.patch.family===:bezier || return geometry

@@ -586,11 +586,9 @@ end
 
 # The image `new` of the face record `old`, pointing where the image of the old
 # normal points. A reflection turns ∂u×∂v against it, and OpenCASCADE reverses the
-# face for that: a mirrored solid still points outwards. (A torus record keeps the
-# sense by negating its axis.)
+# face for that: a mirrored solid still points outwards.
 function _occ_carry_orientation(new,old,t::_AffineTransform)
-    turned=_linear_det(t.linear)<0 && get(old,:occ,nothing)!==:torus
-    reversed=xor(get(old,:reversed,false),turned)
+    reversed=xor(get(old,:reversed,false),_linear_det(t.linear)<0)
     return reversed==get(new,:reversed,false) ? new : merge(new,(reversed=reversed,))
 end
 
@@ -696,12 +694,6 @@ function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tens
             "$caller: transform is not representable on $what — " *
             "it requires an isotropic linear part"))
         axis=_occ_linear_apply(t,g.axis)
-        # Under a reflection the derived in-plane direction flips
-        # handedness; storing −T·axis keeps Y′ = T·Y so
-        # p′(u,v) = T·p(u,−v) — the [0,angle] sweep still runs from
-        # the start radial to the end radial (v traverses the closed
-        # tube, so negating it describes the same surface).
-        _linear_det(t.linear)<0 && (axis=.-axis)
         X=_occ_linear_apply(t,g.X)
         Y=_occ_linear_apply(t,g.Y)
         return (occ=:torus,
@@ -753,7 +745,7 @@ function _transform_occ_circle(g, t::_AffineTransform, caller, what)
     sx=sqrt(_dot(X,X)); sy=sqrt(_dot(Y,Y))
     (sx>0 && sy>0) || throw(ArgumentError(
         "$caller: transform collapses $what"))
-    tol=1e-12*max(1.0,sx*sx,sy*sy)
+    tol=1e-12*max(sx*sx,sy*sy)
     (abs(sx*sx-sy*sy)<=tol && abs(_dot(X,Y))<=tol) || throw(ArgumentError(
         "$caller: transform is not representable on $what — " *
         "it would warp the circle into an ellipse"))
@@ -787,7 +779,7 @@ function _transform_occ_ellipse(g, t::_AffineTransform, caller, what)
     sx=sqrt(_dot(X,X)); sy=sqrt(_dot(Y,Y))
     (sx>0 && sy>0) || throw(ArgumentError(
         "$caller: transform collapses $what"))
-    tol=1e-12*max(1.0,sx*sx,sy*sy)
+    tol=1e-12*max(sx*sx,sy*sy)
     abs(_dot(X,Y))<=tol || throw(ArgumentError(
         "$caller: transform is not representable on $what — " *
         "it would warp the ellipse off its axes"))
@@ -927,7 +919,7 @@ function _linear_isotropy(L::NTuple{9,Float64})
     d=(_dot(cols[1],cols[1]),_dot(cols[2],cols[2]),_dot(cols[3],cols[3]))
     s2=sum(d)/3
     s2>0 || return nothing
-    tol=1e-12*max(1.0,s2)
+    tol=1e-12*s2
     (abs(d[1]-s2)<=tol && abs(d[2]-s2)<=tol && abs(d[3]-s2)<=tol &&
      abs(_dot(cols[1],cols[2]))<=tol && abs(_dot(cols[1],cols[3]))<=tol &&
      abs(_dot(cols[2],cols[3]))<=tol) || return nothing
@@ -947,7 +939,7 @@ function _transform_axis_encoding(t::_AffineTransform, center, axis, caller, wha
     g=(_dot(uL,uL),_dot(uL,vL),_dot(vL,vL))
     s2=(g[1]+g[3])/2
     s2>0 || throw(ArgumentError("$caller: transform collapses $what"))
-    tol=1e-12*max(1.0,s2)
+    tol=1e-12*s2
     (abs(g[1]-s2)<=tol && abs(g[3]-s2)<=tol && abs(g[2])<=tol) || throw(ArgumentError(
         "$caller: transform is not representable on $what — it would warp the cross-section"))
     return (center=_finite_result(_occ_trsf_apply(t,center),caller),
@@ -974,7 +966,7 @@ end
 # per-axis extrema product yield re-derived extents, anything else `nothing`.
 function _volume_box_extents(m::GeoModel,owned,ext)
     x0,y0,z0,dx,dy,dz=ext
-    scale=max(1.0,abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
+    scale=max(abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
     tol=1e-9*scale
     length(owned)==8 || return nothing
     mapped=[m.points[p] for p in owned]

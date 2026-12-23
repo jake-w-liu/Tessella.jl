@@ -657,7 +657,8 @@ function _occ_brep_surface_geometry(surface,uvb,caller)
             reparams=(u=urep,v=reparam)
         end
         g=(occ=:tensor_bspline,patch=_ModelNURBSSurface(:bspline,ns),
-            reparam=reparams,reversed=false)
+            reparam=reparams,reversed=false,
+            native_type=surface.kind==6 ? "Unknown" : "Surface of Revolution")
         return (g,(1.0,1.0),(0.0,0.0))
     elseif surface.kind in (8,9)
         poles=surface.poles; weights=surface.weights

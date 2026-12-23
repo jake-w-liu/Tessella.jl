@@ -50,11 +50,6 @@ end
     return _p2_jac_interval_bounds(scaled,scaled)
 end
 
-@inline function _p2_jac_interval_ldexp(value,power::Int)
-    value.lo==value.hi && return _p2_jac_interval_scaled_value(value.lo,power)
-    return _p2_jac_interval_bounds(ldexp(value.lo,power),ldexp(value.hi,power))
-end
-
 @inline _p2_jac_interval_iszero(a)=a.lo==0.0 && a.hi==0.0
 @inline _p2_jac_interval_neg(a)=_P2JacInterval(-a.hi,-a.lo)
 

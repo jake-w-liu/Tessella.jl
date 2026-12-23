@@ -191,54 +191,6 @@ end
         @test longest<=sqrt(2)*target
     end
 
-    xs=[0.0,2.0,2.0,0.0];ys=[0.0,0.0,2.0,2.0]
-    initial=Tessella.Mesh2D.constrained_delaunay(
-        xs,ys,[(1,2),(2,3),(3,4),(4,1)])
-    interpolated=Tessella.Model._surface_point_size_field(
-        initial,xs,ys,[0.1,0.8,0.8,0.8],1,"mesh_model_surface")
-    @test interpolated(0.0,0.0)≈0.1
-    @test interpolated(1.0,0.0)≈0.45
-    @test interpolated(0.5,0.5)≈0.45
-    @test interpolated(1.0,1.0)≈0.8
-    extreme=Tessella.Model._surface_point_size_field(
-        initial,xs,ys,[nextfloat(0.0),floatmax(Float64),
-                       floatmax(Float64),floatmax(Float64)],1,
-        "mesh_model_surface")
-    @test extreme(0.0,0.0)==nextfloat(0.0)
-    @test extreme(2.0,2.0)==floatmax(Float64)
-    @test isfinite(extreme(1.0,0.0))
-    interpolation_error=try
-        interpolated(3.0,3.0)
-        nothing
-    catch err
-        err
-    end
-    @test interpolation_error isa ErrorException
-    @test occursin(
-        "Point-size query (3.0,3.0) is outside the initial triangulation of Surface[1]",
-        sprint(showerror,interpolation_error))
-
-    generated=_point_mesh_size_square([0.1,0.8,0.8,0.8])
-    generated_data=Tessella.Model._surface_pslg(
-        generated,1,Dict(1=>[0.0,0.5,1.0]),"mesh_model_surface")
-    generated_x,generated_y,generated_sizes=generated_data[1:3]
-    midpoint=only(findall(eachindex(generated_x)) do index
-        generated_x[index]==1.0 && generated_y[index]==0.0
-    end)
-    @test generated_sizes[midpoint]≈0.45
-
-    add_point!(generated,1,1,0;tag=5,mesh_size=0.2)
-    add_line!(generated,1,3;tag=5)
-    embed!(generated,0,[5],2,1)
-    embed!(generated,1,[5],2,1)
-    coincident_data=Tessella.Model._surface_pslg(
-        generated,1,Dict(5=>[0.0,0.5,1.0]),"mesh_model_surface")
-    coincident_x,coincident_y,coincident_sizes=coincident_data[1:3]
-    center=only(findall(eachindex(coincident_x)) do index
-        coincident_x[index]==1.0 && coincident_y[index]==1.0
-    end)
-    @test coincident_sizes[center]==0.2
-
     merged=_point_mesh_size_square(fill(0.8,4))
     add_point!(merged,0,0,0;tag=5,mesh_size=0.2)
     add_point!(merged,1,1,0;tag=6,mesh_size=0.8)

@@ -358,7 +358,7 @@ function _occ_natural_surface_bbox(g)
         plo=(chart(reparam.u,lo[1],1),chart(reparam.v,lo[2],2))
         phi=(chart(reparam.u,hi[1],1),chart(reparam.v,hi[2],2))
         hull=_model_occ_box_points(g.patch.surface.controls)
-        tol=1e-9*max(1.0,hull[4]-hull[1],hull[5]-hull[2],hull[6]-hull[3])
+        tol=1e-9*max(hull[4]-hull[1],hull[5]-hull[2],hull[6]-hull[3])
         return _model_occ_pad_box(_occ_tensor_certified_bbox(
             g.patch.surface,plo,phi,tol))
     elseif g.occ===:sphere
@@ -419,7 +419,7 @@ function _occ_natural_uv_lerp(a,b,fraction)
         (1-fraction)*a[k]+fraction*b[k],2)
 end
 
-function _occ_natural_surface_scaffold!(m,t,g,emit,segs,options,caller)
+function _occ_natural_surface_scaffold!(emit,m,t,g,options,caller)
     lo,hi=g.natural_bounds
     all(isfinite,(lo...,hi...)) && lo[1]<hi[1] && lo[2]<hi[2] ||
         throw(ArgumentError("$caller: Surface[$t] has no finite natural rectangle"))
@@ -456,9 +456,7 @@ function _occ_natural_surface_scaffold!(m,t,g,emit,segs,options,caller)
         count[]<65536 || throw(ArgumentError(
             "$caller: natural Surface[$t] boundary exceeds 65536 segments"))
         count[]+=1
-        i=emit(a,lift(a...),(2,Int32(t)),[a...])
-        j=emit(b,lift(b...),(2,Int32(t)),[b...])
-        push!(segs,(i,j))
+        emit(a,lift(a...))
         return nothing
     end
     for side in 1:4
@@ -472,101 +470,6 @@ function _occ_natural_surface_scaffold!(m,t,g,emit,segs,options,caller)
     return nothing
 end
 
-function _occ_natural_collapsed_groups(g,parameters,coordinates)
-    groups=Dict{Int32,Int}()
-    points=Dict{NTuple{3,Float64},Int}()
-    for (axis,value,point) in g.natural_collapsed
-        group=get!(points,point,length(points)+1)
-        for row in eachindex(parameters)
-            parameters[row][axis]==value && isequal(coordinates[row],point) || continue
-            groups[Int32(row)]=group
-        end
-    end
-    return groups
-end
-
-# A natural rectangle has only Surface-owned chart cuts. Certify its
-# physical quotient before adaptation: repeated pole preimages disappear,
-# while every surviving triangle must be nondegenerate and embedded.
-function _occ_natural_cover_certificate(cells,world,caller)
-    incidence=_metric_surface_incidence(cells,caller)
-    boundary=Set(edge for (edge,hits) in incidence if length(hits)==1)
-    _metric_surface_quotient_ok(cells,world,boundary) || return false
-    lookup=Dict{NTuple{3,Float64},Int32}()
-    rows=Int32[get!(lookup,p,Int32(length(lookup)+1)) for p in world]
-    triangles=NTuple{3,Int32}[]
-    for cell in cells
-        a,b,c=(rows[row] for row in cell)
-        (a==b || b==c || c==a) && continue
-        triangle_area((world[row] for row in cell)...)>0 || return false
-        push!(triangles,(a,b,c))
-    end
-    points=Matrix{Float64}(undef,3,length(lookup))
-    for (point,row) in lookup;points[:,row].=point;end
-    connectivity=Matrix{Int32}(undef,3,length(triangles))
-    for (column,cell) in enumerate(triangles);connectivity[:,column].=cell;end
-    return _plc_self_intersection3(Mesh(points;tris=connectivity))===nothing
-end
-
-function _occ_natural_grid_stations(g,axis,values)
-    lo,hi=g.natural_bounds
-    stations=Float64[values;[_convex_coordinate(lo[axis],hi[axis],i/4) for i in 0:4]]
-    if _model_nurbs_surface(g)
-        surface=g.patch.surface
-        knots=axis==1 ? surface.knots_u : surface.knots_v
-        reparam=get(g,:reparam,nothing)
-        mapping=reparam===nothing ? nothing : axis==1 ? reparam.u : reparam.v
-        bounds=_model_nurbs_surface_bounds(g)
-        for knot in knots
-            bounds[1][axis]<=knot<=bounds[2][axis] || continue
-            value=mapping===nothing ? knot : _occ_conic_reparam_inv(mapping,knot)
-            lo[axis]<value<hi[axis] && push!(stations,value)
-        end
-    end
-    return sort!(unique!(stations))
-end
-
-# If a sparse CDT shortcuts a periodic or collapsed chart, rebuild genuine
-# parameter rings. Aligned rings make polar fans and both seam partitions
-# conform before the size-field producer performs its local adaptation.
-# Existing embedded covers are retained verbatim.
-function _occ_natural_surface_cover!(g,u,v,world,cells,owners,parameters,tag,caller)
-    _occ_natural_cover_certificate(cells,world,caller) && return cells
-    lo,hi=g.natural_bounds
-    us=_occ_natural_grid_stations(g,1,
-        Float64[u[row] for row in eachindex(u) if v[row]==lo[2] || v[row]==hi[2]])
-    vs=_occ_natural_grid_stations(g,2,
-        Float64[v[row] for row in eachindex(v) if u[row]==lo[1] || u[row]==hi[1]])
-    up=_brep_uperiod(g);vp=_brep_vperiod(g)
-    capacity=max(65536,length(world))
-    for attempt in 0:16
-        length(us)<=div(capacity,length(vs)) || break
-        empty!(u);empty!(v);empty!(world);empty!(owners);empty!(parameters)
-        for second in vs,first in us
-            point=_occ_natural_surface_point(g,first,second,up,vp)
-            all(isfinite,point) || throw(ArgumentError(
-                "$caller: natural Surface chart exceeds Float64"))
-            push!(u,first);push!(v,second);push!(world,point)
-            push!(owners,(2,Int32(tag)));push!(parameters,[first,second])
-        end
-        cells=NTuple{3,Int32}[]
-        count=length(us)
-        for j in 1:length(vs)-1,i in 1:count-1
-            a=Int32((j-1)*count+i);b=a+Int32(1);c=a+Int32(count);d=c+Int32(1)
-            push!(cells,(a,b,d),(a,d,c))
-        end
-        _occ_natural_cover_certificate(cells,world,caller) && return cells
-        attempt<16 || break
-        for stations in (us,vs)
-            midpoints=Float64[_convex_coordinate(stations[index],stations[index+1],.5)
-                for index in 1:length(stations)-1]
-            append!(stations,midpoints)
-            sort!(unique!(stations))
-        end
-    end
-    throw(ArgumentError("$caller: natural Surface cover exceeds quotient subdivision capacity"))
-end
-
 function _occ_natural_surface_closed(g)
     hasproperty(g,:natural_bounds) || return false
     lo,hi=g.natural_bounds
@@ -578,25 +481,4 @@ function _occ_natural_surface_closed(g)
             for value in (lo[axis],hi[axis])) || return false
     end
     return true
-end
-
-# Derive the expected chart boundary from the declared natural rectangle,
-# independently of the emitted triangle incidence. Its periodic/degenerate
-# images are checked by the existing final quotient certificate.
-function _occ_natural_surface_boundary(g,parameters,numbers,caller)
-    lo,hi=g.natural_bounds
-    wanted=Set{NTuple{2,UInt64}}()
-    for axis in 1:2,side in (lo[axis],hi[axis])
-        rows=findall(p->p[axis]==side,parameters)
-        sort!(rows;by=row->parameters[row][3-axis])
-        length(rows)>=2 || throw(ArgumentError(
-            "$caller: natural Surface boundary lacks its domain corners"))
-        parameters[first(rows)][3-axis]==lo[3-axis] &&
-            parameters[last(rows)][3-axis]==hi[3-axis] || throw(ArgumentError(
-                "$caller: natural Surface boundary misses its declared domain"))
-        for index in 1:length(rows)-1
-            push!(wanted,minmax(numbers[rows[index]],numbers[rows[index+1]]))
-        end
-    end
-    return wanted
 end

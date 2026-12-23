@@ -150,6 +150,7 @@ function (form::_GmshOCCFirstForm)(u,v)
     return (Mesh2D._gmsh_dot3(du,du),Mesh2D._gmsh_dot3(dv,du),
             Mesh2D._gmsh_dot3(dv,dv))
 end
+_gmsh_chart_du(form::_GmshOCCFirstForm,u,v)=_occ_surface_d1(form.geometry,u,v)[2]
 @inline _surface_metric_lift(chart::_GmshOCCChart,u,v)=chart.lift(u,v)
 _native_frame_lift(chart::_GmshOCCChart)=chart.lift
 _native_smoothing_metric(chart::_GmshOCCChart)=chart.form
@@ -161,27 +162,6 @@ _gmsh_chart_background(chart::_GmshOCCChart,m,tag,options,size_field,caller)=
     _GmshOCCChartBackground(_OCCSurfaceParamBackgroundSize(m,tag,chart.geometry,
         options,size_field,String(caller)))
 
-function _gmsh_native_occ_admitted(m::GeoModel,tag::Int,algorithm)
-    algorithm in (1,3,5,6,7) || return false
-    geometry=get(m.surface_geometry,tag,nothing)
-    (geometry!==nothing && hasproperty(geometry,:occ) &&
-     geometry.occ in (:tensor_bspline,:tensor_bezier)) || return false
-    (_brep_uperiod(geometry)>0 || _brep_vperiod(geometry)>0) && return false
-    # A natural face (no bounding wire) has no boundary to start from.
-    hasproperty(geometry,:natural_bounds) && return false
-    count(_->true,(c for loop in m.surfaces[tag] for c in m.loops[loop]))>=3 || return false
-    haskey(m.periodic,(2,tag)) && return false
-    any(pair->first(pair)[1]==2 && abs(Int(last(pair).master_entity))==tag,
-        m.periodic) && return false
-    # A curve met twice is a seam.
-    seen=Set{Int}()
-    for loop in m.surfaces[tag],signed in m.loops[loop]
-        abs(signed) in seen && return false
-        push!(seen,abs(signed))
-    end
-    return true
-end
-
 function _gmsh_native_occ_surface(m::GeoModel,tag::Int,options,input,high_water,
                                   caller;algorithm=6,size_field=nothing,
                                   element_high_water=UInt64(0))
@@ -190,20 +170,6 @@ function _gmsh_native_occ_surface(m::GeoModel,tag::Int,options,input,high_water,
         tag,true)
     return _gmsh_native_chart_surface(m,tag,chart,options,input,high_water,caller,
         algorithm,size_field,element_high_water,nothing,nothing)
-end
-
-# Whether the ruled producer below serves Surface `tag`: a warped built-in
-# patch meshed by Delaunay or Frontal-Delaunay, or left as its initial mesh
-# (algorithm 3), without the recombination and periodic paths the plane
-# producer has and this one has not been given.
-function _gmsh_native_ruled_admitted(m::GeoModel,tag::Int,algorithm)
-    algorithm in (1,3,5,6) || return false
-    _model_surface_recombined(m,tag) && return false
-    any(pair->first(pair)[1]==2 && (first(pair)[2]==tag ||
-        abs(Int(last(pair).master_entity))==tag),m.periodic) && return false
-    haskey(m.surfaces,tag) && length(m.surfaces[tag])==1 || return false
-    length(m.loops[first(m.surfaces[tag])]) in (3,4) || return false
-    return true
 end
 
 function _gmsh_native_ruled_surface(m::GeoModel,tag::Int,options,input,
@@ -264,8 +230,8 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
                                     high_water,caller,algorithm,size_field,
                                     element_high_water,forced,_periodic_positions)
     authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
-    fullquad=chart isa _GmshOCCChart && _model_surface_recombined(m,tag) &&
-        m.meshing.recombine_algo in (2,3)
+    recombine=_model_surface_recombined(m,tag)
+    fullquad=recombine && m.meshing.recombine_algo in (2,3)
     quad_input=fullquad ? _gmsh_fullquad_input(m,tag,authority,
         element_high_water,options,caller) : nothing
     if quad_input!==nothing
@@ -275,6 +241,8 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         limit=max(limit,quad_input.node_high_water)
         element_high_water=quad_input.element_high_water
         options=_gmsh_fullquad_size_options(options)
+        # the middles come back later, at their parameters
+        forced===nothing || (forced=_gmsh_fullquad_forced(forced,quad_input))
     end
     next_tag=Ref{UInt64}(limit)
     source=_gmsh_native_surface_source(m,tag,authority,chart,caller;
@@ -298,35 +266,41 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
     end
     numbers=source.tags
     trace=nothing
-    if algorithm in (5,6) && length(source.tags)!=3
+    if algorithm in (5,6,7,8) && length(source.tags)!=3
         sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
-        background=_gmsh_chart_background(chart,m,tag,options,size_field,caller)
+        background=algorithm==7 ? Returns(GMSH_MAX_SIZE) :
+            _gmsh_chart_background(chart,m,tag,options,size_field,caller)
         background_sizes=copy(sizes)
         model_vertices=Int32[]
         for point in embedded_points
             row=source.point_positions[point]
-            background_sizes[row]=chart isa _GmshOCCChart ?
+            background_sizes[row]=algorithm==7 || chart isa _GmshOCCChart ?
                 background(source.x[row],source.y[row]) : background.background(source.world[row]...)
             push!(model_vertices,Int32(row))
         end
-        extend=_resolved_extend_from_boundary(m,2,tag)
+        extend=algorithm==7 ? 1 : _resolved_extend_from_boundary(m,2,tag)
         trace=Mesh2D._gmsh_surface_trace(T,inside,source.world,chart.lift,
             element_high_water,sizes,background_sizes,extend>0 || extend==-2;
             temporary_cells=count(inside),
-            metric=Mesh2D._GmshFirstFundamental(ground),initial)
+            metric=Mesh2D._GmshFirstFundamental(ground),initial,
+            cross=_gmsh_source_cross_field(m,algorithm,source,
+                (u,v)->_gmsh_chart_du(ground,u,v),caller))
         insertion=refine!(T;min_angle_deg=0,gmsh_insertion=true,
-            gmsh_algorithm=algorithm==5 ? :delaunay : :frontal,
+            gmsh_algorithm=_gmsh_refine_mode(algorithm),
             gmsh_extend_boundary=extend>0 || extend==-2,
             vertex_sizes=sizes,vertex_bgm=background_sizes,bgm_size=background,
             model_vertices=model_vertices,
             gmsh_vertex_numbers=source.tags,gmsh_vertex_high_water=limit,
             return_vertex_numbers=true,_gmsh_surface_trace=trace)
+        algorithm==7 && ((T,insertion)=_gmsh_bamg_remesh!(m,tag,T,trace,source.tags,
+            insertion.vertex_high_water,length(source.tags),ground,options,size_field,caller))
         inside=insertion.interior;numbers=insertion.vertex_numbers
         limit=insertion.vertex_high_water
     end
     if adapt
         product,physical=_gmsh_meshadapt_production(m,tag,source,limit,options,caller;
             lift=chart.lift,form=ground,plane=false,size_field,element_high_water,
+            normal=_gmsh_meshadapt_normal(chart),
             background=_GmshMeshAdaptChartBackground(
                 _gmsh_chart_background(chart,m,tag,options,size_field,caller)),
             projection=_gmsh_meshadapt_projection(chart,m,tag,Float64(options.ctx_lc),caller))
@@ -356,7 +330,7 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
                 _surface_metric_lift(chart,mesh.coords[1,row],mesh.coords[2,row])
         end
     end
-    if trace!==nothing
+    if trace!==nothing && !(algorithm==8 && recombine)
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,chart,caller)
         mesh=product.mesh
     end
@@ -372,6 +346,16 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
             chart,quad_input,caller;point_lift=relocate ? nothing : chart.lift)
         mesh=product.mesh
     end
+    if recombine && !fullquad && chart isa _GmshRuledChart
+        # an OpenCASCADE face is recombined by `_finish_occ_surface`
+        m.meshing.recombine_algo in (0,1) || throw(ArgumentError(
+            "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
+            "is not implemented on ruled Surface[$tag]"))
+        product,physical=_gmsh_native_surface_recombine(m,tag,product,physical,
+            _embedded_protected_edges(mesh,source.x,source.y,source.internals),chart,caller)
+        mesh=product.mesh
+    end
+    constructor_mesh=_gmsh_constructor_mesh(m,tag,mesh,physical)
     reverse=get(m.meshing.reverse,(2,tag),false)
     cells=mesh isa Mesh ? mesh.tris : first(mesh.blocks).nodes
     if !isempty(cells)
@@ -400,6 +384,6 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         "$caller: invalid native ruled Surface[$tag] — "*join(diagnostic.messages,"; ")))
     return _ModelSurfaceProduction(mesh,product.node_tags,product.node_owners,
         product.node_parameters,product.retained_nodes,product.node_high_water,
-        product.element_tags,product.element_high_water,product.birth_rows,nothing,
+        product.element_tags,product.element_high_water,product.birth_rows,constructor_mesh,
         product.source_node_updates,product.native_recombine_events,curve_chains)
 end

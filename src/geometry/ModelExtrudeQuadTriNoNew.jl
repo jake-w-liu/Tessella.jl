@@ -610,24 +610,18 @@ end
 
 # Whether `source`'s four-sided sweep resolves to the generic single-quad
 # catalog — the only family that carries a transported per-side diagonal
-# contract. Every bounded/strip/grid/triangle family answers false; an
-# evaluation failure of a candidate probe conservatively counts as
-# non-generic (the wall then stays whole and the dedup certificate decides).
+# contract. Every bounded/strip/grid/triangle family answers false.
 function _extrude_nonew_generic_source(m::GeoModel,source::Int,
                                        caller::AbstractString)
     length(_model_projection_surface_curves(m,source))==4 || return false
-    try
-        _extrude_nonew_quad_patch_candidate(m,source,4,caller) && return false
-        _extrude_nonew_quad_strip_candidate(m,source,4,caller) && return false
-        _extrude_nonew_three_quad_strip_candidate(m,source,4,caller) && return false
-        _extrude_nonew_four_quad_strip_candidate(m,source,4,caller) && return false
-        _extrude_nonew_rect_grid_shape(m,source,4,caller)===nothing || return false
-        _extrude_nonew_rect_grid_shape(m,source,4,caller;mode=:b4_strip)===nothing ||
-            return false
-        _extrude_nonew_two_tri_candidate(m,source,4,caller) && return false
-    catch
+    _extrude_nonew_quad_patch_candidate(m,source,4,caller) && return false
+    _extrude_nonew_quad_strip_candidate(m,source,4,caller) && return false
+    _extrude_nonew_three_quad_strip_candidate(m,source,4,caller) && return false
+    _extrude_nonew_four_quad_strip_candidate(m,source,4,caller) && return false
+    _extrude_nonew_rect_grid_shape(m,source,4,caller)===nothing || return false
+    _extrude_nonew_rect_grid_shape(m,source,4,caller;mode=:b4_strip)===nothing ||
         return false
-    end
+    _extrude_nonew_two_tri_candidate(m,source,4,caller) && return false
     return true
 end
 

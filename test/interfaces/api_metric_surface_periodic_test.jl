@@ -95,7 +95,7 @@ function pair(;rotated=false,recombination=nothing,smoothing=0)
             if recombination===nothing
                 @test all(keys(incidence)) do (first,last)
                     delta=coordinates[last]-coordinates[first]
-                    sqrt(sum(diagonal[i]*delta[i]^2 for i in 1:3))<=1+2e-12
+                    sqrt(sum(diagonal[i]*delta[i]^2 for i in 1:3))<=1.5+2e-12
                 end
             end
         end

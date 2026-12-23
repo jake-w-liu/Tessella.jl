@@ -267,7 +267,7 @@ function _model_occ_sew_edge_coincident(g1,g2,tol)
         return true
     elseif g1.occ===:circle
         _model_occ_vertices_coincide(g1.center,g2.center) || return false
-        abs(g1.r-g2.r)<=tol*max(1.0,g1.r) || return false
+        abs(g1.r-g2.r)<=tol*g1.r || return false
         abs(_dot3(g1.n,g2.n))>1.0-1e-12 || return false
         abs((g1.t1-g1.t0)-(g2.t1-g2.t0))<=tol*max(1.0,g1.t1-g1.t0) ||
             return false
@@ -701,19 +701,14 @@ end
 
 # `ShapeFix_Solid` ("make sure the volume is finite"): the first shell
 # bounds the solid from outside, the others are cavities — a shell whose
-# signed volume says otherwise is used the other way round. A shell the
-# measures cannot integrate keeps its orientation. Returns the turned shells.
+# signed volume says otherwise is used the other way round. Returns the turned
+# shells.
 function _model_occ_fix_solid_orientation!(kernel,shell_ids)
     turned=UInt64[]
     for (k,sid) in enumerate(shell_ids)
         shell=kernel.shapes[sid]
-        V=try
-            first(_model_occ_shell_uses_measure(kernel,shell.geometry.uses;
-                                                want_centroid=false))
-        catch err
-            err isa Union{ArgumentError,ErrorException} || rethrow()
-            continue
-        end
+        V=first(_model_occ_shell_uses_measure(kernel,shell.geometry.uses;
+                                              want_centroid=false))
         (k==1 ? V<-_OCC_EPS_DIM : V>_OCC_EPS_DIM) || continue
         kernel.shapes[sid]=_ModelOCCShape(-2,merge(shell.geometry,
             (uses=Tuple{UInt64,Bool}[(f,!r) for (f,r) in shell.geometry.uses],)),

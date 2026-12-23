@@ -132,11 +132,6 @@ end
         @test !O._bipartite(graph)
         singleton=O._bipartite_perfect(graph;reject_odd_cycles=true)
         @test (singleton!==nothing)==fixture.singleton
-        if fixture.name in ("weighted_110","weighted_361")
-            # These native cases first close a half-cycle, then enter and
-            # reopen it from another free root to finish an integral cover.
-            @test O._fractional_singleton_perfect(graph)!==nothing
-        end
         result=O.ordered_perfect_matching(count,fixture.edges)
         @test result!==nothing && result.selected==fixture.selected
         @test fixture.edges==before

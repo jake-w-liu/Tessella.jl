@@ -124,7 +124,7 @@ function _model_volume_bounds(
             "$caller: $entity has multiple native encodings; rebuild the model"))
     if materialized && encodings[1]
         x0,y0,z0,dx,dy,dz=m.box_extents[tag]
-        scale=max(1.0,abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
+        scale=max(abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
         corners=NTuple{3,Float64}[
             (x0+ix*dx,y0+iy*dy,z0+iz*dz) for ix in (0,1),iy in (0,1),iz in (0,1)]
         owned=[m.points[point] for point in _model_volume_owned_points(m,tag)]
@@ -175,6 +175,9 @@ function _model_volume_bounds(
 
     shelled || throw(ArgumentError(
         "$caller: $entity has no native solid encoding"))
+    # Surfaces whose box no Curve tells.
+    self_bounded(g)=g!==nothing && (hasproperty(g,:natural_bounds) ||
+        hasproperty(g,:occ) && _model_occ_swept_surface(g))
     # trimmed OpenCASCADE sphere/torus/cylinder/cone faces: the solid's own
     # trimmed faces bound it (a Boolean piece of a sphere is not its ball)
     if any(g->g!==nothing && hasproperty(g,:occ) &&
@@ -182,7 +185,7 @@ function _model_volume_bounds(
                 (get(m.surface_geometry,abs(surface),nothing)
                  for shell in m.volumes[tag]
                  for surface in m.surface_loops[shell])) &&
-            !any(hasproperty(get(m.surface_geometry,abs(surface),nothing),:natural_bounds)
+            !any(self_bounded(get(m.surface_geometry,abs(surface),nothing))
                  for shell in m.volumes[tag] for surface in m.surface_loops[shell])
         b=try
             _brep_shell_bounds(m,tag,caller)
@@ -194,7 +197,7 @@ function _model_volume_bounds(
     end
     # Gmsh's GRegion::bounds is the union of its faces' boxes; a discrete
     # face (a merged STL) is boxed by its mesh and may have no curves at all.
-    if any(hasproperty(get(m.surface_geometry,abs(surface),nothing),:natural_bounds) ||
+    if any(self_bounded(get(m.surface_geometry,abs(surface),nothing)) ||
            (!haskey(m.surfaces,abs(surface)) && haskey(m.discrete,(2,abs(surface))))
             for shell in m.volumes[tag] for surface in m.surface_loops[shell])
         bounds=_MODEL_EMPTY_BOUNDS
@@ -218,19 +221,9 @@ function _model_volume_bounds(
             surface=abs(signed_surface)
             g=get(m.surface_geometry,surface,nothing)
             (g!==nothing && hasproperty(g,:occ)) || continue
-            if g.occ===:sphere || _model_nurbs_surface(g)
+            if g.occ===:sphere || g.occ===:torus || _model_nurbs_surface(g)
                 bounds=_model_bounds_union(bounds,
                     _model_entity_bounding_box(m,2,surface,caller))
-            elseif g.occ===:torus
-                id=get(m.occ_kernel.bindings,(2,surface),nothing)
-                id===nothing && continue
-                rec=m.occ_kernel.shapes[id].geometry.geometry
-                (get(rec,:occ,nothing)===:torus && haskey(rec,:pcurves)) ||
-                    continue
-                win=_occ_torus_sector_window(m.occ_kernel,id,rec)
-                win===nothing && continue
-                bounds=_model_bounds_union(bounds,_occ_torus_bounding_box(
-                    _occ_torus_window_record(rec,win)))
             end
         end
     end
@@ -443,6 +436,11 @@ end
 
 function _model_entity_bounding_box_selected(m::GeoModel,::Val{2},tag::Int,caller::AbstractString)
     surface_geometry=get(m.surface_geometry,tag,nothing)
+    surface_geometry!==nothing && hasproperty(surface_geometry,:occ) &&
+        _model_occ_swept_surface(surface_geometry) &&
+        return _model_bounds_checked(
+            _model_occ_swept_bbox(_occ_trimmed_record(m,surface_geometry)),
+            caller,"Surface[$tag]")
     surface_geometry!==nothing && hasproperty(surface_geometry,:natural_bounds) &&
         return _model_bounds_checked(_occ_natural_surface_bbox(surface_geometry),
             caller,"Surface[$tag]")
@@ -474,12 +472,11 @@ function _model_entity_bounding_box_selected(m::GeoModel,::Val{2},tag::Int,calle
             (C[1]-r,C[2]-r,C[3]-r,C[1]+r,C[2]+r,C[3]+r),
             caller,"Surface[$tag]")
     end
-    # A partial torus's extrema can sit on interior meridians no wire
-    # covers; the face box is the exact one-variable sweep maximization.
+    # A torus reaches extrema on interior meridians no wire covers.
     if surface_geometry!==nothing && hasproperty(surface_geometry,:occ) &&
             surface_geometry.occ===:torus
         return _model_bounds_checked(
-            _occ_torus_bounding_box(surface_geometry),
+            _occ_torus_bounding_box(_occ_trimmed_record(m,surface_geometry)),
             caller,"Surface[$tag]")
     end
     bounds=_MODEL_EMPTY_BOUNDS
@@ -1108,7 +1105,7 @@ function _dist_alternate(m::GeoModel,dim_a::Int,tag_a::Int,
         _,next_b=_dist_entity_project(m,dim_b,tag_b,best_a,lc,caller)
         _,next_a=_dist_entity_project(m,dim_a,tag_a,next_b,lc,caller)
         sqd=_sqdist(next_a,next_b)
-        best_sqd-sqd<=1e-18*max(1.0,best_sqd) && break
+        best_sqd-sqd<=1e-18*best_sqd && break
         best_sqd=sqd;best_a=next_a;best_b=next_b
     end
     return best_sqd,best_a,best_b
@@ -1233,11 +1230,11 @@ function _dist_encoded_contains(m::GeoModel,tag::Int,q::NTuple{3,Float64},
         throw(ErrorException(
             "$caller: $entity has multiple native encodings; rebuild the " *
             "model"))
-    tol=1e-9*max(1.0,lc)
+    tol=1e-9*lc
     if encodings[1]
         if materialized
             x0,y0,z0,dx,dy,dz=m.box_extents[tag]
-            scale=max(1.0,abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
+            scale=max(abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
             corners=NTuple{3,Float64}[
                 (x0+ix*dx,y0+iy*dy,z0+iz*dz)
                 for ix in (0,1),iy in (0,1),iz in (0,1)]
@@ -1283,11 +1280,13 @@ function _dist_encoded_contains(m::GeoModel,tag::Int,q::NTuple{3,Float64},
     return nothing
 end
 
-# Ray parameter interval where the ray meets an entity's bounding box.
+# Ray parameter interval where the ray meets a box around the entity.
 function _dist_ray_bbox(m::GeoModel,dim::Int,tag::Int,
                         P::NTuple{3,Float64},D::NTuple{3,Float64},
                         caller::AbstractString)
-    bounds=_model_entity_bounding_box(m,dim,tag,caller)
+    bounds=_model_occ_surface_enclosure(
+        ()->_model_entity_bounding_box(m,dim,tag,caller),
+        dim==2 ? get(m.surface_geometry,tag,nothing) : nothing)
     t_lo=-Inf;t_hi=Inf
     for axis in 1:3
         d=D[axis]
@@ -1347,7 +1346,7 @@ function _dist_ray_surface_params(g,P::NTuple{3,Float64},
         end
         if abs(A)<=_BREP_TOL
             abs(B)>_BREP_TOL && return [-C/B],false
-            return Float64[],abs(C)<=1e-7*max(1.0,g.occ===:cylinder ?
+            return Float64[],abs(C)<=1e-7*(g.occ===:cylinder ?
                 g.radius^2 : (g.r1+g.r2)^2)
         end
         return _dist_ray_quadric(A,B,C)
@@ -1373,7 +1372,7 @@ function _dist_ray_torus(m::GeoModel,stag::Int,g,
     end
     roots=Float64[]
     ambiguous=false
-    scale=max(1.0,g.r1^2,g.r2^2)
+    scale=max(g.r1^2,g.r2^2)
     band=1e-12*scale
     previous_t=t_lo;previous_g=implicit(t_lo)
     abs(previous_g)<=band && (ambiguous=true)
@@ -1399,7 +1398,7 @@ end
 function _dist_ray_face(m::GeoModel,stag::Int,P::NTuple{3,Float64},
                         D::NTuple{3,Float64},lc::Float64,
                         caller::AbstractString)
-    tol=1e-9*max(1.0,lc)
+    tol=1e-9*lc
     record=get(m.discrete,(2,stag),nothing)
     if record!==nothing
         hits=Float64[];ambiguous=false
@@ -1580,7 +1579,7 @@ end
 # Point-in-solid by ray parity over the boundary faces or a snapshot mesh.
 function _dist_point_in_shell(m::GeoModel,tag::Int,q::NTuple{3,Float64},
                               lc::Float64,caller::AbstractString)
-    tol=1e-9*max(1.0,lc)
+    tol=1e-9*lc
     faces=_dist_volume_faces(m,tag,caller)
     if isempty(faces)
         haskey(m.booleans,tag) || throw(ArgumentError(
@@ -1721,7 +1720,7 @@ function _dist_volume_project(m::GeoModel,tag::Int,q::NTuple{3,Float64},
     end
     isfinite(best) || throw(ErrorException(
         "$caller: Volume[$tag] admits no boundary closest point"))
-    tol=1e-9*max(1.0,lc)
+    tol=1e-9*lc
     inside===nothing && best>tol*tol && throw(ErrorException(
         "$caller: solid containment query is degenerate on all ray " *
         "directions"))
@@ -1862,7 +1861,7 @@ function _dist_pair(m::GeoModel,dim_a::Int,tag_a::Int,
                     caller::AbstractString)
     # Contact scale: an entity pair whose boundary residual fits inside the
     # OCC Confusion band counts as touching (distance 0 up to tolerance).
-    contact=1e-7*max(1.0,lc)
+    contact=1e-7*lc
     if dim_a==0 && dim_b==0
         pa=_dist_point_coord(m,tag_a,caller)
         pb=_dist_point_coord(m,tag_b,caller)

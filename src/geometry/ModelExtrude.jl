@@ -42,16 +42,45 @@ function _extrude_level_us(params::_GeoExtrudeParams)
     return us
 end
 
-# Position-keyed row lookup shared by the boundary-layer arms of
-# `_extrude_at`/`_extrude_level_at`: exact hit first, then the nearest row
-# within a scale-aware tolerance — mirror-evaluated keys can drift an ulp
-# off the stored positions, and a later native re-grading shifts the same
-# logical node a few e-9 along its curve. The row correspondence stays
-# unambiguous — the drift sits far inside the key's Voronoi cell — so the
-# nearest row is accepted when it dominates the runner-up by an order of
-# magnitude and the displacement stays well under any reachable layer
-# offset. A genuinely foreign point sits between keys with best≈second
-# distances and still rejects.
+# The stored positions of a wall, to look one up despite evaluation drift: a
+# mirrored or regraded node lies a few ulps to a few 1e-9 off its stored
+# position. The buckets are as wide as the largest drift admitted, 1e-7 of the
+# largest coordinate.
+struct _ExtrudeBlRows
+    width::Float64
+    buckets::Dict{NTuple{3,Float64},Vector{NTuple{3,Float64}}}
+end
+
+function _ExtrudeBlRows(rows)
+    width=1e-7*maximum(p->maximum(abs,p),keys(rows);init=0.0)
+    buckets=Dict{NTuple{3,Float64},Vector{NTuple{3,Float64}}}()
+    for p in keys(rows)
+        push!(get!(()->NTuple{3,Float64}[],buckets,_extrude_bl_bucket(p,width)),p)
+    end
+    return _ExtrudeBlRows(width,buckets)
+end
+
+_extrude_bl_bucket(p,width)=width==0 ? (0.0,0.0,0.0) : floor.(p./width).+0.0
+
+# The stored position `p` stands for: the nearest one within the drift, when
+# every other is ten times as far; `nothing` for a point of its own.
+function _extrude_bl_near_key(index::_ExtrudeBlRows,p)
+    best=nothing;bd=Inf;bd2=Inf
+    home=_extrude_bl_bucket(p,index.width)
+    for i in -1:1,j in -1:1,k in -1:1
+        for q in get(index.buckets,home.+(i,j,k),())
+            d=hypot(p[1]-q[1],p[2]-q[2],p[3]-q[3])
+            if d<bd
+                bd2=bd;bd=d;best=q
+            elseif d<bd2
+                bd2=d
+            end
+        end
+    end
+    return bd<=index.width && bd<=0.1*bd2 ? best : nothing
+end
+
+# The row stored for position `p`; a foreign point is an error.
 function _extrude_bl_row_lookup(rows::AbstractDict{NTuple{3,Float64},V},
                                 p::NTuple{3,Float64},
                                 caller::AbstractString) where V
@@ -59,32 +88,11 @@ function _extrude_bl_row_lookup(rows::AbstractDict{NTuple{3,Float64},V},
     top===nothing || return top
     isempty(rows) && throw(ArgumentError(
         "$caller: boundary-layer copy has no stored top positions"))
-    scale=1.0
-    for pos in keys(rows)
-        scale=max(scale,abs(pos[1]),abs(pos[2]),abs(pos[3]))
-    end
-    key=_extrude_bl_near_key(rows,p,scale)
+    key=_extrude_bl_near_key(_ExtrudeBlRows(rows),p)
     key===nothing || return rows[key]
     throw(ArgumentError(
         "$caller: boundary-layer copy evaluated $(p) off the wall's " *
         "stored nodes"))
-end
-
-# Resolve evaluation drift after an exact lookup misses. Return the key so
-# displacements and scale factors can be evaluated at the same source node.
-function _extrude_bl_near_key(rows,p,scale)
-    best=nothing;bd=Inf;bd2=Inf
-    for pos in keys(rows)
-        d=hypot(p[1]-pos[1],p[2]-pos[2],p[3]-pos[3])
-        if d<bd
-            bd2=bd;bd=d;best=pos
-        elseif d<bd2
-            bd2=d
-        end
-    end
-    bd<=1e-9*scale && return best
-    bd<=1e-7*scale && bd<=0.1*bd2 && return best
-    return nothing
 end
 
 # `ExtrudeParams::Extrude(t)` — the rigid sweep transform at the normalized
@@ -341,12 +349,7 @@ function _extrude_occ_lateral_sign(m::GeoModel,t::Int,grid,closed::Bool,
                    tangent[3]*sweep[1]-tangent[1]*sweep[3],
                    tangent[1]*sweep[2]-tangent[2]*sweep[1])
         centre=[(p0[k]+p1[k]+p2[k]+p3[k])/4 for k in 1:3]
-        normal=try
-            model_normal(m,t,model_parametrization(m,2,t,centre))
-        catch err
-            err isa InterruptException && rethrow()
-            return 1.0
-        end
+        normal=model_normal(m,t,model_parametrization(m,2,t,centre))
         d=normal[1]*reference[1]+normal[2]*reference[2]+normal[3]*reference[3]
         return d<0 ? -1.0 : 1.0
     end
@@ -904,14 +907,14 @@ end
 # `_extrude_bl_view_fields` post passes (`unitize` covers
 # `smooth_data::normalize`; `snap`/`scale_bg` only fire when no resolved
 # vector view exists, mirroring the global `normalize` flag).
-function _extrude_bl_live_node(srcmesh,pos,cells,normalmap,ctx)
+function _extrude_bl_live_node(srcmesh,pos,cells,incident,normalmap,ctx)
     sampler=ctx.sampler
     sf_mod=getfield(parentmodule(@__MODULE__),:SizeField)
     if sampler!==nothing
         v=sf_mod.vector_raw(sampler,pos[1],pos[2],pos[3])
         return v===nothing ? (0.0,0.0,0.0) : v
     end
-    contrib=_extrude_bl_live_contrib(srcmesh,pos,cells,normalmap,ctx)
+    contrib=_extrude_bl_live_contrib(srcmesh,pos,cells,incident,normalmap,ctx)
     c=length(contrib)
     c==0 && return (0.0,0.0,0.0)
     # `smooth_data`'s running mean per position (upstream also divides a
@@ -940,16 +943,13 @@ end
 # Per-cell normal (or angle-weighted) contributions incident to `pos` —
 # the `_extrude_bl_face_accumulate!` gouraud/gated arms restricted to the
 # elements touching one vertex. `normalmap` caches element normals.
-function _extrude_bl_live_contrib(srcmesh,pos,cells,normalmap,ctx)
+function _extrude_bl_live_contrib(srcmesh,pos,cells,incident,normalmap,ctx)
     posat(row)=(srcmesh.coords[1,row],srcmesh.coords[2,row],
                 srcmesh.coords[3,row])
     out=NTuple{3,Float64}[]
-    for (ci,cell) in enumerate(cells)
-        hit=0
-        for k in eachindex(cell)
-            posat(cell[k])==pos && (hit=k;break)
-        end
-        hit==0 && continue
+    for ci in incident
+        cell=cells[ci]
+        hit=findfirst(row->posat(row)==pos,cell)
         n=get!(normalmap,ci) do
             pts=map(posat,cell)
             en=length(cell)==3 ?
@@ -979,17 +979,6 @@ end
 # extend the row maps for its uncovered positions with the same
 # incident-element accumulation, keyed once per mesh object.
 
-# `_extrude_bl_row_lookup`'s non-throwing half: the stored row for a
-# position inside evaluation drift of a stored key, `nothing` for a
-# genuinely foreign point.
-function _extrude_bl_row_near(rows::AbstractDict{NTuple{3,Float64},V},
-                              p::NTuple{3,Float64},scale::Float64) where V
-    row=get(rows,p,nothing)
-    row===nothing || return row
-    key=_extrude_bl_near_key(rows,p,scale)
-    return key===nothing ? nothing : rows[key]
-end
-
 function _extrude_bl_ensure_srcmesh!(m::GeoModel,dim::Int,tag::Int,
                                    caller::AbstractString,srcmesh)
     spec=get(m.meshing.extrude_specs,(dim,tag),nothing)
@@ -1011,26 +1000,28 @@ function _extrude_bl_ensure_srcmesh!(m::GeoModel,dim::Int,tag::Int,
     # positions the resolved maps never covered (e.g. interior vertices of a
     # different discretization of the same face) get the incident-element
     # accumulation on the live mesh.
-    base=copy(levels)
-    scale=1.0
-    for pos in keys(base)
-        scale=max(scale,abs(pos[1]),abs(pos[2]),abs(pos[3]))
-    end
+    base=copy(levels);index=_ExtrudeBlRows(base)
     cells=_extrude_bl_face_cells(srcmesh)
+    around=Dict{NTuple{3,Float64},Vector{Int}}()
+    for (ci,cell) in enumerate(cells),row in cell
+        push!(get!(()->Int[],around,_pt3(srcmesh,row)),ci)
+    end
     normalmap=Dict{Int,NTuple{3,Float64}}()
     changed=false
     for i in 1:nnodes(srcmesh)
         pos=(srcmesh.coords[1,i],srcmesh.coords[2,i],srcmesh.coords[3,i])
-        canonical=_extrude_bl_row_near(base,pos,scale)
+        key=haskey(base,pos) ? pos : _extrude_bl_near_key(index,pos)
+        canonical=key===nothing ? nothing : base[key]
         if canonical!==nothing
             levels[pos]=canonical;tops[pos]=canonical[end];changed=true
             continue
         end
-        n=_extrude_bl_live_node(srcmesh,pos,cells,normalmap,ctx)
+        incident=get(around,pos,Int[])
+        n=_extrude_bl_live_node(srcmesh,pos,cells,incident,normalmap,ctx)
         row=n==(0.0,0.0,0.0) ? fill(pos,nl) :
             [(pos[1]+t*n[1],pos[2]+t*n[2],pos[3]+t*n[3]) for t in uvals]
         if ctx.scale_active && n!=(0.0,0.0,0.0)
-            s=_extrude_bl_live_scale(srcmesh,pos,cells,ctx)
+            s=_extrude_bl_live_scale(srcmesh,cells,incident,ctx)
             if s!=1.0
                 for l in eachindex(uvals)
                     t=uvals[l]
@@ -1049,13 +1040,12 @@ end
 
 # `GetAveEdgeLength` mean over the elements incident to `pos` — the
 # `add_scale` accumulation for a vertex `prepare`'s mesh never covered.
-function _extrude_bl_live_scale(srcmesh,pos,cells,ctx)
+function _extrude_bl_live_scale(srcmesh,cells,incident,ctx)
     posat(row)=(srcmesh.coords[1,row],srcmesh.coords[2,row],
                 srcmesh.coords[3,row])
     total=0.0;count=0
-    for cell in cells
-        any(row->posat(row)==pos,cell) || continue
-        pts=map(posat,cell)
+    for ci in incident
+        pts=map(posat,cells[ci])
         Lt=ctx.skip_scale ? 1.0 : _extrude_bl_ave_edge_length(pts)
         Lt==0.0 && continue
         total+=Lt;count+=1
@@ -1635,13 +1625,7 @@ function _extrude_bl_seed_native!(sm::GeoModel,curves,
         isempty(pending) && break
         progressed=false
         for c in sort!(collect(pending))
-            graded=try
-                _model_mesh_curve!(sm,c,options,caller;_native_producer=true)
-            catch err
-                err isa InterruptException && rethrow()
-                err isa ArgumentError || rethrow()
-                nothing
-            end
+            graded=_model_mesh_curve!(sm,c,options,caller;_native_producer=true)
             graded===:pending && continue
             if graded isa Vector{Float64}
                 sm.curve_params[c]=graded
@@ -1866,6 +1850,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
         t_top=params.heights[end]
         dirs=Dict{NTuple{3,Float64},NTuple{3,Float64}}()
         levels=Dict{NTuple{3,Float64},Vector{NTuple{3,Float64}}}()
+        near=_ExtrudeBlRows(field)
         for edgepos in chain
             # A curved edge can evaluate a few ulps away from its source
             # face. Build the column from the face's canonical position
@@ -1873,8 +1858,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
             pos=edgepos
             n=get(field,pos,nothing)
             if n===nothing
-                scale=max(1.0,abs(pos[1]),abs(pos[2]),abs(pos[3]))
-                key=_extrude_bl_near_key(field,pos,scale)
+                key=_extrude_bl_near_key(near,pos)
                 key===nothing || (pos=key)
                 n=get(field,pos,(0.0,0.0,0.0))
             end

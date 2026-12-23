@@ -208,9 +208,8 @@ function _model_native_hybrid_embedded_surface_input(m,region,input,caller;surfa
         # own (u,v) domain. Each stored vertex is reparameterized through the
         # same `XYZtoUV` solve the dim-2 ruled mesher uses.
         silent=Returns(nothing)
-        span=maximum(LinearAlgebra.norm(collect(record.coordinate).-
+        lc=maximum(LinearAlgebra.norm(collect(record.coordinate).-
             collect(first(records).coordinate)) for record in records)
-        lc=max(1.0,span)
         parameters=Dict{UInt64,NTuple{2,Float64}}()
         for record in records
             u,v=_ruled_xyz_to_uv(m,surface,record.coordinate,1.0,lc,false,
@@ -295,7 +294,7 @@ function _model_native_hybrid_surface_disk_certificate(triangles,records,boundar
         magnitude=LinearAlgebra.norm(normal)
         isfinite(magnitude) && magnitude>0 || throw(ArgumentError(
             "$caller: embedded Surface has a degenerate actual triangle"))
-        scale=max(1.0,maximum(LinearAlgebra.norm(collect(record.coordinate).-collect(a)) for record in records))
+        scale=maximum(LinearAlgebra.norm(collect(record.coordinate).-collect(a)) for record in records)
         bound=128eps(Float64)*scale*magnitude
         # orient3 is an exact sign predicate; plane distance needs the adaptive
         # determinant magnitude on the same literal stored coordinates.

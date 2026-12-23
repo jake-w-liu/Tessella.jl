@@ -91,15 +91,13 @@ end
     results=[]
     for diagonal in ((16,1,1),(1,16,1))
         session() do
-            # Algorithm 7 now routes generate(2) to the same conforming
-            # tensor-bisection producer with the unit metric target; the
-            # explicit generate_metric_surface endpoint remains available.
+            # Algorithm 7 meshes to the unit metric length and splits from 1.5.
             surface,_=rectangle(;counts=6);tensor((diagonal...,0,0,0))
             A.option("Mesh.Algorithm",7)
             A.mesh.generate(2)
             _,cells=triangles(surface);xyz=coordinates()
             @test !isempty(cells)
-            @test bounded(cells,xyz,p->Diagonal(collect(Float64.(diagonal))),1.0)
+            @test bounded(cells,xyz,p->Diagonal(collect(Float64.(diagonal))),1.5)
             push!(results,(xyz,deepcopy(cells)))
         end
     end

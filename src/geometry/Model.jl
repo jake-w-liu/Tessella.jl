@@ -486,6 +486,12 @@ mutable struct ModelMeshingAttributes
     # curved face whose Delaunay-family mesh fails isMeshValid is remeshed
     # with MeshAdapt.
     algorithm_switch_on_failure::Bool
+    # `Mesh.RefineSteps`, the passes of MeshAdapt, and
+    # `Mesh.CheckSurfaceNormalValidity`, its repair of folded triangles.
+    refine_steps::Int
+    check_surface_normal_validity::Bool
+    # `Mesh.CrossFieldClosestPoint`: how algorithm 8 finds its directions.
+    cross_field_closest_point::Bool
     algorithm_2d::Int
     algorithm_3d::Int
     attached::Dict{Tuple{Int,Int},DiscreteEntity}
@@ -505,8 +511,8 @@ mutable struct ModelMeshingAttributes
     # A partition number alone cannot recover this membership after Merge.
     imported_ghost_elements::Dict{Tuple{Int,Int},Vector{Tuple{UInt64,Int32}}}
     periodic_uid_history::Dict{Tuple{Int,Int},_ModelPeriodicUIDHistory}
-    # `Mesh.AnisoMax` — bounds the BGM metric aspect ratio hmax/hmin at mesh
-    # time (upstream `CTX::mesh.aniso_max`; 1e33 is the unbounded default).
+    # `Mesh.AnisoMax` — bounds the ratio hmax/hmin of a face meshed by BAMG
+    # (`Mesh.Algorithm=7`); 1e33 is the unbounded default.
     aniso_max::Float64
     # Per-vertex `Vertex::Typ`/`boundaryLayerIndex` merge class —
     # `(is_boundary_layer_typ, boundary_layer_index)`. Absent entries are the
@@ -575,6 +581,9 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     0,
     false,
     1,
+    true,
+    10,
+    true,
     true,
     6,
     1,
@@ -1418,18 +1427,9 @@ function _model_periodic_surface_edge_map(
         push!(get!(Vector{Int},master_lookup,endpoints),curve)
     end
     coefficients,translation=_periodic_affine_3x4(affine)
-    # `localbb`/`localp` are computed once per slave edge upstream — lazily
-    # here since the unique-match path never consults them.
-    function slave_geometry(edge::Int)
-        midpoint=try
-            lower,upper=model_parametrization_bounds(m,1,edge)
-            _model_curve_point(
-                m,edge,0.5*(lower[1]+upper[1]),caller)
-        catch err
-            err isa InterruptException && rethrow()
-            nothing
-        end
-        return midpoint
+    function edge_middle(edge::Int)
+        lower,upper=model_parametrization_bounds(m,1,edge)
+        return _model_curve_point(m,edge,0.5*(lower[1]+upper[1]),caller)
     end
     function edge_bbox(edge::Int)
         lower,upper=model_parametrization_bounds(m,1,edge)
@@ -1460,24 +1460,15 @@ function _model_periodic_surface_edge_map(
         else
             local_lo,local_hi=edge_bbox(curve)
             tolerance=1e-3*_model_point_distance(local_lo,local_hi)
-            local_mid=slave_geometry(curve)
+            local_mid=edge_middle(curve)
             for (candidates,reversed) in
                     ((forward_list,false),(backward_list,true))
                 master_curve===nothing || break
                 isempty(candidates) && continue
                 for candidate in candidates
-                    master_mid=try
-                        lower,upper=model_parametrization_bounds(m,1,candidate)
-                        point=_model_curve_point(
-                            m,candidate,0.5*(lower[1]+upper[1]),caller)
-                        _model_affine_point(
-                            coefficients,translation,point,caller,1)
-                    catch err
-                        err isa InterruptException && rethrow()
-                        nothing
-                    end
-                    if local_mid!==nothing && master_mid!==nothing &&
-                            _model_point_distance(local_mid,master_mid)<tolerance
+                    master_mid=_model_affine_point(
+                        coefficients,translation,edge_middle(candidate),caller,1)
+                    if _model_point_distance(local_mid,master_mid)<tolerance
                         master_curve=candidate
                         curve_reversed=reversed
                         break
@@ -2604,6 +2595,10 @@ _boolean_bind_msg!(sink::AbstractVector{String},msg::AbstractString)=
     (push!(sink,msg);nothing)
 _boolean_bind_msg!(::Nothing,msg::AbstractString)=(@error msg;nothing)
 
+# The image of an operand without modified pieces (a fuse keeps no history of
+# Volumes at all): the operand itself while its tag is in the model, as in Gmsh.
+_boolean_own_image(m,tag)=haskey(m.volumes,tag) ? Int[tag] : Int[]
+
 """
     boolean_volumes_multi!(model, op, objects, tools; tag=0,
                            remove_object=true, remove_tool=true) -> out tags
@@ -2677,7 +2672,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         if image_out!==nothing
             resize!(image_out,N)
             for i in 1:N
-                image_out[i]=Int[]
+                image_out[i]=_boolean_own_image(m,tags[i])
             end
         end
         return Int[]
@@ -2702,17 +2697,14 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
                     continue                       # Extent 0 — preserved
                 elseif isempty(imgs)
                     unbind[i]=rem                  # IsDeleted
-                elseif op!==:union && length(imgs)==1 && rem &&
-                        count(j->image[j]==imgs &&
-                            pieces[imgs[1]].pseudo!=j,1:N)==1
-                    # the operand is the unique source whose entire image is
-                    # this piece — a 1:1 modification that rebinds the tag
-                    # (OCC preserve-numbering); a piece shared by several
-                    # sole-image operands (a fuse) is not a bijection
-                    unbind[i]=true
-                    piece_tag[imgs[1]]=tags[i]
                 else
                     unbind[i]=rem
+                    # An operand replaced by one piece gives it its tag; the
+                    # first of several does (`OCC_Internals::booleanOperator`).
+                    # A fuse has no such history.
+                    op!==:union && rem && length(imgs)==1 &&
+                        pieces[imgs[1]].pseudo==0 && piece_tag[imgs[1]]==0 &&
+                        (piece_tag[imgs[1]]=tags[i])
                 end
             end
         else
@@ -2801,14 +2793,12 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
                 resize!(image_out,N)
                 for i in 1:N
                     imgs=image[i]
-                    if op===:union
-                        # Fuse's volume history reports bound source tags,
-                        # including retained operands outside the result.
-                        image_out[i]=haskey(m.volumes,tags[i]) ? Int[tags[i]] : Int[]
+                    if op===:union || isempty(imgs)
+                        image_out[i]=_boolean_own_image(m,tags[i])
                     elseif length(imgs)==1 && pieces[imgs[1]].pseudo==i &&
                             !unbind[i]
                         image_out[i]=Int[tags[i]]
-                    elseif isempty(imgs) || !(1 in imgs)
+                    elseif !(1 in imgs)
                         # dropped pieces leave no bound image — only the
                         # operand(s) producing the tagged piece map to it
                         image_out[i]=Int[]
@@ -2884,8 +2874,8 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         if image_out!==nothing
             resize!(image_out,N)
             for i in 1:N
-                image_out[i]=op===:union ?
-                    (haskey(m.volumes,tags[i]) ? Int[tags[i]] : Int[]) :
+                image_out[i]=op===:union || isempty(image[i]) ?
+                    _boolean_own_image(m,tags[i]) :
                     Int[out[pi] for pi in image[i]]
             end
         end
@@ -3351,36 +3341,36 @@ function _add_surface_point!(xs,ys,mesh_sizes,index,canonical,m::GeoModel,
     return index[pid]
 end
 
+# The vertex of the model Point where a Curve's subdivision `point` lies to
+# rounding, or 0. `index` holds the Points of the face entered so far.
+function _matched_surface_vertex(m::GeoModel,index,point,curve::Int,caller)
+    tolerance=128eps(Float64)*max(maximum(abs,point),
+        maximum(tag->maximum(abs,m.points[tag]),keys(index);init=0.0))
+    matched=owner=0
+    for (tag,vertex) in index
+        _model_point_distance(m.points[tag],point)<=tolerance || continue
+        matched==0 || matched==vertex || throw(ArgumentError(
+            "$caller: Curve[$curve] subdivision coincides with " *
+            "Points[$(min(owner,tag))] and [$(max(owner,tag))]"))
+        matched=vertex;owner=tag
+    end
+    return matched
+end
+
+# The smaller of two prescribed sizes; 0 prescribes none.
+function _tighten_surface_vertex!(sizes,vertex::Int,size::Float64)
+    size>0 && (sizes[vertex]<=0 || size<sizes[vertex]) && (sizes[vertex]=size)
+    return nothing
+end
+
 function _add_surface_curve_point!(xs,ys,mesh_sizes,index,canonical,
                                    m::GeoModel,point,
                                    mesh_size::Float64,curve::Int,
                                    caller::AbstractString,plane)
-    scale=max(1.0,hypot(point...))
-    tolerance=128eps(Float64)*scale
-    matched_vertex=0
-    matched_point=0
-    for point_tag in sort!(collect(keys(index)))
-        candidate=m.points[point_tag]
-        distance=hypot(candidate[1]-point[1],candidate[2]-point[2],
-                       candidate[3]-point[3])
-        distance<=tolerance || continue
-        vertex=index[point_tag]
-        if matched_vertex!=0 && matched_vertex!=vertex
-            throw(ArgumentError(
-                "$caller: Curve[$curve] subdivision coincides with " *
-                "Points[$matched_point] and [$point_tag]"))
-        end
-        matched_vertex=vertex
-        matched_point=point_tag
-    end
-    if matched_vertex!=0
-        existing=mesh_sizes[matched_vertex]
-        # Unsized markers (<=0) keep the existing value; otherwise the
-        # tighter constraint wins, like the embedded-point `min` above.
-        mesh_sizes[matched_vertex]=
-            existing>0 ? (mesh_size>0 ? min(existing,mesh_size) : existing) :
-                         mesh_size
-        return matched_vertex
+    matched=_matched_surface_vertex(m,index,point,curve,caller)
+    if matched!=0
+        _tighten_surface_vertex!(mesh_sizes,matched,mesh_size)
+        return matched
     end
     ax=plane.axes
     u=point[ax[1]];v=point[ax[2]]
@@ -3581,131 +3571,6 @@ function _surface_curve_parameters(m::GeoModel,forced,curve::Int,signed::Int,
     end
     return signed>0 ? [emit(u) for u in @view(parameters[1:end-1])] :
                       [emit(u) for u in Iterators.reverse(@view(parameters[2:end]))]
-end
-
-function _surface_pslg(m::GeoModel,t::Int,forced,caller::AbstractString;
-                       param_sizes::Dict{Tuple{Int,Float64},Float64}=
-                           Dict{Tuple{Int,Float64},Float64}(),
-                       plane=_model_surface_plane(m,t,caller;
-                                                  allow_ruled=true),
-                       _periodic_positions=nothing)
-    xs=Float64[];ys=Float64[];mesh_sizes=Float64[]
-    segs=Tuple{Int,Int}[]
-    index=Dict{Int,Int}()
-    # (u,v) -> canonical 3-D coordinate for every entity-derived vertex —
-    # upstream's `GEdge::mesh_vertices` carry their evaluated coordinates
-    # verbatim, so two faces sharing a curve emit bitwise-identical nodes.
-    canonical=Dict{Tuple{Float64,Float64},NTuple{3,Float64}}()
-    for loop_id in m.surfaces[t]
-        _verify_loop_closed(m,loop_id,caller,"Surface[$t]")
-        loop_idx=Int[]
-        for signed in m.loops[loop_id]
-            curve=abs(signed)
-            a,b=m.curves[curve]
-            t0,t1=_model_curve_param_bounds(m,curve,caller)
-            for parameter in _surface_curve_parameters(m,forced,curve,signed,
-                                                       caller)
-                vertex=if parameter==t0
-                    _add_surface_point!(xs,ys,mesh_sizes,index,canonical,
-                                        m,a,caller,plane)
-                elseif parameter==t1
-                    _add_surface_point!(xs,ys,mesh_sizes,index,canonical,
-                                        m,b,caller,plane)
-                else
-                    point=_periodic_forced_curve_point(
-                        m,curve,parameter,_periodic_positions,caller)
-                    _on_plane(plane,point) ||
-                        throw(ArgumentError(
-                            "$caller: Curve[$curve] subdivision is not " *
-                            "coplanar with Surface[$t]"))
-                    _add_surface_curve_point!(
-                        xs,ys,mesh_sizes,index,canonical,m,point,
-                        get(param_sizes,(curve,parameter),
-                            _surface_curve_mesh_size(
-                                m,curve,parameter,caller)),
-                        curve,caller,plane)
-                end
-                push!(loop_idx,vertex)
-            end
-        end
-        nloop=length(loop_idx)
-        nloop>=3 || throw(ArgumentError(
-            "$caller: Loop[$loop_id] needs at least three points"))
-        for k in 1:nloop
-            i,j=loop_idx[k],loop_idx[mod1(k+1,nloop)]
-            # Two forced parameters can evaluate to bitwise-identical
-            # coordinates — a periodic slave's stale subdivision resolves to
-            # its paired master node in `_periodic_curve_point` regardless of
-            # the stored parameter's drift. The segment between coincident
-            # endpoints carries no boundary constraint (`dedup_points` welds
-            # the nodes regardless), so emit nothing rather than feeding
-            # `constrained_delaunay` a zero-length record.
-            i==j || (xs[i]==xs[j] && ys[i]==ys[j]) || push!(segs,(i,j))
-        end
-    end
-    embedded=get(m.embeds,(2,t),NTuple{2,Int}[])
-    internal=Tuple{Int,Int}[]
-    for (edim,etag) in embedded
-        if edim==0
-            _add_surface_point!(xs,ys,mesh_sizes,index,canonical,m,etag,
-                                caller,plane)
-        elseif edim!=1
-            throw(ArgumentError(
-                "$caller: unsupported embedding dimension $edim"))
-        end
-    end
-    for (edim,etag) in embedded
-        edim==1 || continue
-        haskey(m.curves,etag) || throw(ArgumentError(
-            "$caller: unknown embedded Curve[$etag]"))
-        a,b=m.curves[etag]
-        t0,t1=_model_curve_param_bounds(m,etag,caller)
-        parameters=etag in m.meshing.degenerated ? nothing :
-                   get(forced,etag,nothing)
-        curve_nodes=Int[]
-        if parameters===nothing
-            push!(curve_nodes,_add_surface_point!(
-                xs,ys,mesh_sizes,index,canonical,m,a,caller,plane))
-            push!(curve_nodes,_add_surface_point!(
-                xs,ys,mesh_sizes,index,canonical,m,b,caller,plane))
-        else
-            for parameter in parameters
-                vertex=if parameter==t0
-                    _add_surface_point!(xs,ys,mesh_sizes,index,canonical,m,a,
-                                        caller,plane)
-                elseif parameter==t1
-                    _add_surface_point!(xs,ys,mesh_sizes,index,canonical,m,b,
-                                        caller,plane)
-                else
-                    point=_periodic_forced_curve_point(
-                        m,etag,parameter,_periodic_positions,caller)
-                    _on_plane(plane,point) ||
-                        throw(ArgumentError(
-                            "$caller: embedded Curve[$etag] subdivision is " *
-                            "not coplanar with Surface[$t]"))
-                    _add_surface_curve_point!(
-                        xs,ys,mesh_sizes,index,canonical,m,point,
-                        get(param_sizes,(etag,parameter),
-                            _surface_curve_mesh_size(
-                                m,etag,parameter,caller)),
-                        etag,caller,plane)
-                end
-                push!(curve_nodes,vertex)
-            end
-        end
-        length(curve_nodes)>=2 || throw(ArgumentError(
-            "$caller: embedded Curve[$etag] needs two distinct endpoints"))
-        for segment_index in 1:(length(curve_nodes)-1)
-            first_node=curve_nodes[segment_index]
-            second_node=curve_nodes[segment_index+1]
-            (first_node==second_node ||
-             (xs[first_node]==xs[second_node] &&
-              ys[first_node]==ys[second_node])) && throw(ArgumentError(
-                "$caller: embedded Curve[$etag] has coincident subdivision nodes"))
-            push!(internal,(first_node,second_node))
-        end
-    end
-    return xs,ys,mesh_sizes,segs,embedded,internal,index,canonical
 end
 
 # Per-vertex target sizes for a surface's initial triangulation, mirroring
@@ -4890,7 +4755,7 @@ function _model_projection_periodic_links(m::GeoModel,mesh,point_nodes,
             node=point_nodes[point]
             actual=(mesh.coords[1,node],mesh.coords[2,node],mesh.coords[3,node])
             expected=m.points[point]
-            _model_point_distance(actual,expected)<=128eps(Float64)*max(1.0,hypot(expected...)) ||
+            _model_point_distance(actual,expected)<=_rounding_tolerance(mesh) ||
                 throw(ArgumentError(
                     "$caller: periodic endpoint node $node is displaced from Point[$point]"))
         end
@@ -5179,18 +5044,13 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
         end_slack=0.0
         for curve in all_curve_tags
             first_point,last_point=m.curves[curve]
-            mismatch=try
-                t0,t1=_model_curve_param_bounds(m,curve,caller)
-                p0=_model_curve_point(m,curve,t0,caller)
-                p1=_model_curve_point(m,curve,t1,caller)
-                q0=m.points[first_point];q1=m.points[last_point]
-                max(hypot(p0[1]-q0[1],p0[2]-q0[2],p0[3]-q0[3]),
-                    hypot(p1[1]-q1[1],p1[2]-q1[2],p1[3]-q1[3]))
-            catch err
-                err isa ArgumentError || rethrow()
-                0.0
-            end
-            isfinite(mismatch) && mismatch>end_slack && (end_slack=mismatch)
+            t0,t1=_model_curve_param_bounds(m,curve,caller)
+            p0=_model_curve_point(m,curve,t0,caller)
+            p1=_model_curve_point(m,curve,t1,caller)
+            q0=m.points[first_point];q1=m.points[last_point]
+            end_slack=max(end_slack,
+                hypot(p0[1]-q0[1],p0[2]-q0[2],p0[3]-q0[3]),
+                hypot(p1[1]-q1[1],p1[2]-q1[2],p1[3]-q1[3]))
         end
         corner_tol=ruled_tol+2*end_slack
         for curve in all_curve_tags,
@@ -5971,10 +5831,11 @@ end
 # ruled patch whose boundary certifies planar is planar in fact. Every
 # boundary point is offset-checked while the PSLG is built, so a genuinely
 # non-planar ruled boundary still fails explicitly there.
-# Evaluated samples for native (non-OCC, non-`Line`) boundary curves — the
-# analogue of `_occ_surface_samples` for built-in arcs and splines. Returns
-# (coordinates, stand-in point tags) pairs; the stand-in tag is the curve's
-# first endpoint like the OCC helper uses.
+# Points on the curved built-in boundary curves, the analogue of
+# `_occ_surface_samples`: a disk's circle has one end point, and the ends and
+# centers of two half circles are on one line, so the declared points alone need
+# not span the plane. Returns (coordinates, stand-in point tags) pairs; the
+# stand-in tag is the curve's first endpoint like the OCC helper uses.
 function _native_curve_plane_samples(m::GeoModel,surface::Int,
                                      caller::AbstractString)
     samples=NTuple{3,Float64}[]
@@ -5995,7 +5856,7 @@ function _native_curve_plane_samples(m::GeoModel,surface::Int,
 end
 
 function _model_surface_plane(m::GeoModel,surface::Int,caller::AbstractString;
-                              allow_ruled::Bool=false)
+                              allow_ruled::Bool=false,admit_warped::Bool=false)
     haskey(m.surfaces,surface) || throw(ArgumentError(
         "$caller: unknown Surface[$surface]"))
     kind=_surface_type(m,surface)
@@ -6027,24 +5888,12 @@ function _model_surface_plane(m::GeoModel,surface::Int,caller::AbstractString;
     # stand in for the missing vertices so a cap bounded by one closed circle
     # still yields three non-collinear plane points.
     occ_samples,occ_sample_tags=_occ_surface_samples(m,surface,caller)
-    append!(point_tags,occ_sample_tags)
-    append!(coordinates,occ_samples)
-    anchor,second,third,axes=try
-        _model_surface_projection(coordinates,point_tags,surface,caller)
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError || rethrow()
-        # A loop of one closed curve — a full-circle disk, say — declares too
-        # few distinct points to fit a plane. Retry with evaluated on-curve
-        # samples (guaranteed coplanar modulo evaluator noise); a genuinely
-        # non-planar or collinear boundary rethrows unchanged.
-        native_samples,native_sample_tags=_native_curve_plane_samples(
-            m,surface,caller)
-        isempty(native_samples) && rethrow()
-        append!(point_tags,native_sample_tags)
-        append!(coordinates,native_samples)
-        _model_surface_projection(coordinates,point_tags,surface,caller)
-    end
+    native_samples,native_sample_tags=_native_curve_plane_samples(m,surface,caller)
+    append!(point_tags,occ_sample_tags);append!(point_tags,native_sample_tags)
+    append!(coordinates,occ_samples);append!(coordinates,native_samples)
+    basis=_model_surface_projection(coordinates,point_tags,surface,caller;admit_warped)
+    basis===nothing && return nothing
+    anchor,second,third,axes=basis
     u=(second[1]-anchor[1],second[2]-anchor[2],second[3]-anchor[3])
     v=(third[1]-anchor[1],third[2]-anchor[2],third[3]-anchor[3])
     normal=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])
@@ -6088,26 +5937,9 @@ function _model_surface_meanplane_frame(m::GeoModel,surface::Int,
         for signed in m.loops[loop]
             curve=abs(signed)
             haskey(m.curves,curve) || return nothing
-            t0,t1=try
-                _model_curve_param_bounds(m,curve,caller)
-            catch err
-                err isa InterruptException && rethrow()
-                return nothing
-            end
-            p1=try
-                _model_curve_point(m,curve,
-                                   t0+0.333*(t1-t0),caller)
-            catch err
-                err isa InterruptException && rethrow()
-                return nothing
-            end
-            p2=try
-                _model_curve_point(m,curve,
-                                   t0+0.666*(t1-t0),caller)
-            catch err
-                err isa InterruptException && rethrow()
-                return nothing
-            end
+            t0,t1=_model_curve_param_bounds(m,curve,caller)
+            p1=_model_curve_point(m,curve,t0+0.333*(t1-t0),caller)
+            p2=_model_curve_point(m,curve,t0+0.666*(t1-t0),caller)
             push!(pts,(Float64(p1[1]),Float64(p1[2]),Float64(p1[3])))
             push!(pts,(Float64(p2[1]),Float64(p2[2]),Float64(p2[3])))
         end
@@ -6175,17 +6007,8 @@ end
 # fill, matching upstream's `RuledSurface` GFace triangulation); every other
 # plane-fit failure — unknown entities, degenerate loops, collinear wires —
 # still reports through the planar-surface contract.
-function _model_surface_plane_admission(m::GeoModel,t::Int,caller)
-    ruled=_surface_type(m,t) in (:ruled,:tric)
-    try
-        return _model_surface_plane(m,t,caller;allow_ruled=true)
-    catch err
-        err isa InterruptException && rethrow()
-        (ruled && err isa ArgumentError &&
-         occursin("not coplanar with",err.msg)) || rethrow()
-        return nothing
-    end
-end
+_model_surface_plane_admission(m::GeoModel,t::Int,caller)=_model_surface_plane(m,t,caller;
+    allow_ruled=true,admit_warped=_surface_type(m,t) in (:ruled,:tric))
 
 # Signed distance from `point` to `plane`, in absolute units. On an axis plane
 # this reduces to the single dropped-coordinate difference the historical z=0
@@ -6207,9 +6030,10 @@ end
     return a[plane.k]-(n[ax[1]]*(u-a[ax[1]])+n[ax[2]]*(v-a[ax[2]]))/n[plane.k]
 end
 
+# `admit_warped`: return `nothing` for points off a common plane, not an error.
 function _model_surface_projection(
     coordinates::Vector{NTuple{3,Float64}},point_tags::Vector{Int},
-    surface::Int,caller::AbstractString)
+    surface::Int,caller::AbstractString;admit_warped::Bool=false)
     length(coordinates)>=3 || throw(ArgumentError(
         "$caller: Surface[$surface] needs at least three points"))
     # Canonicalize mantissa dust before the exact predicates. Boolean
@@ -6226,7 +6050,7 @@ function _model_surface_projection(
     # other two coordinates can erase the only nonzero projected area.
     any(axis->all(p->p[axis]==coordinates[1][axis],coordinates),1:3) &&
         return _model_surface_projection_basis(
-            coordinates,point_tags,surface,caller)
+            coordinates,point_tags,surface,caller;admit_warped)
     # Snapping to 15 significant digits removes OCC evaluation noise, but far
     # from the origin (|x| near 2^51) it merges distinct representable
     # coordinates; an axis the snap would merge keeps its exact values.
@@ -6237,10 +6061,11 @@ function _model_surface_projection(
     snapped=NTuple{3,Float64}[
         ntuple(axis->merges[axis] ? c[axis] : _model_occ_snap_coord(c[axis]),3)
         for c in coordinates]
-    return _model_surface_projection_basis(snapped,point_tags,surface,caller,coordinates)
+    return _model_surface_projection_basis(snapped,point_tags,surface,caller,coordinates;admit_warped)
 end
 
-function _model_surface_projection_basis(coordinates,point_tags,surface,caller,original=nothing)
+function _model_surface_projection_basis(coordinates,point_tags,surface,caller,original=nothing;
+        admit_warped::Bool=false)
     anchor=coordinates[1]
     # The second plane point must be geometrically distinct from the anchor:
     # an evaluated rim sample of a closed circle edge lands a few ulps off
@@ -6294,7 +6119,7 @@ function _model_surface_projection_basis(coordinates,point_tags,surface,caller,o
     end
     if projection===nothing
         original===nothing || return _model_surface_projection_basis(
-            original,point_tags,surface,caller)
+            original,point_tags,surface,caller;admit_warped)
         throw(ArgumentError("$caller: Surface[$surface] points are collinear"))
     end
     third=plane_third::NTuple{3,Float64}
@@ -6339,7 +6164,7 @@ function _model_surface_projection_basis(coordinates,point_tags,surface,caller,o
                 length_n=hypot(n...)
                 length_n>normal_length && (normal=n;normal_length=length_n)
             end
-            noise=max(256eps(Float64)*magnitude,1e-11*extent,1e-12*max(1.0,magnitude))
+            noise=max(1e-12*magnitude,1e-11*extent)
             tolerant=(normal,normal_length,noise)
         end
         normal,normal_length,noise=tolerant
@@ -6347,7 +6172,9 @@ function _model_surface_projection_basis(coordinates,point_tags,surface,caller,o
             abs(normal[1]*(coordinate[1]-anchor[1])+
                 normal[2]*(coordinate[2]-anchor[2])+
                 normal[3]*(coordinate[3]-anchor[3]))/normal_length : Inf
-        (isfinite(offset) && offset<=noise) || throw(ArgumentError(
+        isfinite(offset) && offset<=noise && continue
+        admit_warped && return nothing
+        throw(ArgumentError(
             "$caller: Point[$(point_tags[index])] is not coplanar with " *
             "Surface[$surface]"))
     end
@@ -6994,18 +6821,10 @@ function _model_projection_boundary_surface_faces!(
     chains=Vector{NTuple{3,Float64}}[]
     coordinates=NTuple{3,Float64}[]
     point_tags=Int[]
-    sampled=NTuple{3,Float64}[]
-    sampled_tags=Int[]
     for loop in m.surfaces[surface]
-        chain,tags,endpoints=_surface_loop_vertex_chain(m,loop,caller)
+        chain,tags,_=_surface_loop_vertex_chain(m,loop,caller)
         push!(chains,chain)
-        for i in eachindex(chain)
-            if endpoints[i]
-                push!(coordinates,chain[i]);push!(point_tags,tags[i])
-            else
-                push!(sampled,chain[i]);push!(sampled_tags,tags[i])
-            end
-        end
+        append!(coordinates,chain);append!(point_tags,tags)
     end
     # A ruled or triangulated patch bounded by curved wires meshes as the
     # swept/filled chord grid — extruded laterals are the common case — so
@@ -7024,21 +6843,8 @@ function _model_projection_boundary_surface_faces!(
      _model_surface_curved_wire(m,surface)) &&
         return _model_curved_boundary_surface_faces!(
             claimed_faces,mesh_boundary_faces,m,mesh,surface,caller)
-    # The exact fit prefers declared model points; evaluated samples join only
-    # when the declared set cannot fit a plane (a closed-curve loop declares a
-    # single distinct endpoint). Evaluated coordinates are coplanar modulo
-    # evaluator noise, so the strict predicate may still reject a genuinely
-    # tilted closed-loop boundary — the same residual gap as
-    # `_model_surface_plane`.
-    anchor,second,third,projection=try
+    anchor,second,third,projection=
         _model_surface_projection(coordinates,point_tags,surface,caller)
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError || rethrow()
-        isempty(sampled) && rethrow()
-        append!(coordinates,sampled);append!(point_tags,sampled_tags)
-        _model_surface_projection(coordinates,point_tags,surface,caller)
-    end
     first_axis,second_axis=projection
     polygons=Vector{NTuple{2,Float64}}[]
     for chain in chains
@@ -7906,27 +7712,9 @@ function _model_volume_to_mixed(m::GeoModel,mesh,volume::Int;
         haskey(surface_edges,sheet) || throw(ArgumentError(
             "$caller: embedded Surface[$sheet] carrying Curve[$curve] is " *
             "not classified"))
-        sheet_edges=surface_edges[sheet]
-        # Prefer a chain realized through the sheet's own face edges — the
-        # strict upstream embedding topology. Sheet recovery only preserves
-        # face coverage, so an unconforming chord falls back to the volume's
-        # edge complex and its edges are registered into the sheet complex.
-        try
-            classify_curve!(curve,sheet_edges)
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            classify_curve!(curve,cell_edges)
-        end
-        entries=curve_entries[curve]
-        closed=m.curves[curve][1]==m.curves[curve][2]
-        for index in 1:(closed ? length(entries) : length(entries)-1)
-            first_node=Int32(entries[index][2])
-            second_node=Int32(entries[index<length(entries) ?
-                                          index+1 : 1][2])
-            push!(sheet_edges,first_node<second_node ?
-                  (first_node,second_node) : (second_node,first_node))
-        end
+        # the sheet was meshed with the Curve in it: every Line of the Curve
+        # is an edge of the sheet's own faces
+        classify_curve!(curve,surface_edges[sheet])
     end
     for surface in surface_tags
         _model_projection_validate_nested_surface(
@@ -8141,10 +7929,12 @@ include("ModelMesh1D.jl")
 include("ModelGmshCurvePointStorage.jl")
 include("ModelGmshCurveIntegration.jl")
 include("ModelNativeArcMesh.jl")
-include("SurfacePointSizing.jl")
+# Coordinates as a dictionary key: both zeros are the same key.
+@inline _surface_size_key(x::Float64,y::Float64)=
+    (iszero(x) ? 0.0 : x,iszero(y) ? 0.0 : y)
+
 include("ModelSurfaceAlgorithms.jl")
 include("ModelGmshSurfaceProducer.jl")
-include("ModelMetricSurfaceProducer.jl")
 include("ModelGmshSurfaceRecombine.jl")
 include("ModelDiscreteFaceParam.jl")
 include("ModelGmshFullQuad.jl")
@@ -8171,26 +7961,8 @@ include("ModelNativeHybridVolume.jl")
 include("ModelNativeHybridComponents.jl")
 include("ModelNativeHybridBatch.jl")
 include("ModelVolumeAlgorithms.jl")
+include("ModelGmshBamgProducer.jl")
 include("ModelHxtVolume.jl")
-
-function _surface_recombine_physical_coords(mesh,frame,canonical)
-    coords=Matrix{Float64}(undef,3,size(mesh.coords,2))
-    for node in axes(mesh.coords,2)
-        u=mesh.coords[1,node];v=mesh.coords[2,node]
-        lifted=get(canonical,(u==0 ? 0.0 : u,v==0 ? 0.0 : v),nothing)
-        if lifted===nothing
-            point=_surface_metric_lift(frame,u,v)
-            coords[1,node]=point[1]
-            coords[2,node]=point[2]
-            coords[3,node]=point[3]
-        else
-            coords[1,node]=lifted[1]
-            coords[2,node]=lifted[2]
-            coords[3,node]=lifted[3]
-        end
-    end
-    return coords
-end
 
 function _mesh_model_surface_once(m::GeoModel,t::Int,forced,min_angle_deg,
                                   caller::AbstractString;
@@ -8232,138 +8004,24 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
                                                    Float64}=
                                       Dict{Tuple{Int,Float64},Float64}(),
                                   _periodic_positions=nothing)
-    algorithm=_normal_surface_mesh_algorithm(m,t,caller;metric=true)
-    # Every built-in Plane producer below emits its mean-plane frame's
-    # winding; `_gmsh_native_builtin_plane_orientation` is orientMeshGFace.
-    # Upstream's algorithm 7 (BAMG) selects the native metric-driven surface
-    # construction: the conforming tensor-bisection producer, fed by the
-    # selected tensor background field or the isotropic scalar-context metric.
-    # Non-planar and other unsupported Surface contexts reject through its
-    # admission contract rather than being silently substituted.
-    algorithm==7 && return _gmsh_native_builtin_plane_orientation(m,t,
-        ((Base.inferencebarrier(_metric_surface_algorithm_mesh)(m,t,caller;
-        size_field=size_field,_mesh_input=_mesh_input,
-        _mesh1d_options=_mesh1d_options,
-        _mesh_node_high_water=_mesh_node_high_water,
-        _mesh_element_high_water=_mesh_element_high_water))::_ModelSurfaceProduction),caller),
-        get(m.embeds,(2,t),NTuple{2,Int}[])
+    algorithm=_normal_surface_mesh_algorithm(m,t,caller)
     geometry=get(m.surface_geometry,t,nothing)
     builtin_plane=_surface_type(m,t)===:plane &&
         (geometry===nothing || !hasproperty(geometry,:occ))
     native_plane=builtin_plane || (_surface_type(m,t)===:plane &&
         geometry!==nothing && hasproperty(geometry,:occ) && geometry.occ===:plane)
-    # Every caller — the plain surface pass, a structured region meshing its
-    # source (`_mesh_input`) and a naked model call, whose producer meshes
-    # its own Points and Curves — gets the same native producer, so a
-    # surface is the mesh Gmsh gives it whichever path asks.
-    # A ruled patch keeps its own chart for the initial mesh too: the plane
-    # producer needs a Plane parametrization.
-    ruled_initial=algorithm==3 && _surface_type(m,t) in (:ruled,:tric) &&
-        _gmsh_native_ruled_admitted(m,t,algorithm)
-    if (algorithm==3 && !ruled_initial) || native_plane
-        options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-        production=_gmsh_native_initial_surface(m,t,options,_mesh_input,
-            _mesh_node_high_water,caller;algorithm,size_field,
-            element_high_water=_mesh_element_high_water,forced,
-            _periodic_positions)
-        return _gmsh_native_builtin_plane_orientation(m,t,production,caller),
-            get(m.embeds,(2,t),NTuple{2,Int}[])
-    end
-    # A declared `Surface` is a `RuledSurface` GFace in Gmsh whether or not its
-    # boundary is coplanar: `meshGenerator` meshes its own ruled parameters.
-    if _surface_type(m,t) in (:ruled,:tric) &&
-       _gmsh_native_ruled_admitted(m,t,algorithm)
-        options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-        production=_gmsh_native_ruled_surface(m,t,options,_mesh_input,
-            _mesh_node_high_water,caller;algorithm,size_field,
-            element_high_water=_mesh_element_high_water,forced,
-            _periodic_positions)
-        return production,get(m.embeds,(2,t),NTuple{2,Int}[])
-    end
-    plane=_model_surface_plane_admission(m,t,caller)
-    # A genuinely warped ruled patch has no planar projection: mesh its own
-    # parameter domain with the ruled lift and metric, the way upstream's
-    # `RuledSurface` GFace triangulates inside `parBounds`.
-    if plane===nothing
-        return _model_ruled_surface_mesh(m,t,forced,caller;
-            size_field=size_field,_mesh1d_options=_mesh1d_options,
-            param_sizes=param_sizes,_periodic_positions=_periodic_positions,
-            algorithm=algorithm)
-    end
-    frame=_surface_metric_frame(plane)
-    raw_xs,raw_ys,markers,segs,embedded,internal,index,raw_canonical=
-        _surface_pslg(m,t,forced,caller;param_sizes=param_sizes,plane=plane,
-            _periodic_positions)
-    xs,ys,canonical=_surface_metric_pslg(
-        frame,raw_xs,raw_ys,raw_canonical,caller,t)
-    T=constrained_delaunay(xs,ys,segs; internal_segments=internal)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-    interior=if algorithm==6 && _model_factory_surface_encoding(m,t)
-        _model_factory_surface_refine!(m,T,xs,ys,segs,markers,embedded,index,
-                                       plane,size_field,t,caller)
-    else
-        bgm_size=_ModelSurfaceBackgroundSize(frame,
-            _ModelAlgorithmBackgroundSize(m,2,t,options,size_field,caller))
-        _surface_algorithm_refine!(m,T,xs,ys,segs,markers,embedded,index,
-                                   bgm_size,algorithm,t,caller)
-    end
-    mesh=to_mesh(T; interior=interior)
-    # Upstream `meshGFace` recombination ordering: recombine the freshly
-    # generated triangles into quadrangles before per-entity smoothing and
-    # reverse run. Embedded-curve chain segments are protected edges — a
-    # recombined quad may never absorb them, the same contract upstream's
-    # embedded-edge bookkeeping enforces.
-    if _model_surface_recombined(m,t)
-        algo=m.meshing.recombine_algo
-        # Upstream `algoRecombine` (0 simple, 1 blossom — the default) is a
-        # triangle-pairing pass; 2/3 run the full-quad pipelines that turn
-        # leftover triangles into quadrangles with fresh Steiner nodes
-        # (algo 2 additionally halves the 1-D mesh first) — a stage this
-        # kernel does not implement, so those values fail explicitly.
-        algo>=2 && throw(ArgumentError(
-            "$caller: Mesh.RecombinationAlgorithm=$algo requests the " *
-            "full-quad subdivision pipeline on Surface[$t], which is not " *
-            "implemented — supported values are 0 (simple) and 1 " *
-            "(blossom)"))
-        angle=get(m.meshing.recombine,(2,t),45.0)
-        # Native candidate priority and angle admission both use the world
-        # coordinates published by the final lift, including interior nodes.
-        physical_coords=_surface_recombine_physical_coords(mesh,frame,canonical)
-        mesh=recombine_triangles(
-            mesh;
-            algorithm=algo==0 ? :greedy : :blossom,
-            recombine_angle=angle,
-            recombine_angle_coords=physical_coords,
-            recombine_priority_coords=physical_coords,
-            protected_edges=_embedded_protected_edges(mesh,xs,ys,internal))
-    end
-    mesh=_consume_surface_attributes(m,t,mesh,caller)
-    # `to_mesh` packs the projected (u,v) coordinates into rows 1,2; scatter
-    # them onto the kept axes and solve the dropped coordinate on the plane.
-    @inbounds for node in axes(mesh.coords,2)
-        u=mesh.coords[1,node];v=mesh.coords[2,node]
-        # Entity-derived vertices keep their canonical 3-D coordinates —
-        # upstream's GEdge/GVertex mesh vertices are shared objects, so the
-        # two faces adjacent to a curve emit bitwise-identical nodes. Solving
-        # the dropped axis through each face's own plane instead would leave
-        # ~ulp mismatches that crack the shared boundary in a volume PLC.
-        lifted=get(canonical,(u==0 ? 0.0 : u,v==0 ? 0.0 : v),nothing)
-        if lifted===nothing
-            point=_surface_metric_lift(frame,u,v)
-            mesh.coords[1,node]=point[1]
-            mesh.coords[2,node]=point[2]
-            mesh.coords[3,node]=point[3]
-        else
-            mesh.coords[1,node]=lifted[1]
-            mesh.coords[2,node]=lifted[2]
-            mesh.coords[3,node]=lifted[3]
-        end
-    end
-    diag=validate(mesh)
-    diag.ok || throw(ErrorException("$caller: invalid mesh — "*join(diag.messages,"; ")))
-    _surface_cell_count(mesh)>0 || throw(ErrorException(
-        "$caller: Surface[$t] produced no cells"))
-    return mesh,embedded
+    # Every caller — the plain surface pass, a structured region meshing its
+    # source (`_mesh_input`) and a direct model call, whose producer meshes
+    # its own Points and Curves — gets the same producer. A declared `Surface`
+    # is meshed in its own parameters even when its boundary is flat.
+    mesher=native_plane ? _gmsh_native_initial_surface :
+        _surface_type(m,t) in (:ruled,:tric) ? _gmsh_native_ruled_surface :
+        throw(ArgumentError("$caller: Surface[$t] of type $(_surface_type(m,t)) cannot be meshed"))
+    production=mesher(m,t,options,_mesh_input,_mesh_node_high_water,caller;algorithm,
+        size_field,element_high_water=_mesh_element_high_water,forced,_periodic_positions)
+    return native_plane ? _gmsh_native_builtin_plane_orientation(m,t,production,caller) :
+        production,get(m.embeds,(2,t),NTuple{2,Int}[])
 end
 
 # Dim-2 cell count on either surface representation — triangles for a
@@ -9722,9 +9380,8 @@ end
 # resolved metric (the `radius/lc` restatement), so the metric must NOT
 # carry `_VOLUME_METRIC_EDGE_SCALE`. The resolved field is the same source
 # `_ModelAlgorithmBackgroundSize` consults — `options.inner_field` when
-# installed, else `size_field` — kept tensor-valued, with the 2-D
-# `_GmshSurfaceMetricCarrier` arm's global policy applied per direction
-# through `BoundedSize`: [lcMin,lcMax] ∩ CTX::lc plus lcFactor. The
+# installed, else `size_field` — kept tensor-valued, with the global policy
+# applied per direction through `BoundedSize`: [lcMin,lcMax] ∩ CTX::lc plus lcFactor. The
 # boundary-derived extension field is intentionally absent: the inserter's
 # propagated per-vertex `sizes` already deliver that bound through the
 # `extend_boundary` metric floor. An installed `size_callback` keeps the
@@ -9975,26 +9632,10 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
         # nodes keep their true positions. The strict vertex/control-point
         # coplanarity audit still decides whether the ordinary planar path
         # applies.
-        plane_error=nothing
-        plane=try
-            _model_surface_plane(m,t,caller)
-        catch err
-            err isa InterruptException && rethrow()
-            err isa ArgumentError || rethrow()
-            plane_error=err
-            nothing
-        end
-        coplanar=plane!==nothing
-        if coplanar
-            for p in Iterators.flatten(curve_points)
-                _on_plane(plane,p) ||
-                    (coplanar=false;break)
-            end
-        end
-        if !coplanar
-            rejected=plane_error===nothing ? ArgumentError(
-                "$caller: transfinite Surface[$t] boundary is not " *
-                "coplanar") : plane_error
+        plane=_model_surface_plane(m,t,caller;admit_warped=true)
+        if plane===nothing || !all(p->_on_plane(plane,p),Iterators.flatten(curve_points))
+            rejected=ArgumentError(
+                "$caller: transfinite Surface[$t] boundary is not coplanar")
             (nside==4 && kind==:plane && !haskey(m.surface_geometry,t)) ||
                 throw(rejected)
             project_plane=_transfinite_declared_plane(
@@ -10565,16 +10206,10 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         return _recombine3d_fold_surface_part(m,t,
             _model_surface_boundary_writeback!(m,t,output,caller))
     end
-    # Parametric OCC faces — analytic Cylinder/Sphere/Cone/Torus records and
-    # tensor patches carrying edge pcurves (trimmed NURBS surfaces, lofts and
-    # materialized primitive shells) — tessellate their (u,v) domain through
-    # the same kernel `_model_volume_surface_mesh` applies inside a volume
-    # PLC. Upstream `meshGFace` takes this parametric path on OCC faces even
-    # outside a volume, so a standalone curved face must not fall through to
-    # the planar gate. As in meshGFace, ordinary Delaunay and Frontal
-    # producers smooth in UV with Mesh.Smoothing before the final CAD lift.
-    # The per-face Smoother attribute belongs to transfinite construction. A
-    # `Transfinite Surface` whose sides do not match is meshed here as well.
+    # A curved OpenCASCADE face — analytic Cylinder/Sphere/Cone/Torus records and
+    # tensor patches with edge pcurves — is meshed in its own parameters, by
+    # meshGenerator or meshGeneratorPeriodic. A `Transfinite Surface` whose
+    # sides do not match is meshed here as well.
     if _model_occ_curved_surface(m,t) && !(haskey(m.meshing.transfinite_surfaces,t) &&
             _model_transfinite_source_admitted(m,t,_mesh_input,caller))
         embeds=get(m.embeds,(2,t),NTuple{2,Int}[])
@@ -10583,121 +10218,37 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         recombine && !(m.meshing.recombine_algo in (0,1,2,3)) && throw(ArgumentError(
             "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
             "is unsupported on curved Surface[$t]"))
-        # Same admission `_model_volume_surface_mesh` applies: the parametric
-        # kernel is the supported native producer for the Delaunay-family
-        # policies 3/5/6 — AUTO resolves to MeshAdapt off-plane and the
-        # remaining selectors keep the loud not-implemented rejection. The
-        # `metric=true` extension additionally admits upstream's BAMG
-        # selector, which `_model_occ_metric_surface_mesh` implements on the
-        # face's own (u,v) chart.
-        algorithm=_normal_surface_mesh_algorithm(m,t,caller;metric=true)
-        # A full-quad chart consumes a temporary half-resolution Curve mesh.
-        # Embedded constraints need the actual lower products even for a
-        # direct mesh_model_surface call. Neither may use the welded fallback.
-        constrained_chart=fullquad || !isempty(embeds)
-        if constrained_chart
-            _gmsh_native_occ_admitted(m,t,algorithm) || throw(ArgumentError(
+        algorithm=_normal_surface_mesh_algorithm(m,t,caller)
+        produce(algorithm,mesher)=mesher(m,t,options,_mesh_input,_mesh_node_high_water,
+            caller;algorithm,size_field,element_high_water=_mesh_element_high_water)
+        production=if !_gmsh_periodic_face(m,t)
+            produce(algorithm,_gmsh_native_occ_surface)
+        else
+            # `meshGeneratorPeriodic` takes neither.
+            (fullquad || !isempty(embeds)) && throw(ArgumentError(
                 "$caller: " * (fullquad ? "Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo)" :
                 "embedded entities") * " on curved Surface[$t] require a nonperiodic " *
                 "B-spline or Bezier patch with a boundary wire"))
-        end
-        if (_return_surface_production || algorithm==1) &&
-                _gmsh_native_periodic_admitted(m,t,algorithm)
-            produce(algorithm)=_gmsh_native_periodic_surface(m,t,options,_mesh_input,
-                _mesh_node_high_water,caller;algorithm,size_field,
-                element_high_water=_mesh_element_high_water)
-            production=produce(algorithm)
+            made=produce(algorithm,_gmsh_native_periodic_surface)
             # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
             # whose Delaunay-family mesh fails isMeshValid is remeshed with
             # MeshAdapt (a cone with top radius 1e-3: 11 triangles reversed).
-            production===:invalid && (production=produce(1))
-            production===nothing ||
-                return _finish_occ_surface(m,t,production,options,caller,_return_surface_production)
+            made===:invalid ? produce(1,_gmsh_native_periodic_surface) : made
         end
-        if algorithm==7
-            production=((Base.inferencebarrier(_model_occ_metric_surface_mesh)(m,t,caller;
-                size_field=size_field,_mesh_input=_mesh_input,
-                _constrained_chart=constrained_chart,
-                _mesh1d_options=options,
-                _mesh_node_high_water=_mesh_node_high_water,
-                _mesh_element_high_water=_mesh_element_high_water))::_ModelSurfaceProduction)
-            mesh=production.mesh
-            diag=validate(mesh)
-            diag.ok || throw(ErrorException(
-                "$caller: invalid mesh — "*join(diag.messages,"; ")))
-            _surface_cell_count(mesh)>0 || throw(ErrorException(
-                "$caller: Surface[$t] produced no cells"))
-            if get(m.meshing.reverse,(2,t),false)
-                mesh=_reversed_surface_mesh(mesh,caller,t)
-                production=_ModelSurfaceProduction(mesh,production.node_tags,
-                    production.node_owners,production.node_parameters,
-                    production.retained_nodes,production.node_high_water,
-                    production.element_tags,production.element_high_water,
-                    production.birth_rows,production.constructor_mesh,
-                    production.source_node_updates,
-                    production.native_recombine_events,production.curve_chains)
-            end
-            return _finish_occ_surface(m,t,production,options,caller,
-                _return_surface_production)
-        end
-        if constrained_chart || ((_return_surface_production || algorithm==1) && algorithm!=3 &&
-                _gmsh_native_occ_admitted(m,t,algorithm))
-            production=_gmsh_native_occ_surface(m,t,options,_mesh_input,
-                _mesh_node_high_water,caller;algorithm,size_field,
-                element_high_water=_mesh_element_high_water)
-            return _finish_occ_surface(m,t,production,options,caller,_return_surface_production)
-        end
-        if _return_surface_production || recombine
-            # meshGFace consumes the actual lower-dimensional products, so
-            # the detached Point/Curve producer supplies the boundary
-            # vertices' real identities — retained bitwise, like the planar
-            # native path — while interior vertices mint fresh labels.
-            lower_input,lower_limit=_return_surface_production ?
-                _gmsh_native_surface_lower_input(m,options,_mesh_input,
-                    _mesh_node_high_water,caller) : (nothing,UInt64(0))
-            mesh,owners,params,_=((Base.inferencebarrier(_model_occ_curved_surface_mesh_tracked)(
-                m,t,caller;initial_only=algorithm==3,sized_algorithm=algorithm==1 ? 6 : algorithm,
-                size_field,_mesh1d_options=options))::Tuple{Mesh, Vector{Tuple{Int, Int32}}, NodeParameterColumn, NamedTuple})
-            diag=validate(mesh)
-            diag.ok || throw(ErrorException(
-                "$caller: invalid mesh — "*join(diag.messages,"; ")))
-            _surface_cell_count(mesh)>0 || throw(ErrorException(
-                "$caller: Surface[$t] produced no cells"))
-            get(m.meshing.reverse,(2,t),false) &&
-                (mesh=_reversed_surface_mesh(mesh,caller,t))
-            production=_occ_curved_surface_production(m,t,mesh,owners,params,
-                lower_input,lower_limit,caller)
-            return _finish_occ_surface(m,t,production,options,caller,
-                _return_surface_production)
-        end
-        mesh=((Base.inferencebarrier(_model_occ_curved_surface_mesh)(m,t,caller;
-            initial_only=algorithm==3,sized_algorithm=algorithm==1 ? 6 : algorithm,size_field,
-            _mesh1d_options=options))::Mesh)
-        diag=validate(mesh)
-        diag.ok || throw(ErrorException(
-            "$caller: invalid mesh — "*join(diag.messages,"; ")))
-        _surface_cell_count(mesh)>0 || throw(ErrorException(
+        _surface_cell_count(production.mesh)>0 || throw(ErrorException(
             "$caller: Surface[$t] produced no cells"))
-        get(m.meshing.reverse,(2,t),false) &&
-            (mesh=_reversed_surface_mesh(mesh,caller,t))
-        # No boundary writeback here: the kernel's boundary vertices are the
-        # canonical `_periodic_curve_point` evaluations shared bitwise with
-        # every sibling face, and the welded 3-D mesh carries no dedicated
-        # boundary-edge chain for seam edges to recover against.
-        return _recombine3d_fold_surface_part(m,t,mesh)
+        return _finish_occ_surface(m,t,production,options,caller,_return_surface_production)
     end
     # Gate the CDT path before lazy boundary-curve grading touches curve
     # evaluators — a curved or geometrically inconsistent surface must reject
     # through the planar-surface contract, not a downstream evaluator error.
     # Transfinite surfaces grade their boundary laws directly instead.
     # An OpenCASCADE plane carries its own frame: Gmsh never asks whether
-    # its boundary is coplanar (STEP vertices are not to 1e-12), and the
-    # native producer meshes it in that frame.
+    # its boundary is coplanar (STEP vertices are not to 1e-12).
     occ_plane=let geometry=get(m.surface_geometry,t,nothing)
         geometry!==nothing && hasproperty(geometry,:occ) && geometry.occ===:plane
     end
-    if !haskey(m.meshing.transfinite_surfaces,t) && _surface_mesh_algorithm(m,t)!=3 &&
-       !(occ_plane && (_return_surface_production || _mesh_input!==nothing))
+    if !occ_plane && !haskey(m.meshing.transfinite_surfaces,t) && _surface_mesh_algorithm(m,t)!=3
         _model_surface_plane_admission(m,t,caller)
     end
     bl_plan=_model_surface_bl_specs(m,t;report_error=options.report_error)
@@ -11284,11 +10835,8 @@ function _model_carrier_domain_surface(m::GeoModel,volume::Int,fallback,caller::
     return Mesh(coords;tris=tris)
 end
 
-# Per-face meshing inside a volume PLC: planar (and ruled/tric) faces go
-# through `mesh_model_surface`; OCC curved faces (typed Cylinder/Sphere/Cone/
-# Torus records carrying pcurves) tessellate their (u,v) domain instead —
-# `_model_occ_curved_surface_mesh` shares the planar path's boundary curve
-# discretization, so adjacent faces still weld shared-edge nodes bitwise.
+# Whether an OpenCASCADE face is meshed in its own (u,v) parameters: every
+# kind but the plane that carries the parametric images of its edges.
 _model_occ_curved_surface(m::GeoModel,surface::Int) =
     (sg=get(m.surface_geometry,surface,nothing);
      sg!==nothing &&
@@ -11324,6 +10872,35 @@ function _model_field_curve_points(m,tag,caller,sampling,limit)
     return points
 end
 
+# A curved Surface as a size field sees it: triangles of a twentieth of its
+# diagonal (Gmsh's default Sampling) and 36 of them around a full turn. They
+# come from a model of this Surface alone, so the mesh sizes, the fields and the
+# curve meshes of `m` neither affect them nor change.
+function _model_field_surface_mesh(m::GeoModel,tag::Int,caller::AbstractString)
+    part=GeoModel()
+    for name in (:curve_control_points,:curve_types,:curve_geometry,:surface_types,
+                 :surface_geometry,:point_w)
+        setfield!(part,name,getfield(m,name))
+    end
+    part.surfaces[tag]=m.surfaces[tag]
+    tags=Set{Int}()
+    for loop in m.surfaces[tag]
+        part.loops[loop]=m.loops[loop]
+        for signed in m.loops[loop]
+            curve=abs(signed)
+            part.curves[curve]=m.curves[curve]
+            union!(tags,m.curves[curve],get(m.curve_control_points,curve,Int[]))
+        end
+    end
+    center=get(get(m.surface_geometry,tag,(;)),:sphere_center,nothing)
+    center isa Integer && push!(tags,center)
+    for point in tags;part.points[point]=m.points[point];end
+    tolerance=1e-8
+    options=_ModelMesh1DOptions(_model_mesh_lc(part,tolerance,caller)/20,0.0,1e22,1.0,
+        false,36.0,1e-9,2,7,3,0.0,tolerance,false,false,10,nothing,nothing,nothing,nothing)
+    return mesh_model_surface(part,tag;_mesh1d_options=options)
+end
+
 function _model_field_entity_mesh(m::GeoModel,dim::Int,name::AbstractString,
                                 caller::AbstractString)
     tag=tryparse(Int,String(name))
@@ -11342,41 +10919,11 @@ function _model_field_entity_mesh(m::GeoModel,dim::Int,name::AbstractString,
             _model_field_curve_points(m,tag,caller,sampling,limit))
     elseif dim==2
         haskey(m.surfaces,tag) || return nothing
-        if _model_occ_curved_surface(m,tag)
-            return _model_occ_curved_surface_mesh(m,tag,caller)
-        end
+        (_model_occ_curved_surface(m,tag) || _surface_type(m,tag) in (:ruled,:tric)) &&
+            return _model_field_surface_mesh(m,tag,caller)
         return _model_planar_surface_mesh(m,tag,caller;include_embeddings=false)
     end
     return nothing
-end
-
-function _model_volume_surface_mesh(m::GeoModel,surface::Int,
-                                    caller::AbstractString;kwargs...)
-    if _model_occ_curved_surface(m,surface)
-        # `meshGFace` resolves `meshAttributes.algorithm`/`Mesh.Algorithm` on
-        # parametric OCC faces through the same admission as planar faces, so
-        # the selector may not be silently substituted for this kernel's own
-        # construction. The kernel is the supported native producer for the
-        # Delaunay-family policies 3/5/6 — initial-only suppresses its
-        # interior (u,v) lattice seeds below, matching upstream's
-        # boundary-vertices-only initial mesh. MeshAdapt (1, and AUTO off a
-        # plane) and BAMG (7) have producers of their own; 8/9/10/11 keep the
-        # loud not-implemented rejection.
-        algorithm=_normal_surface_mesh_algorithm(m,surface,caller;metric=true)
-        algorithm==1 && return mesh_model_surface(m,surface;
-            size_field=get(kwargs,:size_field,nothing),
-            _mesh_input=get(kwargs,:_mesh_input,nothing),
-            _mesh1d_options=get(kwargs,:_mesh1d_options,nothing))
-        algorithm==7 && return _model_occ_metric_surface_mesh(m,surface,
-            caller;size_field=get(kwargs,:size_field,nothing),
-            _mesh_input=get(kwargs,:_mesh_input,nothing),
-            _mesh1d_options=get(kwargs,:_mesh1d_options,nothing)).mesh
-        return _model_occ_curved_surface_mesh(m,surface,caller;
-            initial_only=algorithm==3,sized_algorithm=algorithm==1 ? 6 : algorithm,
-            size_field=get(kwargs,:size_field,nothing),
-            _mesh1d_options=get(kwargs,:_mesh1d_options,nothing))
-    end
-    return mesh_model_surface(m,surface;kwargs...)
 end
 
 function _model_explicit_volume_geometry(
@@ -11403,7 +10950,7 @@ function _model_explicit_volume_geometry(
             produced===nothing && _extrude_scope!==nothing &&
                 (produced=get(_extrude_scope.surfaces,surface,nothing))
             produced===nothing ?
-                _model_volume_surface_mesh(m,surface,caller;size_field=size_field,
+                mesh_model_surface(m,surface;size_field=size_field,
                     _mesh_input,_mesh1d_options) : produced
         end
     end
@@ -11548,19 +11095,12 @@ _implicit_volume_surface(m::GeoModel,t::Int) =
 function _model_volume_faces_use_meshadapt(m::GeoModel,t::Int,caller)
     any(_model_volume_boundary_surfaces(m,t,caller;certify_shells=false)) do signed
         face=abs(signed)
-        _normal_surface_mesh_algorithm(m,face,caller;metric=true)==1
+        _normal_surface_mesh_algorithm(m,face,caller)==1
     end
 end
 
 function _model_volume_uses_meshadapt(m::GeoModel,t::Int,caller)
     _model_volume_faces_use_meshadapt(m,t,caller)
-end
-
-# Primitive factories retain their established deterministic geometry encoding.
-# This provenance is independent of ordinary explicitly assembled CAD PLCs.
-function _model_factory_surface_encoding(m::GeoModel,t::Int)
-    geometry=get(m.surface_geometry,t,nothing)
-    return geometry!==nothing && hasproperty(geometry,:primitive) && geometry.primitive===:box
 end
 
 # A Volume whose boundary is tessellated analytically instead of being read
@@ -11583,7 +11123,7 @@ function _volume_surface(m::GeoModel,t::Int,caller::AbstractString="mesh_model_v
     if haskey(m.box_extents,t) || _implicit_volume_surface(m,t)
         # Primitive factory volumes tessellate their boundary analytically
         # (box_surface/cylinder_surface/...), bypassing the per-face
-        # `_model_volume_surface_mesh` dispatch — but the materialized
+        # `mesh_model_surface` dispatch — but the materialized
         # Surface records still carry `Mesh.Algorithm`/`set_algorithm!`
         # requests that upstream `meshGFace` resolves on every GFace. The
         # deterministic analytic boundary is the native product for the
@@ -12160,30 +11700,8 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
                 (_model_projection_surface_curves(m,surface_tag),
                  nested_curves)),caller)
         for curve in nested_curves
-            # Prefer a chain through the sheet's own face edges; an
-            # unconforming chord falls back to the volume's edge complex and
-            # its realized edges join the sheet's constraint complex.
-            try
-                curve_entries[curve]=_model_projection_tet_curve_nodes(
-                    m,mesh,curve,tet_edges,caller;
-                    owned=nested_owned,edges=edges)
-            catch err
-                err isa InterruptException && rethrow()
-                (err isa ArgumentError || err isa ErrorException) || rethrow()
-                curve_entries[curve]=_model_projection_tet_curve_nodes(
-                    m,mesh,curve,tet_edges,caller;
-                    owned=nested_owned,edges=tet_edges)
-            end
-            entries=curve_entries[curve]
-            closed=m.curves[curve][1]==m.curves[curve][2]
-            for index in 1:(closed ? length(entries) :
-                                    length(entries)-1)
-                first_node=Int32(entries[index][2])
-                second_node=Int32(entries[index<length(entries) ?
-                                              index+1 : 1][2])
-                push!(edges,first_node<second_node ?
-                      (first_node,second_node) : (second_node,first_node))
-            end
+            curve_entries[curve]=_model_projection_tet_curve_nodes(
+                m,mesh,curve,tet_edges,caller;owned=nested_owned,edges)
         end
         _model_projection_validate_nested_surface(
             surface_tag,nodes,edges,point_nodes,curve_entries,

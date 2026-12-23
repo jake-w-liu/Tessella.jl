@@ -86,16 +86,9 @@ const _NATIVE_NETGEN_RETIRED=(-1,Int32(0))
 # TransferVolumeMesh (new vertices and tetrahedra with new numbers).
 function _native_netgen_region!(assembly,m,region,cells;keep_old=false)
     owner=(3,Int32(region))
-    faces=Int[]
-    try
-        for (dimension,face) in Model.model_boundary(m,[(3,region)],false,false)
-            dimension==2 && push!(faces,abs(face))
-        end
-    catch err
-        # Boolean Volumes without stored topology cannot answer the query.
-        err isa InterruptException && rethrow()
-        empty!(faces)
-    end
+    # a Boolean Volume need not store its topology
+    faces=isempty(m.volumes[region]) ? Int[] :
+        Int[abs(face) for (_,face) in Model.model_boundary(m,[(3,region)],false,false)]
     if isempty(faces)
         # No stored topology: the Surfaces that carry a boundary face of the
         # Region's tetrahedra, in tag order.
