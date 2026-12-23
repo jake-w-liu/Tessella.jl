@@ -123,6 +123,27 @@ end
     @test seen[(0,1)].tets == seen[(0,0)].tets     # ghosts stay aliases
 end
 
+# What `generate` makes again after a partition: the new Surfaces count as
+# meshed, the new Curves do not. Steps: p partitions, a digit generates. Nodes,
+# segments and Point cells are Gmsh 4.15.2's.
+@testset "generate after partition: $dim, $steps" for (dim,steps,expected) in (
+        (2,"2p222",[(98,32,4),(98,42,6),(98,42,6),(139,74,10),(139,74,10)]),(2,"2p12",[(98,32,4),(98,42,6),(73,74,10),(139,74,10)]),
+        (3,"3p23",[(339,72,8),(339,103,13),(294,103,13),(433,175,21)]),(3,"3p1",[(339,72,8),(339,103,13),(162,175,21)]))
+    API.initialize()
+    try
+        API.option("General.Terminal",0)
+        dim==2 ? API.model.occ.add_rectangle(0,0,0,1,1) : API.model.occ.add_box(0,0,0,1,1,1)
+        API.model.occ.synchronize();API.option("Mesh.MeshSizeMax",dim==2 ? 0.25 : 0.5)
+        found=map(collect(steps)) do step
+            step=='p' ? API.mesh.partition(2) : API.mesh.generate(parse(Int,step))
+            (length(API.mesh.get_nodes()[1]),(length(API.mesh.get_elements_by_type(t)[1]) for t in (1,15))...)
+        end
+        @test found==expected
+    finally
+        API.finalize()
+    end
+end
+
 @testset "GEO PartitionMesh again, and on quadratic meshes" begin
     box = """
         SetFactory("OpenCASCADE");
