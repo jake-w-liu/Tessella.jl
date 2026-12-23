@@ -163,7 +163,10 @@ function _model_occ_synchronize!(m::GeoModel)
     caller="OCC.synchronize"
     kernel=m.occ_kernel
     removed=sort!([(d,t) for (d,t) in kernel.removed if d>=0];by=e->(-e[1],e[2]))
+    # A changed entity is made again under its tag, which keeps its name.
+    names=m.entity_names
     isempty(removed) || remove_entities!(m,removed,false)
+    m.entity_names=names
     empty!(kernel.removed)
     imported=false
     # OCC synchronizes the bound shape graph, independently of the current

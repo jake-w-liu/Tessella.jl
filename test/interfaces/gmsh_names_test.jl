@@ -853,6 +853,55 @@ end
     end
 end
 
+# Groups and names can be given before `synchronize`. Members, tags and results are
+# Gmsh 4.15.2's.
+@testset "groups and names of entities to come" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        m = gmsh.model
+        groups() = [(d,t) => m.getEntitiesForPhysicalGroup(d,t) for (d,t) in m.getPhysicalGroups()]
+        function square(x)
+            p = [m.geo.addPoint(x+a,b,0) for (a,b) in ((0,0),(1,0),(1,1),(0,1))]
+            m.geo.addPlaneSurface([m.geo.addCurveLoop([m.geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+        end
+        square(0)
+        @test (@test_logs (:warn,r"Unknown entity of dimension 2 and tag 2 in physical group 3") match_mode=:any m.addPhysicalGroup(2,[1,2],3,"plate")) == 3
+        m.setEntityName(2,2,"second")
+        m.geo.synchronize()
+        @test groups() == [(2,3)=>[1]]
+        square(2);m.geo.synchronize()
+        @test groups() == [(2,3)=>[1,2]] && m.getPhysicalName(2,3) == "plate"
+        @test (m.getEntityName(2,2),m.getEntityName(2,1)) == ("second","")
+        @test_throws ArgumentError m.addPhysicalGroup(2,[2],3)
+        @test m.addPhysicalGroup(2,[2]) == 4
+        @test m.getPhysicalGroupsForEntity(2,2) == [3,4]
+        # OpenCASCADE's synchronization leaves the groups alone.
+        gmsh.clear();m.occ.addBox(0,0,0,1,1,1)
+        m.addPhysicalGroup(3,[1],3,"body");m.setEntityName(3,1,"box");m.occ.synchronize()
+        @test isempty(groups()) && m.getEntityName(3,1) == "box"
+        m.occ.translate([(3,1)],1,0,0);m.occ.synchronize()
+        @test m.getEntityName(3,1) == "box"
+        m.geo.synchronize()
+        @test groups() == [(3,3)=>[1]] && m.getPhysicalName(3,3) == "body"
+        # Empty groups take a tag, unknown and repeated members are left out.
+        gmsh.clear();m.occ.addBox(0,0,0,1,1,1);m.occ.synchronize()
+        @test [m.addPhysicalGroup(2,members) for members in ([],[99],[1,1,2],[1,99,3])] == 1:4
+        @test groups() == [(2,3)=>[1,2],(2,4)=>[1,3]]
+        @test_throws ArgumentError m.addPhysicalGroup(2,[4],1)
+        m.removePhysicalGroups([(2,1)])
+        @test m.addPhysicalGroup(2,[4],1) == 1
+        @test m.addPhysicalGroup(3,[1]) == 5
+        gmsh.clear();square(0)
+        @test m.geo.addPhysicalGroup(1,[1,99]) == 1
+        @test m.geo.addPhysicalGroup(1,[]) == 2
+        m.geo.synchronize()
+        @test groups() == [(1,1)=>[1]]
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try

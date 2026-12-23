@@ -84,8 +84,10 @@ end
 
     @test model_entity_name(model,0,1)==""
     @test model_entity_name(model,1,99)==""
-    @test set_entity_name!(model,1,99,"missing")==""
-    @test !haskey(model.entity_names,(1,99))
+    # As in Gmsh, a tag can be named before it is an entity.
+    @test set_entity_name!(model,1,99,"to come")=="to come"
+    @test model_entity_name(model,1,99)=="to come"
+    @test remove_entity_name!(model,"to come")==1
     @test set_entity_name!(model,0,1,"shared")=="shared"
     @test set_entity_name!(model,1,1,"shared")=="shared"
     @test model_entity_name(model,0,1)=="shared"
@@ -329,9 +331,11 @@ end
         @test _identity_state(model)==before
     end
 
-    corrupt_name=deepcopy(model)
-    corrupt_name.entity_names[(0,9)]="stale"
-    before=_identity_state(corrupt_name)
-    @test_throws ArgumentError model_set_tag!(corrupt_name,0,1,9)
-    @test _identity_state(corrupt_name)==before
+    # A name that waits for the new tag gives way to the entity's own.
+    for own in ("","own")
+        waiting=deepcopy(model)
+        set_entity_name!(waiting,0,9,"to come");set_entity_name!(waiting,0,1,own)
+        model_set_tag!(waiting,0,1,9)
+        @test model_entity_name(waiting,0,9)==(isempty(own) ? "to come" : own)
+    end
 end

@@ -193,6 +193,11 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
         isempty(kernel.copied_surfaces) && isempty(kernel.surface_loops) &&
         isempty(kernel.volumes) && isempty(kernel.pending_physicals) &&
         isempty(kernel.cleared_physicals) && return nothing
+    # A name stays with its tag, and returns with an entity that gets its first tag back.
+    names=copy(m.entity_names)
+    for (dim,aliases) in ((1,kernel.curve_aliases),(2,kernel.surface_aliases)),(tag,origin) in aliases
+        tag!=origin && haskey(names,(dim,tag)) && (names[(dim,origin)]=pop!(names,(dim,tag)))
+    end
     surface_removals=Tuple{Int,Int}[(2,tag) for (tag,origin) in kernel.surface_aliases
         if tag!=origin && haskey(m.surfaces,tag)]
     isempty(surface_removals) || remove_entities!(m,surface_removals,false)
@@ -325,6 +330,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
         push!(retired,(point,affected))
     end
     isempty(point_removals) || remove_entities!(m,point_removals,false)
+    m.entity_names=names
     for (point,curves) in retired
         haskey(m.points,point) && continue
         for (curve,labels) in curves
@@ -410,24 +416,30 @@ function _native_geo_kernel_add_volume!(m::GeoModel,shells,tag)
     return id
 end
 
-function _native_geo_kernel_add_physical!(m::GeoModel,dim,tags,tag,name)
-    caller="API.model.geo.add_physical_group"
+# Gmsh keeps every group in its built-in kernel and gives it to the entities that exist
+# when that kernel is synchronized, whichever kernel made them. With `live` the entities
+# that exist now have the group at once.
+function _native_geo_kernel_add_physical!(m::GeoModel,dim,tags,tag,name;live::Bool=false,
+                                          caller="API.model.geo.add_physical_group")
     k=m.meshing.native_geo_kernel
     d=_dimension(dim,caller)
     name isa AbstractString || throw(ArgumentError("$caller: name must be a string"))
-    members=Int[_signed_member_tag(t,caller,d) for t in tags]
-    isempty(members) && throw(ArgumentError("$caller: expected at least one entity"))
-    allunique(abs.(members)) || throw(ArgumentError("$caller: duplicate entity tags"))
-    all(t->_native_geo_known(m,k,d,abs(t)),members) || throw(ArgumentError("$caller: unknown entity"))
+    members=unique!(abs,Int[_signed_member_tag(t,caller,d) for t in tags])
     requested=_mesh_attr_positive_int(tag,caller,"tag")
     id=requested<0 ? _alloc_physical_tag(m,0,caller;dimension=d) : _tag(requested,caller,d)
     (haskey(k.pending_physicals,(d,id)) ||
         (haskey(m.physical,(d,id)) && !((d,id) in k.cleared_physicals))) &&
         throw(ArgumentError("$caller: Physical($d,$id) already exists"))
+    m.physical_tag_max=max(m.physical_tag_max,id)
+    known=live ? filter(t->_model_entity_known(m,d,abs(t)),members) : Int[]
+    isempty(known) || add_physical_group!(m,d,known;tag=id,_literal_tag=true)
     # Gmsh binds the display name immediately, then the entities at synchronize.
     isempty(name) || set_physical_name!(m,d,id,name)
-    k.pending_physicals[(d,id)]=members
-    m.physical_tag_max=max(m.physical_tag_max,id)
+    (live && !isempty(members) && length(known)==length(members)) ||
+        (k.pending_physicals[(d,id)]=members)
+    live && for t in setdiff(members,known)
+        @warn "Unknown entity of dimension $d and tag $t in physical group $id"
+    end
     return id
 end
 
@@ -444,8 +456,19 @@ function _native_geo_publish_physicals!(m,k)
     isempty(k.pending_physicals) && return nothing
     for (d,t) in sort!(collect(keys(k.pending_physicals)))
         members=k.pending_physicals[(d,t)]
-        add_physical_group!(m,d,members;tag=t,_literal_tag=true)
-        delete!(k.pending_physicals,(d,t))
+        known=filter(member->_model_entity_known(m,d,abs(member)),members)
+        present=abs.(get(m.physical,(d,t),Int[]))
+        if isempty(present)
+            isempty(known) || add_physical_group!(m,d,known;tag=t,_literal_tag=true)
+        else
+            for member in known
+                abs(member) in present && continue
+                push!(m.physical[(d,t)],abs(member))
+                push!(get!(() -> Int[],m.entity_physicals,(d,abs(member))),sign(member)*t)
+            end
+        end
+        # A group keeps waiting for entities that are still missing.
+        length(known)==length(members) && !isempty(members) && delete!(k.pending_physicals,(d,t))
     end
     return nothing
 end

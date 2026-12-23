@@ -1604,24 +1604,17 @@ more than the larger of the largest physical tag of dimension `dim` and the
 largest tag given to a group through this function or a `.geo` script, as
 `gmsh::model::addPhysicalGroup` does: groups read from a mesh file count for
 their own dimension only.
+
+Entities that do not exist are left out with a warning. They join the group when
+`geo.synchronize` finds them.
 """
 add_physical_group(dim,tags;tag=0,name="")=_add_physical_group(dim,tags,tag,name,false)
 _gmsh_add_physical_group(dim,tags;tag=-1,name="")=_add_physical_group(dim,tags,tag,name,true)
 
 function _add_physical_group(dim,tags,tag,name,zero_literal)
     return _with_groups() do m
-        automatic=tag isa Integer && !(tag isa Bool) && (tag<0 || (!zero_literal && tag==0))
-        !automatic && haskey(m.meshing.native_geo_kernel.pending_physicals,(dim,tag)) &&
-            throw(ArgumentError("API.model.add_physical_group: Physical($dim,$tag) already exists"))
-        if zero_literal && tag isa Integer && !(tag isa Bool) && tag==0
-            # The SDK accepts group 0, but its name setter auto-allocates
-            # a name tag when given 0. Membership keeps the supplied tag.
-            name isa AbstractString || throw(ArgumentError("API.model.add_physical_group: name must be a string"))
-            id=add_physical_group!(m,dim,tags;tag=0,_literal_tag=true)
-            isempty(name) || Model.set_physical_name!(m,dim,id,name)
-            return id
-        end
-        add_physical_group!(m,dim,tags;tag=automatic ? 0 : tag,name=name)
+        Model._native_geo_kernel_add_physical!(m,dim,tags,!zero_literal && tag==0 ? -1 : tag,name;
+            live=true,caller="API.model.add_physical_group")
     end
 end
 
