@@ -10,7 +10,7 @@ const M=Tessella.Model
 
 # A flat patch, and the paraboloid z=x^2+y^2 up to a circle on it.
 @testset "trimmed tensor face area by Green's theorem, bend $k, size 2^$e" for
-        (k,area) in ((0,π*0.16),(1,π/6*(1.64^1.5-1))), e in (0,30,-20)
+        (k,area) in ((0,π*0.16),(1,π/6*(1.64^1.5-1))), e in (0,30,-20,-24)
     s=2.0^e
     m=M.GeoModel()
     pts=Int[]

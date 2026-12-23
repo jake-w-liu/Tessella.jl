@@ -1909,6 +1909,32 @@ function _trim_trace_tangent(face_g,uv,P,dP)
     return tangent
 end
 
+# The foot of `P` on the surface of a trim. On a tensor patch
+# `_occ_surface_closest` stops where OpenCASCADE's projector does, at an absolute
+# error: 1e-7 of the size of a body of 1e-6 and 3e-4 of one of 6e-8. Newton steps
+# on the normal equations go on until they no longer shrink.
+function _trim_foot(face_g,P)
+    foot=_occ_surface_closest(face_g,P,1.0)
+    (foot===nothing || !_model_nurbs_surface(face_g)) && return foot
+    bounds=_trim_domain_bounds(face_g)
+    lo,hi=bounds===nothing ? ((-Inf,-Inf),(Inf,Inf)) : bounds
+    u,v,S=foot
+    last=Inf
+    while true
+        step=_trim_trace_tangent(face_g,(u,v),P,_arc_sub(P,S))
+        step===nothing && break
+        a,b=u+step[1],v+step[2]
+        # a foot on the edge of the patch is no root of the normal equations
+        lo[1]<=a<=hi[1] && lo[2]<=b<=hi[2] || break
+        Q=_occ_surface_point(face_g,a,b)
+        moved=_b3dist(Q,S)
+        moved<0.5last || break
+        u,v,S=a,b,Q
+        last=moved
+    end
+    return u,v,S
+end
+
 # The size of a trim edge, from 17 of its points, and the distance within which
 # a point of an edge of that size lies on the surface. An absolute 1e-10 let
 # a trim of a body of 1e-6 lie a ten-thousandth of its size off the surface.
@@ -1942,7 +1968,7 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
     # from `near`, the edge point and the foot point.
     function project(u,near)
         P=_pipe_edge_point(m,g,etag,u)
-        pr=_occ_surface_closest(face_g,P,1.0)
+        pr=_trim_foot(face_g,P)
         pr===nothing && throw(ArgumentError(
             "$caller: Curve[$etag] does not project onto the surface"))
         uv=(pr[1],pr[2])
@@ -1995,7 +2021,7 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
         point=_occ_surface_point(face_g,uv[1],uv[2])
         P=_pipe_edge_point(m,g,etag,t)
         off_surface || return _b3dist(point,P)
-        pr=_occ_surface_closest(face_g,P,1.0)
+        pr=_trim_foot(face_g,P)
         pr===nothing && return Inf
         return _b3dist(point,pr[3])
     end
@@ -2329,7 +2355,7 @@ function _trim_on_surface!(m,allocated,wids,base,wire_3d,caller)
             vtag=_model_occ_shape_tag(kernel,vid,caller)
             haskey(vuv,vtag) && continue
             pt=kernel.shapes[vid].geometry.point
-            pr=wire_3d ? _occ_surface_closest(g,pt,1.0) : pt
+            pr=wire_3d ? _trim_foot(g,pt) : pt
             pr===nothing && throw(ArgumentError(
                 "$caller: trim wire vertex does not project onto the surface"))
             vuv[vtag]=(pr[1],pr[2])
