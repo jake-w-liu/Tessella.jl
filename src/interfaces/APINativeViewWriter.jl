@@ -282,9 +282,9 @@ function _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists,v2)
     end
     println(io,"\$Nodes")
     if version==2.2
-        println(io,size(mesh.coords,2))
-        for row in axes(mesh.coords,2)
-            @printf(io,"%d %.16g %.16g %.16g\n",row,mesh.coords[1,row],mesh.coords[2,row],mesh.coords[3,row])
+        println(io,length(v2.nodes))
+        for row in v2.nodes
+            @printf(io,"%d %.16g %.16g %.16g\n",v2.node_tags[row],mesh.coords[1,row],mesh.coords[2,row],mesh.coords[3,row])
         end
     else
         runs=Elements._mixed_metadata_node_runs(data)
@@ -329,7 +329,7 @@ function _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists,v2)
 end
 
 function _native_view_writer_payload(view,group,mesh;version,binary::Bool,save_mesh::Bool,scheme::Bool,
-        lookup=nothing,name=view.name)
+        lookup=nothing,name=view.name,preserve_numbering::Bool=false)
     interpolation=scheme ? _native_view_writer_scheme(mesh;
         types=_native_view_interpolation_history(view.model_contexts),kind=view.model_kind) : UInt8[]
     sections=[_native_view_writer_section(view,key;scheme=!isempty(interpolation),name)
@@ -342,11 +342,12 @@ function _native_view_writer_payload(view,group,mesh;version,binary::Bool,save_m
     group_lists=save_mesh && (version==2.2 || _model_has_reversed_member(group.slot.model)) ?
         _model_export_group_lists(group.slot.model) : nothing
     # An MSH 2.2 mesh numbers its records anew: one for each group of a cell.
-    # A cell between partitions has none.
-    v2=save_mesh && version==2.2 ? Elements._mixed_v2_layout(mesh,false,group_lists) : nothing
+    # A cell between partitions has none. Kept numbers are also those of the
+    # rows of ElementData, which Gmsh 4.15.2 numbers anew.
+    v2=save_mesh && version==2.2 ? Elements._mixed_v2_layout(mesh,preserve_numbering,group_lists) : nothing
     row_orders=v2===nothing ? Dict{UInt64,Vector{Int}}() : Elements._v2_row_orders(mesh,v2)
     if v2!==nothing
-        node_map=Dict(uid=>UInt64(i) for (i,uid) in enumerate(source_nodes))
+        node_map=Dict(uid=>UInt64(v2.node_tags[row]) for (row,uid) in enumerate(source_nodes))
         element_map=Dict(uid=>v2.write_tags[bi][column] for (bi,tags) in
             enumerate(data.external_element_tags) for (column,uid) in enumerate(tags)
             if v2.write_tags[bi][column]!=0)
@@ -1022,7 +1023,8 @@ function _view_write(tag,filename,append=false)
         for plan in plans
             lookup=_native_view_writer_lookup!(plan.group.slot,plan.mesh,view.model_kind)
             result=_native_view_writer_payload(view,plan.group,plan.mesh;
-                version,binary,save_mesh,scheme,lookup,name)
+                version,binary,save_mesh,scheme,lookup,name,
+                preserve_numbering=!iszero(get(OPTIONS,"Mesh.PreserveNumberingMsh2",0.0)))
             bytes=binary || !Sys.iswindows() ? result.bytes :
                 Vector{UInt8}(codeunits(replace(String(result.bytes),"\n"=>"\r\n")))
             Base.open(plan.group.path,append_value ? "a" : "w") do io;write(io,bytes);end

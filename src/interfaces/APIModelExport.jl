@@ -14,7 +14,8 @@ const _MODEL_EXPORT_OPTIONS=Dict{String,Float64}(
     "Mesh.PartitionTopologyFile"=>0.0,"Mesh.PartitionSplitMeshFiles"=>0.0,
     "Mesh.StlOneSolidPerSurface"=>0.0,
     "Mesh.SaveElementTagType"=>1.0,"Mesh.SaveGroupsOfElements"=>1.0,
-    "Mesh.SaveGroupsOfNodes"=>0.0,"Mesh.BdfFieldFormat"=>1.0,"Print.X3dSurfaces"=>1.0,
+    "Mesh.SaveGroupsOfNodes"=>0.0,"Mesh.BdfFieldFormat"=>1.0,
+    "Geometry.OldRuledSurface"=>0.0,"Print.X3dSurfaces"=>1.0,
     "Print.X3dEdges"=>0.0,"Print.X3dVertices"=>0.0,
     "Print.PostElementary"=>1.0,"Print.PostElement"=>0.0,"Print.PostSICN"=>0.0,
     "Print.PostSIGE"=>0.0,"Print.PostGamma"=>0.0,"Print.PostDisto"=>0.0)
@@ -469,9 +470,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         # SU2 maps physical groups to MARKER sections with
         # names; BDF carries the physical tag in each card's PID field;
         # INP emits *ELSET/*NSET sections and NEU ELEMENT GROUP/BOUNDARY
-        # CONDITIONS sections carrying tags plus physical names. P3D
-        # exports only structured transfinite grids upstream, which the
-        # projection cannot represent, so it always rejects; MAIL emits
+        # CONDITIONS sections carrying tags plus physical names. MAIL emits
         # the face triangles with trailing ` 0 0 0` edge placeholders;
         # MESHB writes the same Medit records in binary keyword-coded
         # form; IR3 emits self-describing vertex-count element records
@@ -487,8 +486,8 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         groups_of_nodes=_model_export_int(state,"Mesh.SaveGroupsOfNodes")
         strict_format=_model_export_flag(state,"Mesh.UnvStrictFormat")
         group_lists=_model_export_group_lists(model)
-        if extension in (".su2",".bdf",".nas",".unv",".mesh",".inp",".vtk") &&
-                _gmsh_writer_supported(target,extension)
+        if extension in (".su2",".bdf",".nas",".unv",".mesh",".inp",".vtk",".wrl",".vrml",
+                ".dat",".celum",".p3d") && _gmsh_writer_supported(target,extension)
             names=model.physical_names;memberships=model.entity_physicals
             extension==".su2" ? _gmsh_write_su2(filename,target,names,memberships) :
             extension==".unv" ? _gmsh_write_unv(filename,target,names,memberships;
@@ -496,6 +495,12 @@ function _model_export_file(filename,state::_ModelExportState,caller;
             extension==".mesh" ? _gmsh_write_mesh(filename,target,memberships;
                 element_tag_type=tag_type) :
             extension==".vtk" ? _gmsh_write_vtk(filename,target,state.name,memberships) :
+            extension in (".wrl",".vrml") ? _gmsh_write_wrl(filename,target,memberships;save_all) :
+            extension==".dat" ? _gmsh_write_dat(filename,target,names,memberships;groups_of_nodes) :
+            extension==".p3d" ? _gmsh_write_p3d(filename,save_all ? target :
+                _model_export_mesh(state,4.1,true,caller),model,memberships;save_all) :
+            extension==".celum" ? _gmsh_write_celum(filename,target,model;
+                old_ruled_surface=_model_export_flag(state,"Geometry.OldRuledSurface")) :
             extension==".inp" ? _gmsh_write_inp(filename,target,names,memberships;
                 groups_of_elements,groups_of_nodes,
                 complete=()->_model_export_mesh(state,4.1,true,caller)) :
@@ -522,8 +527,10 @@ function _model_export_file(filename,state::_ModelExportState,caller;
             extension==".m" ? IO.write_m(filename,target;
                 model_name=model.name,group_lists,save_all) :
             extension in (".wrl",".vrml") ? IO.write_wrl(filename,target) :
-            extension==".key" ? IO.write_key(filename,target) :
-            extension==".rad" ? IO.write_rad(filename,target) :
+            extension==".key" ? IO.write_key(filename,target;groups_of_nodes,group_lists,
+                ungrouped_lines=false) :
+            extension==".rad" ? IO.write_rad(filename,target;groups_of_nodes,group_lists,
+                ungrouped_lines=false) :
             extension==".x3d" ? IO.write_x3d(filename,target;
                 surfaces=_model_export_flag(state,"Print.X3dSurfaces"),
                 edges=_model_export_flag(state,"Print.X3dEdges"),
@@ -571,6 +578,8 @@ of extensions select additional formats.
 
 - `.unv`, `.mesh`, `.meshb`, `.su2`, `.bdf`, `.nas`, `.inp`, `.neu`, `.ir3`,
   `.diff`, `.dat`, `.m`, `.key`, `.rad` and legacy ASCII `.vtk`.
+  `Mesh.SaveGroupsOfNodes` adds the physical groups to `.key` and `.rad`:
+  2 their elements, 1 their nodes, 3 both.
 - `.stl`, `.mail`, `.off`, `.obj`, `.ply2`, `.wrl`, `.vrml` and `.x3d`.
   STL needs explicit surface elements to produce facets.
 - MED (`.med`, `.mmed`, `.omm`) and CGNS (`.cgns`) with HDF5.jl loaded.
@@ -579,7 +588,9 @@ of extensions select additional formats.
 
 GEO `Save` and `Print` and the command line use the same writers.
 
-PLOT3D (`.p3d`), CELUM (`.celum`) and unsupported extensions such as
+CELUM (`.celum`) writes the triangles to `<name>.celum_f` and their nodes with
+normals and curvatures to `<name>.celum_s`. PLOT3D (`.p3d`) has the structured
+grids of transfinite Surfaces and Volumes. Unsupported extensions such as
 `.msh1`, `.msh3` and `.msh40` fail before writing.
 """
 write(filename)=_model_export_write(filename)

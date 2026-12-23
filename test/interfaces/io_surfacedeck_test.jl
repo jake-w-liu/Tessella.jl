@@ -135,8 +135,8 @@ end
             @test occursin("<X3D profile='Interchange'", x3d)
             @test occursin("<TriangleSet", x3d)
             @test isfile(joinpath(dir, "mesh_x3d.html"))
-            # CELUM rejects truthfully — no parametric normals upstream of the
-            # mesh projection.
+            # CELUM needs normals and curvatures, which this mesh without a
+            # geometry does not have.
             @test_throws ArgumentError _SD_API.write(joinpath(dir, "mesh.celum"))
         end
     finally
@@ -383,6 +383,15 @@ end
         @test occursin("*ELEMENT_SHELL\n\$#SET_ELEMENT=PhysicalSurface22\n2, 2000002, 2, 3, 4, 4\n", text)
         @test occursin("3, 2000002, 4, 5, 6, 7\n", text)
         @test occursin("*SET_SHELL_LIST\n\$# PhysicalSurface5\n1\n1, 2, 3\n", text)
+        # The list of a group of points has their nodes. Lines without a group can stay out.
+        points = Tessella.Elements.MixedMesh(coords,
+            [Tessella.Elements.ElementBlock(15, reshape(Int32[7], 1, 1), Int32[9]),
+             Tessella.Elements.ElementBlock(1, Int32[1 2; 2 3], Int32[0, 4])];
+            elementary_entities=[Int32[1], Int32[1, 2]])
+        Tessella.IO.write_key(key, points; ungrouped_lines=false)
+        text = read(key, String)
+        @test occursin("*SET_NODE_LIST\n\$# PhysicalLine9\n1\n7\n", text)
+        @test count("*ELEMENT_BEAM", text) == 1 && occursin("\n3, 1000002, 2, 3\n", text)
         rad = joinpath(dir, "two.rad")
         Tessella.IO.write_rad(rad, mesh)
         rtext = read(rad, String)
@@ -390,6 +399,24 @@ end
         @test occursin("/SH3N/2000002\n#SET_ELEMENT=PhysicalSurface22\n" * _sd_r(2, 2, 3, 4) * "\n", rtext)
         @test occursin("/SHELL/2000002\n#SET_ELEMENT=PhysicalSurface22\n" * _sd_r(3, 4, 5, 6, 7) * "\n", rtext)
         @test occursin("/GRSH3N/SH3N/1\nPhysicalSurface5\n" * _sd_r(1, 2) * "\n", rtext)
+    end
+end
+
+@testset "Tochnog lists the nodes of a grid row by row" begin
+    # As in the examples for -quad4, -quad9 and -hex8 in its manual. Gmsh goes around the faces.
+    mktempdir() do dir
+        path = joinpath(dir, "cell.dat");E = Tessella.Elements
+        for (msh, name) in (8 => "-bar3", 3 => "-quad4", 10 => "-quad9", 5 => "-hex8", 12 => "-hex27")
+            n = E.msh_num_nodes(msh);at = zeros(3, n)
+            reference = E.lagrange_nodes(msh);at[axes(reference, 1), :] = reference
+            Tessella.IO.write_dat(path, E.MixedMesh(at, [E.ElementBlock(msh, reshape(Int32[1:n;], n, 1), Int32[1])]))
+            fields = split(only(filter(startswith("element "), readlines(path))))
+            nodes = parse.(Int, fields[4:end])
+            @test fields[3] == name && length(nodes) == n
+            @test issorted([reverse(at[:, k]) .+ 0.0 for k in nodes])
+        end
+        @test_logs (:warn, r"no Quadrilateral 8 cells, 1 left out") Tessella.IO.write_dat(path, _sd_one_element(16))
+        @test_logs (:warn, r"no Pyramid 5 cells, 1 left out") Tessella.IO.write_key(path, _sd_one_element(7))
     end
 end
 

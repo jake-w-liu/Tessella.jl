@@ -431,6 +431,82 @@ ENDOFSECTION
         @test f3.mesh.blocks[2].tags == Int32[7]   # PhysicalLine7 fallback
     end
 
+    @testset "NEU second-order cells have Gambit's node order" begin
+        # The edges of a record (corner, middle, corner) and the middles of its
+        # quadrangles in Gambit's description of the format, counted from 0.
+        square = [(0,1,2),(2,3,4),(4,5,6),(6,7,0)]
+        records = Dict(8 => ([(0,1,2)], []), 9 => ([(0,1,2),(2,3,4),(4,5,0)], []),
+            16 => (square, []), 10 => (square, [(8,0,2,4,6)]),
+            11 => ([(0,1,2),(2,4,5),(5,3,0),(0,6,9),(2,7,9),(5,8,9)], []),
+            17 => ([(0,1,2),(2,4,7),(7,6,5),(5,3,0),(0,8,12),(2,9,14),(7,11,19),(5,10,17),
+                    (12,13,14),(14,16,19),(19,18,17),(17,15,12)], []),
+            12 => ([(0,1,2),(2,5,8),(8,7,6),(6,3,0),(0,9,18),(2,11,20),(8,17,26),(6,15,24),
+                    (18,19,20),(20,23,26),(26,25,24),(24,21,18)],
+                   [(4,0,2,8,6),(22,18,20,26,24),(10,0,2,20,18),(14,2,8,26,20),(16,8,6,24,26),
+                    (12,6,0,18,24),(13,0,2,8,6,18,20,26,24)]),
+            18 => ([(0,1,2),(2,4,5),(5,3,0),(0,6,9),(2,7,11),(5,8,14),(9,10,11),(11,13,14),
+                    (14,12,9)], []),
+            13 => ([(0,1,2),(2,4,5),(5,3,0),(0,6,12),(2,8,14),(5,11,17),(12,13,14),(14,16,17),
+                    (17,15,12)], [(7,0,2,14,12),(10,2,5,17,14),(9,5,0,12,17)]),
+            19 => ([(0,1,2),(2,4,7),(7,6,5),(5,3,0),(0,8,12),(2,9,12),(7,11,12),(5,10,12)], []),
+            14 => ([(0,1,2),(2,5,8),(8,7,6),(6,3,0),(0,9,13),(2,10,13),(8,12,13),(6,11,13)],
+                   [(4,0,2,8,6)]))
+        function record(path)
+            lines = readlines(path)
+            first_line = findfirst(contains("ELEMENTS/CELLS"), lines) + 1
+            last_line = findnext(==("ENDOFSECTION"), lines, first_line) - 1
+            @test all(line -> length(line) <= 15 + 7 * 8, lines[first_line:last_line])
+            return parse.(Int, split(join(lines[first_line:last_line], " ")))
+        end
+        mktempdir() do dir
+            for (msh, (edges, squares)) in records
+                shape, n = Tessella.Elements.msh_family(msh), Tessella.Elements.msh_num_nodes(msh)
+                at = zeros(3, n);reference = Tessella.Elements.lagrange_nodes(msh)
+                at[axes(reference, 1), :] = reference
+                path = joinpath(dir, "cell.neu")
+                write_neu(path, MixedMesh(at, [ElementBlock(msh, reshape(Int32[1:n;], n, 1), Int32[1])]))
+                _, code, count, nodes... = record(path)
+                @test count == n && sort(nodes) == 1:n
+                for (a, middle, b) in edges
+                    @test at[:, nodes[middle+1]] ≈ (at[:, nodes[a+1]] + at[:, nodes[b+1]]) / 2
+                end
+                for (middle, corners...) in squares
+                    @test at[:, nodes[middle+1]] ≈ sum(at[:, nodes[c+1]] for c in corners) / length(corners)
+                end
+                # The corners come in the order of a linear cell.
+                corners = filter(<=(length(unique(vcat([[a, b] for (a, _, b) in edges]...)))), nodes)
+                linear = Tessella.Elements.msh_type(shape, 1);k = length(corners)
+                write_neu(path, MixedMesh(at[:, 1:k], [ElementBlock(linear, reshape(Int32[1:k;], k, 1), Int32[1])]))
+                @test record(path)[2:end] == [code; k; corners]
+            end
+            # A cell with one of its sides in a group.
+            path = joinpath(dir, "sides.neu")
+            for (msh, side, kind) in ((12, [2,3,7,6,12,15,19,13,24], 10), (17, [2,3,7,6,12,15,19,13], 16),
+                                      (11, [1,2,4,5,10,8], 9), (18, [2,3,6,5,10,12,15,11], 16), (9, [2,3,5], 8))
+                n = Tessella.Elements.msh_num_nodes(msh);at = zeros(3, n)
+                reference = Tessella.Elements.lagrange_nodes(msh);at[axes(reference, 1), :] = reference
+                write_neu(path, MixedMesh(at, [ElementBlock(msh, reshape(Int32[1:n;], n, 1), Int32[5]),
+                    ElementBlock(kind, reshape(Int32.(side), :, 1), Int32[7])]))
+                back = read_neu(path).mesh
+                @test [b.msh for b in back.blocks] == [msh, kind]
+                @test vec(back.blocks[1].nodes) == 1:n && back.blocks[2].tags == [7]
+                nodes = vec(back.blocks[2].nodes);count = kind == 8 ? 2 : length(side) ÷ 2
+                @test sort(nodes) == sort(side)
+                for k in 1:(kind == 8 ? 1 : count)
+                    @test at[:, nodes[count+k]] ≈ (at[:, nodes[k]] + at[:, nodes[mod1(k+1, count)]]) / 2
+                end
+            end
+            # Gmsh writes tetrahedra and prisms in its own order.
+            write(path, "        CONTROL INFO 2.0.0\n** GAMBIT NEUTRAL FILE\n" *
+                "Gmsh mesh in GAMBIT neutral file format\n" *
+                "     NUMNP     NELEM     NGRPS    NBSETS     NDFCD     NDFVL\n" *
+                "        10         1         0         0         3         3\nENDOFSECTION\n" *
+                "   NODAL COORDINATES 2.0.0\n" * join("$i $i 0 0\n" for i in 1:10) * "ENDOFSECTION\n" *
+                "      ELEMENTS/CELLS 2.0.0\n1 6 10 1 2 3 4 5 6 7\n 8 9 10\nENDOFSECTION\n")
+            @test vec(only(read_neu(path).mesh.blocks).nodes) == 1:10
+        end
+    end
+
     @testset "NEU reader: failure paths" begin
         dir = mktempdir()
         function _w(text)
@@ -481,13 +557,11 @@ ENDOFSECTION
 
     @testset "writers reject unrepresentable blocks" begin
         dir = mktempdir()
-        quad9 = MixedMesh(zeros(3, 9),
-            [ElementBlock(10, reshape(Int32[1:9;], 9, 1), Int32[1])])
-        @test_throws ArgumentError write_neu(joinpath(dir, "q.neu"), quad9)
         # order-3 tri / full-P2 prism / special records have no Abaqus name
         tri10 = MixedMesh(zeros(3, 10),
             [ElementBlock(21, reshape(Int32[1:10;], 10, 1), Int32[1])])
         @test_throws ArgumentError write_inp(joinpath(dir, "t.inp"), tri10)
+        @test_throws ArgumentError write_neu(joinpath(dir, "t.neu"), tri10)
         pri18 = MixedMesh(zeros(3, 18),
             [ElementBlock(13, reshape(Int32[1:18;], 18, 1), Int32[1])])
         @test_throws ArgumentError write_inp(joinpath(dir, "p.inp"), pri18)
@@ -495,10 +569,6 @@ ENDOFSECTION
             [SpecialElementBlock(67, reshape(Int32[1, 2], 2, 1))])
         @test_throws ArgumentError write_inp(joinpath(dir, "s.inp"), special)
         @test_throws ArgumentError write_neu(joinpath(dir, "s.neu"), special)
-        # .neu carries only linear cells: tri6 has no Gambit code
-        tri6 = MixedMesh(zeros(3, 6),
-            [ElementBlock(9, reshape(Int32[1:6;], 6, 1), Int32[1])])
-        @test_throws ArgumentError write_neu(joinpath(dir, "t6.neu"), tri6)
         # .neu has no point-only meshes
         points = MixedMesh(zeros(3, 2),
             [ElementBlock(15, reshape(Int32[1, 2], 1, 2), Int32[1, 1])])

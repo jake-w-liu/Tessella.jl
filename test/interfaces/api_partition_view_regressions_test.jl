@@ -658,6 +658,33 @@ end
     end
 end
 
+@testset "view files of format 2.2 keep the numbers" begin
+    session() do
+        g.model.add("m");g.model.addDiscreteEntity(2,3)
+        g.model.mesh.addNodes(2,3,[11,15,12],[0,0,0,0,1,0,1,0,0]);g.model.mesh.addElementsByType(3,2,[70],[11,12,15])
+        nodal=g.view.add("n");g.view.addHomogeneousModelData(nodal,0,"m","NodeData",[11,12,15],[1,2,3])
+        cells=g.view.add("e");g.view.addHomogeneousModelData(cells,0,"m","ElementData",[70],[5])
+        g.option.setNumber("Mesh.MshFileVersion",2.2);g.option.setNumber("PostProcessing.SaveInterpolationMatrices",0)
+        mktempdir() do dir
+            file=joinpath(dir,"a.msh")
+            # Gmsh numbers the rows of ElementData anew, so that they miss their elements.
+            for (keep,nodes,element,rows) in ((0,["1 0 0 0","2 0 1 0","3 1 0 0"],"1 2 2 0 3 1 3 2",["1 1","2 3","3 2"]),
+                                              (1,["11 0 0 0","12 1 0 0","15 0 1 0"],"70 2 2 0 3 11 12 15",["11 1","12 2","15 3"]))
+                g.option.setNumber("Mesh.PreserveNumberingMsh2",keep)
+                g.view.write(nodal,file);lines=readlines(file)
+                @test nodes==lines[findfirst(==("\$Nodes"),lines).+(2:4)] && element in lines
+                @test sort(rows)==sort(lines[end-3:end-1])
+                g.view.write(cells,file)
+                @test "$(keep==1 ? 70 : 1) 5" in readlines(file)
+                g.option.setNumber("PostProcessing.Binary",1);g.view.write(nodal,file)
+                g.option.setNumber("PostProcessing.Binary",0);g.model.add("read $keep");g.open(file)
+                @test sort(g.model.mesh.getNodes()[1])==(keep==1 ? [11,12,15] : 1:3)
+                g.model.setCurrent("m")
+            end
+        end
+    end
+end
+
 # The same calls give these names and files in Gmsh 4.15.2.
 @testset "a view and its aliases have the name and the file of their data" begin
     session() do

@@ -184,6 +184,18 @@ end
         @test_throws ArgumentError main([input,"-save","-o",vtk,"-format","p3d"])
         @test startswith(read(vtk,String),"# vtk")
         @test sort(readdir(dir))==["in.msh","payload.dat","s.msh","sq.geo"]
+        # The grid of a transfinite Surface, and the two files of CELUM.
+        grid=joinpath(dir,"grid.geo")
+        write(grid,"""Point(1)={0,0,0};Point(2)={2,0,0};Point(3)={2,1,0};Point(4)={0,1,0};
+            Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1:4};Plane Surface(1)={1};
+            Transfinite Curve{1,3}=4;Transfinite Curve{2,4}=3;Transfinite Surface{1};""")
+        out=joinpath(dir,"payload.out")
+        main([grid,"-2","-o",out,"-format","p3d"])
+        @test readlines(out)[1:2]==["1","4 3 1"]
+        main([grid,"-2","-o",out,"-format","celum"])
+        @test readline(out*"_f")=="12" && readline(out*"_s")=="12 1"
+        foreach(rm,(grid,out,out*"_f",out*"_s"))
+        @test sort(readdir(dir))==["in.msh","payload.dat","s.msh","sq.geo"]
         # Session parametric strip on MSH 4.1 output.
         off=joinpath(dir,"soff.msh")
         main([input,"-save","-o",off,

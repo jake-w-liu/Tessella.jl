@@ -958,3 +958,479 @@ MARKER_ELEMS= 2
 MARKER_TAG= in_let
 MARKER_ELEMS= 1
 5 0 1 2
+==== a1.wrl
+#VRML V1.0 ascii
+#created by Gmsh
+Coordinate3 {
+  point [
+0 0 0,
+1 0 0,
+0 1 0,
+3 0 0,
+4 0 0,
+4 1 0,
+3 1 0,
+0 0 2,
+1 0 2,
+0 1 2,
+3 0 2,
+4 0 2,
+4 1 2,
+3 1 2,
+  ]
+}
+DEF Curve1 IndexedLineSet {
+  coordIndex [
+0,1,-1,
+  ]
+}
+DEF Curve2 IndexedLineSet {
+  coordIndex [
+1,2,-1,
+  ]
+}
+DEF Surface1 IndexedFaceSet {
+  coordIndex [
+0,1,2,-1,
+  ]
+}
+DEF Surface2 IndexedFaceSet {
+  coordIndex [
+3,4,5,6,-1,
+  ]
+}
+==== b1.dat
+(----Tochnog Input File Created by Gmsh Version 2.13.1 ----)
+
+(**EDIT OR MODIFY THE ENTRIES BELOW AS REQUIRED**)
+echo  -yes
+number of space dimensions (add number here)
+derivatives
+materi_velocity
+materi_displacement
+materi_strain_total
+materi_stress
+condif_temperature
+number_of_integration_points (add number here)
+end_initia
+options_element_dof -yes
+
+(----------------Nodes----------------)
+
+node 1 0 0 0
+node 2 1 0 0
+node 3 0 1 0
+node 4 3 0 0
+node 5 4 0 0
+node 6 4 1 0
+node 7 3 1 0
+node 8 0 0 2
+node 9 1 0 2
+node 10 0 1 2
+node 11 3 0 2
+node 12 4 0 2
+node 13 4 1 2
+node 14 3 1 2
+
+(++++++++++++++ E L E M E N T S ++++++++++++++)
+
+element 7 -hex8  4 5 6 7 11 12 13 14
+
+( +------------+---------Physical Groups Section----------+------------+
+
+- In Tochnog use Physical Groups to define 'element_group' entities to  -
+- identify materials, and groups of nodes to apply boundary conditions -)
+
+(- For example, groups of ELEMENTS chosen using gmsh 'physical groups' can be used as follows)
+(- element_group  -ra INSERT HERE GROUP OF ELEMENTS SAVED WITH GMSH -ra  Material number)
+
+(- For example, groups of nodes chosen using gmsh 'physical groups' can be used as follows)
+(- bounda_unknown 0  -ra INSERT HERE GROUP OF NODES SAVED WITH GMSH -ra   -velx -vely )
+(- bounda_time 0      0.000      0.000 1000000.000      0.000 )
+
+( +------------+---------Physical Groups Section----------+------------+
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =PhysicalLine3)
+2 3
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =PhysicalSurface4)
+4 5
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =in_let)
+4
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =PhysicalVolume2)
+7
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =sol_id)
+6 7
+==== c1.dat
+(----Tochnog Input File Created by Gmsh Version 2.13.1 ----)
+
+(**EDIT OR MODIFY THE ENTRIES BELOW AS REQUIRED**)
+echo  -yes
+number of space dimensions (add number here)
+derivatives
+materi_velocity
+materi_displacement
+materi_strain_total
+materi_stress
+condif_temperature
+number_of_integration_points (add number here)
+end_initia
+options_element_dof -yes
+
+(----------------Nodes----------------)
+
+node 1 0 0 0
+node 2 1 0 0
+node 3 0 1 0
+node 4 3 0 0
+node 5 4 0 0
+node 6 4 1 0
+node 7 3 1 0
+node 8 0 0 2
+node 9 1 0 2
+node 10 0 1 2
+node 11 3 0 2
+node 12 4 0 2
+node 13 4 1 2
+node 14 3 1 2
+
+(++++++++++++++ E L E M E N T S ++++++++++++++)
+
+element 7 -hex8  4 5 6 7 11 12 13 14
+
+( +------------+---------Physical Groups Section----------+------------+
+
+- In Tochnog use Physical Groups to define 'element_group' entities to  -
+- identify materials, and groups of nodes to apply boundary conditions -)
+
+(- For example, groups of ELEMENTS chosen using gmsh 'physical groups' can be used as follows)
+(- element_group  -ra INSERT HERE GROUP OF ELEMENTS SAVED WITH GMSH -ra  Material number)
+
+(- For example, groups of nodes chosen using gmsh 'physical groups' can be used as follows)
+(- bounda_unknown 0  -ra INSERT HERE GROUP OF NODES SAVED WITH GMSH -ra   -velx -vely )
+(- bounda_time 0      0.000      0.000 1000000.000      0.000 )
+
+( +------------+---------Physical Groups Section----------+------------+
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =PhysicalLine3)
+2 3
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =PhysicalSurface4)
+4 5
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =in_let)
+4
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =PhysicalVolume2)
+7
+
+(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =sol_id)
+6 7
+
+(Node sets ===> Used to set BOUNDARY CONDITIONS in Tochnog =PhysicalPoint6)
+
+1
+
+(Node sets ===> Used to set BOUNDARY CONDITIONS in Tochnog =PhysicalLine3)
+
+1 2 3
+
+(Node sets ===> Used to set BOUNDARY CONDITIONS in Tochnog =PhysicalSurface4)
+
+1 2 3 4 5 6 7
+
+(Node sets ===> Used to set BOUNDARY CONDITIONS in Tochnog =in_let)
+
+1 2 3
+
+(Node sets ===> Used to set BOUNDARY CONDITIONS in Tochnog =PhysicalVolume2)
+
+4 5 6 7 11 12 13 14
+
+(Node sets ===> Used to set BOUNDARY CONDITIONS in Tochnog =sol_id)
+
+1 2 3 4 5 6 7 8 9 10
+11 12 13 14
+==== d1.key
+$# LS-DYNA Keyword file created by Gmsh
+*KEYWORD
+*TITLE
+-
+*NODE
+1, 0, 0, 0
+2, 1, 0, 0
+3, 0, 1, 0
+4, 3, 0, 0
+5, 4, 0, 0
+6, 4, 1, 0
+7, 3, 1, 0
+8, 0, 0, 2
+9, 1, 0, 2
+10, 0, 1, 2
+11, 3, 0, 2
+12, 4, 0, 2
+13, 4, 1, 2
+14, 3, 1, 2
+*ELEMENT_BEAM
+$#SET_ELEMENT=PhysicalLine11
+2, 1000001, 1, 2
+*ELEMENT_BEAM
+$#SET_ELEMENT=PhysicalLine22
+3, 1000002, 2, 3
+*ELEMENT_SHELL
+$#SET_ELEMENT=PhysicalSurface11
+4, 2000001, 1, 2, 3, 3
+*ELEMENT_SHELL
+$#SET_ELEMENT=PhysicalSurface22
+5, 2000002, 4, 5, 6, 7
+*ELEMENT_SOLID
+$#SET_ELEMENT=PhysicalVolume11
+6, 3000001, 1, 2, 3, 8, 9, 9, 10, 10
+*ELEMENT_SOLID
+$#SET_ELEMENT=PhysicalVolume22
+7, 3000002, 4, 5, 6, 7, 11, 12, 13, 14
+*SET_NODE_LIST
+$# PhysicalLine6
+1
+1
+*SET_BEAM_LIST
+$# PhysicalLine3
+2
+2, 3
+*SET_SHELL_LIST
+$# PhysicalSurface4
+3
+4, 5
+*SET_SHELL_LIST
+$# in_let
+4
+4
+*SET_SOLID_LIST
+$# PhysicalVolume2
+5
+7
+*SET_SOLID_LIST
+$# sol_id
+6
+6, 7
+*END
+==== e1.rad
+#RADIOSS STARTER
+#---1----|----2----|----3----|----4----|----5----|----6----|----7----|----8----|----9----|---10----|
+# Created by Gmsh, Radioss Mesh Interface by PaulAltair sharp@altair.com
+#---1----|----2----|----3----|----4----|----5----|----6----|----7----|----8----|----9----|---10----|
+/BEGIN
+-
+      2022         0
+                  Mg                  mm                   s
+                  Mg                  mm                   s
+/NODE
+         1                   0                   0                   0
+         2                   1                   0                   0
+         3                   0                   1                   0
+         4                   3                   0                   0
+         5                   4                   0                   0
+         6                   4                   1                   0
+         7                   3                   1                   0
+         8                   0                   0                   2
+         9                   1                   0                   2
+        10                   0                   1                   2
+        11                   3                   0                   2
+        12                   4                   0                   2
+        13                   4                   1                   2
+        14                   3                   1                   2
+/TRUSS/1000001
+#SET_ELEMENT=PhysicalLine11
+         2         1         2
+/TRUSS/1000002
+#SET_ELEMENT=PhysicalLine22
+         3         2         3
+/SH3N/2000001
+#SET_ELEMENT=PhysicalSurface11
+         4         1         2         3
+/SHELL/2000002
+#SET_ELEMENT=PhysicalSurface22
+         5         4         5         6         7
+/BRICK/3000001
+#SET_ELEMENT=PhysicalVolume11
+         6         8         1         3        10         9         2         2         9
+/BRICK/3000002
+#SET_ELEMENT=PhysicalVolume22
+         7         4         5         6         7        11        12        13        14
+/GRSH3N/SH3N/1
+PhysicalSurface4
+         4
+/GRSH3N/SH3N/2
+in_let
+         4
+/GRSHEL/SHEL/3
+PhysicalSurface4
+         5
+/GRBRIC/BRIC/4
+PhysicalVolume2
+         7
+/GRBRIC/BRIC/5
+sol_id
+         6         7
+/END
+==== grids.p3d
+12
+3 3 1
+3 3 1
+3 3 1
+3 3 1
+3 3 1
+3 3 1
+3 3 1
+3 3 1
+3 3 1
+3 3 1
+3 3 3
+3 3 3
+0 1.499999999994286 3
+0 1.499999999999018 3
+0 1.50000000000375 3
+0 0 0
+0.5000000000020595 0.7500000000003468 0.9999999999973842
+1 1.50000000000125 2
+0 0 0
+0 0 0
+0 0 0
+3 1.50000000000375 0
+3 1.750000000005383 0.5000000000026142
+3 2.000000000004403 1
+2 1.50000000000125 1
+2 2.000000000002139 2.000000000005229
+2 2.499999999997799 3
+0 0 0
+0 0 0
+0 0 0
+0 1.499999999994286 3
+0 1.499999999994286 3
+0 1.499999999994286 3
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0.9999999999973842 0.9999999999973845 0.9999999999973842
+2 2 2
+3 3 3
+3 3 3
+3 3 3
+0 0.9999999999973842 2
+0 0.9999999999973843 2
+0 0.9999999999973842 2
+0 0 0
+0.9999999999973842 0.9999999999973843 0.9999999999973842
+2 2 2
+3 1.50000000000375 0
+3 1.50000000000375 0
+3 1.50000000000375 0
+2 1.50000000000125 1
+2 1.50000000000125 1
+2 1.50000000000125 1
+0 0 0
+0.9999999999973842 0.9999999999973843 0.9999999999973842
+2 2 2
+0 0 0
+0 0 0
+0 0 0
+1 0.5000000000020595 0
+1 0.5000000000020595 0
+1 0.5000000000020595 0
+0 0 0
+0.9999999999973842 0.9999999999973845 0.9999999999973842
+2 2 2
+0 1.499999999994286 3
+0 1.499999999999018 3
+0 1.50000000000375 3
+0 0 0
+0.5000000000020595 0.7500000000003468 0.9999999999973842
+1 1.50000000000125 2
+2 2 2
+2 2 2
+2 2 2
+3 2.000000000004403 1
+3 2.000000000004403 1
+3 2.000000000004403 1
+2 2.499999999997799 3
+2 2.499999999997799 3
+2 2.499999999997799 3
+0 0 0
+0.9999999999973842 0.9999999999973843 0.9999999999973842
+2 2 2
+1 0.5000000000026142 0
+1 0.5000000000026142 0
+1 0.5000000000026142 0
+3 2.000000000005229 1
+3 2.000000000005229 1
+3 2.000000000005229 1
+0 0 0
+0.9999999999973842 0.9999999999973843 0.9999999999973842
+2 2 2
+3 1.50000000000375 0
+3 1.750000000005383 0.5000000000026142
+3 2.000000000004403 1
+2 1.50000000000125 1
+2 2.000000000002139 2.000000000005229
+2 2.499999999997799 3
+2 2 2
+2 2 2
+2 2 2
+0 1.499999999994286 3
+0 1.499999999999018 3
+0 1.50000000000375 3
+0 1.499999999994286 3
+0 1.499999999999018 3
+0 1.50000000000375 3
+0 1.499999999994286 3
+0 1.499999999999018 3
+0 1.50000000000375 3
+0 0 0
+0.5000000000020595 0.7500000000003468 0.9999999999973842
+1 1.50000000000125 2
+0 0 0
+0.5000000000020595 0.7500000000003469 0.9999999999973843
+1 1.50000000000125 2
+0 0 0
+0.5000000000020595 0.7500000000003468 0.9999999999973842
+1 1.50000000000125 2
+0 0 0
+0 0 0
+0 0 0
+0.9999999999973842 0.9999999999973845 0.9999999999973842
+0.9999999999973845 0.9999999999973846 0.9999999999973843
+0.9999999999973842 0.9999999999973843 0.9999999999973842
+2 2 2
+2 2 2
+2 2 2
+3 1.50000000000375 0
+3 1.750000000005383 0.5000000000026142
+3 2.000000000004403 1
+3 1.50000000000375 0
+3 1.750000000005384 0.5000000000026142
+3 2.000000000004403 1
+3 1.50000000000375 0
+3 1.750000000005383 0.5000000000026142
+3 2.000000000004403 1
+2 1.50000000000125 1
+2 2.000000000002139 2.000000000005229
+2 2.499999999997799 3
+2 1.50000000000125 1
+2 2.000000000002138 2.000000000005229
+2 2.499999999997799 3
+2 1.50000000000125 1
+2 2.000000000002139 2.000000000005229
+2 2.499999999997799 3
+0 0 0
+0 0 0
+0 0 0
+0.9999999999973842 0.9999999999973843 0.9999999999973842
+0.9999999999973842 0.9999999999973848 0.9999999999973843
+0.9999999999973842 0.9999999999973843 0.9999999999973842
+2 2 2
+2 2 2
+2 2 2
