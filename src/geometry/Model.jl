@@ -2648,7 +2648,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
     # the OCC bridge publishes faces in OpenCASCADE's orientation and edge
     # order (`natural`)
     arranged=_native_in_boolean_frame(m,tags) do
-        kept,touched=_brep_collect_faces_n(m,op,tags,nobj,caller)
+        kept,touched=_brep_collect_volumes(m,op,tags,nobj,caller)
         isempty(kept) ? nothing : _brep_materialize_multi!(
             m,op,tags,kept,touched,N,nobj,caller;natural)
     end

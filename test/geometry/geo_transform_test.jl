@@ -432,14 +432,15 @@ end
     @test r.model.cones[3].center==(1.0,0.0,0.0)
     @test r.model.cones[3].r1≈0.4
 
-    # Non-representable transforms fail before mutating.
-    err=_transform_error("""
+    # An unequal dilation turns a sphere into a NURBS solid of exact volume.
+    r=_execute_transform_source("""
         SetFactory("OpenCASCADE");
         Sphere(1) = {0,0,0,1};
         Dilate {{0,0,0},{2,1,1}} { Volume{1}; }
         """)
-    @test err isa ArgumentError
-    @test occursin("not representable",err.msg)
+    @test !haskey(r.model.spheres,1)
+    @test first(Tessella.Model._model_occ_solid_measure(r.model.occ_kernel,
+        r.model.occ_kernel.bindings[(3,1)])) ≈ 8π/3
 
     # A Boolean result and its kept operands move independently. The
     # OpenCASCADE route keeps no operand snapshots; Gmsh 4.15.2 gives

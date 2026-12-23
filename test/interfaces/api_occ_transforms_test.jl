@@ -138,7 +138,8 @@ end
     occ.dilate([(3, 1)], 0, 0, 0, 2, 2, 2); occ.synchronize()
     @test box(3, 1) ≈ [1, -1, -1, 3, 1, 1] atol = 1e-12
     occ.dilate([(3, 1)], 0, 0, 0, 2, 1, 1); occ.synchronize()
-    @test box(3, 1) ≈ [2, -1, -1, 6, 1, 1] atol = 1e-12
+    # the box of the control points, as in Gmsh 4.15.2; the volume is exact
+    @test box(3, 1) ≈ [0, -sqrt(3), -1, 6, sqrt(3), 1] atol = 1e-6
     @test mass(3, 1) ≈ 8π / 3 rtol = 1e-12
     @test center(3, 1) ≈ [4, 0, 0] atol = 1e-12
 end

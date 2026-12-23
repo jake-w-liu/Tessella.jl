@@ -1,14 +1,14 @@
 # `open`, `merge` and a script's `Merge` read every mesh format the same way.
 const A = Tessella.API
 fresh() = (A.initialize(); A.option("General.Terminal", 0))
-summary() = ([length(A.model.get_entities(d)) for d in 0:3], length(A.model.mesh.get_nodes()[1]),
-             sum(length, A.model.mesh.get_elements()[2]))
+summary() = ([length(A.model.get_entities(d)) for d in 0:3], length(A.mesh.get_nodes()[1]),
+             sum(length, A.mesh.get_elements()[2]))
 
 @testset "import" begin
     mktempdir() do dir
         fresh()
         A.model.occ.add_box(0, 0, 0, 1, 1, 1); A.model.occ.synchronize()
-        A.option("Mesh.MeshSizeMin", 0.5); A.model.mesh.generate(3)
+        A.option("Mesh.MeshSizeMin", 0.5); A.mesh.generate(3)
         formats = ("unv", "mesh", "stl", "vtk", "bdf", "off", "inp", "msh")
         foreach(e -> A.write(joinpath(dir, "b." * e)), formats)
         @testset "$format" for format in formats

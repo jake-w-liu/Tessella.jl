@@ -13,10 +13,10 @@ drilled!() = occ.cut([(3, box!())], [(3, occ.add_cylinder(0.5, 0.5, -1, 0, 0, 3,
 function enclosed(v = 1)
     total = 0.0
     for f in signed(v)
-        types, _, nodes = A.model.mesh.get_elements(2, abs(f))
+        types, _, nodes = A.mesh.get_elements(2, abs(f))
         @test types == [2]
         for t in Iterators.partition(only(nodes), 3)
-            a, b, c = (A.model.mesh.get_node(n)[1] for n in t)
+            a, b, c = (A.mesh.get_node(n)[1] for n in t)
             total += (a[1] * (b[2] * c[3] - b[3] * c[2]) - a[2] * (b[1] * c[3] - b[3] * c[1]) +
                       a[3] * (b[1] * c[2] - b[2] * c[1])) / 6
         end
@@ -55,9 +55,9 @@ end
         ("negative dilation", () -> (cylinder!(); occ.dilate([(3, 1)], 0, 0, 0, 1, 2, -1)), 2pi)),
     before in (true, false)
     fresh(); make!(); occ.synchronize()
-    before && A.model.mesh.set_outward_orientation(1)
-    A.model.mesh.generate(2)
-    before || A.model.mesh.set_outward_orientation(1)
+    before && A.mesh.set_outward_orientation(1)
+    A.mesh.generate(2)
+    before || A.mesh.set_outward_orientation(1)
     @test enclosed() ≈ volume rtol = 0.07
 end
 
@@ -97,8 +97,8 @@ end
     @test A.model.get_type(1, 1) == "Line"
     @test A.model.get_boundary([(1, 1)], false, false) == [(0, 1), (0, 4)]
     @test collect(A.model.get_value(1, 1, [0.2, 0.5, 0.9])) ≈ [0.6, 0, 0, 1, 0.5, 0, 2.4, 1, 0]
-    A.model.mesh.generate(1)
-    @test [length(A.model.mesh.get_nodes(1, t, true)[1]) for t in (1, 7)] == [21, 17]
+    A.mesh.generate(1)
+    @test [length(A.mesh.get_nodes(1, t, true)[1]) for t in (1, 7)] == [21, 17]
 end
 
 @testset "Surface(n) = {loop} under OpenCASCADE fills the loop" begin
