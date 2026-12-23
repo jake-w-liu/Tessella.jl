@@ -2939,8 +2939,9 @@ function _generate_native_lookup_live(dim::Integer)
         source_model=_model_locked()
         caller="API.mesh.generate"
         dimension in 0:3 || throw(ArgumentError("$caller: dim must be in 0:3"))
-        order=Int(OPTIONS["Mesh.ElementOrder"])
-        1<=order<=10 ||
+        # Gmsh raises the order only above 1, so 0 and less mean 1 as well.
+        order=max(1,Int(OPTIONS["Mesh.ElementOrder"]))
+        order<=10 ||
             throw(ArgumentError("$caller: unsupported mesh order $order for dimension $dimension"))
         previous=LAST_MESH[]
         if dimension<=1

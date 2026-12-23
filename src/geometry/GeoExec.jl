@@ -11232,8 +11232,8 @@ end
 
 function _geo_mesh_actual_higher(m,dim,context,caller)
     working=_geo_mesh_working_model(m,context)
-    order=_geo_signed_gmsh_int_value(something(
-        _geo_option_number(context,"Mesh",0,"ElementOrder"),1.0),caller)
+    order=max(1,_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"ElementOrder"),1.0),caller))
     settings=Model._model_generation_settings(working.meshing,order;
         optimize_pyramids=something(_geo_option_number(context,"Mesh",0,"OptimizePyramids"),0.0))
     only_empty=!iszero(something(_geo_option_number(context,"Mesh",0,"MeshOnlyEmpty"),0.0))

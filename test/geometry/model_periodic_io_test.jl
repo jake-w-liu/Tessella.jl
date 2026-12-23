@@ -397,5 +397,5 @@ end
     @test projected.entity_data.entities[(1,4)].physical_tags==Int32[]
     @test projected.physical_names==Dict((1,22)=>"hole",(2,23)=>"domain")
     @test mixed_crc(projected).sha==
-          "c593812da8787b51771f244ae8bb613c701cc89fcfdc69ecd0a23760c5c2e12d"
+          "cb35fffedb13f3268f1bf7138ccc75e8d4bf0206dd3c7f1d90ea88b6efe933d1"
 end

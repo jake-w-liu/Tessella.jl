@@ -343,10 +343,15 @@ end
         refreshed_crc=mesh_crc(refreshed)
         @test refreshed_crc==mesh_crc(initial)
         stable_sizes=copy(_API.CURRENT[].point_size)
+        # As in Gmsh only Points take a size, other entities are skipped.
+        for dim_tags in ([(1,101)],())
+            @test _API.mesh.set_size(dim_tags,0.5)===nothing
+            @test _API.CURRENT[].point_size==stable_sizes
+        end
         for (dim_tags,size) in (
-                ([(1,101)],0.5),([(false,101)],0.5),
+                ([(false,101)],0.5),
                 ([(0,101),(0,999)],0.5),([(0,101.0)],0.5),
-                ([(0,101)],0.0),((),0.5),([101],0.5),
+                ([(0,101)],0.0),([101],0.5),
                 ("(0, 101)",0.5))
             @test_throws ArgumentError _API.mesh.set_size(dim_tags,size)
             @test _API.CURRENT[].point_size==stable_sizes
