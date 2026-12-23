@@ -2706,14 +2706,14 @@ end
 
 # A volume whose shell was rebuilt in place keeps its kernel binding
 # but its imported model records — the `m.volumes` surface-loop list
-# plus any primitive or boolean encodings — still describe the
+# plus any primitive or Boolean encodings — still describe the
 # pre-rebuild boundary.  Drop them so the next `synchronize`
 # re-imports the actual shell instead of serving stale topology to
 # `get_boundary` or the analytic mesh paths.
 function _occ_invalidate_volume_tables!(m::GeoModel,tag::Int)
     delete!(m.volumes,tag)
     for tab in (m.cylinders,m.spheres,m.cones,m.box_extents,
-                m.booleans,m.boolean_operands,m.boolean_components)
+                m.booleans)
         delete!(tab,tag)
     end
     return nothing

@@ -189,16 +189,16 @@ end
 
 # The points of a sphere are cospherical, so rounding decides their Delaunay
 # mesh, which misses two edges of this surface (405 points, size 0.2). They
-# are recovered by a point seeded on the inner side.
+# are recovered without another vertex.
 @testset "recovery of a sphere's surface" begin
     rows = split.(readlines(joinpath(@__DIR__, "..", "fixtures", "sphere_surface_h02.txt")))
     n = parse(Int, rows[1][1])
     coords = reduce(hcat, parse.(Float64, r) for r in rows[2:n+1]); triangles = reduce(hcat, parse.(Int32, r) for r in rows[n+2:end])
     @test size(coords) == (3, 405) && size(triangles) == (3, 806)
-    fill, _, stats = Tessella.BoundaryRecovery.recover_boundary_flips(coords, triangles)
-    @test fill !== nothing && stats.missing_edges == 2 && validate(fill).ok
+    fill, _ = Tessella.Mesh3D._keep_surface_fill(coords, triangles)
+    @test fill !== nothing && validate(fill).ok
     @test Tessella.Mesh3D._fill_boundary_is_surface(Tessella.Mesh(coords; tris=triangles), fill)
-    @test fill.coords[:, 1:n] == coords && size(fill.coords, 2) <= n + 4
+    @test fill.coords == coords
 end
 
 # A curve whose end points carry no size is graded with a tenth of the model's

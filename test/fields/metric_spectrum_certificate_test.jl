@@ -55,6 +55,7 @@ eigen_query(metric)=F.metric_eigenvalues(metric)
     math=F.MathEvalAnisoField(m11="1",m22=string(nextfloat(0.)),m33="1",m12="2e-162")
     @test F.metric_at(math,0.,0.,0.)==underflow
 
+    expected=analytic_spectrum(2.0^-1000,1.)
     saved_precision=precision(BigFloat);saved_rounding=rounding(BigFloat)
     tasks=[Threads.@spawn begin
         bits=(128,192,256,320)[mod1(index,4)]

@@ -305,9 +305,7 @@ function _model_occ_synchronize!(m::GeoModel)
                 (entry[1],entry[2]) in inner || push!(inner,(entry[1],entry[2]))
             end
             # A primitive solid carries its compact analytic encoding, like
-            # the geo-pipeline `add_*!` producers: the boundary stays
-            # materialized for queries while volume meshing flows through the
-            # native analytic tessellation (`_implicit_volume_surface`).
+            # the geo-pipeline `add_*!` producers.
             primitive=get(shape.geometry,:primitive,nothing)
             if primitive!==nothing
                 primitive.occ===:cylinder &&
@@ -325,10 +323,6 @@ function _model_occ_synchronize!(m::GeoModel)
                 haskey(geo_enc,:sphere) && (m.spheres[tag]=geo_enc.sphere)
                 haskey(geo_enc,:cone) && (m.cones[tag]=geo_enc.cone)
                 haskey(geo_enc,:booleans) && (m.booleans[tag]=geo_enc.booleans)
-                haskey(geo_enc,:boolean_operands) &&
-                    (m.boolean_operands[tag]=geo_enc.boolean_operands)
-                haskey(geo_enc,:boolean_components) &&
-                    (m.boolean_components[tag]=geo_enc.boolean_components)
                 if haskey(geo_enc,:box)
                     owned=sort!(collect(_model_volume_owned_points(m,tag)))
                     new=_volume_box_extents(m,owned,geo_enc.box)
@@ -361,7 +355,7 @@ end
 # edits replace them rather than mutate them, so copying the containers is a
 # complete snapshot (a deepcopy of a 400-box kernel costs 44 ms, this ~1 ms).
 const _MODEL_OCC_TXN_TABLES=(:volumes,:cylinders,:spheres,:cones,:box_extents,
-    :booleans,:boolean_operands,:boolean_components,:curves,:curve_types,
+    :booleans,:curves,:curve_types,
     :curve_geometry,:curve_params,:surfaces,:surface_types,:surface_geometry)
 
 _model_occ_kernel_copy(kernel)=_ModelNativeOCCKernel(copy(kernel.bindings),

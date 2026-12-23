@@ -295,7 +295,6 @@ end
 
     model_set_tag!(model,3,3,103)
     @test haskey(model.booleans,103) && !haskey(model.booleans,3)
-    @test haskey(model.boolean_operands,103) && !haskey(model.boolean_operands,3)
     @test model.booleans[103]==(op=:difference,a=1,b=2)
     @test model_entity_name(model,3,103)=="cut"
     @test mesh_crc(mesh_model_volume(model,103))==mesh_crc(result_before)
@@ -335,21 +334,4 @@ end
     before=_identity_state(corrupt_name)
     @test_throws ArgumentError model_set_tag!(corrupt_name,0,1,9)
     @test _identity_state(corrupt_name)==before
-
-    corrupt_boolean=GeoModel()
-    add_box!(corrupt_boolean,0,0,0,2,1,1;tag=1)
-    add_box!(corrupt_boolean,0,0,0,1,1,1;tag=2)
-    boolean_volumes!(corrupt_boolean,:difference,1,2;tag=3)
-    delete!(corrupt_boolean.boolean_operands,3)
-    before=_identity_state(corrupt_boolean)
-    err=try
-        model_set_tag!(corrupt_boolean,3,3,4)
-        nothing
-    catch caught
-        caught
-    end
-    @test err isa ErrorException
-    @test occursin("inconsistent snapshot ownership",sprint(showerror,err))
-    @test _identity_state(corrupt_boolean)==before
-
 end

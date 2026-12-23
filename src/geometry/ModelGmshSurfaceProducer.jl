@@ -473,7 +473,7 @@ function _gmsh_native_surface_forced_subdivide!(source::_ModelSurfaceSource,m,
             pa=endpoint_parameter(a,owner,t0,t1,true)
             pb=endpoint_parameter(b,owner,t0,t1,false)
             if pa!==nothing && pb!==nothing
-                tolerance=128eps(Float64)*max(1.0,abs(t1-t0))
+                tolerance=128eps(Float64)*max(abs(t0),abs(t1))
                 lo,hi=minmax(pa,pb)
                 interior=sort!([u for u in parameters if
                                 lo+tolerance<u<hi-tolerance];rev=pa>pb)
@@ -537,7 +537,7 @@ function _gmsh_native_surface_forced_needed(source::_ModelSurfaceSource,m,
         pa=_gmsh_native_surface_forced_endpoint(source,m,a,owner,t0,t1,true)
         pb=_gmsh_native_surface_forced_endpoint(source,m,b,owner,t0,t1,false)
         (pa===nothing || pb===nothing) && continue
-        tolerance=128eps(Float64)*max(1.0,abs(t1-t0))
+        tolerance=128eps(Float64)*max(abs(t0),abs(t1))
         lo,hi=minmax(pa,pb)
         for u in parameters
             lo+tolerance<u<hi-tolerance && return true

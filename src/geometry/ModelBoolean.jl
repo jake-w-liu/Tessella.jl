@@ -6,8 +6,7 @@
 # face's parameter domain is re-wired by directed half-edge traversal, kept
 # regions are classified against the other solid, and the surviving pieces
 # are materialized as ordinary points/curves/surfaces/loops/volume entities
-# with OCC geometry records. The operand triangle snapshots remain for the
-# volume meshing path (`mesh_boolean`), which is unchanged.
+# with OCC geometry records.
 #
 # Supported sections are restricted to what the entity model can represent —
 # line and circle curves on plane/cylinder/sphere/cone faces. Anything else
@@ -8281,9 +8280,6 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
     if op===:union && N>=3 && isodd(N)
         tube=Base.inferencebarrier(_brep_swept_tube)(solids)
         if tube!==nothing
-            # The tube is one sewn shell. Preserve this information on
-            # the result without changing the analytic surface records.
-            tube[1]=merge(tube[1],(swept_tube=true,))
             return tube,trues(N)
         end
     end
@@ -9912,9 +9908,6 @@ function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
             end
             ctag[i]=c;push!(curves,c)
         end
-        # a multi-component result extracts its own shells' components from the
-        # shared snapshot mesh — the primary tag links to itself
-        length(groups)>1 && (m.boolean_components[t]=t)
         for (gi,group) in enumerate(groups)
             volume_shells=Int[]
             for ci in group
@@ -9978,22 +9971,18 @@ function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
                 et=_alloc_tag!(m,3,0,caller)
                 m.volumes[et]=volume_shells
                 m.booleans[et]=(op=op,a=ta,b=tb)
-                m.boolean_operands[et]=m.boolean_operands[t]
-                m.boolean_components[et]=t
                 push!(extra_volumes,et)
             end
         end
     catch
         for et in extra_volumes
             delete!(m.volumes,et);delete!(m.booleans,et)
-            delete!(m.boolean_operands,et);delete!(m.boolean_components,et)
         end
         for sh in shells
             delete!(m.surface_loops,sh)
         end
         _occ_materialize_rollback!(m,points,curves,loops,surfaces,0)
         m.volumes[t]=Int[]
-        delete!(m.boolean_components,t)
         rethrow()
     end
     return nothing
@@ -10513,9 +10502,6 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                 push!(shells,sh);push!(pshells,sh)
             end
             pieces_out[pi]=(srcs=p.srcs,pseudo=p.pseudo,shells=pshells)
-            if op===:union && get(first(kept),:swept_tube,false)
-                pieces_out[pi]=merge(pieces_out[pi],(swept_tube=true,))
-            end
         end
         for (pi,p) in enumerate(pieces)
             p.pseudo==0 || (pieces_out[pi]=(srcs=p.srcs,pseudo=p.pseudo,
@@ -10533,253 +10519,6 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     end
     return pieces_out,image,(points=points,curves=curves,loops=loops,
                              surfaces=surfaces,shells=shells)
-end
-
-# ── multi-component result meshes ────────────────────────────────────────────
-#
-# A multi-component Boolean result owns one volume per disjoint solid. Extra
-# volumes carry the same (op, operand-snapshot) records as the primary tag
-# plus a `boolean_components` link; their boundary surface is the subset of
-# the shared result mesh containing the volume's own materialized shells.
-
-# Connected tri components of a surface mesh, unioned over shared nodes.
-function _mesh_surface_components(mesh::Mesh)
-    nt=ntris(mesh)
-    parent=collect(1:nt)
-    function root(i)
-        while parent[i]!=i
-            parent[i]=parent[parent[i]];i=parent[i]
-        end
-        i
-    end
-    first=Dict{Int32,Int}()
-    for ti in 1:nt, k in 1:3
-        v=mesh.tris[k,ti]
-        j=get(first,v,0)
-        if j==0
-            first[v]=ti
-        else
-            ri,rj=root(ti),root(j)
-            ri!=rj && (parent[ri]=rj)
-        end
-    end
-    comps=Dict{Int,Vector{Int}}()
-    for ti in 1:nt
-        push!(get!(Vector{Int},comps,root(ti)),ti)
-    end
-    return collect(values(comps))
-end
-
-function _mesh_tris_subset(mesh::Mesh,trilist::Vector{Int})
-    coords=NTuple{3,Float64}[]
-    nmap=Dict{Int32,Int32}()
-    tris=NTuple{3,Int32}[]
-    for ti in trilist
-        push!(tris,ntuple(3) do k
-            v=mesh.tris[k,ti]
-            get!(nmap,v) do
-                push!(coords,(mesh.coords[1,v],mesh.coords[2,v],
-                              mesh.coords[3,v]))
-                Int32(length(coords))
-            end
-        end)
-    end
-    cm=Matrix{Float64}(undef,3,length(coords))
-    for (i,c) in enumerate(coords)
-        cm[:,i].=c
-    end
-    tm=Matrix{Int32}(undef,3,length(tris))
-    for (i,tr) in enumerate(tris)
-        tm[:,i].=tr
-    end
-    return Mesh(cm;tris=tm)
-end
-
-# A boundary vertex of a materialized shell — any point on its first face.
-function _boolean_shell_rep(m::GeoModel,sh::Int,caller::AbstractString)
-    for st in m.surface_loops[sh], lt in m.surfaces[abs(st)]
-        ids=m.loops[lt]
-        isempty(ids) && continue
-        p=m.curves[abs(ids[1])][1]
-        return m.points[p]
-    end
-    throw(ErrorException(
-        "$caller: Boolean result shell $sh has no boundary vertices"))
-end
-
-# Boundary mesh of one result volume: the connected components of the full
-# Boolean result mesh containing the volume's materialized shells.
-function _boolean_component_surface(m::GeoModel,t::Int,full::Mesh,
-                                    caller::AbstractString)
-    reps=NTuple{3,Float64}[
-        _boolean_shell_rep(m,sh,caller) for sh in m.volumes[t]]
-    isempty(reps) && throw(ErrorException(
-        "$caller: Boolean Volume[$t] has no materialized result shells"))
-    comps=_mesh_surface_components(full)
-    scale=0.0
-    for i in axes(full.coords,2)
-        scale=max(scale,abs(full.coords[1,i]),abs(full.coords[2,i]),
-                  abs(full.coords[3,i]))
-    end
-    tol=1e-7*scale
-    keep=falses(length(comps))
-    for rep in reps
-        best=0;bestd=Inf;secondd=Inf
-        for (ci,tris) in enumerate(comps)
-            d=Inf
-            for ti in tris, k in 1:3
-                v=full.tris[k,ti]
-                dd=_b3dist(rep,(full.coords[1,v],full.coords[2,v],
-                                full.coords[3,v]))
-                dd<d && (d=dd)
-            end
-            if d<bestd
-                secondd=bestd;bestd=d;best=ci
-            elseif d<secondd
-                secondd=d
-            end
-        end
-        (best!=0 && bestd<=tol) || throw(ErrorException(
-            "$caller: Boolean result component is missing from the result " *
-            "surface mesh"))
-        secondd>tol || throw(ErrorException(
-            "$caller: Boolean result components are not separated enough to " *
-            "assign mesh components unambiguously"))
-        keep[best]=true
-    end
-    trilist=Int[ti for (ci,tris) in enumerate(comps) if keep[ci]
-                for ti in tris]
-    return _mesh_tris_subset(full,trilist)
-end
-
-
-# Axis-aligned bounds of a materialized Boolean result from its own trimmed
-# faces: every boundary edge sampled, plus the points of each curved face
-# inside its trim — a sphere's six axis extremes exactly, other carriers on a
-# parameter grid. Gmsh boxes such a volume from OpenCASCADE's triangulation
-# when `Geometry.OCCBoundsUseStl` is set (t18 selects pieces by it); the
-# untrimmed carrier boxes are far looser and the operand-snapshot Boolean
-# refuses coplanar contact.
-# The bounds are a pure function of the extracted shell (its points, edge
-# curves and trimmed faces), which is cheap to extract and to compare; the
-# sampling below is not. A shell seen before -- the same Volume in the next
-# generate's working copy -- reuses its box, bit for bit; any change to the
-# geometry it reads gives a different shell and a fresh computation.
-# The key compares the shell by value (`ModelStructuralKey.jl`): its fitted
-# pcurves hold closures, which `isequal` compares by identity, so a shell and
-# its copy were never equal and the memo never hit for such a Volume.
-# Each key is a deep copy of its shell (about 40 KB on the coax bend, 180 KB
-# for a sphere piece, more for a shell with many fitted faces). The memo
-# outlives models, so it is bounded by bytes as well as by count. Shells seen
-# while the package image is generated stay out of it: the image would carry
-# them into every session.
-const _BREP_BOUNDS_MEMO=Dict{_StructuralKey,NTuple{6,Float64}}()
-const _BREP_BOUNDS_MEMO_BYTES=Ref(0)
-const _BREP_BOUNDS_MEMO_BUDGET=32*2^20
-const _BREP_BOUNDS_LOCK=ReentrantLock()
-
-function _brep_shell_bounds(m::GeoModel,tag::Int,caller)
-    S=_brep_extract(m,tag,caller)
-    key=_StructuralKey(S)
-    hit=lock(()->get(_BREP_BOUNDS_MEMO,key,nothing),_BREP_BOUNDS_LOCK)
-    hit===nothing || return hit
-    bounds=_brep_shell_bounds(S)
-    copied=deepcopy(S)
-    bytes=Base.summarysize(copied)
-    bytes<=_BREP_BOUNDS_MEMO_BUDGET || return bounds
-    # the precompile workload runs this store too, into a table of its own
-    memo=Base.generating_output() ? Dict{_StructuralKey,NTuple{6,Float64}}() :
-        _BREP_BOUNDS_MEMO
-    lock(_BREP_BOUNDS_LOCK) do
-        if memo===_BREP_BOUNDS_MEMO && (length(memo)>=64 ||
-                _BREP_BOUNDS_MEMO_BYTES[]+bytes>_BREP_BOUNDS_MEMO_BUDGET)
-            empty!(memo)
-            _BREP_BOUNDS_MEMO_BYTES[]=0
-        end
-        memo[_StructuralKey(copied,key.hash)]=bounds
-        memo===_BREP_BOUNDS_MEMO && (_BREP_BOUNDS_MEMO_BYTES[]+=bytes)
-    end
-    return bounds
-end
-
-function _brep_shell_bounds(S::NamedTuple)
-    lo=[Inf,Inf,Inf];hi=[-Inf,-Inf,-Inf]
-    add(p)=for k in 1:3
-        lo[k]=min(lo[k],p[k]);hi[k]=max(hi[k],p[k])
-    end
-    for p in S.pts
-        add(p)
-    end
-    for e in S.edges
-        e.curve.kind===:degenerate && continue
-        n=e.curve.kind===:line ? 1 : 256
-        for k in 0:n
-            add(_brep_curve_eval(e.curve,e.t0+(e.t1-e.t0)*k/n))
-        end
-        if e.curve.kind===:circle
-            # a circle's axis extremes, exactly, where its arc reaches them
-            c=e.curve;a,b=minmax(e.t0,e.t1)
-            for k in 1:3, θ0 in (atan(c.y[k],c.x[k]),atan(c.y[k],c.x[k])+π)
-                θ=a+mod(θ0-a,2π)
-                θ<=b && add(_brep_curve_eval(c,θ))
-            end
-        end
-    end
-    tol=_BREP_TOL
-    for f in S.faces
-        sg=f.sg
-        sg.occ===:plane && continue
-        # strictly inside: an extreme on the carrier circle of a boundary
-        # edge but beyond its arc reads inside on the edge itself (the
-        # edge samples already cover the extremes the boundary reaches)
-        ulo=_brep_face_ubase(S.edges,f);uper=_brep_uperiod(sg)
-        function inface(P)
-            uv=_brep_wrap_u(_brep_surface_uv(sg,P),ulo,uper)
-            # nudged off the point: a ray cast along a boundary arc's own
-            # parameter line (an extreme on the equator of a face trimmed
-            # there) misreads the point itself
-            all(d->_brep_uv_in_face(S.edges,f,(uv[1]+d[1],uv[2]+d[2]),tol),
-                ((1e-6,1e-6),(-1e-6,1e-6),(1e-6,-1e-6),(-1e-6,-1e-6)))
-        end
-        if sg.occ===:sphere
-            for k in 1:3, s in (-1.0,1.0)
-                P=ntuple(i->sg.center[i]+(i==k ? s*sg.radius : 0.0),3)
-                inface(P) && add(P)
-            end
-            continue
-        end
-        umin=vmin=Inf;umax=vmax=-Inf
-        for wire in f.wires,(eidx,_,pc) in wire
-            e=S.edges[eidx]
-            for t in _brep_pc_grid(pc,min(e.t0,e.t1),max(e.t0,e.t1);subs=8)
-                uv=_brep_pc_eval(pc,t)
-                umin=min(umin,uv[1]);umax=max(umax,uv[1])
-                vmin=min(vmin,uv[2]);vmax=max(vmax,uv[2])
-            end
-        end
-        isfinite(umin) && isfinite(vmin) || continue
-        n=64
-        # On an analytic carrier the point is defined off the trim as well:
-        # one that `add` would leave the box unchanged by needs no trim
-        # test, which is the expensive part (ray crossings against every
-        # fitted pcurve) and is true of nearly every grid point once the
-        # edge samples are in. The box is the same, bit for bit.
-        analytic=sg.occ in (:cylinder,:cone,:torus)
-        for i in 0:n, j in 0:n
-            uv=(umin+(umax-umin)*i/n,vmin+(vmax-vmin)*j/n)
-            if analytic
-                P=_brep_surface_eval(sg,uv[1],uv[2])
-                all(k->min(lo[k],P[k])===lo[k] && max(hi[k],P[k])===hi[k],1:3) &&
-                    continue
-                _brep_uv_in_face(S.edges,f,uv,tol) || continue
-                add(P)
-                continue
-            end
-            _brep_uv_in_face(S.edges,f,uv,tol) || continue
-            add(_brep_surface_eval(sg,uv[1],uv[2]))
-        end
-    end
-    return (lo[1],lo[2],lo[3],hi[1],hi[2],hi[3])
 end
 
 # `CurveOnSurface` slots of a face record: `fwd` holds the edge's pcurve and
@@ -10867,72 +10606,4 @@ function _brep_source_frame(g,kg)
         vmin=min(vmin,q[2]);vmax=max(vmax,q[2])
     end
     return merge(g,(uvb=([umin,vmin],[umax,vmax]),))
-end
-
-# ── result surfaces (any Boolean record) ────────────────────────────────────
-#
-# `m.boolean_operands` carries either a binary snapshot `(A,B)` or a
-# multi-operand record `(meshes, cell)`. A multi piece's boundary mesh
-# composes its arrangement cell — `∩ members ∖ ∪ non-members` — from binary
-# `mesh_boolean` calls on the operation-time snapshots; a fuse piece takes the
-# full fused mesh and lets the component extraction pick its own shells.
-
-# Boundary mesh of one arrangement cell over operand snapshot `meshes`:
-# intersect the members, subtract every other operand.
-function _boolean_cell_mesh(meshes::AbstractVector,cell::UInt64,caller)
-    n=length(meshes)
-    members=[i for i in 1:n if (cell & _brep_bit(i))!=0]
-    isempty(members) && throw(ErrorException(
-        "$caller: Boolean result cell has no member operands"))
-    acc=_boolean_snapshot_mesh(meshes[members[1]],caller)
-    for i in members[2:end]
-        acc=mesh_boolean(acc,_boolean_snapshot_mesh(meshes[i],caller),
-                         :intersection)
-    end
-    for i in 1:n
-        (cell & _brep_bit(i))==0 || continue
-        acc=mesh_boolean(acc,_boolean_snapshot_mesh(meshes[i],caller),
-                         :difference)
-    end
-    return acc
-end
-
-# The result surface of any Boolean record: the binary snapshot path, or the
-# per-piece composition for multi-operand results. Multi-component fuse
-# pieces extract their own connected components via `boolean_components`.
-function _boolean_result_surface(m::GeoModel,t::Int,
-                                 caller::AbstractString)
-    spec=m.booleans[t]
-    if get(spec,:swept_tube,false)
-        # A subsequent operation needs a snapshot of the sewn boundary.
-        # Intersecting independently faceted cylinders and spheres loses
-        # the tangency data even if their analytic radii agree.
-        return _model_explicit_volume_geometry(m,t,caller).surface
-    end
-    rec=m.boolean_operands[t]
-    surface=if rec isa Tuple{Mesh,Mesh}
-        mesh_boolean(rec[1],rec[2],spec.op)
-    else
-        if rec.cell===nothing
-            # a fuse piece's boundary is the union of ITS member operands —
-            # tangent contact contributes no volume, so a single-member
-            # piece's boundary is that operand's own (closed, manifold)
-            # surface; fusing every operand would weld coincident rims into
-            # a non-manifold surface that cannot be certified or split back
-            members=hasproperty(rec,:members) ? rec.members :
-                foldl((a,i)->a|_brep_bit(i),1:length(rec.meshes);init=UInt64(0))
-            acc=nothing
-            for i in 1:length(rec.meshes)
-                (members & _brep_bit(i))==0 && continue
-                snap=_boolean_snapshot_mesh(rec.meshes[i],caller)
-                acc===nothing && (acc=snap;continue)
-                acc=mesh_boolean(acc,snap,:union)
-            end
-            acc
-        else
-            _boolean_cell_mesh(rec.meshes,rec.cell,caller)
-        end
-    end
-    haskey(m.boolean_components,t) || return surface
-    return _boolean_component_surface(m,t,surface,caller)
 end

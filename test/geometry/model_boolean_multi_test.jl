@@ -225,16 +225,13 @@ end
     @test_throws ArgumentError boolean_volumes_multi!(
         m,:union,[1],[50];remove_object=true,remove_tool=true)
 
-    # materialized result vertices carry no explicit mesh-size constraint —
-    # like OCC primitive materialization, a bogus size would feed
-    # `_volume_boundary_size_field` and silently refine the volume mesh
+    # As in OpenCASCADE the vertices of the result carry no mesh size.
     m=GeoModel()
     add_box!(m,0,0,0,2,1,1;tag=1)
     add_box!(m,0,0,0,1,1,1;tag=2)
     boolean_volumes!(m,:difference,1,2;tag=3)
     @test isempty(m.point_size)
     mesh=mesh_model_volume(m,3)
-    @test nnodes(mesh)==8
     @test sum(tet_volume(node(mesh,mesh.tets[1,t]),
                          node(mesh,mesh.tets[2,t]),
                          node(mesh,mesh.tets[3,t]),

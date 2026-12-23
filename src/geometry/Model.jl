@@ -57,7 +57,7 @@ using ..Mesh3D:
                 delaunay3d, to_mesh3, _classify_by_centroid,
                 _recover_boundary_exact,
                 _plc_self_intersection3
-using ..BoundaryRecovery: recover_boundary_flips
+import ..InitialTet, ..TetgenBR
 using ..Periodic: periodic_identify_affine
 using ..TransfiniteVolume: mesh_transfinite_volume, _transfinite_volume_coords
 using ..TransfinitePrism: mesh_transfinite_prism
@@ -87,12 +87,6 @@ using LinearAlgebra: Symmetric, eigen
 using Printf: @sprintf
 
 include("ModelMeshOrientation.jl")
-
-# A Boolean operand snapshot that could not be formed, with the reason
-# (`boolean_volumes_multi!`).
-struct _BooleanSnapshotFailure
-    reason::String
-end
 
 export GeoModel, add_point!, set_point_mesh_size!, add_line!, add_curve_loop!, add_plane_surface!
 export add_circle_arc!, add_ellipse_arc!, add_ruled_surface!
@@ -534,13 +528,6 @@ mutable struct ModelMeshingAttributes
     # field; `mesh_model_surface` grows the certified wall strip off each
     # listed boundary curve and refills the shrunken face.
     boundary_layer_fields::Dict{Int,_ModelBoundaryLayerField}
-    # Generation-scoped: a primitive or Boolean solid fills from the meshes of
-    # its own boundary Surfaces, like every other Region, instead of from its
-    # compact analytic tessellation. The session generator sets it, because a
-    # Region must conform to the Surface meshes it publishes and follow the
-    # requested sizes; the analytic tessellation stays the product of the
-    # direct `mesh_model_volume` call on a model that has no Surface meshes.
-    conforming_solids::Bool
 end
 
 ModelMeshingAttributes() = ModelMeshingAttributes(
@@ -599,8 +586,7 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     1e33,
     Dict{Int,Tuple{Bool,Int}}(),
     Any[],
-    Dict{Int,_ModelBoundaryLayerField}(),
-    false)
+    Dict{Int,_ModelBoundaryLayerField}())
 
 Base.:(==)(a::ModelMeshingAttributes,b::ModelMeshingAttributes)=
     all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelMeshingAttributes))
@@ -670,12 +656,6 @@ mutable struct GeoModel
     # binary Booleans store (op,a,b); multi-operand results store
     # (op,operands::Vector{Int})
     booleans::Dict{Int,NamedTuple}
-    # binary Booleans store (A,B) snapshots; multi-operand results store
-    # (meshes::Vector{Mesh}, cell::Union{UInt64,Nothing}) — see
-    # `_boolean_result_surface`
-    boolean_operands::Dict{Int,Any}
-    # extra volume tag → primary tag of a multi-component Boolean result
-    boolean_components::Dict{Int,Int}
     periodic::Dict{Tuple{Int,Int},ModelPeriodicConstraint}
     embeds::Dict{Tuple{Int,Int},Vector{NTuple{2,Int}}}
     meshing::ModelMeshingAttributes
@@ -743,8 +723,6 @@ GeoModel() = GeoModel(Dict{Int,NTuple{3,Float64}}(), Dict{Int,Float64}(),
                       Dict{Int,NamedTuple{(:center,:axis,:r1,:r2,:height),
                            Tuple{NTuple{3,Float64},NTuple{3,Float64},Float64,Float64,Float64}}}(),
                       Dict{Int,NamedTuple{(:op,:a,:b),Tuple{Symbol,Int,Int}}}(),
-                      Dict{Int,Tuple{Mesh,Mesh}}(),
-                      Dict{Int,Int}(),
                       Dict{Tuple{Int,Int},ModelPeriodicConstraint}(),
                       Dict{Tuple{Int,Int},Vector{NTuple{2,Int}}}(),
                       ModelMeshingAttributes(),
@@ -1235,7 +1213,6 @@ include("ModelOCCQueries.jl")
 include("ModelOCCMeasures.jl")
 include("ModelOCCClosest.jl")
 include("ModelOCCSweep.jl")
-include("ModelStructuralKey.jl")
 include("ModelBoolean.jl")
 include("ModelOCCBoolean.jl")
 include("ModelOCCBooleanLowDim.jl")
@@ -1945,21 +1922,19 @@ function add_plane_surface!(m::GeoModel, loops; tag::Integer=0,
     return t
 end
 
-function _validate_surface_loop(m::GeoModel,surfaces,caller::AbstractString)
+# What keeps `surfaces` from being one connected closed shell, or `nothing`.
+function _surface_loop_fault(m::GeoModel,surfaces)
     unsigned=abs.(surfaces)
-    length(unique(unsigned))==length(unsigned) || throw(ArgumentError(
-        "$caller: a surface loop cannot repeat a Surface tag"))
+    length(unique(unsigned))==length(unsigned) || return "a surface loop cannot repeat a Surface tag"
     curve_owners=Dict{Int,Set{Int}}()
     curve_incidence=Dict{Int,Int}()
     for surface in unsigned
         if haskey(m.surfaces,surface)
             for loop in m.surfaces[surface]
-                haskey(m.loops,loop) || throw(ArgumentError(
-                    "$caller: Surface[$surface] references unknown Loop[$loop]"))
+                haskey(m.loops,loop) || return "Surface[$surface] references unknown Loop[$loop]"
                 for signed_curve in m.loops[loop]
                     curve=abs(signed_curve)
-                    haskey(m.curves,curve) || throw(ArgumentError(
-                        "$caller: Loop[$loop] references unknown Curve[$curve]"))
+                    haskey(m.curves,curve) || return "Loop[$loop] references unknown Curve[$curve]"
                     curve_incidence[curve]=get(curve_incidence,curve,0)+1
                     push!(get!(Set{Int},curve_owners,curve),surface)
                 end
@@ -1974,7 +1949,7 @@ function _validate_surface_loop(m::GeoModel,surfaces,caller::AbstractString)
                 push!(get!(Set{Int},curve_owners,curve),surface)
             end
         else
-            throw(ArgumentError("$caller: unknown Surface[$surface]"))
+            return "unknown Surface[$surface]"
         end
     end
     if isempty(curve_incidence) && length(unsigned)==1
@@ -1985,8 +1960,7 @@ function _validate_surface_loop(m::GeoModel,surfaces,caller::AbstractString)
     # A closed discrete surface (a merged STL sphere) has no boundary curves.
     isempty(curve_incidence) &&
         all(s->!haskey(m.surfaces,s) && haskey(m.discrete,(2,s)),unsigned) && return nothing
-    isempty(curve_incidence) && throw(ArgumentError(
-        "$caller: a surface loop must contain boundary curves"))
+    isempty(curve_incidence) && return "a surface loop must contain boundary curves"
     # Two incidence patterns extend the planar-manifold rule for OCC-style
     # solids: a periodic face's seam curve occurs twice on its own surface in
     # opposite directions, and a degenerate pole/apex edge occurs once. Both
@@ -2008,9 +1982,9 @@ function _validate_surface_loop(m::GeoModel,surfaces,caller::AbstractString)
             end
             sort!(signs)==[-1,1] && continue
         end
-        throw(ArgumentError(
-            "$caller: Curve[$curve] must occur once on each of two distinct " *
-            "surfaces (found $count occurrences on $(length(owners)) surfaces)"))
+        return (
+            "Curve[$curve] must occur once on each of two distinct " *
+            "surfaces (found $count occurrences on $(length(owners)) surfaces)")
     end
     adjacency=Dict(surface=>Set{Int}() for surface in unsigned)
     for owners in values(curve_owners)
@@ -2026,8 +2000,13 @@ function _validate_surface_loop(m::GeoModel,surfaces,caller::AbstractString)
         push!(visited,surface)
         append!(stack,adjacency[surface])
     end
-    length(visited)==length(unsigned) || throw(ArgumentError(
-        "$caller: surfaces must form one connected closed shell"))
+    length(visited)==length(unsigned) || return "surfaces must form one connected closed shell"
+    return nothing
+end
+
+function _validate_surface_loop(m::GeoModel,surfaces,caller::AbstractString)
+    fault=_surface_loop_fault(m,surfaces)
+    fault===nothing || throw(ArgumentError("$caller: $fault"))
     return nothing
 end
 
@@ -2143,9 +2122,8 @@ and queryable through the entity, boundary, and adjacency APIs. Entity order
 matches Gmsh 4.15.2's `addBox` numbering, and the shell stores Gmsh's
 oriented-boundary signs `[-1, 2, -3, 4, -5, 6]` (each face's stored loop
 normal points along its positive coordinate axis). The `box_extents` encoding
-is retained alongside the topology for primitive transforms, bounds, and
-Boolean operand snapshots; volume meshing itself flows through the explicit
-planar-shell path.
+is retained alongside the topology for primitive transforms and bounds; the
+volume is meshed from its six Surfaces.
 
 Like Gmsh's OCC `addBox` corners, the materialized corner Points carry no
 explicit mesh-size constraint; the boundary size field derives their sizes
@@ -2540,8 +2518,7 @@ end
 
 Add a native Boolean volume combining existing volumes `a` and `b`. Supported
 operations are `:union`, `:intersection`, and `:difference` (`a \\ b`). The
-result owns operation-time snapshots of both operands, so later operand changes do
-not change the Boolean geometry. A geometrically empty result (for example a
+result owns its boundary, so later operand changes do not change it. A geometrically empty result (for example a
 zero-volume face-touching intersection) binds nothing and returns `0`, matching
 Gmsh's OCC kernel which reports an empty output list.
 """
@@ -2555,21 +2532,16 @@ function boolean_volumes!(m::GeoModel, op::Symbol, a, b; tag::Integer=0)
     requested=_tag(tag,caller,3)
     requested!=0 && (haskey(m.volumes,requested) || haskey(m.discrete,(3,requested))) && throw(ArgumentError(
         "$caller: Volume[$requested] already exists"))
-    operand_a=_volume_surface(m,ta,caller)
-    operand_b=_volume_surface(m,tb,caller)
     t=_alloc_tag!(m,3,requested,caller)
     haskey(m.volumes,t) && throw(ArgumentError(
         "$caller: automatic Volume[$t] already exists"))
     m.volumes[t]=Int[]
     m.booleans[t]=(op=op, a=ta, b=tb)
-    m.boolean_operands[t]=(operand_a,operand_b)
     try
         _brep_materialize_boolean!(m,t,op,ta,tb,caller)
     catch
         delete!(m.volumes,t)
         delete!(m.booleans,t)
-        delete!(m.boolean_operands,t)
-        delete!(m.boolean_components,t)
         rethrow()
     end
     if isempty(m.volumes[t])
@@ -2578,8 +2550,6 @@ function boolean_volumes!(m::GeoModel, op::Symbol, a, b; tag::Integer=0)
         # was never claimed by any entity, so the watermark steps back.
         delete!(m.volumes,t)
         delete!(m.booleans,t)
-        delete!(m.boolean_operands,t)
-        delete!(m.boolean_components,t)
         requested==0 && m.next_tag[4]==t && (m.next_tag[4]-=1)
         return 0
     end
@@ -2632,7 +2602,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         caller::AbstractString="boolean_volumes_multi!",
         image_out::Union{Nothing,Vector{Vector{Int}}}=nothing,
         msg_out::Union{Nothing,AbstractVector{String}}=nothing,
-        snapshots::Bool=true,fresh_floor::Int=0)
+        natural::Bool=false,fresh_floor::Int=0)
     op in (:union,:intersection,:difference,:fragments) || throw(ArgumentError(
         "$caller: op must be :union, :intersection, :difference, or :fragments"))
     remove_object isa Bool && remove_tool isa Bool || throw(ArgumentError(
@@ -2652,21 +2622,12 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
     requested!=0 && (haskey(m.volumes,requested) ||
         haskey(m.discrete,(3,requested))) && throw(ArgumentError(
             "$caller: Volume[$requested] already exists"))
-    # operand snapshots are operation-time — take them before any mutation.
-    # They only serve the analytic (non-conforming) mesh path and Boolean
-    # bounds; an operand whose snapshot cannot be formed (a Boolean of
-    # coplanar boxes: the triangle-soup Boolean refuses coplanar overlap)
-    # records why, and only a consumer of that snapshot fails. The OCC
-    # bridge's scratch model is discarded after publication and takes none.
-    meshes=Any[snapshots ? _boolean_operand_snapshot(m,t,caller) :
-               _BooleanSnapshotFailure("no snapshot taken by the OCC kernel")
-               for t in tags]
     # the OCC bridge publishes faces in OpenCASCADE's orientation and edge
-    # order (`snapshots=false` is its scratch model)
+    # order (`natural`)
     arranged=_native_in_boolean_frame(m,tags) do
         kept,touched=_brep_collect_faces_n(m,op,tags,nobj,caller)
         isempty(kept) ? nothing : _brep_materialize_multi!(
-            m,op,tags,kept,touched,N,nobj,caller;natural=!snapshots)
+            m,op,tags,kept,touched,N,nobj,caller;natural)
     end
     if arranged===nothing
         # empty result — OCC binds nothing; operands still get removed per
@@ -2742,7 +2703,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
                 rem_i=p.pseudo<=nobj ? remove_object : remove_tool
                 rem_i && model_set_tag!(m,3,tags[p.pseudo],requested)
             else
-                _bind_boolean_piece!(m,requested,op,tags,meshes,p,caller)
+                _bind_boolean_piece!(m,requested,op,tags,p,caller)
             end
             # upstream `_multiBind` never binds the remainder pieces — their
             # exclusive sub-entities leave the model with them (shared
@@ -2821,7 +2782,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         for (pi,p) in enumerate(pieces)
             p.pseudo!=0 && continue
             piece_tag[pi]==0 && continue
-            _bind_boolean_piece!(m,piece_tag[pi],op,tags,meshes,p,caller)
+            _bind_boolean_piece!(m,piece_tag[pi],op,tags,p,caller)
         end
         fresh=isempty(m.volumes) ? 0 : maximum(keys(m.volumes))
         # the OCC bridge's scratch model numbers fresh pieces above every
@@ -2838,41 +2799,9 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
                     fresh+=1
                 end
                 piece_tag[pi]=fresh
-                _bind_boolean_piece!(m,fresh,op,tags,meshes,p,caller)
+                _bind_boolean_piece!(m,fresh,op,tags,p,caller)
             end
             push!(out,piece_tag[pi])
-        end
-        # a multi-piece fuse extracts each volume's own component from the
-        # shared fused snapshot mesh — link them like the binary path does
-        # (preserved operands mesh through their own records)
-        bound=[piece_tag[pi] for (pi,p) in enumerate(pieces)
-               if p.pseudo==0]
-        # pieces sharing one snapshot mesh — all fuse pieces share the fused
-        # mesh; cell-op pieces with equal membership masks share a cell mesh —
-        # each extracts its own connected components via the link marker
-        # (preserved operands mesh through their own records)
-        if op===:union
-            if length(pieces)>1 && !isempty(bound)
-                primary=bound[1]
-                m.boolean_components[primary]=primary
-                for t in bound[2:end]
-                    m.boolean_components[t]=primary
-                end
-            end
-        else
-            cell_tags=Dict{UInt64,Vector{Int}}()
-            for (pi,p) in enumerate(pieces)
-                p.pseudo==0 || continue
-                push!(get!(cell_tags,p.srcs,Int[]),piece_tag[pi])
-            end
-            for shared in values(cell_tags)
-                length(shared)>1 || continue
-                primary=shared[1]
-                m.boolean_components[primary]=primary
-                for t in shared[2:end]
-                    m.boolean_components[t]=primary
-                end
-            end
         end
         if image_out!==nothing
             resize!(image_out,N)
@@ -2893,24 +2822,9 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
     end
 end
 
-function _boolean_operand_snapshot(m::GeoModel,t::Int,caller)
-    try
-        return _volume_surface(m,t,caller)
-    catch err
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        return _BooleanSnapshotFailure(sprint(showerror,err))
-    end
-end
-
-_boolean_snapshot_mesh(snap::Mesh,caller)=snap
-_boolean_snapshot_mesh(snap::_BooleanSnapshotFailure,caller)=throw(ArgumentError(
-    "$caller: a Boolean operand has no surface snapshot ($(snap.reason))"))
-
-# Materialize one result piece's volume records at `t`. `meshes` are the
-# operand snapshots; the piece's mesh cell is its membership mask — nothing
-# for a fuse piece, whose boundary is the fused mesh's own component.
+# Materialize one result piece's volume records at `t`.
 function _bind_boolean_piece!(m::GeoModel,t::Int,op::Symbol,
-        tags::Vector{Int},meshes,p,caller)
+        tags::Vector{Int},p,caller)
     haskey(m.volumes,t) && throw(ArgumentError(
         "$caller: Volume[$t] already exists"))
     _alloc_tag!(m,3,t,caller)
@@ -2918,12 +2832,6 @@ function _bind_boolean_piece!(m::GeoModel,t::Int,op::Symbol,
         "$caller: Boolean result piece has no boundary shells"))
     m.volumes[t]=p.shells
     m.booleans[t]=(op=op,operands=copy(tags))
-    if get(p,:swept_tube,false)
-        m.booleans[t]=merge(m.booleans[t],(swept_tube=true,))
-    end
-    m.boolean_operands[t]=(meshes=meshes,
-                           cell=op===:union ? nothing : p.srcs,
-                           members=p.srcs)
     return t
 end
 
@@ -3554,7 +3462,7 @@ function _surface_curve_parameters(m::GeoModel,forced,curve::Int,signed::Int,
     # the endpoint routes through the model-point vertex instead. `forced`
     # lists live in the curve's native parameter frame, so the endpoint tests
     # compare against the native bounds.
-    tolerance=128eps(Float64)*max(1.0,abs(t1-t0))
+    tolerance=128eps(Float64)*max(abs(t0),abs(t1))
     function emit(u)
         u-t0<=tolerance && return t0
         t1-u<=tolerance && return t1
@@ -4710,39 +4618,16 @@ end
 function _model_projection_periodic_links(m::GeoModel,mesh,point_nodes,
                                           constraints,caller::AbstractString)
     curve_links=MixedPeriodicLink[]
-    # A relation cycle's members can legitimately be absent from the mesh —
-    # upstream's deferred copy starves them and still serializes the link with
-    # an empty node list.
-    starved=_model_periodic_starved(
-        Iterators.filter(
-            constraint->constraint.dim==1,_model_all_periodic_constraints(m)))
     for constraint in constraints
-        mapping=try
-            _model_periodic_nodes(m,mesh,constraint)
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            Int(constraint.slave_entity) in starved ||
-                throw(ArgumentError(
-                    "$caller: periodic Curve[$(constraint.slave_entity)] " *
-                    "mapping is incompatible with the input mesh — " *
-                    sprint(showerror,err)))
-            nothing
-        end
-        if mapping===nothing
-            push!(curve_links,MixedPeriodicLink(
-                1,constraint.slave_entity,constraint.master_entity,
-                Int32[],Int32[];affine=constraint.affine))
-        else
-            # Native copies evaluate on the slave curve. Certify the same
-            # ordered pairs and affine residual as `model_periodic_nodes`,
-            # retaining the producer's coordinates for serialization.
-            _model_mapping_matches(m,mesh,constraint,mapping,caller;exact=false)
-            push!(curve_links,MixedPeriodicLink(
-                1,constraint.slave_entity,constraint.master_entity,
-                mapping.slave_nodes,mapping.master_nodes;
-                affine=constraint.affine))
-        end
+        mapping=_model_periodic_nodes(m,mesh,constraint)
+        # Native copies evaluate on the slave curve. Certify the same
+        # ordered pairs and affine residual as `model_periodic_nodes`,
+        # retaining the producer's coordinates for serialization.
+        _model_mapping_matches(m,mesh,constraint,mapping,caller;exact=false)
+        push!(curve_links,MixedPeriodicLink(
+            1,constraint.slave_entity,constraint.master_entity,
+            mapping.slave_nodes,mapping.master_nodes;
+            affine=constraint.affine))
     end
 
     parents=_model_periodic_endpoint_forest(m,constraints,caller)
@@ -7150,15 +7035,13 @@ function _model_volume_boundary_surfaces(
             "$caller: Volume[$volume] references unknown Surface Loop[$shell]"))
         surfaces=m.surface_loops[shell]
         if certify_shells && !unmerged
-            try
-                _validate_surface_loop(m,surfaces,caller)
-            catch error
-                error isa ArgumentError || rethrow()
+            fault=_surface_loop_fault(m,surfaces)
+            if fault!==nothing
                 # Infer the sweep admission only when a stored shell fails;
                 # ordinary boundary queries do not need its meshing graph.
-                Base.invokelatest(_extrude_nonew_unmerged_b4_admission,
-                    m,volume,caller) || rethrow()
-                unmerged=true
+                unmerged=Base.invokelatest(_extrude_nonew_unmerged_b4_admission,
+                    m,volume,caller)
+                unmerged || throw(ArgumentError("$caller: $fault"))
             end
         end
         shell_sign=orient_cavities && shell_index>1 ? -1 : 1
@@ -7181,30 +7064,7 @@ function _model_volume_embedding_inventory(
     point_tags=Int[];curve_tags=Int[];surface_tags=Int[]
     surface_embedded_points=Dict{Int,Vector{Int}}()
     surface_embedded_curves=Dict{Int,Vector{Int}}()
-    real_boundaries=_model_volume_boundary_surfaces(m,volume,caller)
-    boundary_set=Set(abs.(real_boundaries))
-    # A materialized curved primitive keeps its boundary entities for queries
-    # but meshes through the analytic encoding: the boundary's curves and
-    # surfaces are not classified into the tetrahedron mesh. Embedded entities
-    # on those surfaces need curved-surface meshing — fail rather than drop.
-    # A Layers-extruded volume sweeps through its boundary products instead —
-    # the ordinary classification needs them registered like an explicit shell.
-    boundary_surfaces=if _implicit_volume_surface(m,volume) &&
-                         !_model_volume_uses_meshadapt(m,volume,caller) &&
-                         _extrude_gate(m,3,volume)===nothing
-        for surface in boundary_set
-            nested_points,nested_curves=
-                _model_surface_embedding_tags(m,surface,caller)
-            (isempty(nested_points) && isempty(nested_curves)) ||
-                throw(ArgumentError(
-                    "$caller: Surface[$surface] bounds primitive " *
-                    "Volume[$volume] and carries embedded entities; non-" *
-                    "planar surface meshing is unsupported"))
-        end
-        Int[]
-    else
-        real_boundaries
-    end
+    boundary_surfaces=_model_volume_boundary_surfaces(m,volume,caller)
     function register_surface!(surface::Int)
         native=haskey(m.surfaces,surface)
         (native || haskey(m.discrete,(2,surface))) || throw(ArgumentError(
@@ -7240,7 +7100,7 @@ function _model_volume_embedding_inventory(
                 "$caller: unknown embedded Curve[$embedded_tag]"))
             push!(curve_tags,embedded_tag)
         elseif embedded_dim==2
-            embedded_tag in boundary_set && throw(ArgumentError(
+            any(s->abs(s)==embedded_tag,boundary_surfaces) && throw(ArgumentError(
                 "$caller: boundary Surface[$embedded_tag] cannot also be " *
                 "embedded in Volume[$volume]"))
             embedded_tag in surface_tags && throw(ArgumentError(
@@ -7553,18 +7413,14 @@ function _model_volume_to_mixed(m::GeoModel,mesh,volume::Int;
         _extrude_nonew_projection_context(m,mesh,volume,caller;scope=_extrude_scope) :
         nothing
 
-    explicit_geometry=(nonew!==nothing || isempty(m.volumes[volume]) ||
-        (_implicit_volume_surface(m,volume) &&
-         !_model_volume_uses_meshadapt(m,volume,caller))) ? nothing :
+    explicit_geometry=nonew!==nothing ? nothing :
         _model_explicit_volume_geometry(m,volume,caller;_mesh_input,_extrude_scope)
     if nonew===nothing
-        domain_surface=explicit_geometry===nothing ?
-            _volume_surface(m,volume,caller) : explicit_geometry.surface
         # A geometry-receipt input carries the carrier's coordinate convention
         # — emitter arithmetics can differ by an ulp from a fresh boundary
         # re-mesh on slanted model edges — so certify against the carrier's
         # own typed boundary when one exists.
-        domain_surface=_model_carrier_domain_surface(m,volume,domain_surface,caller)
+        domain_surface=_model_carrier_domain_surface(m,volume,explicit_geometry.surface,caller)
         fills_volume,fill_reason=_certify_surface_fill(domain_surface,mesh)
         fills_volume || throw(ArgumentError(
             "$caller: input volume mesh does not fill Volume[$volume] — $fill_reason"))
@@ -7946,12 +7802,6 @@ include("ModelTransfiniteSurfaceProducer.jl")
 include("ModelTransfiniteRuledSurface.jl")
 include("ModelNativeInitialTet.jl")
 include("ModelNativeHybridQuad.jl")
-include("ModelNativeTetgenArena.jl")
-include("ModelNativeHybridRecovery.jl")
-include("ModelNativeHybridLawson.jl")
-include("ModelNativeHybridCarve.jl")
-include("ModelNativeHybridUnflip.jl")
-include("ModelNativeHybridInterior.jl")
 include("ModelNativeHybridInsertion.jl")
 include("ModelNativeHybridRelocate.jl")
 include("ModelNativeHybridWinslow.jl")
@@ -9211,177 +9061,10 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
         compact_triangles=compact ? ntuple(slot->slot in (5,6) ? faces[slot][2] : nothing,6) :
             nothing)) : mesh
 end
-# generated boundary mesh (meshGRegionDelaunayInsertion.cpp): every boundary
-# vertex carries an incident face-triangle edge length — the LARGEST when
-# `Mesh.MeshSizeExtendFromBoundary` is 1 (the default), the smallest for
-# mode 2 — and those sizes extend into the volume through the field.
-# Upstream's `Extend2dMeshIn3dVolumes` enables extension for a resolved mode
-# `> 0` or `== -3` (a per-entity `size_from_boundary[(3,t)]` record overrides
-# the global, mirroring the surface attribute — a Tessella extension since
-# upstream has no dim-3 attribute). Embedded entity sizes upstream apply to
-# interior vertices only; on this boundary-node field nothing caps them —
-# prescribed Point sizes reach the field through the boundary mesh density
-# itself.
-struct _VolumeBoundarySizeCache
-    view::PostViewField
-    values::Dict{NTuple{3,Float64},Float64}
-    lock::ReentrantLock
-end
 
-function (field::_VolumeBoundarySizeCache)(x,y,z)
-    # The private view is immutable during a fill. An edge's endpoints are
-    # queried repeatedly by adjacent tetrahedra; retain exact query results
-    # without memoizing the independently evaluated user fields or callback.
-    (x isa Float64 && y isa Float64 && z isa Float64) ||
-        return field_value(field.view,x,y,z)
-    point=(x,y,z)
-    return lock(field.lock) do
-        value=get(field.values,point,NaN)
-        isnan(value) || return value
-        value=field_value(field.view,x,y,z)
-        # Bound scratch storage independently of mesh size. Clearing affects
-        # only reuse: every miss still evaluates the unchanged view operator.
-        length(field.values)<4096 || empty!(field.values)
-        field.values[point]=value
-        return value
-    end
-end
-
-function _volume_boundary_size_field(m::GeoModel,t::Int,surface::Mesh,
-                                     caller::AbstractString)
-    mode=_resolved_extend_from_boundary(m,3,t)
-    (mode>0 || mode==-3) || return nothing
-    nnodes(surface)==0 && return nothing
-    minimize=mode==2
-    values=fill(minimize ? Inf : -Inf,nnodes(surface))
-    @inbounds for cell in axes(surface.tris,2),edge in ((1,2),(2,3),(3,1))
-        a=surface.tris[edge[1],cell];b=surface.tris[edge[2],cell]
-        dx=surface.coords[1,b]-surface.coords[1,a]
-        dy=surface.coords[2,b]-surface.coords[2,a]
-        dz=surface.coords[3,b]-surface.coords[3,a]
-        len=hypot(dx,dy,dz)
-        if minimize
-            len<values[a] && (values[a]=len)
-            len<values[b] && (values[b]=len)
-        else
-            len>values[a] && (values[a]=len)
-            len>values[b] && (values[b]=len)
-        end
-    end
-    # An isolated boundary vertex with no incident triangle edge falls back
-    # to the surface's bounding scale.
-    scale=hypot(maximum(surface.coords[1,:])-minimum(surface.coords[1,:]),
-                maximum(surface.coords[2,:])-minimum(surface.coords[2,:]),
-                maximum(surface.coords[3,:])-minimum(surface.coords[3,:]))
-    fallback=(isfinite(scale) && scale>0) ? scale : 1.0
-    @inbounds for node in 1:nnodes(surface)
-        isfinite(values[node]) || (values[node]=fallback)
-    end
-    # PostViewField is an AbstractField; the refiner wants an
-    # AbstractSizeField, so adapt through FunctionSize. Interior queries miss
-    # every triangle and take the closest boundary node's value — the
-    # extension of boundary sizes into the volume.
-    view=PostViewField(surface.coords,values;triangles=surface.tris,
-                       crop_negative=false)
-    return FunctionSize(_VolumeBoundarySizeCache(
-        view,Dict{NTuple{3,Float64},Float64}(),ReentrantLock()))
-end
-
-# Compose the effective 3-D size source for `mesh_model_volume`: an explicit
-# `size_field`, boundary-derived sizes, and the stored size callback wrap in
-# that order (callback sees the incoming `lc` and may tighten it).
-function _volume_size_field(m::GeoModel,t::Int,surface::Mesh,
-                            size_field::Union{Nothing,AbstractSizeField},
-                            caller::AbstractString)
-    fields=AbstractSizeField[]
-    boundary=_volume_boundary_size_field(m,t,surface,caller)
-    boundary===nothing || push!(fields,boundary)
-    size_field===nothing || push!(fields,size_field)
-    callback=m.meshing.size_callback
-    if callback===nothing
-        isempty(fields) && return nothing
-        return length(fields)==1 ? fields[1] : MinSize(Tuple(fields))
-    end
-    base=if isempty(fields)
-        scale=hypot(maximum(surface.coords[1,:])-minimum(surface.coords[1,:]),
-                    maximum(surface.coords[2,:])-minimum(surface.coords[2,:]),
-                    maximum(surface.coords[3,:])-minimum(surface.coords[3,:]))
-        ConstantSize((isfinite(scale) && scale>0) ? scale : 1.0)
-    elseif length(fields)==1
-        fields[1]
-    else
-        MinSize(Tuple(fields))
-    end
-    return FunctionSize(function(x,y,z)
-        _apply_size_callback(callback,3,t,x,y,z,
-                             size_at(base,x,y,z),caller)
-    end)
-end
-
-# `refine_to_size`'s unit bound on `metric_edge_length` restates the scalar
-# arm's `edge ≤ _GMSH_TET_EDGE_OVER_RADIUS·lc` criterion in metric space:
-# scaling the resolved metric by 1/OVER_RADIUS² makes `√(dᵀ(M/c²)d) ≤ 1`
-# equivalent to `√(dᵀMd) ≤ c`. For an isotropic input `I/h²` this is
-# bit-identical to the scalar `FunctionSize` target `c·h`.
-const _VOLUME_METRIC_EDGE_SCALE=inv(_GMSH_TET_EDGE_OVER_RADIUS^2)
-
-# Applies the fixed edge-bound scale to a resolved volume metric. Scalar
-# consumers (`size_at`, the scalar certificate paths) observe
-# `metric_size` of the scaled metric — the same `OVER_RADIUS·h` target the
-# scalar edge field carries — while `metric_edge_length` receives the full
-# tensor contraction.
-struct _VolumeMetricEdgeField{F<:AbstractAnisoField} <: AbstractAnisoField
-    input::F
-end
-
-function _volume_edge_metric(field::_VolumeMetricEdgeField,x,y,z,entity)
-    m=metric_at(field.input,x,y,z,entity)
-    m isa Metric3 || throw(ArgumentError(
-        "mesh_model_volume metric edge field: metric_at returned " *
-        "$(typeof(m)), not Metric3"))
-    return _metric_scale(m,_VOLUME_METRIC_EDGE_SCALE)
-end
-metric_at(field::_VolumeMetricEdgeField,x,y,z)=
-    _volume_edge_metric(field,x,y,z,nothing)
-metric_at(field::_VolumeMetricEdgeField,x,y,z,entity::Tuple{T,U}) where
-        {T<:Integer,U<:Integer}=_volume_edge_metric(field,x,y,z,entity)
-field_value(field::_VolumeMetricEdgeField,x,y,z)=metric_size(metric_at(field,x,y,z))
-
-# Tensor sizing source for `mesh_model_volume`, the anisotropic counterpart
-# of `_volume_size_field` for the conforming edge-bisection fill. Engages
-# only when the selected field is tensor-valued: an `AbstractAnisoField`
-# `size_field`, or an anisotropic session background field in
-# `options.inner_field` when `size_field` is scalar or absent (the same
-# shadowing `_ModelAlgorithmBackgroundSize` and the surface metric producer
-# use). The boundary-derived extension field and a scalar `size_field`
-# shadowed by an anisotropic `inner_field` still bound the fill
-# isotropically through `MinAnisoField` — the Loewner minimum is the
-# anisotropic analogue of `MinSize`, so boundary-adapted sizes cap every
-# direction. An installed `size_callback` keeps the scalar path: its
-# contract is scalar `lc` in/out and cannot be transported as a tensor.
-# Returns `nothing` when no tensor is selected, leaving the established
-# scalar composition unchanged.
-function _volume_metric_edge_field(m::GeoModel,t::Int,surface::Mesh,
-                                   size_field,options,caller::AbstractString)
-    m.meshing.size_callback===nothing || return nothing
-    inner=options.inner_field
-    raw=size_field isa AbstractAnisoField ? size_field :
-        inner isa AbstractAnisoField ? inner : nothing
-    raw===nothing && return nothing
-    fields=AbstractField[]
-    boundary=_volume_boundary_size_field(m,t,surface,caller)
-    boundary===nothing || push!(fields,boundary)
-    (size_field===nothing || size_field===raw) || push!(fields,size_field)
-    push!(fields,raw)
-    return _VolumeMetricEdgeField(
-        length(fields)==1 ? raw : MinAnisoField(Tuple(fields)))
-end
-
-# Unscaled tensor sizing source for metric adaptation and hybrid insertion — the
-# `_volume_metric_edge_field` counterpart for cavity insertion. The
-# inserter's normalized queue radius reads `sqrt(RᵀMR)` against the raw
-# resolved metric (the `radius/lc` restatement), so the metric must NOT
-# carry `_VOLUME_METRIC_EDGE_SCALE`. The resolved field is the same source
+# Tensor sizing source for metric adaptation and hybrid insertion. The
+# inserter's normalized queue radius reads `sqrt(RᵀMR)` against the
+# resolved metric (the `radius/lc` restatement). The field is the same source
 # `_ModelAlgorithmBackgroundSize` consults — `options.inner_field` when
 # installed, else `size_field` — kept tensor-valued, with the global policy
 # applied per direction through `BoundedSize`: [lcMin,lcMax] ∩ CTX::lc plus lcFactor. The
@@ -10060,19 +9743,10 @@ function _validate_surface_embeddings_owned(m::GeoModel,mesh,embedded,
                         "$caller: embedded Curve[$etag] is not a chain of " *
                         "mesh edges"))
             else
-                chain=try
-                    _periodic_curve_parameter_nodes(
-                        m,mesh,etag,_model_projection_triangle_edges(mesh),
-                        0.0,caller;owned=owned)
-                catch err
-                    err isa InterruptException && rethrow()
-                    (err isa ArgumentError || err isa ErrorException) ||
-                        rethrow()
-                    nothing
-                end
-                chain===nothing && throw(ErrorException(
-                    "$caller: embedded Curve[$etag] is not a chain of " *
-                    "mesh edges"))
+                # Raises unless the Curve is a chain of mesh edges.
+                _periodic_curve_parameter_nodes(
+                    m,mesh,etag,_model_projection_triangle_edges(mesh),
+                    0.0,caller;owned=owned)
             end
         end
     end
@@ -10659,18 +10333,6 @@ function _model_certify_explicit_volume_semantics(
     return nothing
 end
 
-function _model_explicit_volume_fill(surface::Mesh,volume::Int,caller::AbstractString)
-    try
-        return tetrahedralize(surface)
-    catch err
-        err isa InterruptException && rethrow()
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        throw(ArgumentError(
-            "$caller: explicit Volume[$volume] shell geometry cannot be " *
-            "tetrahedralized — $(sprint(showerror,err))"))
-    end
-end
-
 function _model_volume_periodic_surface_constraints(
     m::GeoModel,volume::Int,caller::AbstractString)
     _,curve_tags,surface_tags,_,_,boundary_surfaces=
@@ -11083,110 +10745,21 @@ function _model_explicit_volume_geometry(
             tetgen_flip=tetgen_flip,tetgen_surface=tetgen_surface)
 end
 
-# A volume carrying a native curved-solid encoding normally meshes through the
-# analytic tessellation even though its OCC topology is materialized. MeshAdapt
-# consumes the actual adapted boundary products instead, including a Box's
-# planar faces. Boolean results
-# likewise keep their materialized boundary for queries but mesh through the
-# operand snapshot (`m.booleans`/`m.boolean_operands`). Round polyline
-# sweeps need their shared miter and cap curves even on the direct API.
-_implicit_volume_surface(m::GeoModel,t::Int) =
-    !m.meshing.conforming_solids &&
-    (haskey(m.cylinders,t) || haskey(m.spheres,t) || haskey(m.cones,t) ||
-     (haskey(m.booleans,t) && !get(m.booleans[t],:swept_tube,false)))
-
-function _model_volume_faces_use_meshadapt(m::GeoModel,t::Int,caller)
-    any(_model_volume_boundary_surfaces(m,t,caller;certify_shells=false)) do signed
-        face=abs(signed)
-        _normal_surface_mesh_algorithm(m,face,caller)==1
-    end
-end
-
-function _model_volume_uses_meshadapt(m::GeoModel,t::Int,caller)
-    _model_volume_faces_use_meshadapt(m,t,caller)
-end
-
-# A Volume whose boundary is tessellated analytically instead of being read
-# from its Surfaces: a curved primitive or a Boolean snapshot outside
-# conforming-solids mode. A Box is not one. Its six faces are ordinary plane
-# Surfaces with their own meshes, and the Region is filled from them like any
-# explicit Volume. It used to be filled by bisecting edges down to the size
-# field, which gave about six times Gmsh's tetrahedra (29,120 against 4,979 on
-# a unit Box at size 0.1) in a hundred times the time.
-function _model_factory_volume_encoding(m::GeoModel,t::Int)
-    _model_volume_uses_meshadapt(m,t,"factory volume encoding") && return false
-    return _implicit_volume_surface(m,t)
-end
-
-function _volume_surface(m::GeoModel,t::Int,caller::AbstractString="mesh_model_volume")
-    if (haskey(m.box_extents,t) || _implicit_volume_surface(m,t)) &&
-            _model_volume_uses_meshadapt(m,t,caller)
-        return _model_explicit_volume_geometry(m,t,caller).surface
-    end
-    if haskey(m.box_extents,t) || _implicit_volume_surface(m,t)
-        # Primitive factory volumes tessellate their boundary analytically
-        # (box_surface/cylinder_surface/...), bypassing the per-face
-        # `mesh_model_surface` dispatch — but the materialized
-        # Surface records still carry `Mesh.Algorithm`/`set_algorithm!`
-        # requests that upstream `meshGFace` resolves on every GFace. The
-        # deterministic analytic boundary is the native product for the
-        # Delaunay-family admission set (3/5/6); selectors naming machinery
-        # without a native producer keep the ordinary surface mesher's loud
-        # rejection instead of silently substituting the canned mesh.
-        for signed_surface in _model_volume_boundary_surfaces(m,t,caller;
-                certify_shells=false)
-            _normal_surface_mesh_algorithm(m,abs(signed_surface),caller)
-        end
-    end
-    if haskey(m.box_extents,t)
-        x0,y0,z0,dx,dy,dz=m.box_extents[t]
-        return box_surface(x0,x0+dx,y0,y0+dy,z0,z0+dz)
-    elseif haskey(m.cylinders,t)
-        c=m.cylinders[t]
-        return cylinder_surface(c.center,c.axis,c.radius,c.height)
-    elseif haskey(m.spheres,t)
-        s=m.spheres[t]
-        return sphere_surface(s.center,s.radius)
-    elseif haskey(m.cones,t)
-        c=m.cones[t]
-        return cone_surface(c.center,c.axis,c.r1,c.r2,c.height)
-    elseif haskey(m.booleans,t)
-        haskey(m.boolean_operands,t) || throw(ArgumentError(
-            "$caller: Boolean Volume[$t] has no owned operand snapshot; " *
-            "recreate the Boolean in a fresh GeoModel"))
-        return _boolean_result_surface(m,t,caller)
-    elseif !isempty(m.volumes[t])
-        geometry=_model_explicit_volume_geometry(m,t,caller)
-        probe=_model_explicit_volume_fill(geometry.surface,t,caller)
-        _model_certify_explicit_volume_semantics(
-            probe,t,geometry.expected_volume,geometry.comparison_scale,caller)
-        return geometry.surface
-    end
-    throw(ArgumentError("$caller: Volume[$t] has no native solid encoding"))
-end
-
 """
     mesh_model_volume(model, tag) -> Mesh
 
-Mesh a native primitive, Boolean, or explicitly modeled planar-surface volume,
+Mesh a volume from the meshes of its Surfaces,
 recovering supported embedded points, curves, and planar sheets with optional holes,
 including nested points and curves constrained to those sheets. The returned
-tetrahedral mesh is validated before it is returned. For an explicit volume, stored
+tetrahedral mesh is validated before it is returned. Stored
 planar boundary-surface relations synchronize the slave facets from their masters and
 certify their affine tetrahedron-boundary node maps. Unsupported solid encodings
 raise an explicit error.
 
-A tensor-valued `size_field` (`AbstractAnisoField`, or an anisotropic session
-background field) drives the factory-volume edge-bisection fill through its
-metric: every tetrahedron edge's `metric_edge_length` is bounded by
-`_GMSH_TET_EDGE_OVER_RADIUS` metric units, the anisotropic form of the scalar
-`edge ≤ 2·lc` criterion, while boundary-derived sizes cap every direction
-through the Loewner minimum. Ordinary Delaunay insertion keeps the scalar
-`size_at` contract — it does not yet consume metric tensors, so anisotropy on
-explicit (non-factory) volumes still collapses to the smallest directional
-size. Set `model.meshing.algorithm_3d = 7` for metric adaptation with
-fixed boundary triangles and directional interior edge selection.
-An installed `size_callback` keeps the scalar path.
+The Delaunay and frontal insertions read a tensor-valued `size_field`
+(`AbstractAnisoField`) by its smallest directional size. Set
+`model.meshing.algorithm_3d = 7` for metric adaptation with fixed boundary
+triangles and directional interior edge selection.
 """
 function mesh_model_volume(m::GeoModel, tag::Integer;
                            size_field::Union{Nothing,AbstractSizeField}=nothing,
@@ -11413,7 +10986,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         "implemented for ordinary native Volume[$t]; supported: " *
         "1 (Delaunay), 3 (initial only), 4 (frontal), 7 (metric adaptation), " *
         "9 (RTREE hex-combining fill), 10 (HXT)"))
-    if !isempty(m.volumes[t]) && !_model_factory_volume_encoding(m,t)
+    if !isempty(m.volumes[t])
         hybrid=_model_native_hybrid_volume_input(m,t,_mesh_input,caller)
         if hybrid!==nothing
             production=_model_native_hybrid_volume_production(m,t,hybrid,options,
@@ -11422,15 +10995,10 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             return _native_initial_births===nothing ? production.mesh : production
         end
     end
-    explicit_geometry=(isempty(m.volumes[t]) ||
-        (_implicit_volume_surface(m,t) &&
-         !_model_volume_uses_meshadapt(m,t,caller))) ? nothing :
-        _model_explicit_volume_geometry(m,t,caller;size_field=size_field,
-                                       _mesh_input,_mesh1d_options=options)
-    periodic_surfaces=explicit_geometry===nothing ? ModelPeriodicConstraint[] :
-        _model_volume_periodic_surface_constraints(m,t,caller)
-    surface=explicit_geometry===nothing ? _volume_surface(m,t) :
-                                         explicit_geometry.surface
+    explicit_geometry=_model_explicit_volume_geometry(m,t,caller;size_field=size_field,
+        _mesh_input,_mesh1d_options=options)
+    periodic_surfaces=_model_volume_periodic_surface_constraints(m,t,caller)
+    surface=explicit_geometry.surface
     extra=NTuple{3,Float64}[]
     line_tags=Int[]
     sheets=Tuple{Int,NTuple{3,Float64},NTuple{3,Float64},
@@ -11470,29 +11038,16 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             throw(ArgumentError("$caller: unsupported embedding dimension $edim"))
         end
     end
-    # A factory carrying actual Surface products must consume the same PLC
-    # as an ordinary explicit Volume. Its analytic fill/refinement would split
-    # the retained lower cells without replacing their published connectivity.
-    factory_encoding=_model_factory_volume_encoding(m,t)
-    # Preserve the established unembedded factory carrier. Its actual embedded
-    # products require the constrained native PLC route.
-    factory_constraints=!isempty(get(m.embeds,(3,t),NTuple{2,Int}[])) ||
-        any(surface->!isempty(surface_embedded_points[surface]) ||
-                     !isempty(surface_embedded_curves[surface]),surface_tags)
-    native_input=explicit_geometry!==nothing && _mesh_input isa _ModelMeshAuthority &&
-        explicit_geometry.native_node_tags!==nothing && (!factory_encoding || factory_constraints)
+    native_input=_mesh_input isa _ModelMeshAuthority &&
+        explicit_geometry.native_node_tags!==nothing
     has_embedded=!isempty(get(m.embeds,(3,t),NTuple{2,Int}[]))
-    legacy_factory=factory_encoding && !native_input && !has_embedded
-    initial_geometry=explicit_geometry
-    if explicit_geometry!==nothing && !legacy_factory
-        initial_geometry=_model_native_initial_embedded_input(m,t,explicit_geometry,
-                                                              _mesh_input,caller)
-        if _native_initial_births!==nothing && initial_geometry.native_node_tags!==nothing
-            _native_initial_births.source=initial_geometry.surface
-            _native_initial_births.node_tags=copy(initial_geometry.native_node_tags)
-            _native_initial_births.node_high_water=max(_native_initial_births.node_high_water,
-                maximum(_native_initial_births.node_tags;init=UInt64(0)))
-        end
+    initial_geometry=_model_native_initial_embedded_input(m,t,explicit_geometry,
+                                                          _mesh_input,caller)
+    if _native_initial_births!==nothing && initial_geometry.native_node_tags!==nothing
+        _native_initial_births.source=initial_geometry.surface
+        _native_initial_births.node_tags=copy(initial_geometry.native_node_tags)
+        _native_initial_births.node_high_water=max(_native_initial_births.node_high_water,
+            maximum(_native_initial_births.node_tags;init=UInt64(0)))
     end
     native_constraints=native_input ? _model_native_volume_input_constraints(
         m,t,initial_geometry,_mesh_input,caller) : nothing
@@ -11528,10 +11083,6 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             tetgen_surface=native_input && hasproperty(initial_geometry,:tetgen_surface) ?
                 initial_geometry.tetgen_surface : nothing)
         filled
-    elseif explicit_geometry===nothing
-        tetrahedralize(surface)
-    elseif legacy_factory
-        _model_explicit_volume_fill(surface,t,caller)
     else
         group_fill=native_input ? _model_native_group_fill(m,t,caller;_mesh_input,options,
             births=_native_initial_births,initial_geometry) : nothing
@@ -11541,23 +11092,9 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             tetgen_surface=hasproperty(initial_geometry,:tetgen_surface) ? initial_geometry.tetgen_surface : nothing,
             options,births=_native_initial_births,validated=fill_validated)
     end
-    if legacy_factory && m.meshing.algorithm_3d in (1,9)
-        metric_field=_volume_metric_edge_field(m,t,surface,size_field,options,caller)
-        if metric_field!==nothing
-            mesh=refine_to_size(mesh,metric_field;entity=(3,t),best_effort=true)
-        else
-            effective_field=_volume_size_field(m,t,surface,size_field,caller)
-            if effective_field!==nothing
-                edge_field=FunctionSize(function(x,y,z)
-                    _GMSH_TET_EDGE_OVER_RADIUS*size_at(effective_field,x,y,z)
-                end)
-                mesh=refine_to_size(mesh,edge_field;entity=(3,t),best_effort=true)
-            end
-        end
-    end
     # The native fill was validated in full (`_certify_surface_fill`) before it
     # was returned; see `topology_certified` below.
-    filled=explicit_geometry!==nothing && !legacy_factory ? mesh : nothing
+    filled=mesh
     protected_faces=Set{NTuple{3,Int32}}(
         _sorted_face3(face...) for part in cover.facets for face in part)
     protected_edges=Set{NTuple{2,Int32}}(minmax(edge...) for part in cover.segments for edge in part)
@@ -11599,7 +11136,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         mesh,_=_refine_metric3(mesh,field;entity=(3,t),extend_boundary=mode>0 || mode==-3,
             protected_faces,protected_edges)
         _model_native_volume_rebind!(_native_initial_births,mesh)
-    elseif m.meshing.algorithm_3d==4 || (m.meshing.algorithm_3d in (1,9) && !legacy_factory)
+    elseif m.meshing.algorithm_3d==4 || m.meshing.algorithm_3d in (1,9)
         mode=_resolved_extend_from_boundary(m,3,t)
         receipt=_native_initial_births!==nothing &&
             _native_initial_births.cell_source===mesh ? _native_initial_births : nothing
@@ -11741,7 +11278,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         (_native_initial_births.topology_certified=mesh isa Mesh)
     _volume_cell_count(mesh)>0 || throw(ErrorException(
         "$caller: Volume[$t] produced no volume cells"))
-    explicit_geometry===nothing || _model_certify_explicit_volume_semantics(
+    _model_certify_explicit_volume_semantics(
         mesh,t,explicit_geometry.expected_volume,
         explicit_geometry.comparison_scale,caller)
     # `setReverse` flips orientation last so all certifications above run on

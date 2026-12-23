@@ -466,7 +466,7 @@ end
 const HXT_GHOST=typemax(UInt32)
 
 """
-    BR.hxt_recovery(xyz, node, neigh, ntet, tri_node, tri_color, line_node,
+    TetgenBR.hxt_recovery(xyz, node, neigh, ntet, tri_node, tri_color, line_node,
                     line_color; epsilon=1e-12, facet_overlap=1e-12)
 
 HXT's boundary recovery on one tetrahedralization in HXT's 0-based arrays

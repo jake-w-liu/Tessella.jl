@@ -250,6 +250,9 @@ mutable struct _Dim01Assembly
     # Where this assembly's new cells are written. `cells` may also hold rows
     # of another store (cells handed over from a staged assembly).
     store::_Dim01CellStore
+    # The largest coordinate magnitude of the first `extent_rows` nodes.
+    extent::Float64
+    extent_rows::Int
 end
 
 # Detached planning records its own constructor events; it does not mutate session clocks.
@@ -258,7 +261,20 @@ _Dim01Assembly(nodes,cells,positions,node_max,cell_max,max_nodes,max_cells,calle
 _Dim01Assembly(nodes,cells,positions,node_max,cell_max,max_nodes,max_cells,caller,
         node_counter_wrapped,cell_counter_wrapped)=
     _Dim01Assembly(nodes,cells,positions,node_max,cell_max,max_nodes,max_cells,caller,
-        node_counter_wrapped,cell_counter_wrapped,0,_Dim01CellStore())
+        node_counter_wrapped,cell_counter_wrapped,0,_Dim01CellStore(),0.0,0)
+
+# How far two evaluations of the same mesh node can differ by rounding: coordinates are
+# computed from others of the size of the whole model.
+function _dim01_weld_tolerance(assembly)
+    if assembly.extent_rows>length(assembly.nodes)
+        assembly.extent=0.0;assembly.extent_rows=0
+    end
+    for row in assembly.extent_rows+1:length(assembly.nodes)
+        assembly.extent=max(assembly.extent,maximum(abs,assembly.nodes[row].point))
+    end
+    assembly.extent_rows=length(assembly.nodes)
+    return 64eps(Float64)*assembly.extent
+end
 
 # Room for `nodes` more nodes and `cells` more cells of `width` nodes, when
 # they are at least as many as there are already: a large product (a Region
@@ -1069,7 +1085,7 @@ function _dim01_emit_curve!(assembly,m,curve,params,first_nodes;
             # but the model retains its 1D parameters and classified nodes.
             # Match a unique actual sample; never merge ambiguous raw tags.
             candidates=Int32[]
-            tolerance=64eps(Float64)*max(1.0,maximum(abs,point))
+            tolerance=_dim01_weld_tolerance(assembly)
             lo=searchsortedfirst(sample_values,prevfloat(point[sample_axis]-tolerance))
             hi=searchsortedlast(sample_values,nextfloat(point[sample_axis]+tolerance))
             for sample in lo:hi

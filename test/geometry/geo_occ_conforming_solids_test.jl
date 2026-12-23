@@ -15,7 +15,6 @@ using Test, Tessella
         """)
     ex=execute_geo(path;mesh_dim=2)
     @test isempty(ex.errors)
-    @test ex.model.meshing.conforming_solids
     ntri=sum(size(part[3].tris,2) for part in ex.mesh_parts
              if part[1]==2 && part[3] isa Tessella.MeshTypes.Mesh;init=0)
     @test 300<=ntri<=500

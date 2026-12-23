@@ -412,59 +412,47 @@ function _occ_natural_surface_point(g,u,v,up=_brep_uperiod(g),vp=_brep_vperiod(g
     return _occ_surface_point(g,Float64(canonical_u),Float64(canonical_v))
 end
 
-function _occ_natural_uv_lerp(a,b,fraction)
-    fraction==0 && return a
-    fraction==1 && return b
-    return ntuple(k->a[k]==b[k] ? a[k] :
-        (1-fraction)*a[k]+fraction*b[k],2)
+# The parameters along the side of the natural rectangle on which `axis` runs and
+# the other parameter is `value`: the 1-D mesh of the curve that the side is in
+# space, with the size field of the Surface. A pole has only its two ends.
+# Opposite sides of a period are the same curve and get the same parameters.
+function _occ_natural_side_parameters(m,t,g,axis,value,options,caller)
+    lo,hi=g.natural_bounds
+    any(side->side[1]!=axis && side[2]==value,g.natural_collapsed) && return [lo[axis],hi[axis]]
+    periods=(_brep_uperiod(g),_brep_vperiod(g))
+    point(s)=_occ_natural_surface_point(g,(axis==1 ? (s,value) : (value,s))...,periods...)
+    field=options.inner_field
+    anisotropic=field isa AbstractAnisoField
+    background=_ModelAlgorithmBackgroundSize(m,2,t,options,nothing,caller)
+    largest=isotropic_metric(min(max(options.ctx_lc,options.lc_min),options.lc_max))
+    scale=inv(options.lc_factor^2)
+    closed=point(lo[axis])==point(hi[axis])
+    _,parameters=mesh_curve(point,ConstantSize(options.ctx_lc);t0=lo[axis],t1=hi[axis],closed,
+        anisotropic_metric=anisotropic,
+        size_function=anisotropic ? nothing : s->background(point(s)...),
+        metric_function=anisotropic ? (s,xyz,_)->_metric_scale(_gmsh_metric_intersection(
+            metric_at(field,xyz...,(2,t)),largest),scale) : nothing,
+        smooth_ratio=anisotropic ? nothing : options.smooth_ratio,
+        integration_precision=options.integration_precision,
+        minimum_segments=closed ? max(4,options.min_curve_nodes-1) : options.min_curve_nodes-1)
+    closed && push!(parameters,hi[axis])
+    return parameters
 end
 
+# The boundary of a face without a wire: `emit((u,v),point)` for each point,
+# once around the natural rectangle.
 function _occ_natural_surface_scaffold!(emit,m,t,g,options,caller)
     lo,hi=g.natural_bounds
     all(isfinite,(lo...,hi...)) && lo[1]<hi[1] && lo[2]<hi[2] ||
         throw(ArgumentError("$caller: Surface[$t] has no finite natural rectangle"))
     options===nothing && (options=_model_default_mesh1d_options(m,caller))
-    background=_ModelAlgorithmBackgroundSize(m,2,t,options,nothing,caller)
-    field=options.inner_field
-    up=_brep_uperiod(g);vp=_brep_vperiod(g)
-    lift=(u,v)->_occ_natural_surface_point(g,u,v,up,vp)
-    function score(a,b)
-        mid=_occ_natural_uv_lerp(a,b,.5)
-        pa=lift(a...);pm=lift(mid...);pb=lift(b...)
-        if field isa AbstractAnisoField
-            return max(metric_edge_length(field,pa,pb;entity=(2,t)),
-                metric_edge_length(field,pa,pm;entity=(2,t))+
-                metric_edge_length(field,pm,pb;entity=(2,t)))
-        end
-        size=min(background(pa...),background(pm...),background(pb...))
-        return (_b3dist(pa,pm)+_b3dist(pm,pb))/size
-    end
-    # Opposite periodic sides evaluate the same canonical world points, so
-    # they receive the same subdivision and close with literal world rows.
-    corners=((lo[1],lo[2]),(hi[1],lo[2]),(hi[1],hi[2]),(lo[1],hi[2]))
-    count=Ref(0)
-    function append_edge(visit,a,b,depth)
-        if score(a,b)>.6
-            depth<20 || throw(ArgumentError(
-                "$caller: natural Surface[$t] boundary exceeds subdivision capacity"))
-            mid=_occ_natural_uv_lerp(a,b,.5)
-            (mid==a || mid==b) && throw(ArgumentError(
-                "$caller: natural Surface[$t] boundary has no representable subdivision"))
-            visit(visit,a,mid,depth+1);visit(visit,mid,b,depth+1)
-            return nothing
-        end
-        count[]<65536 || throw(ArgumentError(
-            "$caller: natural Surface[$t] boundary exceeds 65536 segments"))
-        count[]+=1
-        emit(a,lift(a...))
-        return nothing
-    end
-    for side in 1:4
-        a=corners[side];b=corners[mod1(side+1,4)]
-        for station in 0:3
-            p=_occ_natural_uv_lerp(a,b,station/4)
-            q=_occ_natural_uv_lerp(a,b,(station+1)/4)
-            append_edge(append_edge,p,q,0)
+    periods=(_brep_uperiod(g),_brep_vperiod(g))
+    for (axis,value,forward) in ((1,lo[2],true),(2,hi[1],true),(1,hi[2],false),(2,lo[1],false))
+        side=_occ_natural_side_parameters(m,t,g,axis,value,options,caller)
+        forward || reverse!(side)
+        for s in @view side[1:end-1]
+            uv=axis==1 ? (s,value) : (value,s)
+            emit(uv,_occ_natural_surface_point(g,uv...,periods...))
         end
     end
     return nothing

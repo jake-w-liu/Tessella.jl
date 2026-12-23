@@ -116,7 +116,6 @@ Base.copy(m::_BamgMesh)=_BamgMesh(copy(m.x),copy(m.y),copy(m.metric),copy(m.of),
 @inline _bamg_slot(cell,v)=cell[1]==v ? 1 : cell[2]==v ? 2 : 3
 @inline _bamg_slot(cell,p,q)=cell[1]!=p && cell[1]!=q ? 1 : cell[2]!=p && cell[2]!=q ? 2 : 3
 @inline _bamg_fixed(m::_BamgMesh,t,i)=(@inbounds m.fixed[t]>>(i-1))&0x01!=0
-@inline _bamg_ghost(cell)=cell[1]==0 || cell[2]==0 || cell[3]==0
 @inline _bamg_turn(i,k)=mod1(i+k,3)
 @inline _bamg_area2(ax,ay,bx,by,cx,cy)=(bx-ax)*(cy-ay)-(by-ay)*(cx-ax)
 

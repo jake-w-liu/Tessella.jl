@@ -12,16 +12,6 @@ struct _ModelNativeHybridComponentReceipt
     embedded::Union{Nothing,_ModelNativeHybridEmbeddedComponentInput}
 end
 
-struct _ModelNativeHybridRecoveryReceipt
-    component::_ModelNativeHybridComponentReceipt
-    plan::_ModelNativeHybridQuadPlan
-    order::Vector{Int}
-    kernel::ModelNativeInitialTet.Kernel
-    points::Vector{NTuple{3,Float64}}
-    facets::Vector{NTuple{3,Int32}}
-    multiplicities::Dict{NTuple{3,Int32},Int}
-end
-
 # Project already allocated global births onto a Region's actual lower
 # constructor. No vertex, owner, normal or factory UID is inferred from XYZ.
 function _model_native_hybrid_region_normal_plan(m,component,plan,tag,caller)
@@ -176,92 +166,18 @@ function _model_native_hybrid_component_facets(receipt,plan,caller)
     return facets
 end
 
-function _model_native_hybrid_component_partition(mesh,node_uids,cell_uids,receipt,plan,caller)
-    length(node_uids)==nnodes(mesh) && length(node_uids)>=length(plan.node_uids) && allunique(node_uids) && all(!iszero,node_uids) &&
-        node_uids[1:length(plan.node_uids)]==plan.node_uids &&
-        isequal(mesh.coords[:,1:length(plan.source_uids)],plan.source_coordinates) &&
-        length(cell_uids)==ntets(mesh) && allunique(cell_uids) && all(!iszero,cell_uids) &&
-        validate(mesh).ok || throw(ArgumentError(
-        "$caller: connected hybrid partition lacks complete native UID/cell constructor incidence"))
-    panels=_model_native_hybrid_component_facets(receipt,plan,caller)
-    incidence=Dict{NTuple{3,Int32},Vector{Int}}()
-    for column in axes(mesh.tets,2),omit in 1:4
-        key=Tuple(sort!(Int32[mesh.tets[slot,column] for slot in 1:4 if slot!=omit]))
-        push!(get!(()->Int[],incidence,key),column)
+# The Region of each cell. Gmsh's `getRegionFromBoundingFaces`: a component is the Region
+# whose Faces are exactly those it touches, any other is a void.
+function _model_native_hybrid_component_cells(receipt,result,caller)
+    region=zeros(Int32,length(result.faces))
+    for tag in receipt.regions
+        component=findfirst(==(sort(abs.(receipt.boundaries[tag]))),result.faces)
+        component===nothing && throw(ArgumentError(
+            "$caller: no tetrahedra are bounded by the Faces of Volume[$tag]"))
+        region[component]=Int32(tag)
     end
-    all(rows->length(rows)<=2,values(incidence)) || throw(ArgumentError(
-        "$caller: connected hybrid native cells have non-manifold face incidence"))
-    all(face->haskey(incidence,face),keys(panels)) || throw(ArgumentError(
-        "$caller: connected hybrid native cells omit a current actual Face panel"))
-    neighbors=[Int[] for _ in axes(mesh.tets,2)];touching=[Set{Int}() for _ in axes(mesh.tets,2)]
-    for (face,rows) in incidence
-        if haskey(panels,face)
-            owner=panels[face][1]
-            length(rows)==length(receipt.face_regions[owner]) || throw(ArgumentError(
-                "$caller: connected hybrid panel multiplicity changes its declared Region ownership"))
-            for row in rows;push!(touching[row],owner);end
-        elseif length(rows)==2
-            first,last=rows;push!(neighbors[first],last);push!(neighbors[last],first)
-        else
-            throw(ArgumentError("$caller: connected hybrid native exterior has an unowned panel"))
-        end
-    end
-    owners=zeros(Int32,ntets(mesh));seen=falses(ntets(mesh));used_regions=Set{Int}()
-    for seed in axes(mesh.tets,2)
-        seen[seed] && continue
-        seen[seed]=true;queue=Int[seed];cursor=1;members=Int[];faces=Set{Int}()
-        while cursor<=length(queue)
-            row=queue[cursor];cursor+=1;push!(members,row);union!(faces,touching[row])
-            for neighbor in neighbors[row]
-                if !seen[neighbor];seen[neighbor]=true;push!(queue,neighbor);end
-            end
-        end
-        candidates=[tag for tag in receipt.regions if Set(abs.(receipt.boundaries[tag]))==faces]
-        length(candidates)==1 && !(only(candidates) in used_regions) || throw(ArgumentError(
-            "$caller: connected hybrid native cell component lacks a unique declared Face closure"))
-        tag=only(candidates);push!(used_regions,tag);owners[members].=Int32(tag)
-    end
-    used_regions==Set(receipt.regions) || throw(ArgumentError(
-        "$caller: connected hybrid partition omits a declared Region"))
-    return owners
-end
-
-function _model_native_hybrid_component_recovery_receipt(component,plan,order,kernel,caller)
-    component isa _ModelNativeHybridComponentReceipt && kernel isa ModelNativeInitialTet.Kernel ||
-        throw(ArgumentError("$caller: hybrid recovery lacks an operation-owned connected Region receipt"))
-    # Rebind the selected constructor against the current lower products. A
-    # stored Face list or coordinate match alone cannot supply this provenance.
-    current=_model_native_hybrid_constructor_input(component.input,
-        sort!(collect(keys(component.face_regions))),component.constructor.node_uids,
-        component.constructor.coordinates,caller;
-        orientation_flips=component.constructor.orientation_flips)
-    isequal(current,component.constructor) || throw(ArgumentError(
-        "$caller: hybrid recovery changes its actual current lower constructor"))
-    length(order)==length(plan.node_uids)==kernel.count && allunique(order) &&
-        all(row->0<row<=kernel.count,order) || throw(ArgumentError(
-        "$caller: hybrid recovery changes its initial constructor row permutation"))
-    panels=_model_native_hybrid_component_facets(component,plan,caller)
-    facets=_model_native_hybrid_recovery_facets(plan,component.constructor,order,caller)
-    component.embedded===nothing ||
-        (facets=_model_native_hybrid_pool_split_facets(facets,component.embedded,plan,order,caller))
-    inverse=invperm(order)
-    multiplicities=Dict(Tuple(sort!(Int32[inverse[row] for row in panel]))=>
-        length(component.face_regions[owner]) for (panel,(owner,uid)) in panels)
-    Set(Tuple(sort!(collect(face))) for face in facets)==Set(keys(multiplicities)) ||
-        throw(ArgumentError("$caller: hybrid recovery omits a certified current Face panel"))
-    return _ModelNativeHybridRecoveryReceipt(component,plan,Int.(order),kernel,
-        copy(kernel.points),copy(facets),multiplicities)
-end
-
-function _model_native_hybrid_recovery_multiplicities(receipt,kernel,faces)
-    receipt isa _ModelNativeHybridRecoveryReceipt && receipt.kernel===kernel &&
-        isequal(receipt.points,kernel.points) && receipt.facets==faces || throw(ArgumentError(
-        "hybrid connected recovery: missing, foreign, or changed initial constructor receipt"))
-    fresh=_model_native_hybrid_component_recovery_receipt(receipt.component,receipt.plan,
-        receipt.order,kernel,"hybrid connected recovery")
-    fresh.multiplicities==receipt.multiplicities || throw(ArgumentError(
-        "hybrid connected recovery: current typed Face ownership changed"))
-    return copy(receipt.multiplicities)
+    keep=[column for (column,component) in enumerate(result.component) if region[component]!=0]
+    return result.cells[keep],region[result.component[keep]]
 end
 
 struct _ModelNativeHybridRegionBackground{T}
@@ -319,7 +235,7 @@ function _model_native_hybrid_connected_production(m,component,options,births,ca
     end
     work.source=Mesh(plan.source_coordinates);work.node_tags=copy(plan.node_uids)
     work.node_high_water=plan.node_high_water
-    order=sortperm(plan.node_uids);kernel=Ref{ModelNativeInitialTet.Kernel}()
+    order=sortperm(plan.node_uids);kernel=Ref{InitialTet.Kernel}()
     _model_native_initial_delaunay_fill(Mesh(plan.coordinates;tris=plan.fan_facets),order,
         options,caller;births=work,kernel_output=kernel)
     facets=_model_native_hybrid_recovery_facets(plan,constructor,order,caller)
@@ -332,12 +248,14 @@ function _model_native_hybrid_connected_production(m,component,options,births,ca
         embedded_segments,embedded_facets=
             _model_native_hybrid_pool_kernel_constraints(pool,plan.node_uids,order,caller)
     end
-    recovery=_model_native_hybrid_component_recovery_receipt(component,plan,order,kernel[],caller)
-    initial=ModelNativeHybridInterior.recover(kernel[],facets;component=recovery,
-        embedded_segments=embedded_segments,embedded_facets=embedded_facets)
-    mesh=Mesh(plan.coordinates;tets=reduce(hcat,Int32[order[row] for row in cell] for cell in initial.cells))
-    _model_native_volume_cell_births!(work,mesh)
-    owners=_model_native_hybrid_component_partition(mesh,plan.node_uids,work.element_tags,component,plan,caller)
+    # Embedded facets carry no mark: they do not end a Region.
+    panels=_model_native_hybrid_component_facets(component,plan,caller)
+    marks=vcat(Int[panels[Tuple(sort!(Int32[order[row] for row in face]))][1] for face in facets],
+        zeros(Int,length(embedded_facets)))
+    result=TetgenBR.region_group(kernel[],vcat(facets,embedded_facets),marks,
+        Set(keys(component.face_regions));segments=unique(embedded_segments))
+    cells,owners=_model_native_hybrid_component_cells(component,result,caller)
+    mesh=_model_native_hybrid_initial_mesh!(work,plan,order,result,cells)
     mesh=Mesh(mesh.coords;tets=mesh.tets,tet_tag=owners)
     fields=Dict(Int32(tag)=>_ModelAlgorithmBackgroundSize(m,3,tag,options,size_field,caller)
         for tag in component.regions)
@@ -350,6 +268,8 @@ function _model_native_hybrid_connected_production(m,component,options,births,ca
         max_iter_delaunay3d=m.meshing.native_max_iter_delaunay3d,
         minimize=only(minimize),extend=only(extend),region_background=true,
         node_high_water=work.node_high_water,element_high_water=work.element_high_water,seeds,
+        protected_edges=Set(minmax(Int32(order[a]),Int32(order[b])) for (a,b) in embedded_segments),
+        protected_faces=Set(Tuple(sort!(Int32[order[row] for row in face])) for face in embedded_facets),
         metric=_volume_metric_insertion_field(m,size_field,options,caller))
     smoothed=ModelNativeHybridInsertion.smooth(insertion,length(plan.node_uids),m.meshing.native_smoothing,caller)
     # Native relocation is invoked separately for each restored GRegion.

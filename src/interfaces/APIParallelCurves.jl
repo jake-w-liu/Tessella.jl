@@ -37,7 +37,7 @@
 # The RNG ledger is uniform across arms: each detached task runs a private
 # `random_state` Ref (`_parallel_task_options`) entering at the batch's
 # serial `Mesh.RandomSeed` position and reporting its exit value.
-# `options.random_state` feeds only `ModelNativeInitialTet`'s perturbation
+# `options.random_state` feeds only `InitialTet`'s perturbation
 # kernel and the native hybrid batch/components paths — no 1-D grading
 # reaches it — so detached Curves are expected to observe `seed_out==seed_in`
 # every time; the ledger turns that contract into a check exactly like the
@@ -174,31 +174,18 @@ function _parallel_curve_prepare(m::GeoModel,ordered::Vector{Int},
     end
     any(!isnothing,prepared) || return nothing
     # Second pass: record each eligible slot's preceding serial write-set for
-    # the eager scheduler.  Keep-gated and ineligible Curves alike take the
+    # the eager scheduler. Keep-gated and ineligible Curves alike take the
     # serial arm; their write-set estimate is their footprint (the same
-    # contract the dirty scan relies on), so a `nothing` estimate — which
-    # cannot arise from `_parallel_curve_footprint`'s get-only reads — would
-    # stop the scan at the next eligible slot.
+    # contract the dirty scan relies on).
     serial_writes=Set{Tuple{Int,Int32}}()
-    serial_unbounded=false
     for (index,curve) in enumerate(ordered)
         work=prepared[index]
         if work===nothing
-            if !serial_unbounded
-                estimate=try
-                    _parallel_curve_footprint(m,curve)
-                catch err
-                    err isa InterruptException && rethrow()
-                    nothing
-                end
-                estimate===nothing ? (serial_unbounded=true) :
-                    union!(serial_writes,estimate)
-            end
+            union!(serial_writes,_parallel_curve_footprint(m,curve))
             continue
         end
-        prepared[index]=_ParallelCurveWork(work.tag,work.footprint,
-            serial_unbounded ? nothing : copy(serial_writes))
-        empty!(serial_writes);serial_unbounded=false
+        prepared[index]=_ParallelCurveWork(work.tag,work.footprint,copy(serial_writes))
+        empty!(serial_writes)
     end
     return prepared
 end

@@ -203,7 +203,7 @@ end
 
 # The number of a lattice cell on the Hilbert curve, by the Gray code of Hamilton's
 # "Compact Hilbert Indices".
-const HILBERT = M.ModelNativeInitialTet.HilbertIntervals
+const HILBERT = Tessella.InitialTet.HilbertIntervals
 function hilbert_index(point, entry, axis, bits)
     index = 0
     for level in bits-1:-1:0
@@ -228,8 +228,8 @@ end
     cloud(n) = [(mod(13i, 1009) / 1009, mod(29i, 1013) / 1013, mod(43i, 1019) / 1019) for i in 1:n]
     @test bytes_of(HILBERT.sort_cell!, Int32.(1:128), cloud(128), 1, 128, HILBERT.Frame(0, 0), box..., 0) == 0
     for n in (1000, 4000)
-        @test sort(M.ModelNativeInitialTet.hilbert(cloud(n), n)) == 1:n
-        @test bytes_of(M.ModelNativeInitialTet.hilbert, cloud(n), n) <= 8n + 65536
+        @test sort(Tessella.InitialTet.hilbert(cloud(n), n)) == 1:n
+        @test bytes_of(Tessella.InitialTet.hilbert, cloud(n), n) <= 8n + 65536
     end
 end
 

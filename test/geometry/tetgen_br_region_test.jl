@@ -72,8 +72,8 @@ twisted_prism(degrees) = ([(round(cospi(2k/3 + t); digits=3), round(sinpi(2k/3 +
     NTuple{3,Int32}[(1,3,2), (4,5,6), (1,2,5), (1,5,4), (2,3,6), (2,6,5), (3,1,4), (3,4,6)])
 
 @testset "Steiner points recover what flips cannot" begin
-    BR = Tessella.Model.ModelNativeTetgenArena.BR
-    Kernel = Tessella.Model.ModelNativeInitialTet
+    BR = Tessella.TetgenBR
+    Kernel = Tessella.InitialTet
     key(row...) = Tuple(sort!(collect(Int32, row)))
     # The cells are positively oriented, their free faces are the facets, and the
     # pieces of the embedded segments are edges: a tetrahedralization of the body.

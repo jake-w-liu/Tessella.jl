@@ -269,14 +269,11 @@ end
     dirs=Dict{Symbol,NTuple{3,Float64}}()
     # Upstream defaults all six MathEvalAniso entries to `F2 + Sin(z)`;
     # off-diagonal zeros must be spelled out for the intended diagonal
-    # tensor — the partial `:partial` spec below keeps the poisoned
-    # `F2 + Sin(z)` defaults (an unresolved field reference evaluates to
-    # MAX_LC upstream, so the sampled matrix is not SPD) and 4.15.2's
-    # volume mesher ignores it exactly like it ignores 3-D anisotropy.
+    # tensor. Gmsh ignores a matrix that is not positive definite; here
+    # it is an error that names the formula.
     zero=[("M12","0"),("M13","0"),("M23","0")]
     for (name,entries) in ((:x,vcat([("M11","64"),("M22","1"),("M33","1")],zero)),
                            (:y,vcat([("M11","1"),("M22","64"),("M33","1")],zero)),
-                           (:partial,[("M11","64"),("M22","1"),("M33","1")]),
                            (:dense,[("F","0.125")]))
         session() do
             A.option("General.Terminal",0)
@@ -305,12 +302,16 @@ end
     @test dirs[:x][1]<dirs[:x][2] && dirs[:x][1]<dirs[:x][3]
     @test dirs[:y][2]<dirs[:y][1] && dirs[:y][2]<dirs[:y][3]
     # Gmsh-faithful boundary transport: vertex `lc` is edge-derived —
-    # a transfinite boundary prescribes its own spacing and neither a
-    # scalar field nor a non-SPD metric sample refines the volume fill.
-    @test counts[:partial]==14
+    # a transfinite boundary prescribes its own spacing and a scalar field
+    # does not refine the volume fill.
+    session() do
+        A.option("General.Terminal",0);api_cube()
+        api_tensor([("M11","64"),("M22","1"),("M33","1")])
+        @test_throws r"not positive definite.*F2 \+ Sin\(z\)" A.mesh.generate(3)
+    end
     @test counts[:dense]==14
     println("HYBRID_METRIC nodes x=",counts[:x]," y=",counts[:y],
-            " partial=",counts[:partial]," dense=",counts[:dense],
+            " dense=",counts[:dense],
             " dirx=",dirs[:x]," diry=",dirs[:y]);flush(stdout)
 end
 

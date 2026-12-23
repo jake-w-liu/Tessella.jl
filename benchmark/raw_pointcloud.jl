@@ -259,7 +259,7 @@ function tessella_mesh(points::Matrix{Float64}, boundary=nothing)
         return mesh.coords, mesh.tris
     end
     if boundary !== nothing
-        mesh, reason, _ = Tessella.BoundaryRecovery.recover_boundary_flips(points, boundary)
+        mesh, reason = Tessella.Mesh3D._keep_surface_fill(points, boundary)
         mesh === nothing && error(reason)
         return mesh.coords, mesh.tets
     end

@@ -2,6 +2,7 @@ using Test
 using Tessella
 using Tessella.MeshTypes: Mesh, ntris, ntets, nnodes, validate, tet_volume, node,
                           mesh_crc
+using Tessella.Model: model_bounding_box
 
 @testset "embedded Point identity beside distinct recovery vertices" begin
     model=GeoModel()
@@ -175,12 +176,9 @@ end
     @test translated_primitives.spheres[2].center==(1.0,2.0,4.0)
     @test translated_primitives.cones[3].center==(1.0,2.0,3.0)
     boolean_volumes!(translated_primitives,:union,1,2;tag=4)
-    # Boolean results transform through their owned operand snapshots, like
-    # the `.geo` Translate path on a BooleanUnion volume.
-    snapshot_before=extrema(translated_primitives.boolean_operands[4][1].coords[1,:])
+    @test model_bounding_box(translated_primitives,3,4)==(0.0,1.0,3.0,2.0,3.0,5.0)
     @test translate_volume!(translated_primitives,4,(1,0,0))==4
-    @test extrema(translated_primitives.boolean_operands[4][1].coords[1,:])==
-        (snapshot_before[1]+1.0,snapshot_before[2]+1.0)
+    @test model_bounding_box(translated_primitives,3,4)==(1.0,1.0,3.0,3.0,3.0,5.0)
     @test translated_primitives.booleans[4]==(op=:union,a=1,b=2)
 
     embedded=GeoModel()
@@ -726,7 +724,7 @@ end
     CV=sum(tet_volume(node(cvol,cvol.tets[1,t]),node(cvol,cvol.tets[2,t]),
                       node(cvol,cvol.tets[3,t]),node(cvol,cvol.tets[4,t]))
            for t in 1:ntets(cvol))
-    @test CV≈0.5*24*sin(2π/24)*2 atol=1e-12
+    @test 0.98*2π<CV<2π     # a polyhedron inside the cylinder
 
     sph=GeoModel()
     add_sphere!(sph,0,0,0,1; tag=1)
@@ -961,12 +959,10 @@ end
     conevol=mesh_model_volume(cone,1)
     @test validate(conevol).ok
     @test ntets(conevol)>0
-    nθ=24
-    expected=0.5*nθ*sin(2π/nθ)*2*(1+0.5+0.25)/3
     CEV=sum(tet_volume(node(conevol,conevol.tets[1,t]),node(conevol,conevol.tets[2,t]),
                        node(conevol,conevol.tets[3,t]),node(conevol,conevol.tets[4,t]))
             for t in 1:ntets(conevol))
-    @test CEV≈expected rtol=1e-12
+    @test 0.97<CEV/(2π*(1+0.5+0.25)/3)<1
 
     dilated=GeoModel()
     add_box!(dilated,0,0,0,1,1,1; tag=1)

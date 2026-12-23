@@ -45,7 +45,7 @@ function _precompile_meshing_workload()
             tris[:, column+=1] .= first
             tris[:, column+=1] .= second
         end
-        BoundaryRecovery.recover_boundary_flips(coords, tris)
+        Mesh3D._keep_surface_fill(coords, tris)
     end
     saved_start = API._SESSION_START_TIME[]
     saved_epoch = API._ONELAB_SESSION_EPOCH[]

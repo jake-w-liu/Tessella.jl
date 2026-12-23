@@ -1467,11 +1467,12 @@ function _brep_assembly(records,fill_solids,caller;joint_fill::Bool=false)
             1:length(records)) && delete!(nested,(i,j))
     end
     # Certify every source boundary before any fill. Independent fills leave
-    # an enclosed Region overlapped by its container's fill, so nested
-    # assemblies take one joint conforming fill — surfaces ordered innermost
+    # an enclosed Region overlapped by its container's fill, and may give a
+    # shared interface other triangles on its two sides, so nested and touching
+    # solids take one joint conforming fill — surfaces ordered innermost
     # first so region tags pick the innermost container.
     parts=Mesh[];shells=Matrix{Int32}[]
-    if fill_solids && (!isempty(nested) || joint_fill)
+    if fill_solids && (joint_fill || !isempty(nested) || !isempty(weld_pairs))
         order=sortperm(depth;rev=true)
         joint=tetrahedralize_conforming(
             [records[i].surface for i in order])

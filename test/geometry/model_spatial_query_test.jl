@@ -213,19 +213,9 @@ end
     @test_throws ArgumentError add_box!(
         overflow,floatmax(Float64),0,0,floatmax(Float64),1,1;tag=1)
     @test isempty(overflow.volumes)
-    multiply_encoded=GeoModel()
-    add_box!(multiply_encoded,0,0,0,1,1,1;tag=1)
-    multiply_encoded.spheres[1]=(center=(0.0,0.0,0.0),radius=1.0)
-    before=deepcopy(multiply_encoded)
-    @test_throws ErrorException model_bounding_box(multiply_encoded,3,1)
-    @test multiply_encoded.box_extents==before.box_extents
-    @test multiply_encoded.spheres==before.spheres
-    explicit_and_primitive=_spatial_tetrahedron()
-    explicit_and_primitive.box_extents[1]=(0.0,0.0,0.0,1.0,1.0,1.0)
-    @test_throws ErrorException model_bounding_box(explicit_and_primitive,3,1)
-    explicit_and_primitive.points[1]=(NaN,0.0,0.0)
-    @test isempty(model_entities_in_bounding_box(
-        explicit_and_primitive,1,1,1,0,0,0))
+    broken=_spatial_tetrahedron()
+    broken.points[1]=(NaN,0.0,0.0)
+    @test isempty(model_entities_in_bounding_box(broken,1,1,1,0,0,0))
 
 end
 

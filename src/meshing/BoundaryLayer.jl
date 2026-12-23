@@ -23,8 +23,7 @@ using ..MeshTypes: Mesh, nnodes, nsegs, ntris, ntets, triangle_area, tet_volume,
 using ..Elements: ElementBlock, MixedMesh, validate
 using ..Predicates: orient2, orient3
 using ..Mesh3D: _signed_vol6
-using ..BoundaryRecovery: recover_boundary_flips
-using ..RecoverCDT: recover_boundary_cdt
+using ..Mesh3D: _keep_surface_fill
 using ..GmshLibm: _gm_atan2, _gm_cos, _gm_sin
 
 export mesh_boundary_layer, mesh_boundary_layer_2d, mesh_boundary_layer_filled,
@@ -1679,10 +1678,8 @@ interior, and **away from** it for walls listed in `cavities` (1-based wall
 indices, i.e. interior holes) — then tetrahedralize the remaining core behind
 the last layer and merge interface nodes onto the prism-stack numbering.
 
-The core is filled by recovering the last layer's surface with flips, which keeps
-every one of its faces, and, where a face cannot be kept, by the exact recovery
-([`recover_boundary_cdt`](@ref)), which divides it. Both are held to the same
-certificates.
+The core keeps every face of the last layer, with vertices added inside where the
+faces need them.
 
 The returned mesh is certified before return:
 
@@ -1853,30 +1850,16 @@ function mesh_boundary_layer_filled(surface::Mesh; hwall::Real, ratio::Real,
     return mesh
 end
 
-# Tetrahedra in the space inside the last layer (`cap`), assembled with the layers by
-# `assemble`. The flip recovery keeps every face of the cap. Where a face cannot be
-# kept, the exact recovery divides it.
+# Tetrahedra in the space inside the last layer (`cap`), which keep every face of it,
+# assembled with the layers by `assemble`.
 function _fill_cap(assemble,cap::Mesh,cap_keys,nout,caller)
-    errors=String[]
-    function flips()
-        fill,why,_=recover_boundary_flips(cap)
-        return fill===nothing ? throw(ErrorException(why)) : fill
-    end
-    for (name,recover) in (("flip recovery",flips),("exact recovery",()->recover_boundary_cdt(cap)))
-        reason=Ref("")
-        try
-            cand=recover()
-            merged=_merge_fill(cand,cap_keys,nout,caller,reason)
-            result=merged===nothing ? nothing : assemble(merged,cand,reason)
-            result===nothing || return result
-        catch err
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            reason[]=sprint(showerror,err)
-        end
-        push!(errors,"$name: "*reason[])
-    end
-    throw(ErrorException("$caller: remaining core could not be tetrahedralized and certified " *
-        "(reduce hwall/nlayers or coarsen the wall). Attempts: "*join(errors," | ")))
+    cand,why=_keep_surface_fill(cap.coords,cap.tris)
+    reason=Ref(why)
+    merged=cand===nothing ? nothing : _merge_fill(cand,cap_keys,nout,caller,reason)
+    result=merged===nothing ? nothing : assemble(merged,cand,reason)
+    result===nothing && throw(ErrorException("$caller: remaining core could not be " *
+        "tetrahedralized and certified (reduce hwall/nlayers or coarsen the wall): "*reason[]))
+    return result
 end
 
 # Sorted-node face/edge sets of a tet mesh, used to skip recovery for features
@@ -1889,10 +1872,8 @@ end
 end
 
 # Merge a candidate core onto the prism-stack numbering through bit-exact cap
-# keys. Both engines preserve the wall's input coordinates exactly — the float
-# stage runs unperturbed and recovery inserts only points constructed from
-# those same exact coordinates — so a core node either *is* a cap node or
-# becomes a new Steiner node. Every cap node must be claimed exactly once, or
+# keys. The fill keeps the wall's coordinates exactly, so a core node either *is*
+# a cap node or a new vertex inside. Every cap node must be claimed exactly once, or
 # the merge is rejected (returns nothing with `reason` set).
 function _merge_fill(fm, cap_keys, nout, caller, reason::Ref{String})
     nv=length(cap_keys); nf=size(fm.coords,2)

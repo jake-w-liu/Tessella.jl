@@ -20,9 +20,13 @@
 # Gmsh's options are -Y: Steiner points only recover the boundary, and as many
 # as possible are moved off it. Where TetGen gives up (a boundary that
 # intersects itself, an inconsistent mesh), the port throws `Unsupported`.
-module BR
-using ....Predicates: orient3, insphere, _orient3_value
-import ..Unsupported
+module TetgenBR
+using ..Predicates: orient3, insphere, _orient3_value
+
+struct Unsupported <: Exception
+    reason::String
+end
+Base.showerror(io::IO,error::Unsupported)=print(io,"boundary recovery: ",error.reason)
 
 # ---------------------------------------------------------------------------
 # Tables (tetgenmesh::inittables), 0-based versions, accessed as T[v+1].
@@ -487,11 +491,11 @@ function randomnation!(m,choices::Integer)
     return Int(m.seed%choices)
 end
 
-include("ModelNativeTetgenBRGeometry.jl")
-include("ModelNativeTetgenBRSurface.jl")
-include("ModelNativeTetgenBRFlips.jl")
-include("ModelNativeTetgenBRSteiner.jl")
-include("ModelNativeTetgenBRRecover.jl")
-include("ModelNativeTetgenBRMesh.jl")
-include("ModelNativeTetgenBROptimize.jl")
+include("TetgenBRGeometry.jl")
+include("TetgenBRSurface.jl")
+include("TetgenBRFlips.jl")
+include("TetgenBRSteiner.jl")
+include("TetgenBRRecover.jl")
+include("TetgenBRMesh.jl")
+include("TetgenBROptimize.jl")
 end

@@ -46,7 +46,7 @@
 # (`_parallel_task_options`) seeded at the batch's serial `Mesh.RandomSeed`
 # position and reporting its exit value — the same draw ledger the Region arm
 # keeps.  Surface and Curve produces are not expected to touch the seed (only
-# `ModelNativeInitialTet`'s kernel and the native hybrid paths draw), but the
+# `InitialTet`'s kernel and the native hybrid paths draw), but the
 # ledger turns that contract from an assumption into a check: an unexpected
 # consumption is adopted only when the live serial position still equals the
 # observed entry value, otherwise the slot is stale and re-runs serially.
@@ -291,7 +291,7 @@ function _parallel_surface_prepare(m::GeoModel,units,caller::AbstractString;
                 estimate=try
                     _parallel_surface_serial_writes(m,tags)
                 catch err
-                    err isa InterruptException && rethrow()
+                    err isa ArgumentError || rethrow()
                     nothing
                 end
                 estimate===nothing ? (serial_unbounded=true) :
@@ -366,8 +366,8 @@ function _parallel_model_foreign_writes(working::GeoModel,m::GeoModel,
             :surface_types,:surface_geometry,:volumes,:entity_names,
             :entity_visibility,:entity_colors,:attributes,:physical,
             :physical_names,:entity_physicals,:physical_tag_max,:box_extents,
-            :cylinders,:spheres,:cones,:booleans,:boolean_operands,
-            :boolean_components,:periodic,:embeds,:discrete,:next_tag,:name,
+            :cylinders,:spheres,:cones,:booleans,
+            :periodic,:embeds,:discrete,:next_tag,:name,
             :occ_kernel)
         getfield(working,name)==getfield(m,name) || return true
     end

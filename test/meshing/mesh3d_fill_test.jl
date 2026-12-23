@@ -3,8 +3,7 @@ module Mesh3DFillTest
 # recovery of the surface with and without new points, and interior sizes.
 include("mesh3d_common.jl")
 using Tessella.RecoverCDT: recover_constrained_cdt
-using Tessella.BoundaryRecovery: recover_boundary_flips
-using Tessella.Mesh3D: _rb_dedup_surface, _rb_build_regions, _rb_side_float, _rb_edge_pierces,
+using Tessella.Mesh3D: _keep_surface_fill, _rb_dedup_surface, _rb_build_regions, _rb_side_float, _rb_edge_pierces,
     _rb_centroid_in_triangle_closed, _rb_onseg, _rb_point_tree, _rb_centroid_orient2
 
 const CUBE = box_surface(0, 1, 0, 1, 0, 1)
@@ -167,14 +166,14 @@ end
             prism(U_SHAPE), prism(COMB), prism(STAR), torus)
         # Here the Delaunay cells of the vertices are a mesh.
         @test nnodes(fills(tetrahedralize(surface), surface)) == nnodes(surface)
-        m = fills(first(recover_boundary_flips(surface)), surface)
+        m = fills(first(_keep_surface_fill(surface.coords, surface.tris)), surface)
         @test Set(Set.(first(boundary_faces(m.tets)))) == Set(Set.(eachcol(surface.tris)))
     end
     # A twisted prism has no mesh without another vertex.
     for surface in (schoenhardt(), TWISTED)
-        m, reason, _ = recover_boundary_flips(surface; steiner=false)
-        @test m === nothing && occursin("could not be recovered", reason)
-        @test nnodes(check(tetrahedralize(surface), enclosed(surface))) > nnodes(surface)
+        m = fills(tetrahedralize(surface), surface)
+        @test nnodes(m) > nnodes(surface)
+        @test Set(Set.(first(boundary_faces(m.tets)))) == Set(Set.(eachcol(surface.tris)))
     end
     # Rotated prisms with holes: the walls are not exactly flat, and stay as they are.
     for (name, inside) in (("brep_plane190_transform_hole", 0.75), ("brep_plane190_transform_exact_hole", 0.75),

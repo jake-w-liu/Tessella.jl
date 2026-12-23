@@ -3,12 +3,11 @@ using Tessella
 import Tessella.MeshTypes as MT
 
 # Boundary recovery fills a closed triangulated surface with tetrahedra whose
-# boundary faces are exactly the given triangles. The surfaces below force
-# every stage: none (convex, Delaunay-conforming), flips (a torus whose quads
-# take the other diagonal), cavity refills (exactly coplanar grids), nested
-# shells, and inputs that are not a valid boundary.
+# boundary faces are exactly the given triangles. The surfaces below need nothing
+# (convex), flips and vertices inside (a torus whose quads take the other
+# diagonal, exactly coplanar grids), have a cavity, or are no valid boundary.
 
-const BRT = Tessella.BoundaryRecovery
+const keep_surface = Tessella.Mesh3D._keep_surface_fill
 
 function brt_matrix(points, triangles)
     coords = Matrix{Float64}(undef, 3, length(points))
@@ -134,81 +133,43 @@ function brt_conforms(coords, tris, mesh)
 end
 
 @testset "boundary recovery" begin
-    @testset "a single tetrahedron" begin
-        coords, tris = brt_matrix([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
-                                  [(1, 3, 2), (1, 2, 4), (2, 3, 4), (1, 4, 3)])
-        mesh, reason, stats = BRT.recover_boundary_flips(coords, tris)
+    point_inside = first(brt_box(1)) |> corners -> hcat(corners, [0.5, 0.5, 0.5])
+    outer, outer_tris = brt_box(4)
+    inner, inner_tris = brt_box(3; lo=0.25, hi=0.75, flip=true)
+    tetrahedron = brt_matrix([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
+                             [(1, 3, 2), (1, 2, 4), (2, 3, 4), (1, 4, 3)])
+    # `most` is the largest number of vertices the recovery may add.
+    @testset "$name" for (name, (coords, tris), most) in (
+            ("a single tetrahedron", tetrahedron, 0),
+            ("a convex surface", brt_icosphere(2), 0),
+            ("a torus with edges that are not Delaunay", brt_torus(12, 6), 4),
+            ("a finer torus", brt_torus(60, 30), 80),
+            ("exactly coplanar vertices", brt_box(3), 12),
+            ("more coplanar vertices", brt_box(12), 20),
+            ("a cavity", (hcat(outer, inner), hcat(outer_tris, inner_tris .+ Int32(size(outer, 2)))), 4),
+            ("a vertex inside", (point_inside, last(brt_box(1))), 0))
+        mesh, reason = keep_surface(coords, tris)
         @test reason == ""
-        @test MT.ntets(mesh) == 1 && stats.steiner == 0
-        @test brt_conforms(coords, tris, mesh)
-    end
-
-    @testset "convex surface needs no recovery" begin
-        coords, tris = brt_icosphere(1)
-        mesh, reason, stats = BRT.recover_boundary_flips(coords, tris)
-        @test reason == ""
-        @test stats.missing_edges == 0 && stats.missing_faces == 0 && stats.steiner == 0
         @test brt_conforms(coords, tris, mesh)
         @test brt_signed_volume(mesh.coords, mesh.tets) ≈ abs(brt_signed_volume(coords, tris)) rtol = 1e-12
-    end
-
-    @testset "non-convex surface with non-Delaunay edges" begin
-        coords, tris = brt_torus(12, 6)
-        mesh, reason, stats = BRT.recover_boundary_flips(coords, tris)
-        @test reason == ""
-        @test stats.missing_edges > 0
-        @test brt_conforms(coords, tris, mesh)
-        @test brt_signed_volume(mesh.coords, mesh.tets) ≈ abs(brt_signed_volume(coords, tris)) rtol = 1e-12
-        # Added vertices are interior: they follow the input rows and no
-        # boundary face uses them.
-        @test size(mesh.coords, 2) == size(coords, 2) + stats.steiner
-    end
-
-    @testset "exactly coplanar vertices" begin
-        coords, tris = brt_box(3)
-        mesh, reason, stats = BRT.recover_boundary_flips(coords, tris)
-        @test reason == ""
-        @test brt_conforms(coords, tris, mesh)
-        @test brt_signed_volume(mesh.coords, mesh.tets) ≈ 1.0 rtol = 1e-12
-        # The result does not depend on anything but the input.
-        again, _, _ = BRT.recover_boundary_flips(coords, tris)
-        @test again.tets == mesh.tets && again.coords == mesh.coords
-    end
-
-    @testset "a cavity is not filled" begin
-        outer, outer_tris = brt_box(2)
-        inner, inner_tris = brt_box(1; lo=0.25, hi=0.75, flip=true)
-        coords = hcat(outer, inner)
-        tris = hcat(outer_tris, inner_tris .+ Int32(size(outer, 2)))
-        mesh, reason, _ = BRT.recover_boundary_flips(coords, tris)
-        @test reason == ""
-        @test brt_conforms(coords, tris, mesh)
-        @test brt_signed_volume(mesh.coords, mesh.tets) ≈ 1.0 - 0.125 rtol = 1e-12
-    end
-
-    @testset "a vertex inside the surface becomes an interior vertex" begin
-        coords, tris = brt_box(1)
-        coords = hcat(coords, [0.5, 0.5, 0.5])
-        mesh, reason, _ = BRT.recover_boundary_flips(coords, tris)
-        @test reason == ""
-        @test brt_conforms(coords, tris, mesh)
-        @test any(==(Int32(size(coords, 2))), mesh.tets)
+        @test size(coords, 2) <= size(mesh.coords, 2) <= size(coords, 2) + most
+        @test Set(mesh.tets) == Set(axes(mesh.coords, 2))
+        # The same cells at every size, and again.
+        for scale in (1.0, 2.0^-300, 2.0^300)
+            other, _ = keep_surface(coords .* scale, tris)
+            @test other.tets == mesh.tets && other.coords == mesh.coords .* scale
+        end
     end
 
     @testset "inputs that are not a boundary are refused with a reason" begin
         coords, tris = brt_box(1)
-        mesh, reason, _ = BRT.recover_boundary_flips(coords, tris[:, 1:end-1])
-        @test mesh === nothing && occursin("not closed", reason)
-
         doubled = hcat(coords, coords[:, 1])
-        mesh, reason, _ = BRT.recover_boundary_flips(doubled, tris)
-        @test mesh === nothing && occursin("share coordinates", reason)
-
-        mesh, reason, _ = BRT.recover_boundary_flips(coords, hcat(tris, tris[:, 1]))
-        @test mesh === nothing && occursin("duplicate facet", reason)
-
+        for (points, triangles, words) in ((coords, tris[:, 1:end-1], "bounded by the whole"), (doubled, tris, "same coordinates"),
+                (coords, hcat(tris, tris[:, 1]), "overlapping facets"), (coords[:, 1:3], tris[:, 1:1], "four vertices"))
+            mesh, reason = keep_surface(points, triangles)
+            @test mesh === nothing && occursin(words, reason)
+        end
         bad = copy(coords); bad[1, 1] = NaN
-        mesh, reason, _ = BRT.recover_boundary_flips(bad, tris)
-        @test mesh === nothing && occursin("nonfinite", reason)
+        @test_throws DomainError keep_surface(bad, tris)
     end
 end

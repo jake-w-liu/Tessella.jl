@@ -305,6 +305,21 @@ end
     @test (length(A.mesh.get_nodes()[1]), length(A.mesh.get_elements_by_type(2)[1])) == (123, 212)
 end
 
+# Mesh.SmoothRatio bounds how fast the size grows along a curve of any kind.
+# The numbers of interior nodes are Gmsh 4.15.2's for the ratios 1.05, 1.2, 1.8.
+@testset "SmoothRatio on a $(nameof(kernel)) $kind" for (kernel, kind, counts) in (
+        (A.model.geo, "circle", [15, 14, 9]), (occ, "circle", [15, 14, 9]),
+        (A.model.geo, "spline", [50, 35, 20]), (occ, "bspline", [41, 34, 18]))
+    @test counts == map((1.05, 1.2, 1.8)) do ratio
+        fresh()
+        at(x, y, h) = kernel === occ ? occ.add_point(x, y, 0; meshSize=h) : kernel.add_point(x, y, 0, h)
+        kind == "circle" ? kernel.add_circle_arc(at(1, 0, 0.02), at(0, 0, 1), at(0, 1, 1)) :
+            getproperty(kernel, Symbol("add_", kind))([at(0, 0, 0.02), at(1, 1, 1), at(3, 0, 1), at(5, 1, 1)])
+        kernel.synchronize(); A.option("Mesh.SmoothRatio", ratio); A.mesh.generate(1)
+        return length(A.mesh.get_nodes(1, only(A.model.get_entities(1))[2])[1])
+    end |> collect
+end
+
 # The parameter of a closed circle that starts at `a` runs from the periodic
 # image of `a`, over 2π minus an ulp for -6.986. Prism seams, top circles and
 # torus meridians have to follow that start.

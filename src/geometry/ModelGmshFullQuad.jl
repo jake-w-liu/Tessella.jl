@@ -305,13 +305,8 @@ function _gmsh_fullquad_forced(forced,quad_input)
         if drop===nothing
             output[curve]=list;continue
         end
-        kept=Float64[]
-        for value in list
-            any(d->isequal(value,d) ||
-                abs(value-d)<=128eps(Float64)*max(1.0,abs(value),abs(d)),drop) &&
-                continue
-            push!(kept,value)
-        end
+        tolerance=128eps(Float64)*maximum(abs,list;init=0.0)
+        kept=[value for value in list if !any(d->abs(value-d)<=tolerance,drop)]
         isempty(kept) || (output[curve]=kept)
     end
     return output

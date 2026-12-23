@@ -50,7 +50,7 @@
 # through both phases so surface-phase merges still invalidate the receipt.
 #
 # A second serial-threading detail has no Surface analogue: the shared
-# `_ModelMesh1DOptions.random_state` Ref seeds `ModelNativeInitialTet`'s
+# `_ModelMesh1DOptions.random_state` Ref seeds `InitialTet`'s
 # perturbation kernel on the native lower-authority fill (`native_input`) and
 # advances by a draw count dependent on that unit's geometry, so later
 # Regions can never replay the serial seed chain out of order.  This mirrors
@@ -109,7 +109,7 @@ struct _ParallelVolumeWork
     # produce must never need a serial arm's just-emitted product.
     deps::Vector{Tuple{Int,Int32}}
     # Predicted consumer of the shared `Mesh.RandomSeed` ledger — the
-    # `ModelNativeInitialTet` kernel or a native hybrid fill.  Detached
+    # `InitialTet` kernel or a native hybrid fill.  Detached
     # consumers enter at a speculated ledger seed (see the header note);
     # the merge-time seed-ledger check stays the authority.
     may_consume::Bool
@@ -200,19 +200,19 @@ function _parallel_volume_serial_writes(m::GeoModel,tag::Int,caller)
     boundary=try
         Model._model_volume_boundary_surfaces(m,tag,caller)
     catch err
-        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
         return nothing
     end
     return try
         _parallel_volume_footprint(m,tag,boundary)
     catch err
-        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
         nothing
     end
 end
 
 # The `Mesh.RandomSeed` ledger is a linear congruential generator
-# (`state = state*214013 + 2531011`, `ModelNativeInitialTet.rand!`), an
+# (`state = state*214013 + 2531011`, `InitialTet.rand!`), an
 # affine map mod 2^32 — so `n` applications compose to
 # `A*state + C` computable in O(log n) squarings.  That makes a detached
 # consumer's serial entry seed a closed form of the draws its merge-order
@@ -234,11 +234,10 @@ end
 
 # Predicted shared-`Mesh.RandomSeed` ledger draw of one Region's serial
 # produce — or of the same produce run detached.  `UInt32(0)` = provably
-# kernel-free: the `ModelNativeInitialTet` kernel runs only under the
+# kernel-free: the `InitialTet` kernel runs only under the
 # native-initial fill (`native_input` — every boundary Surface resolving to
-# an actual entity-data product through `_model_mesh_product`, modulo
-# factory carve-outs) and the per-Region native hybrid path; analytic
-# factory surfaces through `tetrahedralize` draw no numbers.  A positive count = `3*count+1`, the native kernel's
+# an actual entity-data product through `_model_mesh_product`) and the
+# per-Region native hybrid path.  A positive count = `3*count+1`, the native kernel's
 # three perturbation draws per input row (row count = the born-UID union of
 # the boundary and embedded products the fill joins) plus the first
 # `random_cell!` seed — a LOWER bound, since dead-pick/walk retries inside
@@ -249,39 +248,28 @@ end
 # serially, so a wrong guess only costs the detached produce.
 function _parallel_volume_pred_draws(m::GeoModel,input,tag::Int,boundary,caller)
     volumes=get(m.volumes,tag,nothing)
-    # `explicit_geometry===nothing` — implicit factory solids and empty shell
-    # lists never build the PLC-joined boundary, so the kernel cannot run.
-    (volumes===nothing || isempty(volumes) ||
-        Model._implicit_volume_surface(m,tag)) && return UInt32(0)
-    factory=try
-        Model._model_factory_volume_encoding(m,tag)
-    catch err
-        err isa InterruptException && rethrow()
-        return nothing
-    end
+    (volumes===nothing || isempty(volumes)) && return UInt32(0)
     # The per-Region hybrid constructor is probed ahead of the explicit shell
     # and drives the same kernel — but its input row count expands inside
     # `_model_native_hybrid_quad_plan`, which this table does not replicate.
-    if !factory
-        complete=true;quads=false
-        for signed in boundary
-            product=get(input.products,(2,Int32(abs(signed))),nothing)
-            product===nothing && (complete=false;break)
-            for block in product.blocks
-                block.msh in (2,3) || (complete=false;break)
-                quads|=block.msh==3 && !isempty(block.nodes)
-            end
-            complete || break
+    complete=true;quads=false
+    for signed in boundary
+        product=get(input.products,(2,Int32(abs(signed))),nothing)
+        product===nothing && (complete=false;break)
+        for block in product.blocks
+            block.msh in (2,3) || (complete=false;break)
+            quads|=block.msh==3 && !isempty(block.nodes)
         end
-        if complete && quads
-            hybrid=try
-                Model._model_native_hybrid_volume_input(m,tag,input,caller)
-            catch err
-                err isa InterruptException && rethrow()
-                return nothing
-            end
-            hybrid===nothing || return nothing
+        complete || break
+    end
+    if complete && quads
+        hybrid=try
+            Model._model_native_hybrid_volume_input(m,tag,input,caller)
+        catch err
+            err isa ArgumentError || rethrow()
+            return nothing
         end
+        hybrid===nothing || return nothing
     end
     # `native_identity` holds when every boundary Surface supplies an actual
     # authority product (`_model_mesh_product` rebinds each to a MixedMesh
@@ -300,33 +288,13 @@ function _parallel_volume_pred_draws(m::GeoModel,input,tag::Int,boundary,caller)
             Model._model_mesh_product(input,2,abs(signed);caller,
                 producer_order=true)
         catch err
-            err isa InterruptException && rethrow()
+            err isa ArgumentError || rethrow()
             return nothing
         end
         product===nothing && return nothing
         product isa MixedMesh && product.entity_data!==nothing ||
             return nothing
         union!(tags,product.entity_data.external_node_tags)
-    end
-    if factory
-        # `native_input` needs `!factory_encoding || factory_constraints`: a
-        # factory-encoded shell only takes the native path when the Region or
-        # a declared Surface carries embedded entities.
-        constraints=!isempty(get(m.embeds,(3,tag),NTuple{2,Int}[]))
-        if !constraints
-            surfaces=Set{Int}(abs.(boundary))
-            for surface in surfaces
-                nested=try
-                    Model._model_surface_embedding_tags(m,surface,caller)
-                catch err
-                    err isa InterruptException && rethrow()
-                    return nothing
-                end
-                (isempty(nested[1]) && isempty(nested[2])) ||
-                    (constraints=true;break)
-            end
-        end
-        constraints || return UInt32(0)
     end
     # `_model_native_initial_embedded_input` unions the same born UIDs of
     # every entity embedded in the Region into the kernel's input rows.
@@ -335,7 +303,7 @@ function _parallel_volume_pred_draws(m::GeoModel,input,tag::Int,boundary,caller)
             Model._model_mesh_product(input,dim,entity;caller,
                 producer_order=true)
         catch err
-            err isa InterruptException && rethrow()
+            err isa ArgumentError || rethrow()
             return nothing
         end
         product isa MixedMesh && product.entity_data!==nothing ||
@@ -360,7 +328,7 @@ function _parallel_volume_serial_draws(m::GeoModel,input,tag::Int,caller)
     boundary=try
         Model._model_volume_boundary_surfaces(m,tag,caller)
     catch err
-        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
         return nothing
     end
     surfaces=Set{Int}(abs.(boundary))
@@ -434,7 +402,7 @@ function _parallel_volume_prepare_workers(m::GeoModel, volume_tags, input, calle
         boundary=try
             Model._model_volume_boundary_surfaces(m,tag,caller)
         catch err
-            err isa InterruptException && rethrow()
+            err isa ArgumentError || rethrow()
             continue
         end
         surfaces=Set{Int}(abs.(boundary))
@@ -456,7 +424,7 @@ function _parallel_volume_prepare_workers(m::GeoModel, volume_tags, input, calle
         footprint=try
             _parallel_volume_footprint(m,tag,boundary)
         catch err
-            err isa InterruptException && rethrow()
+            err isa ArgumentError || rethrow()
             continue
         end
         draws=_parallel_volume_pred_draws(m,input,tag,boundary,caller)

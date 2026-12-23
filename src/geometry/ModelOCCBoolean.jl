@@ -1760,17 +1760,13 @@ function _model_occ_boolean_framed(m::GeoModel,op::Symbol,odt,tdt,
     sm.next_tag[3]=max(sm.next_tag[3],maximum(keys(sm.surfaces);init=0))
     sm.next_tag[4]=max(sm.next_tag[4],maximum(keys(sm.volumes);init=0))
     # operand bounds, for the sanity check of the result
-    obounds=Any[try
-            _brep_shell_bounds(sm,t,caller)
-        catch
-            nothing
-        end for t in in_tags]
+    obounds=[_model_volume_bounds(sm,t,caller) for t in in_tags]
     # the operands' faces, as the engine is about to replace them
     osigs=[_occ_volume_face_sigs(sm,t) for t in in_tags]
     image=Vector{Int}[]
     out=boolean_volumes_multi!(sm,op,obj_tags,tool_tags;
         tag=explicit,remove_object=removeObject,remove_tool=removeTool,
-        caller=caller,image_out=image,msg_out=msg_out,snapshots=false,
+        caller=caller,image_out=image,msg_out=msg_out,natural=true,
         fresh_floor=op===:union ? 0 : max(maximum(in_tags),explicit))
     # explicit-tag corner: the sole result is an unmodified operand kept in
     # place — upstream's `_multiBind` reports its own tag rather than the
@@ -1936,7 +1932,7 @@ end
 # once returned one of them unchanged; this raises instead. Volumes that cannot
 # be measured are not checked.
 function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
-                                   caller;obounds=Any[])
+                                   caller;obounds=NTuple{6,Float64}[])
     all(isfinite,omass) || return nothing
     vol(id)=try
         id==0 ? NaN :
@@ -1978,7 +1974,7 @@ function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
     # around it: the one's box must hold the other's
     btol=1e-7*cbrt(scale)
     inbox(a,b)=all(a[k]>=b[k]-btol && a[k+3]<=b[k+3]+btol for k in 1:3)
-    if ok && length(obounds)==length(omass) && !any(isnothing,obounds) &&
+    if ok && length(obounds)==length(omass) &&
             (op===:union || op===:intersection)
         objects=1:nobj;tools=nobj+1:length(omass)
         for i in eachindex(omass)

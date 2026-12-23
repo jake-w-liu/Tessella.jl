@@ -249,6 +249,8 @@ function msh_spec(msh::Integer)
     end
     return s
 end
+# The spec, or `nothing` for a type without a fixed number of nodes or an unknown one.
+_msh_spec_or_nothing(msh::Integer)=get(_MSH_CATALOG_LOOKUP,_msh_tag(msh,"msh_spec"),nothing)
 """Return the fixed number of local nodes for a Gmsh numeric type."""
 msh_num_nodes(msh::Integer)=msh_spec(msh).nnodes
 """Return the topological dimension for a Gmsh numeric type."""

@@ -316,9 +316,7 @@ and each point is moved at most once per call, matching Gmsh's per-statement
 transformed-point set. Compact volume encodings are updated when the transform
 is representable (isotropic for spheres; axis-perpendicular isotropic for
 cylinders and cones; recomputed corners for materialized `add_box!` volumes)
-and are discarded with the shell topology preserved otherwise. Boolean operand
-snapshots are transformed with the result; snapshots recorded for other
-Booleans stay untouched, matching Gmsh's operation-time snapshot semantics. A
+and are discarded with the shell topology preserved otherwise. A
 coincident-entity coherence merge runs afterwards. The call is atomic:
 non-representable transforms and non-finite results leave the model unchanged.
 """
@@ -872,16 +870,6 @@ function _plan_volume_transform(m::GeoModel, tag::Int, t::_AffineTransform,
         return (dict=:cones,tag=tag,
                 record=(center=tr.center,axis=tr.axis,r1=rec.r1*tr.perp,
                         r2=rec.r2*tr.perp,height=tr.height))
-    elseif haskey(m.booleans,tag)
-        rec=m.boolean_operands[tag]
-        record=if rec isa Tuple{Mesh,Mesh}
-            (_transform_mesh_snapshot(rec[1],t,caller),
-             _transform_mesh_snapshot(rec[2],t,caller))
-        else
-            merge(rec,(meshes=[_transform_mesh_snapshot(snap,t,caller)
-                               for snap in rec.meshes],))
-        end
-        return (dict=:boolean_operands,tag=tag,record=record)
     else
         return (dict=nothing,tag=tag,record=nothing)
     end
@@ -891,20 +879,6 @@ function _apply_volume_plan!(m::GeoModel, plan)
     plan.dict===nothing && return nothing
     getfield(m,plan.dict)[plan.tag]=plan.record
     return nothing
-end
-
-_transform_mesh_snapshot(snap::_BooleanSnapshotFailure,t::_AffineTransform,caller)=snap
-
-function _transform_mesh_snapshot(mesh::Mesh, t::_AffineTransform, caller)
-    coords=Matrix{Float64}(undef,3,size(mesh.coords,2))
-    for i in axes(mesh.coords,2)
-        coords[:,i].=_finite_result(
-            _occ_trsf_apply(
-                t,(mesh.coords[1,i],mesh.coords[2,i],mesh.coords[3,i])),
-            caller)
-    end
-    return Mesh(coords; segs=mesh.segs,tris=mesh.tris,tets=mesh.tets,
-                seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,tet_tag=mesh.tet_tag)
 end
 
 function _linear_det(L::NTuple{9,Float64})
@@ -1712,13 +1686,7 @@ function _duplicate_volume!(m::GeoModel, src::Int, caller, memo=nothing)
     haskey(m.cylinders,src) && (m.cylinders[t]=m.cylinders[src])
     haskey(m.spheres,src) && (m.spheres[t]=m.spheres[src])
     haskey(m.cones,src) && (m.cones[t]=m.cones[src])
-    if haskey(m.booleans,src)
-        m.booleans[t]=m.booleans[src]
-        m.boolean_operands[t]=m.boolean_operands[src]
-        # the copy owns its own shells — a component-linked source copies as a
-        # self-linked component volume, not a second reference to src's link
-        haskey(m.boolean_components,src) && (m.boolean_components[t]=t)
-    end
+    haskey(m.booleans,src) && (m.booleans[t]=m.booleans[src])
     return t
 end
 

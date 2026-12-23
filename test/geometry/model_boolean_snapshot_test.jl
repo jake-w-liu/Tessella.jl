@@ -1,6 +1,7 @@
 using Test
 using Tessella
-using Tessella.MeshTypes: bounding_box, mesh_crc, node, ntets, tet_volume, validate
+using Tessella.MeshTypes: mesh_crc, node, ntets, tet_volume, validate
+using Tessella.Model: model_bounding_box
 
 function _snapshot_volume(mesh)
     validate(mesh).ok || error("Boolean snapshot test produced an invalid volume mesh")
@@ -17,7 +18,6 @@ end
     add_box!(model,0,0,0,1,1,1;tag=2)
     @test boolean_volumes!(model,:difference,1,2;tag=3)==3
     @test model.booleans[3]==(op=:difference,a=1,b=2)
-    @test haskey(model.boolean_operands,3)
 
     original=mesh_model_volume(model,3)
     original_crc=mesh_crc(original)
@@ -59,7 +59,6 @@ end
 
     @test Tessella.Model._remove_volume_entity!(model,3)
     @test !haskey(model.booleans,3)
-    @test !haskey(model.boolean_operands,3)
     @test !haskey(model.embeds,(3,3))
     @test model.physical[(3,12)]==[6]
     @test model.physical_names[(3,12)]=="nested source"
@@ -70,8 +69,7 @@ end
     add_cone!(model,50,0,0,0,0,1,1,0;tag=3)
     @test !haskey(model.box_extents,1)
     @test haskey(model.spheres,1)
-    @test bounding_box(Tessella.Model._volume_surface(model,1))==
-          ((29.0,-1.0,-1.0),(31.0,1.0,1.0))
+    @test model_bounding_box(model,3,1)==(29.0,-1.0,-1.0,31.0,1.0,1.0)
 
     reused_source=mesh_model_volume(model,5)
     @test _snapshot_volume(reused_source)≈0.5 atol=1e-12
@@ -79,40 +77,13 @@ end
 
     stable_volumes=deepcopy(model.volumes)
     stable_booleans=copy(model.booleans)
-    stable_operands=copy(model.boolean_operands)
     stable_next_tag=copy(model.next_tag)
     @test_throws ArgumentError boolean_volumes!(model,:difference,1,999;tag=7)
     @test_throws ArgumentError boolean_volumes!(model,:difference,1,2;tag=6)
     @test_throws ArgumentError boolean_volumes!(model,:xor,1,2;tag=7)
     @test model.volumes==stable_volumes
     @test model.booleans==stable_booleans
-    @test model.boolean_operands==stable_operands
     @test model.next_tag==stable_next_tag
-
-    damaged=deepcopy(model)
-    delete!(damaged.boolean_operands,5)
-    damaged_next_tag=copy(damaged.next_tag)
-    err=try
-        mesh_model_volume(damaged,5)
-        nothing
-    catch caught
-        caught
-    end
-    @test err isa ArgumentError
-    @test occursin("Boolean Volume[5] has no owned operand snapshot",
-                   sprint(showerror,err))
-    err=try
-        boolean_volumes!(damaged,:union,5,6;tag=7)
-        nothing
-    catch caught
-        caught
-    end
-    @test err isa ArgumentError
-    @test occursin("recreate the Boolean in a fresh GeoModel",sprint(showerror,err))
-    @test !haskey(damaged.volumes,7)
-    @test !haskey(damaged.booleans,7)
-    @test !haskey(damaged.boolean_operands,7)
-    @test damaged.next_tag==damaged_next_tag
 end
 
 @testset "same-domain merge — coincident boxes collapse doubled faces" begin
@@ -181,11 +152,7 @@ end
         execute_geo(path;mesh_dim=3)
     end
     @test sort!(collect(keys(nested.model.volumes)))==[5]
-    # Typed OCC operands publish the final shell directly. The scratch
-    # model's operand snapshots must not survive either Delete operation.
     @test isempty(nested.model.booleans)
-    @test isempty(nested.model.boolean_operands)
-    @test isempty(nested.model.boolean_components)
     expected=[(d,t) for (d,n) in ((0,8),(1,12),(2,6)) for t in 1:n]
     push!(expected,(3,5))
     @test Tessella.Model.model_entities(nested.model)==expected

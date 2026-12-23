@@ -293,7 +293,7 @@ function _model_mesh_emitted_scope(m,tag)
         return params.recombine && params.quad_to_tri===:none
     end
     haskey(m.volumes,tag) && !isempty(m.volumes[tag]) &&
-        !haskey(m.meshing.transfinite_volumes,tag) && !_implicit_volume_surface(m,tag)
+        !haskey(m.meshing.transfinite_volumes,tag)
 end
 
 function _model_mesh_emitted_projection(m,mesh,dimension,tag,receipt,caller)

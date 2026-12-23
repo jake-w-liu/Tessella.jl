@@ -302,18 +302,10 @@ function _model_removal_state(
     spheres=copy(m.spheres)
     cones=copy(m.cones)
     booleans=copy(m.booleans)
-    boolean_operands=copy(m.boolean_operands)
-    boolean_components=copy(m.boolean_components)
     for tag in removed_tags[4]
-        for encoding in (box_extents,cylinders,spheres,cones,
-                         booleans,boolean_operands,boolean_components)
+        for encoding in (box_extents,cylinders,spheres,cones,booleans)
             delete!(encoding,tag)
         end
-    end
-    # a removed primary's component volumes become self-linked — their own
-    # shells and operand snapshots carry everything the link needs
-    for (k,v) in collect(boolean_components)
-        v in removed_tags[4] && (boolean_components[k]=k)
     end
 
     discrete=Dict{Tuple{Int,Int},DiscreteEntity}()
@@ -376,8 +368,8 @@ function _model_removal_state(
             surface_loops,volumes,
             entity_names,entity_visibility,entity_colors,physical,physical_names,
             entity_physicals,
-            box_extents,cylinders,spheres,cones,booleans,boolean_operands,
-            boolean_components,periodic,embeds,discrete)
+            box_extents,cylinders,spheres,cones,booleans,
+            periodic,embeds,discrete)
 end
 
 """
@@ -389,7 +381,7 @@ or embedding source are skipped. With `recursive=true`, each removed entity's
 explicit boundary is processed down to Points; embedded entities are not boundaries.
 
 Entity names, visibility, colors, Physical memberships, embedding targets, periodic
-relations, native solid encodings, and Boolean-result snapshots owned by removed
+relations, and native solid encodings owned by removed
 entities are cleaned up. Empty Physical groups and their names are removed,
 construction loops that would dangle are discarded, and automatic tag counters
 remain monotonic. Materialized Volumes — `add_box!` shells and OCC Boolean
@@ -434,8 +426,6 @@ function remove_entities!(m::GeoModel,dim_tags,recursive=false)
     m.spheres=state.spheres
     m.cones=state.cones
     m.booleans=state.booleans
-    m.boolean_operands=state.boolean_operands
-    m.boolean_components=state.boolean_components
     m.periodic=state.periodic
     m.embeds=state.embeds
     m.discrete=state.discrete
@@ -645,8 +635,6 @@ function _geo_delete_entities!(m::GeoModel,dim_tags;recursive::Bool=false)
     m.spheres=state.spheres
     m.cones=state.cones
     m.booleans=state.booleans
-    m.boolean_operands=state.boolean_operands
-    m.boolean_components=state.boolean_components
     m.periodic=state.periodic
     m.embeds=state.embeds
     m.discrete=state.discrete
@@ -687,7 +675,7 @@ function _geo_reset_model_geometry!(m::GeoModel)
     empty!(m.entity_visibility);empty!(m.entity_colors)
     empty!(m.physical);empty!(m.entity_physicals)
     empty!(m.box_extents);empty!(m.cylinders);empty!(m.spheres);empty!(m.cones)
-    empty!(m.booleans);empty!(m.boolean_operands);empty!(m.boolean_components)
+    empty!(m.booleans)
     empty!(m.periodic);empty!(m.embeds);empty!(m.discrete)
     meshing=m.meshing
     empty!(meshing.periodic_uid_history)

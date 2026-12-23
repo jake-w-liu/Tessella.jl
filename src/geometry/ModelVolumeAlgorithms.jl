@@ -450,7 +450,7 @@ function _model_embedded_volume_fill(surface::Mesh,input::Mesh,embedded::_Volume
         births===nothing || _model_native_volume_cell_births!(births,group_fill)
         return group_fill,cover
     end
-    kernel=Ref{ModelNativeInitialTet.Kernel}()
+    kernel=Ref{InitialTet.Kernel}()
     _model_native_initial_delaunay_fill(input,order,options,caller;
         births,kernel_output=kernel)
     fill,pieces=_model_native_tetgen_br_fill(input,order,kernel[],caller;cover,tetgen_flip,tetgen_surface)
@@ -469,9 +469,8 @@ function _model_embedded_volume_fill(surface::Mesh,input::Mesh,embedded::_Volume
 end
 
 # The initial cells of a Volume. Gmsh's TetGen step makes them, for the whole connected
-# group (`group_fill`) or for this Volume. An input that the step declines goes through
-# the flip recovery, which keeps the triangles of the surface as well, and only if they
-# cannot be kept through the exact recovery, which divides them.
+# group (`group_fill`) or for this Volume. Where it cannot keep the triangles of the
+# surface, the exact recovery divides them.
 function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
                                            node_order=nothing,initial_surface=surface,options=nothing,births=nothing,
                                            tetgen_flip=nothing,validated=nothing,
@@ -486,21 +485,18 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         births===nothing || _model_native_volume_cell_births!(births,group_fill)
         return group_fill
     end
-    if node_order!==nothing
-        kernel=Ref{ModelNativeInitialTet.Kernel}()
-        _model_native_initial_delaunay_fill(initial_surface,node_order,options,caller;
-            births,kernel_output=kernel)
-        fill,_=_model_native_tetgen_br_fill(initial_surface,node_order,kernel[],caller;
-            tetgen_flip,tetgen_surface)
-        if fill!==nothing && fits(fill)
-            births===nothing || (nnodes(fill)>nnodes(initial_surface) ?
-                _model_native_volume_rebind!(births,fill) :
-                _model_native_volume_cell_births!(births,fill))
-            return fill
-        end
+    order=node_order===nothing ? collect(1:nnodes(initial_surface)) : node_order
+    kernel=Ref{InitialTet.Kernel}()
+    _model_native_initial_delaunay_fill(initial_surface,order,options,caller;
+        births,kernel_output=kernel)
+    fill,_=_model_native_tetgen_br_fill(initial_surface,order,kernel[],caller;
+        tetgen_flip,tetgen_surface)
+    if fill!==nothing && fits(fill)
+        births===nothing || (nnodes(fill)>nnodes(initial_surface) ?
+            _model_native_volume_rebind!(births,fill) :
+            _model_native_volume_cell_births!(births,fill))
+        return fill
     end
-    fill,=recover_boundary_flips(initial_surface.coords,surface.tris)
-    fill!==nothing && fits(fill) && return fill
     validated===nothing || (validated[]=false)
     try
         return _recover_boundary_exact(surface)

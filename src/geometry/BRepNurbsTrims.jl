@@ -1005,7 +1005,8 @@ function _pcurve2d_curve(entities,pc,caller)
         d=_step_dir2d(entities,vec.args[i2])
         d===nothing && return nothing
         # The VECTOR magnitude is the line's parametric speed.
-        mag=try Float64(vec.args[end]) catch; return nothing end
+        vec.args[end] isa Real || return nothing
+        mag=Float64(vec.args[end])
         (isfinite(mag) && mag!=0.0) || return nothing
         return _Pcurve2d(:line,p,(d[1]*mag,d[2]*mag),0,Float64[],
                          NTuple{2,Float64}[],Float64[])

@@ -286,10 +286,6 @@ end
 
 function _model_identity_volume_state(
     m::GeoModel,old_tag::Int,new_tag::Int,caller::AbstractString)
-    haskey(m.booleans,old_tag)==haskey(m.boolean_operands,old_tag) ||
-        throw(ErrorException(
-            "$caller: Boolean Volume[$old_tag] has inconsistent snapshot ownership; " *
-            "rebuild the model"))
     volumes=_model_identity_rekey(
         m.volumes,old_tag,new_tag,caller,"Volume";required=true)
     box_extents=_model_identity_rekey(
@@ -303,18 +299,8 @@ function _model_identity_volume_state(
     # Boolean operand tags are historical operation-time provenance, not live refs.
     booleans=_model_identity_rekey(
         m.booleans,old_tag,new_tag,caller,"Boolean encoding")
-    boolean_operands=_model_identity_rekey(
-        m.boolean_operands,old_tag,new_tag,caller,"Boolean operand snapshot")
-    boolean_components=_model_identity_rekey(
-        m.boolean_components,old_tag,new_tag,caller,"Boolean component link")
-    # component links reference the primary result volume's tag — follow it
-    for (k,v) in collect(boolean_components)
-        v==old_tag && (boolean_components[k]=new_tag)
-    end
     return (volumes=volumes,box_extents=box_extents,cylinders=cylinders,
-            spheres=spheres,cones=cones,booleans=booleans,
-            boolean_operands=boolean_operands,
-            boolean_components=boolean_components)
+            spheres=spheres,cones=cones,booleans=booleans)
 end
 
 """
@@ -425,8 +411,6 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
         m.spheres=dimension_state.spheres
         m.cones=dimension_state.cones
         m.booleans=dimension_state.booleans
-        m.boolean_operands=dimension_state.boolean_operands
-        m.boolean_components=dimension_state.boolean_components
     end
     m.entity_names=entity_names
     m.entity_visibility=entity_visibility
@@ -679,7 +663,6 @@ function _model_identity_meshing(
     migrated.cross_field_closest_point=attributes.cross_field_closest_point
     migrated.algorithm_2d=attributes.algorithm_2d
     migrated.algorithm_3d=attributes.algorithm_3d
-    migrated.conforming_solids=attributes.conforming_solids
     migrated.attached=_model_identity_discrete_map(
         attributes.attached,m,dimension,old_tag,new_tag)
     migrated.native_geo_kernel=deepcopy(attributes.native_geo_kernel)

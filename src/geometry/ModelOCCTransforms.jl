@@ -203,7 +203,7 @@ function _model_occ_transform_sector(rec,t::_AffineTransform,caller,what)
 end
 
 # GEO-bound volume encodings (`add_box!`/`add_cylinder!`-family records and
-# native Boolean snapshots) live on the model, not the kernel — re-derive the
+# native Boolean records) live on the model, not the kernel — re-derive the
 # transformed records so the rebound solid's re-import restores the same
 # analytic contract. Boxes travel as the raw encoding: whether the new shell
 # still forms an axis-aligned box is a post-materialization check.
@@ -217,16 +217,6 @@ function _occ_bound_geo_encodings(m::GeoModel,tag::Int,t,caller)
         _model_occ_transform_primitive(m.cones[tag],t,caller,"Cone[$tag]"),)))
     haskey(m.box_extents,tag) && (enc=merge(enc,(box=m.box_extents[tag],)))
     haskey(m.booleans,tag) && (enc=merge(enc,(booleans=m.booleans[tag],)))
-    haskey(m.boolean_components,tag) &&
-        (enc=merge(enc,(boolean_components=m.boolean_components[tag],)))
-    if haskey(m.boolean_operands,tag)
-        ops=m.boolean_operands[tag]
-        enc=merge(enc,(boolean_operands=ops isa Tuple{Mesh,Mesh} ?
-            (_transform_mesh_snapshot(ops[1],t,caller),
-             _transform_mesh_snapshot(ops[2],t,caller)) :
-            merge(ops,(meshes=[_transform_mesh_snapshot(snap,t,caller)
-                               for snap in ops.meshes],)),))
-    end
     return isempty(fieldnames(typeof(enc))) ? nothing : enc
 end
 

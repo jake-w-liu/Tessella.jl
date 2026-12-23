@@ -218,7 +218,7 @@ function _model_native_hybrid_volume_production(m,tag,constructor,options,births
     for triangle in constructor.triangles;fan=hcat(fan,collect(triangle.rows));end
     surface=Mesh(plan.coordinates;tris=fan)
     order=sortperm(plan.node_uids);inverse=invperm(order)
-    kernel=Ref{ModelNativeInitialTet.Kernel}()
+    kernel=Ref{InitialTet.Kernel}()
     _model_native_initial_delaunay_fill(surface,order,options,caller;births=work,kernel_output=kernel)
     facets=_model_native_hybrid_recovery_facets(plan,constructor,order,caller)
     curve_segments=vcat(_model_native_hybrid_curve_segments(constructor,plan.node_uids,caller),
@@ -230,11 +230,11 @@ function _model_native_hybrid_volume_production(m,tag,constructor,options,births
     kernel_facets=NTuple{3,Int32}[ntuple(slot->Int32(inverse[face[slot]]),3) for face in all_facets]
     protected_edges=Set(minmax(edge...) for edge in vcat(curve_segments,sheet.edges,csheet.edges))
     protected_faces=Set(Tuple(sort!(collect(face))) for face in all_facets)
-    interior=ModelNativeHybridInterior.recover(kernel[],facets;embedded_segments=kernel_segments,
-        embedded_facets=kernel_facets,native_region=true)
-    tets=reduce(hcat,Int32[order[row] for row in cell] for cell in interior.cells)
-    mesh=Mesh(plan.coordinates;tets=tets)
-    _model_native_volume_cell_births!(work,mesh)
+    result=TetgenBR.region(kernel[],facets;embedded=kernel_facets,segments=unique!(kernel_segments))
+    result.cover===nothing || throw(ArgumentError(
+        "$caller: Volume[$tag] needs a vertex on an embedded entity, which is not " *
+        "supported next to quadrangles"))
+    mesh=_model_native_hybrid_initial_mesh!(work,plan,order,result,result.cells)
     surface_witnesses=_model_native_hybrid_surface_witnesses(constructor)
     triangles=_model_native_hybrid_global_triangles(m,constructor.input,caller;surface_witnesses)
     seeds=_model_native_hybrid_global_size_seeds(m,constructor.input,caller;surface_witnesses)
@@ -289,6 +289,24 @@ function _model_native_hybrid_volume_production(m,tag,constructor,options,births
         constructor.input,constructor,
         _model_native_hybrid_registration_rows(constructor,plan,insertion,work.node_tags,caller),
         nothing)
+end
+
+# The initial cells on the rows of the plan. The Steiner points of the recovery follow
+# them and are vertices of the Region.
+function _model_native_hybrid_initial_mesh!(work,plan,order,result,cells)
+    count=length(order)
+    rows=zeros(Int32,length(result.mesh.xyz))
+    rows[1:count].=order
+    coords=hcat(plan.coordinates,Matrix{Float64}(undef,3,length(result.steiner)))
+    for (k,(row,point)) in enumerate(result.steiner)
+        rows[row]=Int32(count+k)
+        coords[:,count+k].=point
+    end
+    tets=Matrix{Int32}(undef,4,length(cells))
+    for (column,cell) in enumerate(cells),slot in 1:4
+        tets[slot,column]=rows[cell[slot]]
+    end
+    return _model_native_volume_rebind!(work,Mesh(coords;tets))
 end
 
 # Native boundary reconstruction creates the actual GFace Tri vectors first,

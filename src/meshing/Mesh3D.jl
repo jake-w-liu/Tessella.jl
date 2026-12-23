@@ -24,7 +24,7 @@ using ..Predicates: orient3, insphere, orient2,
                     _ThreadSlots, _thread_slot
 using ..MeshTypes: nnodes, Mesh, tet_dihedral_extrema, validate, is_closed_manifold, boundary_edges, boundary_faces, tet_signed_volume, _pinch_link_chi,
                    _tet_tables, _tet_tables_faces!, _sort_face_bucket!
-using ..BoundaryRecovery: recover_boundary_flips
+import ..InitialTet, ..TetgenBR
 using ..Elements: MixedMesh, ElementBlock,
                   _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES
 using ..MeshPointLocation: BoxTree, any_box_hit
@@ -2678,9 +2678,8 @@ Fill the volume enclosed by a triangulated `surface` with tetrahedra. The input
 must be a structurally valid triangle surface with no unreferenced nodes or
 tetrahedra. The Delaunay tetrahedralization of the vertices is the result if its cells
 inside the surface have the surface as their boundary; flat parts can then have other
-triangles between the same vertices. Otherwise the triangles are recovered with flips
-and, where needed, points strictly inside
-([`Tessella.BoundaryRecovery.recover_boundary_flips`](@ref)). When a triangle cannot be
+triangles between the same vertices. Otherwise the triangles are recovered as in Gmsh, by
+flips and, where needed, points strictly inside. When a triangle cannot be
 kept, [`recover_boundary_cdt`](@ref) divides it. The result has positive cells,
 manifold vertex links, and the complete input boundary.
 
@@ -2712,16 +2711,53 @@ function _delaunay_fill(surface::Mesh, points=NTuple{3,Float64}[])
     return to_mesh3(T; keep=_classify_by_centroid(T, surface))
 end
 
+# Runs `pass(kernel)`, a pass of TetGen as in Gmsh, on the Delaunay tetrahedralization of
+# the columns of `coords`. Gives the mesh of its cells, with the vertices that the pass
+# adds as last columns, and its result; or `nothing` and the reason when it has none.
+function _tetgen_fill(pass, coords::AbstractMatrix{Float64})
+    count = size(coords, 2)
+    count >= 4 || return nothing, "a closed surface needs at least four vertices"
+    # A power of two brings the coordinates to size 1, without rounding: products of
+    # them neither overflow nor vanish, and the result does not depend on the size.
+    power = -exponent(max(maximum(abs, coords), floatmin(Float64)))
+    points = NTuple{3,Float64}[ldexp.((x, y, z), power) for (x, y, z) in eachcol(coords)]
+    allunique(points) || return nothing, "two vertices have the same coordinates"
+    kernel = InitialTet.Kernel(points)
+    InitialTet.run!(kernel)
+    result = try
+        pass(kernel)
+    catch err
+        err isa TetgenBR.Unsupported || rethrow()
+        return nothing, err.reason
+    end
+    rows = zeros(Int32, length(result.mesh.xyz))
+    rows[1:count] .= 1:count
+    all_coords = hcat(coords, Matrix{Float64}(undef, 3, length(result.steiner)))
+    for (k, (row, point)) in enumerate(result.steiner)
+        rows[row] = count + k
+        all_coords[:, count+k] .= ldexp.(point, -power)
+    end
+    return Mesh(all_coords; tets=Int32[rows[cell[i]] for i in 1:4, cell in result.cells]), result
+end
+_facet_rows(tris) = NTuple{3,Int32}[(a, b, c) for (a, b, c) in eachcol(tris)]
+
+# The tetrahedra inside a closed surface with all its triangles `tris`, or `nothing` and
+# the reason. Columns of `coords` without a triangle become vertices inside.
+function _keep_surface_fill(coords::AbstractMatrix{Float64}, tris::AbstractMatrix{<:Integer})
+    fill, result = _tetgen_fill(kernel -> TetgenBR.region(kernel, _facet_rows(tris)), coords)
+    return fill, fill === nothing ? result : ""
+end
+
 # The volume inside a closed surface, with the interior `points` as vertices. The
 # Delaunay tetrahedralization of all vertices has the best cells; it is the answer if
 # its cells inside have the surface as boundary (flat parts may have other diagonals).
-# The flip recovery keeps every triangle of the surface. Where that is impossible, the
+# TetGen's recovery keeps every triangle of the surface. Where that is impossible, the
 # exact recovery divides triangles.
 function _surface_fill(surface::Mesh, points=NTuple{3,Float64}[])
     fill = _delaunay_fill(surface, points)
     first(_certify_surface_fill(surface, fill)) && return fill
     coords = hcat(surface.coords, Float64[p[k] for k in 1:3, p in points])
-    fill, = recover_boundary_flips(coords, surface.tris)
+    fill, = _keep_surface_fill(coords, surface.tris)
     fill !== nothing && first(_certify_surface_fill(surface, fill)) && return fill
     return isempty(points) ? _recover_boundary_exact(surface) :
         _recover_constrained_exact(surface, points, (), ()).mesh
@@ -3080,8 +3116,8 @@ which fills each region independently. A cell has the tag (`tet_tag`, 1-based) o
 first region that contains it, so an enclosed region comes before the one around it.
 
 The Delaunay tetrahedralization of all region vertices is used when every region is a
-union of its cells. Otherwise [`recover_partition_cdt`](@ref) adds the points that the
-interfaces need. The result is checked: every region has cells, is a tetrahedral
+union of its cells. Otherwise the triangles are recovered as in Gmsh, by flips and points
+inside the regions; where one cannot be kept, [`recover_partition_cdt`](@ref) divides it. The result is checked: every region has cells, is a tetrahedral
 manifold, and has its boundary on the input surfaces.
 """
 function tetrahedralize_conforming(surfaces::AbstractVector{Mesh})
@@ -3089,45 +3125,68 @@ function tetrahedralize_conforming(surfaces::AbstractVector{Mesh})
     length(surfaces)<=typemax(Int32) ||
         throw(ArgumentError("tetrahedralize_conforming: region count exceeds Int32 tags"))
     for (r,s) in enumerate(surfaces);_require_surface3(s,"tetrahedralize_conforming region $r");end
-    joint=_joint_delaunay(surfaces)
+    combined=_combined_surface3(surfaces)
+    joint=_joint_delaunay(surfaces,combined.coords)
+    joint===nothing || return joint
+    joint=_joint_surface_fill(surfaces,combined)
     joint===nothing || return joint
     return _recover_partition_exact(surfaces)
 end
 
-# The cells of the Delaunay tetrahedralization of all region vertices with the region
-# that each belongs to, or `nothing` when the regions are not unions of its cells.
-function _joint_delaunay(surfaces::AbstractVector{Mesh})
-    points=_combined_surface3(surfaces).coords
-    T=delaunay3d(points[1,:],points[2,:],points[3,:])
-    m=to_mesh3(T)
+# The first of `surfaces` that contains a point, or `nothing`.
+function _region_of_point(surfaces::AbstractVector{Mesh})
     grids=[_raygrid(s) for s in surfaces]
     boxes=[(minimum(s.coords;dims=2),maximum(s.coords;dims=2)) for s in surfaces]
+    return c->findfirst(eachindex(surfaces)) do r
+        all(k->boxes[r][1][k]<=c[k]<=boxes[r][2][k],1:3) && _inside_grid(c,grids[r])
+    end
+end
+_tet_centroid(m,t)=ntuple(k->sum(m.coords[k,m.tets[i,t]] for i in 1:4)/4,3)
+
+# The cells between the triangles of all regions, which they keep, with the region of
+# each; `nothing` when a triangle cannot be kept.
+function _joint_surface_fill(surfaces::AbstractVector{Mesh},combined::Mesh)
+    facets=_facet_rows(combined.tris);marks=collect(1:length(facets));barrier=Set(marks)
+    m,result=_tetgen_fill(kernel->TetgenBR.region_group(kernel,facets,marks,barrier),combined.coords)
+    m===nothing && return nothing
+    # The triangles separate the components, so one cell tells the region of each.
+    largest=zeros(Int,length(result.faces));size6=zeros(length(result.faces))
+    for (t,c) in enumerate(result.component)
+        v=abs(tet_signed_volume(ntuple(i->_pt3(m,m.tets[i,t]),4)...))
+        (largest[c]==0 || v>size6[c]) && (largest[c]=t;size6[c]=v)
+    end
+    region_of=_region_of_point(surfaces)
+    region=[t==0 ? nothing : region_of(_tet_centroid(m,t)) for t in largest]
+    keep=findall(c->region[c]!==nothing,result.component)
+    out=Mesh(m.coords;tets=m.tets[:,keep],tet_tag=Int32[region[result.component[t]] for t in keep])
+    validate(out).ok || return nothing
+    return _regions_fault3(surfaces,out)===nothing ? out : nothing
+end
+
+# The cells of the Delaunay tetrahedralization of all region vertices with the region
+# that each belongs to, or `nothing` when the regions are not unions of its cells.
+function _joint_delaunay(surfaces::AbstractVector{Mesh},points)
+    T=delaunay3d(points[1,:],points[2,:],points[3,:])
+    m=to_mesh3(T)
+    region_of=_region_of_point(surfaces)
     keep=Int[];tags=Int32[]
     for t in axes(m.tets,2)
-        c=ntuple(k->sum(m.coords[k,m.tets[i,t]] for i in 1:4)/4,3)
-        r=findfirst(eachindex(surfaces)) do r
-            all(k->boxes[r][1][k]<=c[k]<=boxes[r][2][k],1:3) && _inside_grid(c,grids[r])
-        end
+        r=region_of(_tet_centroid(m,t))
         r===nothing || (push!(keep,t);push!(tags,Int32(r)))
     end
     out=Mesh(m.coords;tets=m.tets[:,keep],tet_tag=tags)
     validate(out).ok || return nothing
-    try
-        _certify_regions3(surfaces,out,"tetrahedralize_conforming")
-    catch err
-        err isa ErrorException || rethrow()
-        return nothing
-    end
-    return out
+    return _regions_fault3(surfaces,out)===nothing ? out : nothing
 end
 
-function _certify_regions3(surfaces::AbstractVector{Mesh},m::Mesh,caller::AbstractString)
+# What keeps the cells of `m` from filling each region of `surfaces`, or `nothing`.
+function _regions_fault3(surfaces::AbstractVector{Mesh},m::Mesh)
     combined=_combined_surface3(surfaces)
     Px,Py,Pz,facets=_rb_dedup_surface(combined)
     regions=_rb_build_regions(Px,Py,Pz,facets);triangles=RBTriangles(regions,Px,Py,Pz)
     @inbounds for r in eachindex(surfaces)
         count_r=count(==(Int32(r)),m.tet_tag)
-        count_r>0 || throw(ErrorException("$caller: effective region $r received no tetrahedra"))
+        count_r>0 || return "effective region $r received no tetrahedra"
         tm=Matrix{Int32}(undef,4,count_r);j=0
         for t in axes(m.tets,2)
             m.tet_tag[t]==Int32(r) || continue
@@ -3136,21 +3195,21 @@ function _certify_regions3(surfaces::AbstractVector{Mesh},m::Mesh,caller::Abstra
         end
         part=Mesh(m.coords;tets=tm)
         d=validate(part;pinch_link_chi=_pinch_link_chi(surfaces[r],m.coords))
-        d.ok || throw(ErrorException("$caller: effective region $r is not a tetrahedral manifold — " *
-                                     join(d.messages,"; ")))
+        d.ok || return "effective region $r is not a tetrahedral manifold — " *
+                                  join(d.messages,"; ")
         coord2pid=Dict{NTuple{3,Float64},Int32}()
         for i in eachindex(Px);coord2pid[(Px[i],Py[i],Pz[i])]=Int32(i);end
         Px2=copy(Px);Py2=copy(Py);Pz2=copy(Pz)
         for i in axes(part.coords,2)
             k=(part.coords[1,i],part.coords[2,i],part.coords[3,i])
             if !haskey(coord2pid,k)
-                length(Px2)<typemax(Int32) || throw(ErrorException("$caller: certificate node count exceeds Int32"))
+                length(Px2)<typemax(Int32) || return "certificate node count exceeds Int32"
                 push!(Px2,k[1]);push!(Py2,k[2]);push!(Pz2,k[3]);coord2pid[k]=Int32(length(Px2))
             end
         end
         _,mid=_rb_present_edges(part,coord2pid)
         ok,bad=_rb_boundary_in_surface(mid,part,regions,triangles,Px2,Py2,Pz2)
-        ok || throw(ErrorException("$caller: effective region $r has boundary face $bad outside every input PLC"))
+        ok || return "effective region $r has boundary face $bad outside every input PLC"
     end
     return nothing
 end

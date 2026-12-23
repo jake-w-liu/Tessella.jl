@@ -3428,6 +3428,9 @@ end
 
 # ---- ModifyComponents -----------------------------------------------------------------
 
+# What an expression can raise for the values it is given.
+_plugin_evaluation_error(err)=err isa Union{ArgumentError,DomainError,OverflowError}
+
 # Evaluate the nine ModifyComponents expressions at one node; upstream
 # `f.eval` runs the whole vector in one call and drops every write on
 # failure, so a single error cancels the node's update entirely.
@@ -3437,7 +3440,7 @@ function _plugin_mc_eval(progs,bindings,vars,x,y,z)
         res[i]=try
             SizeField._eval_matheval_entity(progs[i],x,y,z,bindings,vars)
         catch err
-            err isa InterruptException && rethrow()
+            _plugin_evaluation_error(err) || rethrow()
             return nothing
         end
     end
@@ -4225,7 +4228,7 @@ function _plugin_uv_eval(prog,u,v)
     return try
         SizeField._eval_matheval_entity(prog,u,v,0.0,(),nothing)
     catch err
-        err isa InterruptException && rethrow()
+        _plugin_evaluation_error(err) || rethrow()
         return nothing
     end
 end
@@ -4240,7 +4243,7 @@ function _plugin_exec_cutparametric(spec::_PluginSpec,caller::AbstractString)
     progs=[try
         SizeField.parse_matheval(_plugin_uv_rewrite(strings[name]))
     catch err
-        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
         nothing
     end for name in ("X","Y","Z")]
     nu>=0 && nv>=0 || return nothing
@@ -6078,10 +6081,8 @@ function _hompp_chain_from_physical(m,cached,class,phys)
     for (dim,etag) in _hompp_physical_entities(m,phys)
         chain.dim=dim
         for (msh,nodes) in _entity_all_elements(m,cached,class,dim,etag)
-            spec=try msh_spec(Int(msh)) catch err
-                err isa InterruptException && rethrow()
-                continue
-            end
+            spec=Elements._msh_spec_or_nothing(Int(msh))
+            spec===nothing && continue
             nv=Elements._msh_primary_nodes(spec.family)
             nv<=length(nodes) || continue
             _hompp_add!(chain,dim,nodes[1:nv],1)
@@ -7013,10 +7014,8 @@ function _plugin_mesh_element_scan(m,cached,class)
     for ((dim,etag),record) in Model._discrete_mesh_records_model(m)
         for index in eachindex(record.element_types)
             msh=record.element_types[index]
-            spec=try msh_spec(Int(msh)) catch err
-                err isa InterruptException && rethrow()
-                continue
-            end
+            spec=Elements._msh_spec_or_nothing(Int(msh))
+            spec===nothing && continue
             spec.dim==dim || continue
             etag_pub=record.element_tags[index]
             etag_pub in seen && continue
@@ -7175,10 +7174,8 @@ function _plugin_exec_crack(spec::_PluginSpec,caller::AbstractString)
         for oetag in open_entities
             for (msh2,conn2) in _entity_all_elements(m,cached,class,dim-1,
                                                    oetag)
-                spec=try msh_spec(Int(msh2)) catch err
-                    err isa InterruptException && rethrow()
-                    continue
-                end
+                spec=Elements._msh_spec_or_nothing(Int(msh2))
+                spec===nothing && continue
                 np=min(Elements._msh_primary_nodes(spec.family),length(conn2))
                 for j in 1:np
                     node=conn2[j]
@@ -8133,10 +8130,8 @@ function _plugin_exec_meshsubentities(spec::_PluginSpec,caller::AbstractString)
         seen=Set{UInt64}()
         for etag in members
             for (msh,nodes) in _entity_all_elements(m,cached,class,in_dim,etag)
-                type=try msh_spec(msh) catch err
-                    err isa InterruptException && rethrow()
-                    continue
-                end
+                type=Elements._msh_spec_or_nothing(msh)
+                type===nothing && continue
                 type.dim==in_dim || continue
                 for node in nodes
                     node in seen && continue
@@ -8148,10 +8143,8 @@ function _plugin_exec_meshsubentities(spec::_PluginSpec,caller::AbstractString)
         seen=Set{Tuple{UInt64,UInt64}}()
         for etag in members
             for (msh,nodes) in _entity_all_elements(m,cached,class,in_dim,etag)
-                type=try msh_spec(msh) catch err
-                    err isa InterruptException && rethrow()
-                    continue
-                end
+                type=Elements._msh_spec_or_nothing(msh)
+                type===nothing && continue
                 type.dim==in_dim || continue
                 table=getproperty(_PLUGIN_SUBEDGE_TABLE,type.family)
                 primary=Elements._msh_primary_nodes(type.family)
@@ -8382,10 +8375,8 @@ function _plugin_exec_boundaryangles(spec::_PluginSpec,caller::AbstractString)
         elements=Vector{UInt64}[]
         boundary=Dict{NTuple{2,UInt64},Tuple{NTuple{2,UInt64},Int}}()
         for (msh,nodes) in _entity_all_elements(m,cached,class,2,etag)
-            type=try msh_spec(msh) catch err
-                err isa InterruptException && rethrow()
-                continue
-            end
+            type=Elements._msh_spec_or_nothing(msh)
+            type===nothing && continue
             table=getproperty(_PLUGIN_BA_EDGES,type.family)
             isempty(table) && continue
             primary=Elements._msh_primary_nodes(type.family)
@@ -8521,7 +8512,7 @@ function _cbd_emit_edge!(data,m,class,n1::Int,n2::Int,mid::Int,ctag::Int,
             l2=mod(u2-base,period)+base
             um=mod(u_mid-base,period)+base
             lo,hi=minmax(l1,l2)
-            tol=1e-9*max(1.0,hi-lo,period)
+            tol=1e-9*period
             if !(lo-tol<=um<=hi+tol)
                 # The mid node sits on the complement arc through the seam —
                 # sample from hi up to lo+period (periodic evaluation

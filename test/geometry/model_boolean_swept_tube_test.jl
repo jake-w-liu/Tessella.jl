@@ -122,7 +122,6 @@ end
     faces=m.surface_loops[only(m.volumes[tag])]
     @test count(t->m.surface_types[abs(t)]===:sphere,faces)==3
     @test count(t->m.surface_types[abs(t)]===:cylinder,faces)==2
-    @test !M._implicit_volume_surface(m,tag)
     # Direct volume meshing must use the sewn shell, including vertices
     # on the miter where independently triangulated operands disagree.
     mesh=mesh_model_volume(m,tag)

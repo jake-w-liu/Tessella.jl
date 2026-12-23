@@ -344,7 +344,7 @@ function optimizemesh!(m)
 end
 
 """
-    BR.region(kernel, facets; embedded, segments, seed=1, epsilon=1e-12, facet_overlap=0.1)
+    TetgenBR.region(kernel, facets; embedded, segments, seed=1, epsilon=1e-12, facet_overlap=0.1)
 
 Run Gmsh's TetGen/BR pass on one Region: reconstruct the kernel's Delaunay
 tetrahedralization (its eight enclosing-box points included), recover the
@@ -387,7 +387,7 @@ function region(kernel,facets;embedded=NTuple{3,Int32}[],segments=NTuple{2,Int32
 end
 
 """
-    BR.region_group(kernel, facets, marks, barrier; segments, seed=1, epsilon=1e-12, facet_overlap=0.1)
+    TetgenBR.region_group(kernel, facets, marks, barrier; segments, seed=1, epsilon=1e-12, facet_overlap=0.1)
 
 The TetGen/BR pass of MeshDelaunayVolume on several connected Regions at once:
 `facets` are every bounding and embedded face of the Regions (Gmsh's face

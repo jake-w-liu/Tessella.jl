@@ -1045,6 +1045,11 @@ end
 _occ_face_uv_bounds(m::GeoModel,g)=_occ_face_uv_bounds(_occ_curve_range(m),g)
 
 function _occ_face_uv_bounds(range::Function,g)
+    # A face without a wire covers the natural bounds of its surface.
+    if hasproperty(g,:natural_bounds) && isempty(g.pcurves)
+        lo,hi=g.natural_bounds
+        return collect(lo),collect(hi)
+    end
     umin=vmin=Inf; umax=vmax=-Inf; found=false
     for (ct,e) in g.pcurves
         t0,t1=range(ct)
@@ -1079,7 +1084,7 @@ function _occ_trimmed_record(range::Function,g)
     lo,hi=_occ_surface_bounds(g)
     box=_occ_face_uv_bounds(range,g)
     whole=all(1:2) do axis
-        close=1e-9*max(1.0,abs(lo[axis]),abs(hi[axis]))
+        close=1e-9*max(abs(lo[axis]),abs(hi[axis]))
         abs(box[1][axis]-lo[axis])<=close && abs(box[2][axis]-hi[axis])<=close
     end
     return whole ? g : merge(g,(natural_bounds=box,))
@@ -1212,18 +1217,17 @@ function _occ_degenerate_d1(g,tag::Int,t::Float64)
 end
 
 # Exact OCC-circle bounding box. A full circle's extent along axis i is
-# r·sqrt(1−nᵢ²); a trimmed range adds its in-range axis extrema to the
-# endpoint box.
+# r·hypot(Xᵢ,Yᵢ), which unlike r·sqrt(1−nᵢ²) keeps a small tilt; a trimmed
+# range adds its in-range axis extrema to the endpoint box.
 function _occ_circle_bounding_box(g)
+    Y=_occ_circle_y(g)
     if g.t1-g.t0>=_OCC_TWO_PI-1e-12
-        C=g.center
-        return (ntuple(i->C[i]-g.r*sqrt(max(0.0,1.0-g.n[i]*g.n[i])),3)...,
-                ntuple(i->C[i]+g.r*sqrt(max(0.0,1.0-g.n[i]*g.n[i])),3)...)
+        reach=ntuple(i->g.r*hypot(g.X[i],Y[i]),3)
+        return ((g.center.-reach)...,(g.center.+reach)...)
     end
     p0=_occ_circle_point(g,g.t0); p1=_occ_circle_point(g,g.t1)
     lo=[min(p0[i],p1[i]) for i in 1:3]
     hi=[max(p0[i],p1[i]) for i in 1:3]
-    Y=_occ_circle_y(g)
     for axis in 1:3
         (g.X[axis]==0.0 && Y[axis]==0.0) && continue
         base=_gm_atan2(Y[axis],g.X[axis])
@@ -1245,8 +1249,8 @@ end
 function _occ_ellipse_bounding_box(g)
     if g.t1-g.t0>=_OCC_TWO_PI-1e-12
         C=g.center
-        return (ntuple(i->C[i]-sqrt((g.rx*g.X[i])^2+(g.ry*g.Y[i])^2),3)...,
-                ntuple(i->C[i]+sqrt((g.rx*g.X[i])^2+(g.ry*g.Y[i])^2),3)...)
+        reach=ntuple(i->hypot(g.rx*g.X[i],g.ry*g.Y[i]),3)
+        return ((C.-reach)...,(C.+reach)...)
     end
     p0=_occ_ellipse_point(g,g.t0); p1=_occ_ellipse_point(g,g.t1)
     lo=[min(p0[i],p1[i]) for i in 1:3]

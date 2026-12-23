@@ -1,6 +1,6 @@
 # Boundary recovery (recoverboundary, recoversegments/recoveredgebyflips,
 # recoversubfaces/recoverfacebyflips, removefacebyflips): flips first, then the
-# Steiner points of ModelNativeTetgenBRSteiner.jl. Also the triangle-edge
+# Steiner points of TetgenBRSteiner.jl. Also the triangle-edge
 # intersection classifier it uses. Constraints that intersect throw
 # `Unsupported` (report_selfint_edge and report_selfint_face).
 

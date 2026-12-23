@@ -86,8 +86,8 @@ const _NATIVE_NETGEN_RETIRED=(-1,Int32(0))
 # TransferVolumeMesh (new vertices and tetrahedra with new numbers).
 function _native_netgen_region!(assembly,m,region,cells;keep_old=false)
     owner=(3,Int32(region))
-    # a Boolean Volume need not store its topology
-    faces=isempty(m.volumes[region]) ? Int[] :
+    # a discrete Volume, such as a part of a partitioned one, may store no topology
+    faces=isempty(get(m.volumes,region,())) ? Int[] :
         Int[abs(face) for (_,face) in Model.model_boundary(m,[(3,region)],false,false)]
     if isempty(faces)
         # No stored topology: the Surfaces that carry a boundary face of the

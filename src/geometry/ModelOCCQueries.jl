@@ -103,47 +103,48 @@ function _occ_sphere_face_bbox(kernel,shape,rec)
     return bounds
 end
 
-# Even-odd containment of a chart point in a face's stored pcurve wires —
+# The wires of a face as (pcurve, t0, t1) uses, of a kernel shape or a model Surface.
+function _occ_shape_face_wires(kernel,shape,rec)
+    use(eid,rev)=begin
+        ent=rec.pcurves[kernel.shape_tags[eid][2]]
+        eg=kernel.shapes[eid].geometry.geometry
+        ((rev && ent.rev!==nothing) ? ent.rev : ent.fwd,eg.t0,eg.t1)
+    end
+    return [[use(eid,rev) for (eid,rev) in kernel.shapes[wire].geometry.uses]
+            for wire in shape.children]
+end
+
+function _model_face_wires(m::GeoModel,tag::Int,rec)
+    use(signed)=begin
+        ent=rec.pcurves[abs(signed)];eg=m.curve_geometry[abs(signed)]
+        ((signed<0 && ent.rev!==nothing) || ent.fwd===nothing ? ent.rev : ent.fwd,eg.t0,eg.t1)
+    end
+    return [[use(signed) for signed in m.loops[abs(loop)]] for loop in m.surfaces[tag]]
+end
+
+# Even-odd containment of a chart point in the wires of a face —
 # inside the outer wire, outside every hole wire. Periodic charts are tried
 # on the neighbouring u lifts as well, since a wire may sit one period off
 # the canonical `[0,2π)` inverse.
-function _occ_face_uv_inside(kernel,shape,rec,u,v)
-    for lift in (0.0,_OCC_TWO_PI,-_OCC_TWO_PI)
-        inside=true
-        for (wi,wire_id) in enumerate(shape.children)
-            crossings=0
-            for (eid,rev) in kernel.shapes[wire_id].geometry.uses
-                ent=rec.pcurves[kernel.shape_tags[eid][2]]
-                pc=(rev && ent.rev!==nothing) ? ent.rev : ent.fwd
-                eg=kernel.shapes[eid].geometry.geometry
-                crossings+=_brep_pc_ray_crossings(pc,eg.t0,eg.t1,u+lift,v,
-                                                  _BREP_TOL)
-            end
-            (isodd(crossings)==(wi==1)) || (inside=false;break)
+function _occ_face_uv_inside(wires,u,v)
+    return any((0.0,_OCC_TWO_PI,-_OCC_TWO_PI)) do lift
+        all(enumerate(wires)) do (wi,wire)
+            isodd(sum(_brep_pc_ray_crossings(pc,t0,t1,u+lift,v,_BREP_TOL)
+                      for (pc,t0,t1) in wire))==(wi==1)
         end
-        inside && return true
     end
-    return false
 end
 
-# A sphere face whose wire bounds only part of the chart — a Boolean kept
-# piece — is no ball: its box is the boundary-edge union plus those of the
-# six axis-extreme points of the carrier that lie inside the trimmed
-# domain. (An extreme point sitting on a pole is reached by the pole's
-# degenerate edge, which the edge union already contains.)
-function _occ_sphere_trimmed_bbox(kernel,shape,rec)
-    bounds=_MODEL_EMPTY_BOUNDS
-    for wire in shape.children
-        for edge in kernel.shapes[wire].children
-            bounds=_model_bounds_union(bounds,
-                _model_occ_shape_bbox(kernel,edge))
-        end
-    end
+# The box of a trimmed sphere face: that of its edges and of the six
+# axis-extreme points of the sphere that lie inside its wires. (An extreme
+# point on a pole or on the seam is on an edge.)
+function _occ_sphere_trimmed_box(rec,edge_boxes,wires)
+    bounds=reduce(_model_bounds_union,edge_boxes;init=_MODEL_EMPTY_BOUNDS)
     for axis in 1:3, s in (-1.0,1.0)
         p=ntuple(k->k==axis ? rec.center[k]+s*rec.radius : rec.center[k],3)
         uv=_brep_surface_uv(rec,p)
         _brep_uv_singular(rec,uv,1e-9) && continue
-        _occ_face_uv_inside(kernel,shape,rec,uv[1],uv[2]) &&
+        _occ_face_uv_inside(wires,uv[1],uv[2]) &&
             (bounds=_model_bounds_union(bounds,_model_occ_box_point(p)))
     end
     return bounds
@@ -191,7 +192,10 @@ function _model_occ_shape_bbox(kernel,id)
         rec.occ===:sphere && haskey(rec,:pcurves) &&
             !_occ_quadric_window_wire(kernel,shape,rec,
                                       _occ_quadric_window(rec)...) &&
-            return _occ_sphere_trimmed_bbox(kernel,shape,rec)
+            return _occ_sphere_trimmed_box(rec,
+                (_model_occ_shape_bbox(kernel,edge) for wire in shape.children
+                 for edge in kernel.shapes[wire].children),
+                _occ_shape_face_wires(kernel,shape,rec))
         rec.occ===:sphere && return (
             rec.center[1]-rec.radius,rec.center[2]-rec.radius,
             rec.center[3]-rec.radius,

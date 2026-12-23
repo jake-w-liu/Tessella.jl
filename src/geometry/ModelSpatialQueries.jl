@@ -40,191 +40,18 @@ function _model_bounds_from_points(
     return _model_bounds_checked(bounds,caller,entity)
 end
 
-function _model_bounds_from_surface_mesh(
-    mesh::Mesh,caller::AbstractString,entity::AbstractString)
-    ntris(mesh)>0 || throw(ErrorException(
-        "$caller: $entity has no boundary triangles"))
-    bounds=_MODEL_EMPTY_BOUNDS
-    node_count=size(mesh.coords,2)
-    @inbounds for triangle in axes(mesh.tris,2), local_node in axes(mesh.tris,1)
-        node=Int(mesh.tris[local_node,triangle])
-        1<=node<=node_count || throw(ErrorException(
-            "$caller: $entity has an invalid boundary node; rebuild the model"))
-        point=(mesh.coords[1,node],mesh.coords[2,node],mesh.coords[3,node])
-        bounds=_model_bounds_include(bounds,point)
-    end
-    return _model_bounds_checked(bounds,caller,entity)
-end
-
-function _model_bounds_unit_axis(axis,caller::AbstractString,entity::AbstractString)
-    scale=max(abs(axis[1]),abs(axis[2]),abs(axis[3]))
-    (isfinite(scale) && scale>0) || throw(ErrorException(
-        "$caller: $entity has an invalid axis; rebuild the model"))
-    scaled=(axis[1]/scale,axis[2]/scale,axis[3]/scale)
-    magnitude=hypot(scaled...)
-    (isfinite(magnitude) && magnitude>0) || throw(ErrorException(
-        "$caller: $entity has an invalid axis; rebuild the model"))
-    return (scaled[1]/magnitude,scaled[2]/magnitude,scaled[3]/magnitude)
-end
-
-function _model_cylinder_bounds(spec,caller::AbstractString,entity::AbstractString)
-    center=spec.center
-    height=spec.height
-    radius=spec.radius
-    (isfinite(height) && height>0 && isfinite(radius) && radius>0) ||
-        throw(ErrorException(
-            "$caller: $entity has invalid cylinder parameters; rebuild the model"))
-    axis=_model_bounds_unit_axis(spec.axis,caller,entity)
-    endpoint=ntuple(index->center[index]+height*axis[index],3)
-    # The transverse norm avoids cancellation in sqrt(1-axis[index]^2)
-    # when the axis is nearly parallel to a coordinate direction.
-    radial=ntuple(index->
-        radius*hypot(axis[mod1(index+1,3)],axis[mod1(index+2,3)]),3)
-    return _model_bounds_checked((
-        ntuple(index->min(center[index],endpoint[index])-radial[index],3)...,
-        ntuple(index->max(center[index],endpoint[index])+radial[index],3)...),
-        caller,entity)
-end
-
-function _model_cone_bounds(spec,caller::AbstractString,entity::AbstractString)
-    center=spec.center
-    height=spec.height
-    r1=spec.r1
-    r2=spec.r2
-    (isfinite(height) && height>0 && isfinite(r1) && isfinite(r2) &&
-     r1>=0 && r2>=0 && (r1>0 || r2>0)) || throw(ErrorException(
-        "$caller: $entity has invalid cone parameters; rebuild the model"))
-    axis=_model_bounds_unit_axis(spec.axis,caller,entity)
-    endpoint=ntuple(index->center[index]+height*axis[index],3)
-    orthogonal=ntuple(index->
-        hypot(axis[mod1(index+1,3)],axis[mod1(index+2,3)]),3)
-    return _model_bounds_checked((
-        ntuple(index->min(center[index]-r1*orthogonal[index],
-                          endpoint[index]-r2*orthogonal[index]),3)...,
-        ntuple(index->max(center[index]+r1*orthogonal[index],
-                          endpoint[index]+r2*orthogonal[index]),3)...),
-        caller,entity)
-end
-
-function _model_volume_bounds(
-    m::GeoModel,tag::Int,caller::AbstractString)
+# `GRegion::bounds`: the union of the boxes of its faces.
+function _model_volume_bounds(m::GeoModel,tag::Int,caller::AbstractString)
     entity="Volume[$tag]"
-    encodings=(haskey(m.box_extents,tag),haskey(m.cylinders,tag),
-               haskey(m.spheres,tag),haskey(m.cones,tag),
-               haskey(m.booleans,tag))
-    # Materialized primitives keep their compact encoding alongside the shell
-    # topology — legal only while the materialized entities still satisfy it
-    # (corners for a box, rim/pole satisfaction for curved solids). A Boolean
-    # encoding likewise coexists with its materialized result shell: the
-    # encoding drives the mesh path while the entities serve topology queries.
-    shelled=!isempty(m.volumes[tag])
-    materialized=any(encodings[1:4]) && shelled
-    count(identity,encodings)+Int(shelled && !any(encodings))<=1 ||
-        throw(ErrorException(
-            "$caller: $entity has multiple native encodings; rebuild the model"))
-    if materialized && encodings[1]
-        x0,y0,z0,dx,dy,dz=m.box_extents[tag]
-        scale=max(abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
-        corners=NTuple{3,Float64}[
-            (x0+ix*dx,y0+iy*dy,z0+iz*dz) for ix in (0,1),iy in (0,1),iz in (0,1)]
-        owned=[m.points[point] for point in _model_volume_owned_points(m,tag)]
-        (length(owned)==8 && all(
-            corner->any(p->_points_close(p,corner,1e-9*scale),owned),
-            corners)) || throw(ErrorException(
-                "$caller: $entity has inconsistent box encoding and shell " *
-                "topology; rebuild the model"))
-    elseif materialized
-        _materialized_curved_consistent(m,tag) || throw(ErrorException(
-            "$caller: $entity has inconsistent primitive encoding and shell " *
-            "topology; rebuild the model"))
-    end
-    haskey(m.booleans,tag)==haskey(m.boolean_operands,tag) ||
-        throw(ErrorException(
-            "$caller: $entity has inconsistent Boolean snapshot ownership; " *
-            "rebuild the model"))
-
-    if encodings[1]
-        x,y,z,dx,dy,dz=m.box_extents[tag]
-        (isfinite(dx) && isfinite(dy) && isfinite(dz) &&
-         dx>0 && dy>0 && dz>0) || throw(ErrorException(
-            "$caller: $entity has invalid box parameters; rebuild the model"))
-        return _model_bounds_checked(
-            (x,y,z,x+dx,y+dy,z+dz),caller,entity)
-    elseif encodings[2]
-        return _model_cylinder_bounds(m.cylinders[tag],caller,entity)
-    elseif encodings[3]
-        sphere=m.spheres[tag]
-        center=sphere.center
-        radius=sphere.radius
-        (isfinite(radius) && radius>0) || throw(ErrorException(
-            "$caller: $entity has invalid sphere parameters; rebuild the model"))
-        return _model_bounds_checked((
-            center[1]-radius,center[2]-radius,center[3]-radius,
-            center[1]+radius,center[2]+radius,center[3]+radius),caller,entity)
-    elseif encodings[4]
-        return _model_cone_bounds(m.cones[tag],caller,entity)
-    elseif encodings[5]
-        # a materialized Boolean result is bounded by its own trimmed faces;
-        # only a bare record falls back to the operand-snapshot Boolean,
-        # which costs a triangle-soup Boolean and refuses coplanar contact
-        shelled && return _model_bounds_checked(
-            _brep_shell_bounds(m,tag,caller),caller,entity)
-        surface=_boolean_result_surface(m,tag,caller)
-        return _model_bounds_from_surface_mesh(surface,caller,entity)
-    end
-
-    shelled || throw(ArgumentError(
-        "$caller: $entity has no native solid encoding"))
-    # Surfaces whose box no Curve tells.
-    self_bounded(g)=g!==nothing && (hasproperty(g,:natural_bounds) ||
-        hasproperty(g,:occ) && _model_occ_swept_surface(g))
-    # trimmed OpenCASCADE sphere/torus/cylinder/cone faces: the solid's own
-    # trimmed faces bound it (a Boolean piece of a sphere is not its ball)
-    if any(g->g!==nothing && hasproperty(g,:occ) &&
-                   g.occ in (:sphere,:torus,:cylinder,:cone),
-                (get(m.surface_geometry,abs(surface),nothing)
-                 for shell in m.volumes[tag]
-                 for surface in m.surface_loops[shell])) &&
-            !any(self_bounded(get(m.surface_geometry,abs(surface),nothing))
-                 for shell in m.volumes[tag] for surface in m.surface_loops[shell])
-        b=try
-            _brep_shell_bounds(m,tag,caller)
-        catch err
-            err isa ArgumentError || rethrow()
-            nothing
-        end
-        b===nothing || return _model_bounds_checked(b,caller,entity)
-    end
-    # Gmsh's GRegion::bounds is the union of its faces' boxes; a discrete
-    # face (a merged STL) is boxed by its mesh and may have no curves at all.
-    if any(self_bounded(get(m.surface_geometry,abs(surface),nothing)) ||
-           (!haskey(m.surfaces,abs(surface)) && haskey(m.discrete,(2,abs(surface))))
-            for shell in m.volumes[tag] for surface in m.surface_loops[shell])
-        bounds=_MODEL_EMPTY_BOUNDS
-        for shell in m.volumes[tag],surface in m.surface_loops[shell]
+    isempty(m.volumes[tag]) && throw(ArgumentError(
+        "$caller: $entity has no explicit surface-loop topology"))
+    bounds=_MODEL_EMPTY_BOUNDS
+    for shell in m.volumes[tag]
+        haskey(m.surface_loops,shell) || throw(ArgumentError(
+            "$caller: $entity references unknown Surface Loop[$shell]"))
+        for surface in m.surface_loops[shell]
             bounds=_model_bounds_union(bounds,
                 _model_entity_bounding_box(m,2,abs(surface),caller))
-        end
-        return _model_bounds_checked(bounds,caller,entity)
-    end
-    bounds=_MODEL_EMPTY_BOUNDS
-    for curve in _model_boundary_curves(m,3,tag,caller,entity)
-        bounds=_model_bounds_union(
-            bounds,_model_curve_bounding_box(m,curve,caller))
-    end
-    # A sphere face bulges past its boundary curves (a whole sphere's wire
-    # is one meridian; a cap cut by a plane reaches its apex in the face
-    # interior), and a whole torus sector past its seam circles. Include
-    # the padded NURBS face boxes here as well, matching the OCC registry.
-    for shell in m.volumes[tag]
-        for signed_surface in m.surface_loops[shell]
-            surface=abs(signed_surface)
-            g=get(m.surface_geometry,surface,nothing)
-            (g!==nothing && hasproperty(g,:occ)) || continue
-            if g.occ===:sphere || g.occ===:torus || _model_nurbs_surface(g)
-                bounds=_model_bounds_union(bounds,
-                    _model_entity_bounding_box(m,2,surface,caller))
-            end
         end
     end
     return _model_bounds_checked(bounds,caller,entity)
@@ -504,6 +331,12 @@ function _model_entity_bounding_box_selected(m::GeoModel,::Val{2},tag::Int,calle
                     _model_occ_shape_bbox(m.occ_kernel,id),
                     caller,"Surface[$tag]")
         end
+        isempty(get(surface_geometry,:pcurves,())) || return _model_bounds_checked(
+            _occ_sphere_trimmed_box(surface_geometry,
+                (_model_curve_bounding_box(m,curve,caller)
+                 for curve in _model_boundary_curves(m,2,tag,caller,"Surface[$tag]")),
+                _model_face_wires(m,tag,surface_geometry)),
+            caller,"Surface[$tag]")
         C=surface_geometry.center; r=surface_geometry.radius
         return _model_bounds_checked(
             (C[1]-r,C[2]-r,C[3]-r,C[1]+r,C[2]+r,C[3]+r),
@@ -535,8 +368,7 @@ end
 
 Return `(xmin, ymin, zmin, xmax, ymax, zmax)` for one existing positive-tag
 entity. Passing `dim=-1, tag=-1` returns the union over the whole nonempty model.
-Explicit straight-edge topology and native primitive bounds are analytical;
-Boolean bounds belong to the operation-time result snapshot.
+A Volume has the box of its Surfaces.
 """
 function model_bounding_box(m::GeoModel,dim,tag)
     caller="model_bounding_box"
@@ -926,7 +758,7 @@ function _dist_ruled_closest(m::GeoModel,stag::Int,q::NTuple{3,Float64},
             r=_arc_sub(point,q)
             a11=_dot3(du,du);a12=_dot3(du,dv);a22=_dot3(dv,dv)
             determinant=a11*a22-a12*a12
-            abs(determinant)<=1e-30 && break
+            determinant<=eps(Float64)*a11*a22 && break
             b1=-_dot3(du,r);b2=-_dot3(dv,r)
             step_u=(a22*b1-a12*b2)/determinant
             step_v=(a11*b2-a12*b1)/determinant
@@ -1276,11 +1108,10 @@ function _dist_encoded_contains(m::GeoModel,tag::Int,q::NTuple{3,Float64},
                                 lc::Float64,caller::AbstractString)
     entity="Volume[$tag]"
     encodings=(haskey(m.box_extents,tag),haskey(m.cylinders,tag),
-               haskey(m.spheres,tag),haskey(m.cones,tag),
-               haskey(m.booleans,tag))
+               haskey(m.spheres,tag),haskey(m.cones,tag))
     shelled=!isempty(get(m.volumes,tag,Int[]))
-    materialized=any(encodings[1:4]) && shelled
-    count(identity,encodings)+Int(shelled && !any(encodings))<=1 ||
+    materialized=any(encodings) && shelled
+    count(identity,encodings)<=1 ||
         throw(ErrorException(
             "$caller: $entity has multiple native encodings; rebuild the " *
             "model"))
@@ -1358,7 +1189,7 @@ end
 
 # Ray∩quadric roots with a tangency band → (ts, ambiguous).
 function _dist_ray_quadric(A::Float64,B::Float64,C::Float64)
-    epsd=8.0*eps()*max(B*B,abs(4.0*A*C),1.0)
+    epsd=8.0*eps()*max(B*B,abs(4.0*A*C))
     if abs(A)<=1e-30
         abs(B)<=1e-30 && return Float64[],C==0.0
         return [-C/B],false
@@ -1531,7 +1362,7 @@ function _dist_ray_triangle(P::NTuple{3,Float64},D::NTuple{3,Float64},
     e1=_arc_sub(b,a);e2=_arc_sub(c,a)
     pvec=_model_cross3(D,e2)
     determinant=_dot3(e1,pvec)
-    if abs(determinant)<=1e-30
+    if abs(determinant)<=eps(Float64)*sqrt(_sqlen(e1)*_sqlen(e2))
         n=_model_cross3(e1,e2)
         nl=sqrt(_sqlen(n))
         nl<=0.0 && return nothing
@@ -1542,12 +1373,12 @@ function _dist_ray_triangle(P::NTuple{3,Float64},D::NTuple{3,Float64},
     inv=1.0/determinant
     tvec=_arc_sub(P,a)
     u=_dot3(tvec,pvec)*inv
-    (u<-tol || u>1.0+tol) && return nothing
+    band=1e-9
+    (u<-band || u>1.0+band) && return nothing
     qvec=_model_cross3(tvec,e1)
     v=_dot3(D,qvec)*inv
-    (v<-tol || u+v>1.0+tol) && return nothing
+    (v<-band || u+v>1.0+band) && return nothing
     t=_dot3(e2,qvec)*inv
-    band=1e-9
     edge=u<band || v<band || u+v>1.0-band
     return (t,u,v,edge)
 end
@@ -1580,7 +1411,7 @@ function _dist_ray_ruled(m::GeoModel,stag::Int,P::NTuple{3,Float64},
                   jac[3,1]*residual[1]+jac[3,2]*residual[2]+
                   jac[3,3]*residual[3])
             u-=step[1];v-=step[2];t-=step[3]
-            if step[1]^2+step[2]^2+step[3]^2<=1e-24*max(1.0,t_lo+t_hi)^2
+            if max(abs(step[1]),abs(step[2]),abs(step[3])/max(abs(t_lo),abs(t_hi)))<=1e-12
                 converged=true;break
             end
         end
@@ -1609,45 +1440,13 @@ function _dist_ray_ruled(m::GeoModel,stag::Int,P::NTuple{3,Float64},
     return count,ambiguous
 end
 
-# Ray∩tri-mesh parity count → (count, ambiguous).
-function _dist_ray_mesh(mesh::Mesh,P::NTuple{3,Float64},D::NTuple{3,Float64},
-                        tol::Float64)
-    hits=Float64[];ambiguous=false
-    for triangle in axes(mesh.tris,2)
-        points=ntuple(k->_model_mesh_coordinate(mesh,mesh.tris[k,triangle]),3)
-        hit=_dist_ray_triangle(P,D,points[1],points[2],points[3],tol)
-        hit===nothing && continue
-        t,u,v,edge=hit
-        edge && (ambiguous=true;continue)
-        t>tol && push!(hits,t)
-    end
-    sort!(hits)
-    count=0;previous=-Inf
-    for t in hits
-        t-previous<=tol && continue
-        count+=1;previous=t
-    end
-    return count,ambiguous
-end
-
-# Point-in-solid by ray parity over the boundary faces or a snapshot mesh.
+# Point-in-solid by ray parity over the boundary faces.
 function _dist_point_in_shell(m::GeoModel,tag::Int,q::NTuple{3,Float64},
                               lc::Float64,caller::AbstractString)
     tol=1e-9*lc
     faces=_dist_volume_faces(m,tag,caller)
-    if isempty(faces)
-        haskey(m.booleans,tag) || throw(ArgumentError(
-            "$caller: Volume[$tag] has no boundary to contain against"))
-        mesh=_boolean_result_surface(m,tag,caller)
-        ntris(mesh)>0 || throw(ErrorException(
-            "$caller: Volume[$tag] has no boundary triangles"))
-        for D in _BREP_RAY_DIRS
-            count,ambiguous=_dist_ray_mesh(mesh,q,D,tol)
-            ambiguous && continue
-            return isodd(count)
-        end
-        return nothing
-    end
+    isempty(faces) && throw(ArgumentError(
+        "$caller: Volume[$tag] has no boundary to contain against"))
     for D in _BREP_RAY_DIRS
         count=0;ambiguous=false
         for stag in faces
@@ -1660,7 +1459,7 @@ function _dist_point_in_shell(m::GeoModel,tag::Int,q::NTuple{3,Float64},
     return nothing
 end
 
-# Solid containment: encodings → shell parity → boolean snapshot mesh.
+# Solid containment: encodings, then shell parity.
 # `nothing` when the geometry cannot decide (all rays degenerate).
 function _dist_point_in_volume(m::GeoModel,tag::Int,q::NTuple{3,Float64},
                                lc::Float64,caller::AbstractString)
@@ -1669,22 +1468,13 @@ function _dist_point_in_volume(m::GeoModel,tag::Int,q::NTuple{3,Float64},
     return _dist_point_in_shell(m,tag,q,lc,caller)
 end
 
-# Deterministic interior boundary sample of a volume: a face param-center of
-# a shelled/discrete boundary, else a snapshot triangle centroid.
+# Deterministic interior boundary sample of a volume: the
+# parameter center of a boundary face.
 function _dist_volume_rep(m::GeoModel,tag::Int,which::Int,
                           lc::Float64,caller::AbstractString)
     faces=_dist_volume_faces(m,tag,caller)
-    if isempty(faces)
-        haskey(m.booleans,tag) || throw(ArgumentError(
-            "$caller: Volume[$tag] has no materialized boundary"))
-        mesh=_boolean_result_surface(m,tag,caller)
-        ntris(mesh)>0 || throw(ErrorException(
-            "$caller: Volume[$tag] has no boundary triangles"))
-        index=mod(which-1,ntris(mesh))+1
-        corners=ntuple(k->_model_mesh_coordinate(mesh,mesh.tris[k,index]),3)
-        return ntuple(axis->(corners[1][axis]+corners[2][axis]+
-                             corners[3][axis])/3.0,3)
-    end
+    isempty(faces) && throw(ArgumentError(
+        "$caller: Volume[$tag] has no materialized boundary"))
     stag=faces[mod(which-1,length(faces))+1]
     points,_=_dist_scan(m,2,stag,caller)
     isempty(points) && throw(ErrorException(
@@ -1727,14 +1517,8 @@ function _dist_volume_boundary_min(m::GeoModel,vtag::Int,dim::Int,tag::Int,
                                    lc::Float64,caller::AbstractString)
     faces=_dist_volume_faces(m,vtag,caller)
     best=Inf;best_a=(0.0,0.0,0.0);best_b=(0.0,0.0,0.0)
-    if isempty(faces)
-        haskey(m.booleans,vtag) || throw(ArgumentError(
-            "$caller: Volume[$vtag] has no boundary to measure against"))
-        mesh=_boolean_result_surface(m,vtag,caller)
-        best,best_a,best_b=_dist_entity_mesh_min(
-            m,dim,tag,mesh,lc,caller)
-        return best,best_a,best_b
-    end
+    isempty(faces) && throw(ArgumentError(
+        "$caller: Volume[$vtag] has no boundary to measure against"))
     for stag in faces
         sqd,p_a,p_b=_dist_minimize(m,dim,tag,2,stag,lc,caller)
         sqd<best && (best=sqd;best_a=p_a;best_b=p_b)
@@ -1751,26 +1535,11 @@ function _dist_volume_project(m::GeoModel,tag::Int,q::NTuple{3,Float64},
     inside===true && return 0.0,q
     best=Inf;best_point=(0.0,0.0,0.0)
     faces=_dist_volume_faces(m,tag,caller)
-    if isempty(faces)
-        haskey(m.booleans,tag) || throw(ArgumentError(
-            "$caller: Volume[$tag] has no boundary to measure against"))
-        mesh=_boolean_result_surface(m,tag,caller)
-        for triangle in axes(mesh.tris,2)
-            points=ntuple(
-                k->_model_mesh_coordinate(mesh,mesh.tris[k,triangle]),3)
-            weights,dist=_triangle_closest(
-                q,points[1],points[2],points[3])
-            if dist<best
-                best=dist
-                best_point=ntuple(axis->sum(
-                    k->weights[k]*points[k][axis],1:3),3)
-            end
-        end
-    else
-        for stag in faces
-            dist,pt=_dist_face_project(m,stag,q,lc,caller)
-            dist<best && (best=dist;best_point=pt)
-        end
+    isempty(faces) && throw(ArgumentError(
+        "$caller: Volume[$tag] has no boundary to measure against"))
+    for stag in faces
+        dist,pt=_dist_face_project(m,stag,q,lc,caller)
+        dist<best && (best=dist;best_point=pt)
     end
     isfinite(best) || throw(ErrorException(
         "$caller: Volume[$tag] admits no boundary closest point"))
@@ -1781,128 +1550,19 @@ function _dist_volume_project(m::GeoModel,tag::Int,q::NTuple{3,Float64},
     return best,best_point
 end
 
-# Entity↔tri-mesh boundary min — the unshelled-boolean fallback.
-function _dist_entity_mesh_min(m::GeoModel,dim::Int,tag::Int,mesh::Mesh,
-                               lc::Float64,caller::AbstractString)
-    best=Inf;best_a=(0.0,0.0,0.0);best_b=(0.0,0.0,0.0)
-    if dim==0
-        q=_dist_point_coord(m,tag,caller)
-        for triangle in axes(mesh.tris,2)
-            points=ntuple(
-                k->_model_mesh_coordinate(mesh,mesh.tris[k,triangle]),3)
-            weights,dist=_triangle_closest(
-                q,points[1],points[2],points[3])
-            if dist<best
-                best=dist;best_a=q
-                best_b=ntuple(axis->sum(
-                    k->weights[k]*points[k][axis],1:3),3)
-            end
-        end
-    else
-        samples,_=_dist_scan(m,dim,tag,caller)
-        for triangle in axes(mesh.tris,2)
-            points=ntuple(
-                k->_model_mesh_coordinate(mesh,mesh.tris[k,triangle]),3)
-            for sample in samples
-                a=sample
-                for _ in 1:8
-                    _,b=_dist_mesh_tri_project(points,a)
-                    _,next_a=_dist_entity_project(
-                        m,dim,tag,b,lc,caller)
-                    sqd=_sqdist(next_a,b)
-                    sqd<best && (best=sqd;best_a=next_a;best_b=b)
-                    next_a==a && break
-                    a=next_a
-                end
-            end
-        end
-    end
-    isfinite(best) || throw(ErrorException(
-        "$caller: Volume boundary mesh has no triangles"))
-    return best,best_a,best_b
-end
-
-# Closest point on a single triangle → (sqd, xyz).
-function _dist_mesh_tri_project(points,q::NTuple{3,Float64})
-    weights,dist=_triangle_closest(q,points[1],points[2],points[3])
-    return dist,ntuple(axis->sum(k->weights[k]*points[k][axis],1:3),3)
-end
-
-# Closest point on a whole tri-mesh → (sqd, xyz).
-function _dist_mesh_project(mesh::Mesh,q::NTuple{3,Float64})
-    best=Inf;best_point=(0.0,0.0,0.0)
-    for triangle in axes(mesh.tris,2)
-        points=ntuple(
-            k->_model_mesh_coordinate(mesh,mesh.tris[k,triangle]),3)
-        weights,dist=_triangle_closest(q,points[1],points[2],points[3])
-        if dist<best
-            best=dist
-            best_point=ntuple(axis->sum(
-                k->weights[k]*points[k][axis],1:3),3)
-        end
-    end
-    return best,best_point
-end
-
-# Tri-mesh↔tri-mesh min via alternating triangle projection.
-function _dist_mesh_mesh_min(mesh_a::Mesh,mesh_b::Mesh)
-    best=Inf;best_a=(0.0,0.0,0.0);best_b=(0.0,0.0,0.0)
-    ntris(mesh_a)>0 && ntris(mesh_b)>0 || throw(ErrorException(
-        "mesh↔mesh distance requires non-empty meshes"))
-    for triangle in axes(mesh_a.tris,2)
-        points=ntuple(
-            k->_model_mesh_coordinate(mesh_a,mesh_a.tris[k,triangle]),3)
-        seeds=(points[1],points[2],points[3],
-               ntuple(axis->(points[1][axis]+points[2][axis]+
-                             points[3][axis])/3.0,3))
-        for seed in seeds
-            a=seed
-            for _ in 1:16
-                _,b=_dist_mesh_project(mesh_b,a)
-                _,next_a=_dist_mesh_project(mesh_a,b)
-                sqd=_sqdist(next_a,b)
-                sqd<best && (best=sqd;best_a=next_a;best_b=b)
-                next_a==a && break
-                a=next_a
-            end
-        end
-    end
-    return best,best_a,best_b
-end
-
-# Boundary minimum between two volumes, mixing shells and snapshot meshes.
+# Boundary minimum between two volumes.
 function _dist_shells_min(m::GeoModel,tag_a::Int,tag_b::Int,
                           lc::Float64,caller::AbstractString)
     faces_a=_dist_volume_faces(m,tag_a,caller)
     faces_b=_dist_volume_faces(m,tag_b,caller)
-    isempty(faces_a) && !haskey(m.booleans,tag_a) && throw(ArgumentError(
+    isempty(faces_a) && throw(ArgumentError(
         "$caller: Volume[$tag_a] has no boundary to measure against"))
-    isempty(faces_b) && !haskey(m.booleans,tag_b) && throw(ArgumentError(
+    isempty(faces_b) && throw(ArgumentError(
         "$caller: Volume[$tag_b] has no boundary to measure against"))
     best=Inf;best_a=(0.0,0.0,0.0);best_b=(0.0,0.0,0.0)
-    if isempty(faces_a) && isempty(faces_b)
-        mesh_a=_boolean_result_surface(m,tag_a,caller)
-        mesh_b=_boolean_result_surface(m,tag_b,caller)
-        return _dist_mesh_mesh_min(mesh_a,mesh_b)
-    elseif isempty(faces_a)
-        mesh_a=_boolean_result_surface(m,tag_a,caller)
-        for fb in faces_b
-            sqd,p_fb,p_mesh=_dist_entity_mesh_min(
-                m,2,fb,mesh_a,lc,caller)
-            sqd<best && (best=sqd;best_a=p_mesh;best_b=p_fb)
-        end
-    elseif isempty(faces_b)
-        mesh_b=_boolean_result_surface(m,tag_b,caller)
-        for fa in faces_a
-            sqd,p_fa,p_mesh=_dist_entity_mesh_min(
-                m,2,fa,mesh_b,lc,caller)
-            sqd<best && (best=sqd;best_a=p_fa;best_b=p_mesh)
-        end
-    else
-        for fa in faces_a, fb in faces_b
-            cand,p_fa,p_fb=_dist_face_face(m,fa,fb,lc,caller)
-            cand<best && (best=cand;best_a=p_fa;best_b=p_fb)
-        end
+    for fa in faces_a, fb in faces_b
+        cand,p_fa,p_fb=_dist_face_face(m,fa,fb,lc,caller)
+        cand<best && (best=cand;best_a=p_fa;best_b=p_fb)
     end
     isfinite(best) || throw(ErrorException(
         "$caller: distance minimization found no candidate pairs"))
@@ -2000,8 +1660,7 @@ deterministic multi-seed scans plus alternating-projection refinement —
 line↔line uses the segment closed form. Volume queries combine the
 boundary distances with a solid-containment test: the compact primitive
 encodings while they satisfy their materialized shells, else ray parity
-over the materialized shell (or the operation-time snapshot mesh of a
-Boolean result). Queries no fixed ray direction resolves — and geometry
+over the materialized shell. Queries no fixed ray direction resolves — and geometry
 records that cannot supply a boundary — raise rather than approximate.
 """
 function model_distance(m::GeoModel,dim1,tag1,dim2,tag2)

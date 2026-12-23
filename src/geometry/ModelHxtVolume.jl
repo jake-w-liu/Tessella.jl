@@ -210,7 +210,7 @@ function _model_hxt_run(m::GeoModel,group::Vector{Int},caller;size_field,_mesh_i
     recovery=hm->try
         _model_hxt_boundary_recovery(hm)
     catch err
-        err isa ModelNativeTetgenArena.Unsupported || rethrow()
+        err isa TetgenBR.Unsupported || rethrow()
         throw(ArgumentError("$caller: HXT boundary recovery of Volumes $group is not supported: $(err.reason)"))
     end
     Hxt.tet_mesh!(hm;min_size=Float64(options.lc_min),max_size=Float64(options.lc_max),
@@ -333,7 +333,7 @@ end
 # The vertices it adds inside the volume go to the end of `hm`.
 function _model_hxt_boundary_recovery(hm::Hxt.Mesh)
     xyz=NTuple{3,Float64}[Hxt.point(hm,v) for v in 0:hm.nv-1]
-    node,neigh,ntet,added=ModelNativeTetgenArena.BR.hxt_recovery(xyz,hm.node,hm.neigh,hm.ntet,
+    node,neigh,ntet,added=TetgenBR.hxt_recovery(xyz,hm.node,hm.neigh,hm.ntet,
         hm.tri_node,hm.tri_color,hm.line_node,hm.line_color;epsilon=1e-12,facet_overlap=1e-12)
     if !isempty(added)
         resize!(hm.coord,4hm.nv)

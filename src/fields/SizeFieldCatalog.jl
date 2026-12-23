@@ -317,16 +317,17 @@ function metric_from_axes(λ1,λ2,λ3,v1,v2,v3)
     return Metric3(m11,m22,m33,m12,m13,m23)
 end
 
-function _metric_from_raw_axes(λ1::Float64,λ2::Float64,λ3::Float64,
-                               v1::NTuple{3,Float64},v2::NTuple{3,Float64},
-                               v3::NTuple{3,Float64})::Metric3
+_metric_from_raw_axes(axes...)=Metric3(_metric_axes_entries(axes...)...)
+function _metric_axes_entries(λ1::Float64,λ2::Float64,λ3::Float64,
+                              v1::NTuple{3,Float64},v2::NTuple{3,Float64},
+                              v3::NTuple{3,Float64})
     m11=λ1*v1[1]^2+λ2*v2[1]^2+λ3*v3[1]^2
     m22=λ1*v1[2]^2+λ2*v2[2]^2+λ3*v3[2]^2
     m33=λ1*v1[3]^2+λ2*v2[3]^2+λ3*v3[3]^2
     m12=λ1*v1[1]*v1[2]+λ2*v2[1]*v2[2]+λ3*v3[1]*v3[2]
     m13=λ1*v1[1]*v1[3]+λ2*v2[1]*v2[3]+λ3*v3[1]*v3[3]
     m23=λ1*v1[2]*v1[3]+λ2*v2[2]*v2[3]+λ3*v3[2]*v3[3]
-    return Metric3(m11,m22,m33,m12,m13,m23)
+    return m11,m22,m33,m12,m13,m23
 end
 
 @inline _metric_matrix(m::Metric3) =
@@ -344,9 +345,9 @@ end
             a[7]*b[2]+a[8]*b[5]+a[9]*b[8],
             a[7]*b[3]+a[8]*b[6]+a[9]*b[9])
 end
-@inline function _symmetric_metric(a::NTuple{9,Float64})
-    return Metric3(a[1],a[5],a[9],(a[2]+a[4])/2,(a[3]+a[7])/2,(a[6]+a[8])/2)
-end
+@inline _symmetric_entries(a::NTuple{9,Float64})=
+    (a[1],a[5],a[9],(a[2]+a[4])/2,(a[3]+a[7])/2,(a[6]+a[8])/2)
+@inline _symmetric_metric(a::NTuple{9,Float64})=Metric3(_symmetric_entries(a)...)
 
 """
     intersection_alauzet(m1, m2) -> Metric3
@@ -379,14 +380,9 @@ function intersection_alauzet(m1::Metric3, m2::Metric3)
     if a===nothing || b===nothing
         return _metric_boundary_upper(nothing,m1,m2)
     end
-    reduced_result=try
-        _intersection_alauzet_core(a::Metric3,b::Metric3)
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError || rethrow()
-        return _metric_boundary_upper(nothing,m1,m2)
-    end
-    result=_metric_ldexp(reduced_result,exponent2)
+    reduced_result=_intersection_alauzet_core(a::Metric3,b::Metric3)
+    reduced_result===nothing && return _metric_boundary_upper(nothing,m1,m2)
+    result=_metric_ldexp(reduced_result::Metric3,exponent2)
     result===nothing && return _metric_boundary_upper(nothing,m1,m2)
     return _inflate_to_dominate(result::Metric3,m1,m2)
 end
@@ -398,7 +394,8 @@ function _intersection_alauzet_core(m1::Metric3,m2::Metric3)
           -l21/(l11*l22),inv(l22),0.0,
           (l21*l32-l31*l22)/(l11*l22*l33),-l32/(l22*l33),inv(l33))
     reduced=_mul3(_mul3(invL,_metric_matrix(m2)),_transpose3(invL))
-    c=_symmetric_metric(reduced)
+    c=_metric_or_nothing(_symmetric_entries(reduced))
+    c===nothing && return nothing
     λ,Q=_sym3_eigh(c.m11,c.m22,c.m33,c.m12,c.m13,c.m23)
     q=(Q[1][1],Q[2][1],Q[3][1],
        Q[1][2],Q[2][2],Q[3][2],
@@ -407,7 +404,8 @@ function _intersection_alauzet_core(m1::Metric3,m2::Metric3)
        0.0,0.0,max(1.0,λ[3]))
     reduced_intersection=_mul3(_mul3(q,d),_transpose3(q))
     L=(l11,0.0,0.0, l21,l22,0.0, l31,l32,l33)
-    return _symmetric_metric(_mul3(_mul3(L,reduced_intersection),_transpose3(L)))
+    return _metric_or_nothing(_symmetric_entries(
+        _mul3(_mul3(L,reduced_intersection),_transpose3(L))))
 end
 
 function intersection_conserve_m1(m1::Metric3, m2::Metric3)
@@ -421,14 +419,9 @@ function intersection_conserve_m1(m1::Metric3, m2::Metric3)
     l0=max(_metric_quad(m1,e1...),_metric_quad(m2,e1...))
     l1=max(_metric_quad(m1,e2...),_metric_quad(m2,e2...))
     l2=max(_metric_quad(m1,e3...),_metric_quad(m2,e3...))
-    candidate=try
-        metric_from_axes(l0,l1,l2,e1,e2,e3)
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError || rethrow()
-        return _metric_boundary_upper(nothing,m1,m2)
-    end
-    return _inflate_to_dominate(candidate,m1,m2)
+    candidate=_metric_or_nothing(_metric_axes_entries(l0,l1,l2,e1,e2,e3))
+    candidate===nothing && return _metric_boundary_upper(nothing,m1,m2)
+    return _inflate_to_dominate(candidate::Metric3,m1,m2)
 end
 
 function intersection_conserve_mostaniso(m1::Metric3, m2::Metric3)
@@ -496,14 +489,7 @@ function _gmsh_metric_intersection_core(m1::Metric3,m2::Metric3,
     weights=ntuple(i->max(_metric_quad(m1,vectors[i]...),
                           _metric_quad(m2,vectors[i]...)),3)
     all(isfinite,weights) || return nothing
-    return try
-        _metric_from_raw_axes(weights[1],weights[2],weights[3],
-                              vectors[1],vectors[2],vectors[3])
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError || rethrow()
-        nothing
-    end
+    return _metric_or_nothing(_metric_axes_entries(weights...,vectors...))
 end
 
 function _gmsh_metric_intersection_impl(m1::Metric3,m2::Metric3,
@@ -533,15 +519,12 @@ end
 @inline function _metric_ldexp(m::Metric3,power::Int)
     values=(ldexp(m.m11,power),ldexp(m.m22,power),ldexp(m.m33,power),
             ldexp(m.m12,power),ldexp(m.m13,power),ldexp(m.m23,power))
-    all(isfinite,values) || return nothing
-    return try
-        Metric3(values...)
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError || rethrow()
-        nothing
-    end
+    return _metric_or_nothing(values)
 end
+
+# `nothing` where rounding, overflow or underflow left no positive definite matrix.
+@inline _metric_or_nothing(entries::NTuple{6,Float64}) =
+    all(isfinite,entries) && _metric_positive_definite(entries...) ? Metric3(entries...) : nothing
 
 @inline _metric_rational(x::Float64)=Rational{BigInt}(x)
 @inline _metric_rational(x::Rational{BigInt})=x
@@ -718,13 +701,8 @@ function _metric_centered_sdd(a::Metric3,b::Metric3)
     c1=_metric_round_up(r1); c1===nothing && return nothing
     c2=_metric_round_up(r2); c2===nothing && return nothing
     c3=_metric_round_up(r3); c3===nothing && return nothing
-    candidate=try
-        Metric3(c1::Float64,c2::Float64,c3::Float64,d,e,f)
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError || rethrow()
-        return nothing
-    end
+    candidate=_metric_or_nothing((c1::Float64,c2::Float64,c3::Float64,d,e,f))
+    candidate===nothing && return nothing
     return (_metric_exact_dominates(candidate,a) &&
             _metric_exact_dominates(candidate,b)) ? candidate : nothing
 end
@@ -864,14 +842,8 @@ end
 
 function _metric_boundary_candidate(y,a::Metric3,b::Metric3)
     values=(ldexp(y[1],1023),ldexp(y[2],1023),ldexp(y[3],1023))
-    all(isfinite,values) || return nothing
-    candidate=try
-        Metric3(floatmax(Float64),floatmax(Float64),floatmax(Float64),values...)
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError || rethrow()
-        return nothing
-    end
+    candidate=_metric_or_nothing((floatmax(Float64),floatmax(Float64),floatmax(Float64),values...))
+    candidate===nothing && return nothing
     return _metric_exact_dominates(candidate,a) && _metric_exact_dominates(candidate,b) ?
            candidate : nothing
 end
@@ -965,13 +937,9 @@ function _inflate_to_dominate(candidate::Metric3,a::Metric3,b::Metric3)
         maxentry=max(abs(candidate.m11),abs(candidate.m22),abs(candidate.m33),
                      abs(candidate.m12),abs(candidate.m13),abs(candidate.m23))
         maxentry<=limit || return _metric_boundary_upper(candidate,a,b)
-        nextcandidate=try
-            _metric_scale(candidate,factor)
-        catch err
-            err isa InterruptException && rethrow()
-            err isa ArgumentError || rethrow()
-            return _metric_boundary_upper(candidate,a,b)
-        end
+        nextcandidate=_metric_or_nothing(factor.*(candidate.m11,candidate.m22,candidate.m33,
+                                                   candidate.m12,candidate.m13,candidate.m23))
+        nextcandidate===nothing && return _metric_boundary_upper(candidate,a,b)
         candidate=nextcandidate
     end
     return _metric_boundary_upper(candidate,a,b)
@@ -1603,10 +1571,12 @@ function _matheval_aniso_metric(field::MathEvalAnisoField,x,y,z,entity)
     x=_float_value(x,"MathEvalAnisoField","x"); y=_float_value(y,"MathEvalAnisoField","y")
     z=_float_value(z,"MathEvalAnisoField","z")
     ev(n)=_eval_matheval_entity(n,x,y,z,field.fields,entity)
-    m=Metric3(ev(field.m11),ev(field.m22),ev(field.m33),ev(field.m12),ev(field.m13),ev(field.m23))
-    # Metric3 certifies positivity from its held entries. A positive eigenvalue
-    # can round to zero in the public Float64 spectrum without invalidating it.
-    return m
+    entries=map(ev,(field.m11,field.m22,field.m33,field.m12,field.m13,field.m23))
+    m=_metric_or_nothing(entries)
+    m===nothing && throw(ArgumentError("MathEvalAnisoField: at ($x, $y, $z) the matrix with "*
+        "(M11, M22, M33, M12, M13, M23) = $entries is not positive definite; each component "*
+        "that is not set has the formula \"F2 + Sin(z)\", as in Gmsh"))
+    return m::Metric3
 end
 metric_at(field::MathEvalAnisoField,x,y,z)=
     _matheval_aniso_metric(field,x,y,z,nothing)

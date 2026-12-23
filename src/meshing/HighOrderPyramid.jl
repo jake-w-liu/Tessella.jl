@@ -247,18 +247,21 @@ end
     return coefficients
 end
 
+function _p2_pyramid_jacobian_certified(v,orientation)
+    # Independent positive power-of-two coordinate scales preserve the
+    # determinant sign and keep ordinary extreme-scale cells on the fast path.
+    bound=_p2pyr_interval_bound(v,true)
+    (orientation==1 ? bound.lo>0 : bound.hi<0) && return true
+    return all(value->orientation==1 ? value>0 : value<0,_p2pyr_exact_coefficients(v))
+end
+
 function _p2_pyramid_jacobian_certify(v::NTuple{14,NTuple{3,Float64}},
                                       orientation::Int,caller)
     (orientation==1 || orientation==-1) || throw(ArgumentError(
         "$caller: Pyramid14 Jacobian certificate needs an orientation sign"))
     all(p->all(isfinite,p),v) || throw(ArgumentError(
         "$caller: Pyramid14 Jacobian certificate needs finite coordinates"))
-    # Independent positive power-of-two coordinate scales preserve the
-    # determinant sign and keep ordinary extreme-scale cells on the fast path.
-    bound=_p2pyr_interval_bound(v,true)
-    (orientation==1 ? bound.lo>0 : bound.hi<0) && return nothing
-    coefficients=_p2pyr_exact_coefficients(v)
-    all(value->orientation==1 ? value>0 : value<0,coefficients) && return nothing
+    _p2_pyramid_jacobian_certified(v,orientation) && return nothing
     throw(ArgumentError("$caller: full P2 Pyramid14 Jacobian positivity is not " *
         "certified by tensor Bernstein bounds; the general isoparametric " *
         "placement planner is pending"))
@@ -388,19 +391,12 @@ end
 # The family's exact positivity certificate — the relocation gate.  The
 # existing sufficient bound (interval derivative box first, then the 144
 # exact dyadic Bernstein coefficients) is evaluated at strict positive
-# orientation; its throw contract becomes `false` for the optimizer, so an
-# inconclusive bound freezes the element without ever asserting a folded
-# element is valid.
+# orientation; an inconclusive bound freezes the element without ever
+# asserting a folded element is valid.
 @inline function _p2opt_certify(::Val{14}, coords, conn, t)
     v = ntuple(Val(14)) do k
         n = conn[k, t]
         (coords[1, n], coords[2, n], coords[3, n])
     end
-    try
-        _p2_pyramid_jacobian_certify(v, 1, "optimize_p2_interior!")
-        return true
-    catch err
-        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
-        return false
-    end
+    return all(p -> all(isfinite, p), v) && _p2_pyramid_jacobian_certified(v, 1)
 end

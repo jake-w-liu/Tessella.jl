@@ -349,18 +349,14 @@ end
     @test boolean_volumes!(empty,:intersection,1,2;tag=3)==0
     @test sort(collect(keys(empty.volumes)))==[1,2]
     @test !haskey(empty.booleans,3)
-    @test !haskey(empty.boolean_operands,3)
-    @test !haskey(empty.boolean_components,3)
 
     # a slab cut splits the box into two disjoint solids: OCC returns one
-    # volume per solid, linked through the component table
+    # volume per solid
     multi=GeoModel()
     add_box!(multi,0,0,0,1,1,1;tag=1)
     add_box!(multi,0.4,-0.5,-0.5,0.2,2,2;tag=2)
     @test boolean_volumes!(multi,:difference,1,2;tag=3)==3
     @test sort(collect(keys(multi.volumes)))==[1,2,3,4]
-    @test multi.boolean_components[3]==3
-    @test multi.boolean_components[4]==3
     @test multi.booleans[4]==(op=:difference,a=1,b=2)
     @test all(==(2),values(_result_curve_incidence(multi,13)))
 

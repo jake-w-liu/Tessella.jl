@@ -188,7 +188,7 @@ function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
         u=(axis[1]/n,axis[2]/n,axis[3]/n)
         for (along,r) in rings
             c=center.+along.*u
-            reach=ntuple(i->r*sqrt(max(0.0,1-u[i]^2)),3)
+            reach=ntuple(i->r*hypot(u[mod1(i+1,3)],u[mod1(i+2,3)]),3)
             padded!(tag,c.-reach,c.+reach)
         end
         return nothing
@@ -207,14 +207,6 @@ function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
         bounds=Base.inferencebarrier(_model_occ_get_bounding_box)(m,2,tag)
         grow!((bounds[1],bounds[2],bounds[3]))
         grow!((bounds[4],bounds[5],bounds[6]))
-    end
-    for cone in values(m.cones)
-        c=cone.center; ax=cone.axis; n=hypot(ax[1],ax[2],ax[3])
-        n>0 || continue
-        u=(ax[1]/n,ax[2]/n,ax[3]/n)
-        for (along,r) in ((0.0,cone.r1),(cone.height,cone.r2)), s in (-1,1)
-            grow!(ntuple(i->c[i]+along*u[i]+s*r*sqrt(max(0.0,1-u[i]^2)),3))
-        end
     end
     # An OpenCASCADE entity bounds itself: `GModel::bounds` unions
     # `GEntity::bounds()` for those, so a curved edge or face counts where no
@@ -1240,7 +1232,7 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
             entity=(1,curve),endpoint_entities=endpoints,
             anisotropic_metric=false,
             size_function=run_size_function,
-            metric_function=nothing,
+            metric_function=nothing,smooth_ratio=options.smooth_ratio,
             integration_precision=precision,
             minimum_segments=minimum,force_odd=force_odd,
             _recombine_odd_nodes=odd_nodes,

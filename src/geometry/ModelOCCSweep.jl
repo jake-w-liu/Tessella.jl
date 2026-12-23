@@ -1233,11 +1233,9 @@ function _model_occ_revol_meridian!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
              rev=(lin2d=((0.0,o_seam[2]),(0.0,sc)),))
     else
         lat_pcurves[seam_tag]=
-            (fwd=(lin2d=((0.0,o_seam[2]),(0.0,sc)),),
-             rev=(lin2d=((0.0,o_seam[2]),(0.0,sc)),))
+            (fwd=(lin2d=((0.0,o_seam[2]),(0.0,sc)),),rev=nothing)
         lat_pcurves[rot_tag]=
-            (fwd=(lin2d=((a,o_seam[2]),(0.0,sc)),),
-             rev=(lin2d=((a,o_seam[2]),(0.0,sc)),))
+            (fwd=(lin2d=((a,o_seam[2]),(0.0,sc)),),rev=nothing)
     end
     c_lo=c_hi=zero(UInt64)
     lat_geometry=nothing
@@ -1732,11 +1730,9 @@ function _model_occ_revol_disk!(m::GeoModel,kernel,sw,face_id,p,n,a,
                     (g.occ===:circle ? (;r=g.r) : (;rx=g.rx,ry=g.ry))...,
                     t0=g.t0,t1=g.t1)),UInt64[rot_vid,rot_vid]))
         tpc[circle_tag]=
-            (fwd=(lin2d=((0.0,v_t0),(0.0,σ)),),
-             rev=(lin2d=((0.0,v_t0),(0.0,σ)),))
+            (fwd=(lin2d=((0.0,v_t0),(0.0,σ)),),rev=nothing)
         tpc[rot_tag]=
-            (fwd=(lin2d=((a,v_t0),(0.0,σ)),),
-             rev=(lin2d=((a,v_t0),(0.0,σ)),))
+            (fwd=(lin2d=((a,v_t0),(0.0,σ)),),rev=nothing)
         torus_uses=Tuple{UInt64,Bool}[(eq_id,true),
             (edge_id,true),(eq_id,false),(rot_id,false)]
         # Meridian caps: the source disk bounds the u=0 cut and its

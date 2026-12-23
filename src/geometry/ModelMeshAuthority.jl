@@ -1688,13 +1688,13 @@ function _model_mesh_cap_input(authority,source_mesh,top::Int,columns,caller)
         by=row->columns[end,row][search_axis],alg=Base.Sort.MergeSort)
     ordered_values=Float64[columns[end,row][search_axis] for row in column_order]
     projection=zeros(Int32,nnodes(cap));upper=zeros(Int32,nnodes(source_mesh))
+    tolerance=64eps(Float64)*max(maximum(abs,cap.coords),maximum(abs,source_mesh.coords))
     for row in axes(cap.coords,2)
         point=ntuple(axis->cap.coords[axis,row],3)
         target=get(targets,point,Int32(0))
         if target==0
             # This verifies a known analytical column, without deriving the
             # cap vector or a source cell order from a volume's faces.
-            tolerance=64eps(Float64)*max(1.0,maximum(abs,point))
             lower=searchsortedfirst(ordered_values,point[search_axis]-tolerance)
             upper_bound=searchsortedlast(ordered_values,point[search_axis]+tolerance)
             for position in lower:upper_bound

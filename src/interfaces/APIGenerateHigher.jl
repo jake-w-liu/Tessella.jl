@@ -813,7 +813,7 @@ function _higher_append_part!(assembly,m,mesh,class,dimension,tag,discarded;
             if owner[1]==0 && haskey(point_incidence,owner[2])
                 node=point_incidence[owner[2]]
                 endpoint_node=assembly.nodes[node]
-                tolerance=64eps(Float64)*max(1.0,maximum(abs,point))
+                tolerance=_dim01_weld_tolerance(assembly)
                 maximum(abs(endpoint_node.point[axis]-point[axis]) for axis in 1:3)<=tolerance ||
                     throw(ArgumentError("$(assembly.caller): actual Curve endpoint disagrees with generated Point $owner"))
                 # The real lower Curve vertex owns this incidence. Its identity
@@ -830,7 +830,7 @@ function _higher_append_part!(assembly,m,mesh,class,dimension,tag,discarded;
             end
             empty!(matches)
             if owner[1]<dimension || owner in emitted
-                tolerance=64eps(Float64)*max(1.0,maximum(abs,point))
+                tolerance=_dim01_weld_tolerance(assembly)
                 if !haskey(points,owner)
                     points[owner],ranges[owner]=_higher_index_candidates(index,assembly,
                         owner,initial_nodes,source_nodes,discarded)
@@ -929,29 +929,6 @@ function _higher_append_part!(assembly,m,mesh,class,dimension,tag,discarded;
     push!(emitted,(dimension,Int32(tag)))
     geometry_cells===nothing || (geometry_cells[mesh]=traces)
     return mapping
-end
-
-function _higher_analytic_boundary_surfaces(m,dimension,caller)
-    skipped=Set{Int}()
-    dimension==3 || return skipped
-    for volume in keys(m.volumes)
-        # A Layers-extruded primitive sweeps through its boundary products —
-        # the surfaces classify like an explicit shell's and must mesh.
-        implicit=(Model._implicit_volume_surface(m,volume) &&
-                  Model._extrude_gate(m,3,volume)===nothing)
-        for signed in Model._model_volume_boundary_surfaces(m,volume,caller)
-            surface=abs(signed)
-            # Analytic primitive Volume producers retain their established
-            # boundary encoding. An explicit shell's faces — including
-            # OCC-curved tensor/lofted faces, whose standalone production
-            # now carries full provenance — mesh as ordinary Surface
-            # products upstream of the Region, matching upstream
-            # meshGFace-before-meshGRegion so the volume PLC consumes real
-            # boundary vertex bindings instead of a coordinate-only re-mesh.
-            implicit && push!(skipped,surface)
-        end
-    end
-    return skipped
 end
 
 # Ordinary Layers constructors weld their emitted positions. Classification
@@ -1601,9 +1578,9 @@ function _higher_discrete_surface_loops(chains::Vector{Vector{Int32}})
     return loops
 end
 
-# Point-on-segment test within roundoff: used to certify that a produced
+# Point-on-segment test within the distance `tol`: used to certify that a produced
 # Curve node lies on the retained polyline edge it claims to subdivide.
-function _higher_point_on_segment(point,a,b;tol=1e-9)
+function _higher_point_on_segment(point,a,b,tol)
     abx=b[1]-a[1];aby=b[2]-a[2];abz=b[3]-a[3]
     apx=point[1]-a[1];apy=point[2]-a[2];apz=point[3]-a[3]
     cx=aby*apz-abz*apy;cy=abz*apx-abx*apz;cz=abx*apy-aby*apx
@@ -1611,7 +1588,7 @@ function _higher_point_on_segment(point,a,b;tol=1e-9)
     span>0 || return false
     sqrt(cx*cx+cy*cy+cz*cz)<=tol*span || return false
     t=(apx*abx+apy*aby+apz*abz)/(span*span)
-    return -tol<=t<=1+tol
+    return -1e-9<=t<=1+1e-9
 end
 
 # Positions strictly between ring[ia] and ring[ib] walking one direction;
@@ -1678,7 +1655,7 @@ function _higher_discrete_surface_subdivision(assembly,m,record,curves,chains,ow
             point=assembly.nodes[position].point
             scale=max(scale,abs(point[1]),abs(point[2]),abs(point[3]))
         end
-        tol=1e-9*max(scale,1.0)
+        tol=1e-9*scale
         for node in old_chain
             haskey(coordinates,node) ||
                 (return fail("curve $curve old node $node no coords"))
@@ -1706,7 +1683,7 @@ function _higher_discrete_surface_subdivision(assembly,m,record,curves,chains,ow
                 produced_closed || forward==(ia<ib) || continue
                 arc=_higher_chain_arc(ring,ia,ib,forward)
                 all(position->_higher_point_on_segment(
-                        assembly.nodes[position].point,pa,pb),arc) || continue
+                        assembly.nodes[position].point,pa,pb,tol),arc) || continue
                 segment=arc;break
             end
             segment===nothing &&
@@ -2162,20 +2139,9 @@ function _higher_surface_mesh_scan(m,entities,options,have,discarded,caller;
                                    dimension=3)
     retained=Set{Tuple{Int,Int32}}()
     meshed=Int[]
-    analytic_boundaries=_higher_analytic_boundary_surfaces(m,dimension,caller)
     for (dim,tag) in entities
         dim==2 || continue
         owner=(2,Int32(tag))
-        if tag in analytic_boundaries
-            # These native Volume producers retain their established analytic
-            # boundary encoding. Model does not yet admit a curved face as an
-            # independent Surface product; do not turn a supported Volume
-            # request into that standalone-face diagnostic.
-            owner in have && throw(ArgumentError(
-                "$caller: actual curved Surface[$tag] cells cannot be consumed " *
-                "by the analytic primitive Volume producer"))
-            continue
-        end
         keep=_dim01_fully_discrete(m,(2,tag)) || _dim01_partition_entity(m,(2,tag)) ||
              (options.mesh_only_visible && model_entity_visibility(m,2,tag)==0) ||
              (options.mesh_only_empty && owner in have)
@@ -2239,7 +2205,7 @@ function _higher_surface_spawn_input(assembly,m,done,live_cells;ranks,
         Model._model_mesh_with_curve_births(authority,curve_births;
             caller=assembly.caller)
     catch err
-        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
         nothing
     end
 end
@@ -2260,7 +2226,7 @@ function _higher_volume_spawn_input(assembly,m,done;ranks,old_supports,
         Model._model_mesh_with_surface_constructor_inputs(authority,
             constructor_inputs;caller=assembly.caller)
     catch err
-        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
         nothing
     end
 end
@@ -2845,7 +2811,6 @@ end
 
 function _higher_native_region_surface_order!(assembly,m,tag;assembly_index=nothing)
     m.meshing.algorithm_3d in (1,3) || return nothing
-    Model._model_factory_volume_encoding(m,tag) && return nothing
     # meshGRegion sorts the real Region's boundary and embedded Surface
     # triangles after boundary recovery using the sorted vertex identifiers.
     # Reorder only detached actual cells; producer rows and the legacy geometry
@@ -4172,14 +4137,13 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
             length(meshed)==length(m.volumes)==1
         tag=only(meshed)
         if !haskey(m.meshing.transfinite_volumes,tag) && !isempty(m.volumes[tag]) &&
-                !Model._model_factory_volume_encoding(m,tag) &&
                 Model._model_native_hybrid_volume_input(m,tag,input,assembly.caller)!==nothing
             _higher_retained_periodic_surface_pairs!(periodic_surface_pairs,m,retained_surfaces,assembly.caller)
         end
     end
     if !staged && extruded===nothing && length(meshed)>1 && all(tag->
             !haskey(m.meshing.transfinite_volumes,tag) &&
-            !isempty(m.volumes[tag]) && !Model._model_factory_volume_encoding(m,tag) &&
+            !isempty(m.volumes[tag]) &&
             Model._model_native_hybrid_volume_input(m,tag,input,assembly.caller;
                 _deferred_embeds=true)!==nothing,meshed)
         if retained_periodic && m.meshing.algorithm_3d==1
@@ -4500,14 +4464,12 @@ function _higher_bound_rows_check(authority,mesh,rows,tag,caller)
         # a vertex another producer emitted first (the curve parts' T/tops
         # derive from an earlier kernel pass than the strip's own columns)
         # — the appended node then carries the welded position, not the
-        # producer's own eval. The same `64eps·max(1,|p|)` rule
-        # `_higher_append_part!` welds by decides identity; a bound node
-        # beyond it is a real mismatch, not a weld.
+        # producer's own eval. The rule `_higher_append_part!` welds by
+        # (`_dim01_weld_tolerance`) decides identity; a bound node beyond it
+        # is a real mismatch, not a weld.
         delta=abs.(authority.mesh.coords[:,rows].-mesh.coords)
-        bad=count(axes(delta,2)) do j
-            tolerance=64eps(Float64)*max(1.0,maximum(abs,@view mesh.coords[:,j]))
-            maximum(@view delta[:,j])>tolerance
-        end
+        tolerance=64eps(Float64)*maximum(abs,authority.mesh.coords)
+        bad=count(j->maximum(@view delta[:,j])>tolerance,axes(delta,2))
         bad>0 && begin
             detail=join(("$(j):bound=$(authority.mesh.coords[:,rows[j]]) part=$(mesh.coords[:,j])"
                          for j in axes(delta,2) if any(!=(0.0),delta[:,j])),"\n  ")

@@ -10825,10 +10825,6 @@ function _geo_sync_meshing_options!(m::GeoModel,context::_GeoNumericContext)
     m.meshing.lc_extend_from_boundary=_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"MeshSizeExtendFromBoundary"),1.0),
         "execute_geo: Mesh.MeshSizeExtendFromBoundary")
-    # Like the API session generator: OCC primitive and Boolean solids fill
-    # from their own boundary Surface meshes (sizes honoured, Regions conform
-    # to the published Surfaces) instead of the analytic tessellation.
-    m.meshing.conforming_solids=true
     # `PView::list` snapshot — `Merge`/`Include` `.pos` payloads and
     # `Plugin(...).Run` products accumulate on the execution context in load
     # order; boundary-layer `Extrude`'s `Using View[i]` indexes this list at
@@ -10994,12 +10990,7 @@ function _geo_mesh_background_field(m::GeoModel,
         m.meshing.lc_factor,
         1,Dict{Tuple{Int,Int},String}(),fields,tag,
         copy(context.boundary_layer_fields),geometry_tolerance)
-    bbox=try
-        _model_mesh_bbox(m,caller)
-    catch err
-        err isa InterruptException && rethrow()
-        nothing
-    end
+    bbox=_model_mesh_bbox(m,caller)
     entity_boundaries,entity_embedded=Model._model_field_entity_topology(m)
     return opaque_field(_build_geo_field(
         params,(d,name)->_model_field_entity_mesh(m,d,name,caller),tag;
@@ -11664,7 +11655,7 @@ function _geo_adapt_field(m,context,field_tag,caller)
             something(_geo_option_number(context,"Geometry",0,"Tolerance"),1e-8))
         field=_build_geo_field(
             params,(d,name)->_model_field_entity_mesh(m,d,name,caller),field_tag;
-            model_bbox=try _model_mesh_bbox(m,caller) catch; nothing end,
+            model_bbox=_model_mesh_bbox(m,caller),
             geometry_tolerance=something(
                 _geo_option_number(context,"Geometry",0,"Tolerance"),1e-8),
             entity_boundaries=Model._model_field_entity_topology(m)[1],

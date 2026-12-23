@@ -32,7 +32,6 @@ const _BOOLEAN_API=Tessella.API
         @test isempty(model.physical)
         @test isempty(model.physical_names)
         @test model.booleans[3]==(op=:difference,a=1,b=2)
-        @test haskey(model.boolean_operands,3)
         @test _BOOLEAN_API.LAST_MESH[]===nothing
 
         cut=_BOOLEAN_API.mesh.generate(3)

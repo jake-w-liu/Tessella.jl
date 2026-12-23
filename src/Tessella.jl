@@ -54,7 +54,8 @@ include("fields/SizeField.jl")    # size fields
 include("meshing/Mesh1D.jl")      # graded 1-D edge meshing
 include("meshing/PipelineSupport.jl") # top-level pipeline input/resource certificates
 include("meshing/MeshSurface.jl") # planar / cylinder / parametric surface meshing
-include("meshing/BoundaryRecovery.jl") # flip-based boundary recovery for closed surfaces
+include("meshing/InitialTet.jl")  # Delaunay tetrahedra of a point set, as in Gmsh
+include("meshing/TetgenBR.jl")    # Gmsh's TetGen pass: tetrahedra inside given triangles
 include("meshing/Mesh3D.jl")      # 3-D Delaunay + volume filling (+ multi-region)
 include("meshing/RecoverCDT.jl")  # general conforming-Delaunay boundary recovery (exact)
 include("meshing/Optimize.jl")    # tet quality report + Laplacian smoothing

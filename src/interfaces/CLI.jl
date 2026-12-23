@@ -1986,9 +1986,7 @@ function _session_adapt_mesh!()
             if !has_tets && bound isa MixedMesh
                 has_tets=any(block->begin
                         block isa ElementBlock || return false
-                        spec=try msh_spec(block.msh) catch err
-                            err isa InterruptException && rethrow(); nothing
-                        end
+                        spec=Elements._msh_spec_or_nothing(block.msh)
                         spec!==nothing && spec.family===:tet
                     end, bound.blocks)
             end
