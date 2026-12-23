@@ -679,7 +679,7 @@ function _model_identity_meshing(
         moved=key==(dimension,old_tag) ? (dimension,new_tag) : key
         parent=receipt.parent==(dimension,old_tag) ? (dimension,new_tag) : receipt.parent
         migrated.imported_entities[moved]=(kind=receipt.kind,parent=parent,
-            partitions=copy(receipt.partitions),bbox=receipt.bbox)
+            partitions=copy(receipt.partitions))
     end
     migrated.periodic_uid_history=_model_periodic_uid_retag(
         attributes.periodic_uid_history,dimension,old_tag,new_tag)
@@ -730,7 +730,7 @@ function _model_identity_discrete_map(
             Dict{UInt64,Vector{Float64}}(k=>copy(v) for (k,v) in
                                         entity.aux_params),
             copy(entity.node_native_params),
-            entity.geometry_parametrized)
+            entity.geometry_parametrized,entity.place)
         result[new_key]=migrated
     end
     return result

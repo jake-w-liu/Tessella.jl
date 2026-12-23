@@ -196,8 +196,8 @@ end
 @testset "MSH 2.2 save options replace the destination" begin
     mktempdir() do directory
         mixed = recombine_triangles(unit_square())
-        # The spliced MSH 2.2 stream goes to a sibling that is renamed over the
-        # destination: a hard link keeps the old bytes, and nothing is left.
+        # The file goes to a sibling that is renamed over the destination:
+        # a hard link keeps the old bytes, and nothing is left.
         path = joinpath(directory, "topology.msh")
         write(path, "previous")
         alias = joinpath(directory, "alias.msh")
@@ -206,15 +206,12 @@ end
         @test read(alias, String) == "previous"
         @test occursin("\$Entities", read(path, String))
         @test sort(readdir(directory)) == ["alias.msh", "topology.msh"]
-        # The CLI rewrite of a written file must not touch a neighbour that
-        # happens to carry the old fixed temporary name.
+        # A neighbour that happens to carry the name of an old temporary file
+        # stays as it is.
         rewritten = joinpath(directory, "rewrite.msh")
-        write_mixed_msh(rewritten, mixed; version=2.2)
         bystander = rewritten * ".rewrite.tmp"
         write(bystander, "user file")
-        Tessella.IO._msh_rewrite_save_options(rewritten; version=2.2,
-            binary=false, save_parametric=nothing, save_topology=true,
-            source=mixed)
+        Tessella.IO.write_msh(rewritten, mixed; version=2.2, save_topology=true)
         @test read(bystander, String) == "user file"
         @test occursin("\$Entities", read(rewritten, String))
         @test length(readdir(directory)) == 4

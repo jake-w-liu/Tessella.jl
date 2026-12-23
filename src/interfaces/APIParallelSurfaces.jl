@@ -365,7 +365,7 @@ function _parallel_model_foreign_writes(working::GeoModel,m::GeoModel,
             :curve_types,:curve_geometry,:loops,:surfaces,:surface_loops,
             :surface_types,:surface_geometry,:volumes,:entity_names,
             :entity_visibility,:entity_colors,:attributes,:physical,
-            :physical_names,:entity_physicals,:physical_tag_max,:box_extents,
+            :physical_names,:entity_physicals,:raw_physicals,:physical_tag_max,:box_extents,
             :cylinders,:spheres,:cones,:booleans,
             :periodic,:embeds,:discrete,:next_tag,:name,
             :occ_kernel)

@@ -214,6 +214,7 @@ function _ortho_model(m,coords,xyz,labels,n,walls,lines,points,panels,
     # model state, not geometry this edit replaces. Groups declared before
     # the fragment synchronize onto the kept tags afterwards.
     out.physical_names=copy(m.physical_names)
+    out.raw_physicals=m.raw_physicals
     out.physical_tag_max=m.physical_tag_max
     out.attributes=Dict(key=>copy(value) for (key,value) in m.attributes)
     rects=_ortho_rectangles(labels,walls,lines)

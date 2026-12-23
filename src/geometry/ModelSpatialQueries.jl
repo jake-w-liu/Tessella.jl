@@ -252,21 +252,14 @@ function _model_discrete_boxes(m::GeoModel)
             tag in nodes || place!(tag,record.node_coords,column)
         end
     end
-    for (key,_) in m.discrete
-        key[1]==0 && get!(boxes,key,(0.0,0.0,0.0,0.0,0.0,0.0))
+    for (key,record) in m.discrete
+        key[1]==0 && !haskey(boxes,key) && absorb!(key,_discrete_place(record)...)
     end
     # `discreteFace::bounds` reads its stored parametrization (`_param.bbox`).
     for (key,_) in m.discrete
         key[1]==2 || continue
         param=_discrete_face_param(m,key[2])
         param===nothing || (boxes[key]=param.bbox)
-    end
-    # A file's `$Entities` block gives each Point its coordinate even when the
-    # point carries no node.
-    for (key,receipt) in m.meshing.imported_entities
-        key[1]==0 && haskey(m.discrete,key) &&
-            (boxes[key]=(receipt.bbox[1],receipt.bbox[2],receipt.bbox[3],
-                receipt.bbox[1],receipt.bbox[2],receipt.bbox[3]))
     end
     return boxes
 end
@@ -541,13 +534,7 @@ end
 # 3-D coordinate of an existing Point entity, finite-checked.
 function _dist_point_coord(m::GeoModel,tag::Int,caller::AbstractString)
     record=get(m.discrete,(0,tag),nothing)
-    coordinate=if record!==nothing
-        isempty(record.node_coords) && throw(ArgumentError(
-            "$caller: discrete Point[$tag] has no node"))
-        NTuple{3,Float64}(record.node_coords[:,1])
-    else
-        m.points[tag]
-    end
+    coordinate=record===nothing ? m.points[tag] : _discrete_place(record)
     all(isfinite,coordinate) || throw(ArgumentError(
         "$caller: Point[$tag] has a non-finite coordinate"))
     return coordinate

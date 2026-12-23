@@ -143,20 +143,23 @@ overrides this option for one write.
 | Version | Forced by | Numbering and groups |
 | --- | --- | --- |
 | 4.1 | `.msh4`, `.msh41` | Preserves public node and element tags, explicit physical group zero and unused nodes on selected entities. Supports partition and ghost records. |
-| 2.2 | `.msh2`, `.msh22` | Writes only referenced nodes, with dense node and element numbering by default. Zero denotes no group. `Mesh.SaveAll = 1` clears element memberships while retaining physical names. |
+| 2.2 | `.msh2`, `.msh22` | Writes only referenced nodes, with dense node and element numbering by default. An element has one record for each group of its entity, with its nodes reversed where the group holds the entity reversed. Zero denotes no group. `Mesh.SaveAll = 1` writes each element once, without a group, and keeps the physical names. |
 
-For MSH 2.2, `API.option("Mesh.PreserveNumberingMsh2", 1)` keeps stored
-element tags that fit in a positive signed 32-bit integer. Nodes still use
-dense numbering. Prefer MSH 4.1 when preserving element data or multiple
-physical memberships.
+For MSH 2.2, `API.option("Mesh.PreserveNumberingMsh2", 1)` keeps the stored
+node and element tags, which must fit in a positive signed 32-bit integer.
+Each element then has one record, with its first group. Prefer MSH 4.1 when
+preserving element data or multiple physical memberships.
 
 If selection would omit a node in a retained periodic pair or a node or
 element referenced by a data section, export fails. Try `Mesh.SaveAll = 1`
 and MSH 4.1. Declared periodic curves and surfaces need mesh links before
-export. `API.write` requires MSH 4.1 for a mesh with partition or ghost
-records. The CLI can also write [split MSH 2.2 files](partitioned_tets.md)
-with owner and ghost destination numbers in the element tags. These files
-omit the generated interface cells.
+export.
+
+MSH 2.2 has no partition entities. In such a file each element of a
+partitioned mesh names its partition and the partitions with a ghost copy of
+it. The generated interface cells are left out, and the export logs a
+warning. With `Mesh.PartitionSplitMeshFiles = 1` a partitioned mesh is
+written to [one MSH file for each partition](partitioned_tets.md).
 
 Like Gmsh, the file holds no parametric node coordinates by default. The
 command-line flag `-save_parametric` or `Mesh.SaveParametric = 1` in a GEO file

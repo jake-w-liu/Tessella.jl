@@ -11,7 +11,8 @@ const _MODEL_EXPORT_OPTIONS=Dict{String,Float64}(
     "Mesh.SaveAll"=>0.0,"Mesh.MshFileVersion"=>4.1,"Mesh.Binary"=>0.0,
     "Mesh.ScalingFactor"=>1.0,"Mesh.PreserveNumberingMsh2"=>0.0,
     "Mesh.SaveParametric"=>0.0,"Mesh.SaveTopology"=>0.0,"Mesh.UnvStrictFormat"=>1.0,
-    "Mesh.PartitionTopologyFile"=>0.0,"Mesh.StlOneSolidPerSurface"=>0.0,
+    "Mesh.PartitionTopologyFile"=>0.0,"Mesh.PartitionSplitMeshFiles"=>0.0,
+    "Mesh.StlOneSolidPerSurface"=>0.0,
     "Mesh.SaveElementTagType"=>1.0,"Mesh.SaveGroupsOfElements"=>1.0,
     "Mesh.SaveGroupsOfNodes"=>0.0,"Mesh.BdfFieldFormat"=>1.0,"Print.X3dSurfaces"=>1.0,
     "Print.X3dEdges"=>0.0,"Print.X3dVertices"=>0.0,
@@ -152,8 +153,6 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller)
         source,class=_periodic_uid_history_source(model,source,class,caller)
     end
     complete=_native_view_writer_mesh((model=model,mesh=source,class=class),caller)
-    complete.partition_data===nothing || version==4.1 || throw(ArgumentError(
-        "$caller: retained partition and ghost metadata requires MSH 4.1"))
     data=complete.entity_data
     parameters=_model_export_parameters(data,_model_export_flag(state,"Mesh.SaveParametric"))
     declarations=complete.partition_data===nothing ? data.entities :
@@ -163,11 +162,11 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller)
         haskey(declarations,(dim,tag)) && push!(physical,(dim,tag))
     end
     all_cells=save_all || isempty(physical)
-    # Exporting every cell and node of an MSH 4.1 projection that has nothing
-    # to renumber: the projection is the complete mesh itself, shared rather
+    # Exporting every cell and node of a projection that has nothing to
+    # renumber: the projection is the complete mesh itself, shared rather
     # than rebuilt (the writers only read it).
     sf=Float64(_model_export_option(state,"Mesh.ScalingFactor"))
-    fast=complete.partition_data===nothing && !(version==2.2 && save_all) && sf==1.0 &&
+    fast=complete.partition_data===nothing && sf==1.0 &&
         all(block->block isa ElementBlock && size(block.nodes,2)>0,complete.blocks) &&
         _model_export_selects_all(complete,physical,version,all_cells)
     if fast
@@ -196,17 +195,10 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller)
         for column in columns;emitted+=1;complete_cell_map[offset+column]=Int32(emitted);end
         offset+=size(block.nodes,2)
         isempty(columns) && continue
-        weights=version==2.2 && save_all ? zeros(Int32,length(columns)) : block.tags[columns]
-        push!(blocks,ElementBlock(block.msh,inverse[block.nodes[:,columns]],weights))
+        push!(blocks,ElementBlock(block.msh,inverse[block.nodes[:,columns]],block.tags[columns]))
         push!(owners,data.block_entities[bi][columns]);push!(uids,data.external_element_tags[bi][columns])
     end
-    # Native MSH2 SaveAll clears element physical associations. The detached
-    # entity projection must agree with those cells while names remain present.
-    export_entities=version==2.2 && save_all ? Dict(key=>Elements._native_mixed_entity(
-        entity.dim,entity.tag,entity.bbox;boundaries=entity.boundaries,
-        embedded_curves=entity.embedded_curves,partitions=entity.partitions,parent=entity.parent)
-        for (key,entity) in data.entities) : data.entities
-    metadata=Elements._native_mixed_entity_data(export_entities;
+    metadata=Elements._native_mixed_entity_data(data.entities;
         node_entities=data.node_entities[rows],node_parametric=parameters[rows],
         external_node_tags=data.external_node_tags[rows],block_entities=owners,external_element_tags=uids)
     partition=complete.partition_data
@@ -266,8 +258,8 @@ _model_has_reversed_member(model)=
     any(groups->any(<(0),groups),values(model.entity_physicals))
 
 # The meshes of a session carry positive groups in increasing order. Where the
-# model holds an entity reversed, MSH 4.1 files list the groups as the model
-# has them: in the order of their declaration and with a minus for a reversed
+# model holds an entity reversed, MSH files have the groups as the model has
+# them: in the order of their declaration and with a minus for a reversed
 # entity. Group zero is listed in any case.
 function _model_export_group_lists(model)
     memberships=Dict{Tuple{Int,Int},Vector{Int32}}()
@@ -433,19 +425,15 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         version in (2.2,4.1) || throw(ArgumentError(
             "$caller: MSH version must be 2.2 or 4.1"))
         target=_model_export_mesh(state,version,save_all,caller)
-        # `Mesh.PreserveNumberingMsh2` keeps the stored element
-        # numbering on MSH 2.2 output (upstream's writeMSH arm).
-        preserve_numbering=_model_export_flag(state,"Mesh.PreserveNumberingMsh2")
-        save_parametric=_model_export_flag(state,"Mesh.SaveParametric")
-        save_topology=_model_export_flag(state,"Mesh.SaveTopology")
-        if version==2.2 && (save_parametric || save_topology)
-            # `$ParametricNodes` and the topology-only `$Entities` of MSH 2.2.
-            IO.write_msh(filename,target;version,binary,save_parametric,save_topology,
-                preserve_numbering)
-        else
-            Elements._write_mixed_msh(filename,target,version==4.1 ?
-                _model_export_group_lists(model) : nothing;version,binary,preserve_numbering)
-        end
+        # `Mesh.PreserveNumberingMsh2`, `Mesh.SaveParametric` and
+        # `Mesh.SaveTopology` change MSH 2.2 files only: an MSH 4.1 file always
+        # has the tags and the entities, and `target` the parameters it writes.
+        _write_model_msh(filename,target,_model_export_group_lists(model);
+            version,binary,split=_model_export_flag(state,"Mesh.PartitionSplitMeshFiles"),
+            labels=_model_export_labels(state,target),ungrouped=save_all,
+            preserve_numbering=_model_export_flag(state,"Mesh.PreserveNumberingMsh2"),
+            parametric=_model_export_flag(state,"Mesh.SaveParametric"),
+            topology=_model_export_flag(state,"Mesh.SaveTopology"))
         # `Mesh.PartitionTopologyFile` (`-savePartTopology`): upstream
         # writes `<name>_topology.pro` beside the MSH when the model is
         # partitioned (CreateFile.cpp FORMAT_MSH branch).
@@ -502,6 +490,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         groups_of_elements=_model_export_int(state,"Mesh.SaveGroupsOfElements")
         groups_of_nodes=_model_export_int(state,"Mesh.SaveGroupsOfNodes")
         strict_format=_model_export_flag(state,"Mesh.UnvStrictFormat")
+        group_lists=_model_export_group_lists(model)
         if extension in (".su2",".bdf",".nas",".unv",".mesh",".inp",".vtk") &&
                 _gmsh_writer_supported(target,extension)
             names=model.physical_names;memberships=model.entity_physicals
@@ -523,19 +512,19 @@ function _model_export_file(filename,state::_ModelExportState,caller;
             extension==".meshb" ? IO.write_meshb(filename,target) :
             extension==".su2" ? IO.write_su2(filename,target) :
             extension==".inp" ? IO.write_inp(filename,target) :
-            extension==".neu" ? IO.write_neu(filename,target) :
+            extension==".neu" ? IO.write_neu(filename,target;group_lists) :
             extension==".p3d" ? IO.write_p3d(filename,target) :
             extension==".mail" ? IO.write_mail(filename,target) :
             extension==".ir3" ? IO.write_ir3(filename,target;
-                element_tag_type=tag_type) :
-            extension==".diff" ? IO.write_diff(filename,target) :
+                element_tag_type=tag_type,group_lists) :
+            extension==".diff" ? IO.write_diff(filename,target;group_lists) :
             extension==".vtk" ? IO.write_vtk(filename,target) :
             extension==".off" ? IO.write_off(filename,target) :
             extension==".obj" ? IO.write_obj(filename,target) :
             extension==".ply2" ? IO.write_ply2(filename,target) :
             extension==".dat" ? IO.write_dat(filename,target) :
             extension==".m" ? IO.write_m(filename,target;
-                model_name=model.name) :
+                model_name=model.name,group_lists,save_all) :
             extension in (".wrl",".vrml") ? IO.write_wrl(filename,target) :
             extension==".key" ? IO.write_key(filename,target) :
             extension==".rad" ? IO.write_rad(filename,target) :
@@ -571,8 +560,13 @@ and supported periodic, partition, ghost and mesh data records. Like Gmsh, it
 leaves out the parametric coordinates of the nodes; `Mesh.SaveParametric = 1`
 in a GEO file and the command-line flag `-save_parametric` add them. MSH 2.2
 writes referenced nodes only and clears element memberships with
-`Mesh.SaveAll = 1`. It rejects partition metadata. To keep stored element
-tags in place of dense numbering, set `Mesh.PreserveNumberingMsh2 = 1`.
+`Mesh.SaveAll = 1`. Otherwise it repeats an element for each group of its
+entity, with reversed nodes where the group holds the entity reversed. The
+elements of a partitioned mesh name their partition and the partitions with a
+ghost copy of them; elements between partitions are left out. To keep stored
+element and node tags in place of dense numbering, set
+`Mesh.PreserveNumberingMsh2 = 1`. With `Mesh.PartitionSplitMeshFiles = 1` a
+partitioned mesh is written to one MSH file `<name>_<part>.msh` for each part.
 If selection drops a retained periodic or data reference, try MSH 4.1
 with `Mesh.SaveAll = 1`.
 

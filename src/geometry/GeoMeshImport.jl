@@ -28,8 +28,7 @@ function _geo_import_entity_receipts!(m,actual;ghost_dimension=nothing)
         end
         parent=ghost ? (-1,-1) : (Int(entity.parent[1]),Int(entity.parent[2]))
         parts=ghost ? Int[ghosts[tag]] : Int.(entity.partitions)
-        m.meshing.imported_entities[key]=(kind=kind,parent=parent,partitions=parts,
-            bbox=entity.bbox)
+        m.meshing.imported_entities[key]=(kind=kind,parent=parent,partitions=parts)
     end
     if partition!==nothing && !isempty(partition.ghost_elements)
         # GModel traverses entities by dimension and tag when it selects the
@@ -505,6 +504,16 @@ _geo_mesh_ignore_periodicity(context)=
 const _IMPORT_MSH2_PARTITIONS=
     Base.ScopedValues.ScopedValue{Union{Nothing,Vector{Tuple{UInt64,Int32}}}}(nothing)
 
+# A new discrete entity for an entity of a mesh file. A Point is where the file
+# puts it, also without a node.
+function _geo_import_entity!(m,key,entities)
+    dim,tag=key
+    record=tag==0 ? (m.discrete[key]=DiscreteEntity()) :
+        m.discrete[(dim,add_discrete_entity!(m,dim,tag))]
+    dim==0 && haskey(entities,key) && (record.place=entities[key].bbox[1:3])
+    return record
+end
+
 # Adds the groups of an imported entity to it. A group with a minus holds the
 # entity reversed, as in `Physical Curve(1)={-2}`. `added` collects the new
 # members of each group for `_geo_import_group_members!`.
@@ -583,14 +592,7 @@ function _geo_merge_discrete_import!(m::GeoModel,mixed::MixedMesh,caller::Abstra
         _has_entity(m,dim,tag) && return false
     end
     for (id,key) in enumerate(order)
-        dim,tag=key
-        records[id]=if haskey(m.discrete,key)
-            m.discrete[key]
-        elseif tag==0
-            m.discrete[key]=DiscreteEntity()
-        else
-            m.discrete[(dim,add_discrete_entity!(m,dim,tag))]
-        end
+        records[id]=_geo_import_entity!(m,key,entity_records)
     end
     # Cells grouped by entity, block order then column order.
     starts=zeros(Int,length(order)+1);starts[1]=1

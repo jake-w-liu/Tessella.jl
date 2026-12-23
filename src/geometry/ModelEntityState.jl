@@ -119,8 +119,6 @@ function _model_point_position_plan(m::GeoModel,tag,x,y,z;first_node=nothing)
     _,point_tag=_model_metadata_entity(m,0,tag,caller)
     coordinate=_finite3(x,y,z,caller)
     record=get(m.discrete,(0,point_tag),nothing)
-    record!==nothing && isempty(record.node_tags) && throw(ArgumentError(
-        "$caller: discrete point has no node"))
     authority=m.meshing.mesh_authority
     actual=authority===nothing ? nothing : authority.mesh
     owner=(0,Int32(point_tag))
@@ -181,7 +179,9 @@ function _model_commit_point_position!(m,plan)
     for (coordinates,row) in plan.updates,axis in 1:3
         coordinates[axis,row]=plan.coordinate[axis]
     end
-    if !plan.discrete
+    if plan.discrete
+        m.discrete[(0,plan.point_tag)].place=plan.coordinate
+    else
         m.points[plan.point_tag]==plan.coordinate ||
             _occ_detach_curves!(m,(plan.point_tag,))
         m.points[plan.point_tag]=plan.coordinate
@@ -199,7 +199,7 @@ end
     set_point_coordinates!(model, tag, x, y, z)
 
 Replace one existing Point's finite coordinates and the position of its first
-current mesh vertex, when present. A discrete Point must own a mesh node.
+current mesh vertex, when present.
 Topology, mesh size, names, and other entity metadata retain their identities.
 """
 function set_point_coordinates!(m::GeoModel,tag,x,y,z)

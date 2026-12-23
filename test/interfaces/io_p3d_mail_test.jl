@@ -214,9 +214,6 @@ const _P3D_MIXED = """
         @test l2[8] == "1 7 3 1 2 3"
         @test l2[9] == "2 9 3 2 4 3"
         @test l2[11] == "1 4 4 1 2 3 5"
-        # (a negative physical tag would reverse connectivity upstream, but
-        # `ElementBlock` validates tags non-negative so the path is
-        # unreachable through construction — kept as defensive parity.)
         # partition tags (type 3) are not representable; other values fall
         # back to elementary like upstream
         @test_throws ArgumentError write_ir3(joinpath(dir, "p3.ir3"), mesh;

@@ -1,6 +1,7 @@
 # Every global name that a method of Tessella refers to must exist. Julia finds a
 # missing one only when the line runs. A name built at run time cannot be checked
-# and hides the use of a function, so such lookups are reported too.
+# and hides the use of a function, so such lookups are reported too. So is the call
+# of a function whose name a local variable has taken, as in `last = 3; last(x)`.
 module UndefinedNamesTest
 using Test, Tessella
 
@@ -34,6 +35,28 @@ function missing_names(root::Module)
                 !(name isa QuoteNode) && push!(found, "name built at run time in $at")
         end
     end
+    function scan_locals(x, method, at)
+        assigned = Dict{Int,Vector{Any}}()
+        for y in x.code
+            Meta.isexpr(y, :(=)) && y.args[1] isa Core.SlotNumber &&
+                push!(get!(assigned, y.args[1].id, []), y.args[2])
+        end
+        # A variable that gets an argument, an inner function or a global one is meant to be called.
+        callable(y, seen) = y isa GlobalRef ? value(y, x.code) isa Function : Meta.isexpr(y, :new)
+        callable(y::Core.SSAValue, seen) = callable(x.code[y.id], seen)
+        callable(y::Core.SlotNumber, seen) = y.id <= method.nargs || y.id in seen ||
+            all(z -> callable(z, [seen; y.id]), get(assigned, y.id, []))
+        for y in x.code
+            Meta.isexpr(y, :(=)) && (y = y.args[2])
+            Meta.isexpr(y, :call) || continue
+            f = y.args[1]
+            f isa Core.SSAValue && (f = x.code[f.id])
+            f isa Core.SlotNumber && !callable(f, Int[]) || continue
+            name = x.slotnames[f.id]
+            isdefined(method.module, name) && getglobal(method.module, name) isa Function &&
+                push!(found, "local variable $name called in $at")
+        end
+    end
     scan(x::Core.ReturnNode, at) = isdefined(x, :val) && scan(x.val, at)
     scan(x::Core.GotoIfNot, at) = scan(x.cond, at)
     for m in modules, s in names(m)
@@ -43,10 +66,16 @@ function missing_names(root::Module)
         isdefined(m, s) || continue
         v = getfield(m, s)
         v isa Union{Function,Type} || continue
-        for method in methods(v)
+        list = collect(methods(v))
+        # An inner function or `do` block is a type of the module. Its body is a method of the instances.
+        v isa Type && v <: Function && append!(list, [x.method for x in
+            Base._methods_by_ftype(Tuple{v,Vararg{Any}}, -1, Base.get_world_counter())])
+        for method in list
             (method in seen || !(method.module in modules) || !isdefined(method, :source)) && continue
             push!(seen, method)
-            scan(Base.uncompressed_ast(method), "$(method.file):$(method.line)")
+            source = Base.uncompressed_ast(method); at = "$(method.file):$(method.line)"
+            scan(source, at)
+            scan_locals(source, method, at)
         end
     end
     return found, length(seen)
@@ -57,15 +86,19 @@ module Broken
     works(x) = x + 1
     fails(x) = x > 0 ? works(x) : not_there(x)
     hides(x) = getfield(@__MODULE__, Symbol("wor", x))(1)
+    takes(x) = (last = 3; last(x))
+    inner(x) = (first(y) = lost(y); first(x))
+    chosen(x) = (last = x > 0 ? sin : cos; last(x))
 end
 
 @testset "every global name exists" begin
     found, count = missing_names(Broken)
-    @test count == 3 && length(found) == 3
-    @test any(contains("not_there"), found) && any(endswith("exports gone"), found) &&
-          any(startswith("name built"), found)
+    @test count == 7 && length(found) == 5
+    @test any(contains("not_there"), found) && any(contains("lost"), found) &&
+          any(endswith("exports gone"), found) &&
+          any(startswith("name built"), found) && any(startswith("local variable last"), found)
     found, count = missing_names(Tessella)
     @test isempty(found)
-    @test count > 10_000
+    @test count > 20_000
 end
 end

@@ -434,7 +434,7 @@ function _topo_prune_nodes!(m::GeoModel)
         end
         copyrecord=DiscreteEntity(record.boundary,nodes,coords,params,record.element_types,
             record.element_tags,record.element_nodes,record.aux_params,native,
-            record.geometry_parametrized)
+            record.geometry_parametrized,_discrete_place(record))
         rebuilt[key]=copyrecord
     end
     for (key,record) in rebuilt

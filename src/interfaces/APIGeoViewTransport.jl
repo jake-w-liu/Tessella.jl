@@ -36,50 +36,31 @@ function _geo_import_view_seed()
         push!(views,GeoExec._GeoSessionView(tag,_geo_import_copy_view(source,memo)))
     end
     return (;views,originals,memo,maximum=VIEW_TAG_MAX[],next=Ref(VIEW_TAG_MAX[]),
-        options=Tuple{Int,String,Any}[])
+        options=Dict{Int,Any}())
 end
 
-# Collect the view options at the end of a script, by list position.
+# Keep the options of the views that a script has read from lists.
 function _geo_import_view_options!(seed,context)
-    for table in (context.option_numbers,context.option_strings,context.option_colors)
-        for ((family,index,name),value) in table
-            family=="View" && push!(seed.options,(index+1,name,value))
-        end
-    end
-    # `Time` selects a step too. A step given by number counts.
-    sort!(seed.options;by=option->option[2]=="TimeStep")
-    return nothing
-end
-
-function _geo_import_new_option(view,name,value)
-    value isa Real && return !isequal(get(view.numbers,name,nothing),Float64(value))
-    return value isa Tuple || !isequal(get(view.strings,name,nothing),value)
-end
-
-function _geo_import_set_option!(view,name,value,caller)
-    if value isa Real
-        _view_set_option_number!(view,name,Float64(value),caller)
-    elseif value isa Tuple
-        view.numbers["Color."*name]=_view_packed_color(value...)
-    elseif name!="Name"
-        view.strings[name]=value
+    for source in get(GeoExec._GEO_EXEC_VIEWS,context,())
+        source isa GeoExec._GeoSessionView ||
+            (seed.options[Int(source.tag)]=_geo_view_options(context,source))
     end
     return nothing
 end
 
-_geo_session_view(source,caller)=source isa GeoExec._GeoSessionView ?
-    source.data : _session_view_from_pos(source,caller)
+# A view of a script as session data, which shares the options of the view.
+function _geo_session_view(options,source,caller)
+    source isa GeoExec._GeoSessionView && return source.data
+    view=_session_view_from_pos(source,caller)
+    merge!(options.numbers,view.numbers)
+    view.numbers=options.numbers;view.strings=options.strings
+    return view
+end
 
 function _geo_import_view_plan(sources,seed,caller)
     original_by_copy=IdDict{Any,Any}(copy=>source for (source,copy) in seed.memo)
-    result=Tuple{Int,Any}[]
-    for source in sources
-        data=_geo_session_view(source,caller)
-        push!(result,(Int(source.tag),data))
-    end
-    options=[(result[position][2],name,value) for (position,name,value) in seed.options
-        if position in eachindex(result) && _geo_import_new_option(result[position][2],name,value)]
-    for (view,name,value) in options;_geo_import_set_option!(view,name,value,caller);end
+    result=Tuple{Int,Any}[(Int(source.tag),
+        _geo_session_view(get(seed.options,Int(source.tag),nothing),source,caller)) for source in sources]
     tags=first.(result)
     allunique(tags) || throw(ArgumentError("$caller: GEO view tags are not unique"))
     all(tag->0<=tag<=typemax(Int32),tags) || throw(ArgumentError("$caller: GEO view tag is out of range"))
@@ -114,18 +95,46 @@ function _geo_import_publish_views!(plan)
     return nothing
 end
 
+# The session views as views of a script. A script on its own goes on with the
+# records of a list view, which the view fields read. The views of a session,
+# and list views that an alias shares, keep their data.
+function _geo_script_views(context,store,caller)
+    views=[(tag,SESSION_VIEWS[tag]) for tag in SESSION_VIEWS.order]
+    keep=haskey(GeoExec._GEO_EXEC_VIEW_CALLBACK,context) ||
+        any(source->source isa GeoExec._GeoSessionView,store) ||
+        any(((_,view),)->view.alias_of!==nothing,views)
+    return Any[
+        if keep || view.model_kind!==nothing
+            GeoExec._GeoSessionView(tag,view)
+        else
+            context.view_options[tag]=IO._GeoViewOptions(view.numbers,view.strings)
+            GeoExec._geo_retag_view(_native_list_view_pos(view,caller),tag)
+        end for (tag,view) in views]
+end
+
 # View-only operations use the existing API implementations against an owned
-# table, without changing the active model or any source-model identity.
-function _geo_view_operation!(operation,store,maximum_tag,caller)
+# table, without changing the active model or any source-model identity. A view
+# that the operation makes has the options it was given, and otherwise those
+# that new views start with.
+function _geo_view_operation!(operation,context,store,maximum_tag,caller)
     saved=copy(SESSION_VIEWS);saved_max=VIEW_TAG_MAX[]
     saved_errors=NATIVE_LOOKUP_QUERY_ERRORS[];saved_message=NATIVE_MSG_LAST_ERROR[]
     try
         empty!(SESSION_VIEWS)
-        for source in store;SESSION_VIEWS[Int(source.tag)]=_geo_session_view(source,caller);end
+        for source in store
+            SESSION_VIEWS[Int(source.tag)]=
+                _geo_session_view(_geo_view_options(context,source),source,caller)
+        end
         VIEW_TAG_MAX[]=maximum_tag
+        previous=Set(SESSION_VIEWS.order)
         operation()
-        result=Any[GeoExec._GeoSessionView(tag,SESSION_VIEWS[tag])
-            for tag in SESSION_VIEWS.order]
+        for tag in SESSION_VIEWS.order
+            tag in previous && continue
+            view=SESSION_VIEWS[tag];reference=context.view_reference
+            view.numbers=merge(reference.numbers,view.numbers)
+            view.strings=merge(reference.strings,view.strings)
+        end
+        result=_geo_script_views(context,store,caller)
         errors=NATIVE_LOOKUP_QUERY_ERRORS[]>saved_errors ? [NATIVE_MSG_LAST_ERROR[]] : String[]
         return result,VIEW_TAG_MAX[],errors
     finally

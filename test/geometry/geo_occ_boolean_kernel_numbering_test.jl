@@ -65,6 +65,40 @@ end
     end
 end
 
+# With the OpenCASCADE factory `Coherence` is BooleanFragments of all entities of
+# the highest dimension, or of the listed Points. The numbers of entities and the
+# sums of lengths, areas and volumes are those of Gmsh 4.15.2.
+@testset "Coherence with the OpenCASCADE factory" begin
+    lines="Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,0,0};Point(4)={2,0,0};"*
+        "Line(1)={1,2};Line(2)={3,4};"
+    for (source,counts,masses) in (
+        ("Box(1)={0,0,0,1,1,1};Box(2)={0.5,0,0,1,1,1};Coherence;",[16,28,16,3],(22,10,1.5)),
+        ("Box(1)={0,0,0,1,1,1};Box(2)={1,0,0,1,1,1};Coherence;",[12,20,11,2],(20,11,2)),
+        ("Rectangle(1)={0,0,0,1,1};Rectangle(2)={0.5,0.5,0,1,1};Coherence Geometry;",
+         [10,12,3,0],(8,1.75,0)),
+        ("Cylinder(1)={0,0,0,0,0,1,0.5};Cylinder(2)={0,0,0,0,0,1,0.3};Coherence;",
+         [4,6,6,2],(3.2pi+2,2.1pi,0.25pi)),
+        (lines*"Coherence;",[3,2,0,0],(2,0,0)),
+        (lines*"Coherence Point{2,3};",[4,2,0,0],(2,0,0)))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            mktempdir() do directory
+                path=joinpath(directory,"coherence.geo")
+                write(path,"SetFactory(\"OpenCASCADE\");\n"*source)
+                A.open(path)
+            end
+            @test length.(A.model.get_entities.(0:3))==counts
+            for dim in 1:3
+                @test sum(A.model.occ.get_mass(dim,t) for (_,t) in A.model.get_entities(dim);
+                          init=0.0)≈masses[dim] atol=1e-9
+            end
+        finally
+            A.finalize()
+        end
+    end
+end
+
 # Mixed fragments of axis-aligned solids take the orthogonal arrangement.
 # Like `OCC_Internals::booleanOperator` under OCCBooleanPreserveNumbering, an
 # input that is unchanged or replaced by one piece keeps its tag, and group

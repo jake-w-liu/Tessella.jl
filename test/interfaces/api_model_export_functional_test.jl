@@ -121,9 +121,13 @@ function exercise(directory)
                     "\$"*original.name*"\n"*String(original.payload),read(path,String))
                 @test state()==before
             end
-            A.option("Mesh.MshFileVersion",2.2);before=state();path=joinpath(directory,"partition-atomic.msh");Base.write(path,"sentinel")
-            @test_throws ArgumentError A.write(path)
-            @test read(path,String)=="sentinel" && state()==before
+            # MSH 2.2 has no partition entities: a cell names its Volume, its
+            # part and the parts with a copy of it. Cells and nodes have new
+            # numbers, also in the rows of the views.
+            A.option("Mesh.MshFileVersion",2.2);A.option("Mesh.Binary",0);before=state();path=joinpath(directory,"parts.msh")
+            A.write(path);lines=readlines(path)
+            @test "3 4 4 0 1 1 1 5 6 7 8" in lines && "4 4 5 0 1 2 2 -1 5 7 6 9" in lines
+            @test "1 3.25" in lines && "4 42" in lines && state()==before
         finally;A.finalize();end
     end
 end

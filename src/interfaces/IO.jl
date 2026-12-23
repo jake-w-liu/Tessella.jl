@@ -29,7 +29,7 @@ using ..Elements: NodeParameter, NodeParameterColumn
 using ..Elements: MSH_PHYSICAL_NAME_MAX_BYTES, _copy_physical_names, MixedMesh,
                   MixedEntityData, ElementBlock, SpecialElementBlock, msh_spec,
                   msh_dimension, msh_family, msh_num_nodes, msh_type,
-                  simplex_to_mixed, write_mixed_msh, read_mixed_msh,
+                  simplex_to_mixed, read_mixed_msh,
                   _block_ncells, _assert_mixed_structure
 using ..Predicates: _two_diff_tail
 using ..GmshLibm: _gm87_sin, _gm87_cos, _gm_tan, _gm_asin, _gm_acos, _gm_atan,
@@ -119,8 +119,7 @@ struct MshFile
     node_entities::Vector{Tuple{Int,Int32}}
     node_parametric::NodeParameterColumn
     # Declared topology records `(dim, tag) => (boundaries, physical_tags)`.
-    # MSH 4.1 `$Entities` keep their signed boundary tags; the MSH 2.2
-    # `$Entities` topology section is unsigned on disk and stored that way.
+    # Boundary tags have a minus where the boundary is reversed.
     entities::Dict{Tuple{Int,Int},Tuple{Vector{Int32},Vector{Int32}}}
 end
 
@@ -477,7 +476,8 @@ function _read_parametric_nodes_v2!(acc, io, limits::_MshReadLimits)
 end
 
 # MSH 2.2 `$Entities` (emitted by `-save_topology` on discrete models): a
-# topology-only section — no bounding boxes, unsigned boundary tags.
+# topology-only section — no bounding boxes. A minus marks a reversed boundary
+# and a group that holds the entity reversed.
 #   numPoints numCurves numSurfaces numVolumes
 #   pointTag numPhysicalTags physicalTag...                       (points)
 #   tag numBounding boundingTag... numPhysicalTags physicalTag... (dim ≥ 1)
@@ -515,9 +515,9 @@ function _read_topo_entities_v2!(acc, io, limits::_MshReadLimits)
                     "IO: truncated boundary list on v2 entity ($dim,$tag)"))
                 for j in 1:nb
                     bt = parse(Int, p[pos]); pos += 1
-                    bt > 0 || throw(ArgumentError(
-                        "IO: v2 bounding entity tag must be positive (entity ($dim,$tag))"))
-                    _int32_tag(bt, "v2 bounding entity")
+                    bt != 0 || throw(ArgumentError(
+                        "IO: v2 bounding entity tag must not be zero (entity ($dim,$tag))"))
+                    _int32_tag(abs(bt), "v2 bounding entity")
                     push!(bounds, Int32(bt))
                 end
             end
@@ -531,9 +531,7 @@ function _read_topo_entities_v2!(acc, io, limits::_MshReadLimits)
             phys = Int32[]
             for j in 1:nphys
                 pt = parse(Int, p[pos]); pos += 1
-                pt > 0 || throw(ArgumentError(
-                    "IO: v2 physical tag must be positive (entity ($dim,$tag))"))
-                _int32_tag(pt, "v2 physical")
+                _int32_tag(abs(pt), "v2 physical")
                 push!(phys, Int32(pt))
             end
             acc.topo_entities[(dim,tag)] = (bounds, phys)
@@ -1193,10 +1191,10 @@ end
 #     drops the stored `(u[,v])` coordinates; the default output carries them.
 #     `Mesh.SaveTopology` is a no-op because `$Entities` is always declared.
 #   * MSH 2.2 — `Mesh.SaveParametric=1` replaces `$Nodes` with
-#     `$ParametricNodes` records `tag x y z entityDim entityTag [u [v]]` (the
-#     owner dimension decides the parameter count); `Mesh.SaveTopology=1`
-#     inserts a topology-only `$Entities` section (no bounding boxes, unsigned
-#     boundary tags) immediately before the nodes.
+#     `$ParametricNodes` records `tag x y z entityDim entityTag [u [v]]` (one
+#     parameter for the nodes of curves, two for those of surfaces);
+#     `Mesh.SaveTopology=1` adds a topology-only `$Entities` section (no
+#     bounding boxes, boundary tags with their orientation) before the nodes.
 # ══════════════════════════════════════════════════════════════════════════════
 
 @inline function _msh_save_flag(value,name::AbstractString)
@@ -1245,46 +1243,9 @@ function write_msh(path, m::MixedMesh; version=4.1, binary=false,
         "write_msh: preserve_numbering must be Bool"))
     sp=_msh_save_flag(save_parametric,"save_parametric")
     st=_msh_save_flag(save_topology,"save_topology")
-    if ver==4.1
-        target=sp===false ? _msh_strip_parametric(m) : m
-        write_mixed_msh(path,target;version=ver,binary=binary,
-                                 gmsh_compatible=gmsh_compatible)
-        return path
-    end
-    # ── MSH 2.2 ───────────────────────────────────────────────────────────────
-    if sp===true
-        m.entity_data===nothing && throw(ArgumentError(
-            "write_msh: save_parametric requires classified node/entity " *
-            "metadata (MixedMesh.entity_data)"))
-        records=_msh2_node_records(m)
-    else
-        records=nothing
-    end
-    entities=st===true ? _msh2_entity_records(m) : nothing
-    if records===nothing && entities===nothing
-        write_mixed_msh(path,m;version=ver,binary=binary,
-                                 gmsh_compatible=gmsh_compatible,
-                                 preserve_numbering=preserve_numbering)
-        return path
-    end
-    target,parent=_foreign_target(path,"write_msh")
-    tmp,tmpio=mktemp(parent;cleanup=false)
-    FilePublish.default_mode!(tmp)
-    close(tmpio)
-    try
-        write_mixed_msh(tmp,m;version=ver,binary=binary,
-                                 gmsh_compatible=gmsh_compatible,
-                                 preserve_numbering=preserve_numbering)
-        bytes=read(tmp)
-        out=_msh2_transform(bytes;binary=binary,entities=entities,
-                            parametric=records)
-        # Replace the destination only with the complete spliced file.
-        write(tmp,out)
-        Base.rename(tmp,target)
-    finally
-        isfile(tmp) && rm(tmp;force=true)
-    end
-    return path
+    target=ver==4.1 && sp===false ? _msh_strip_parametric(m) : m
+    return Elements._write_mixed_msh(path,target,nothing;version=ver,binary,gmsh_compatible,
+        preserve_numbering,parametric=sp===true,topology=st===true)
 end
 
 # Copy `m` with every `node_parametric` record cleared — the MSH 4.1 writer keys
@@ -1309,330 +1270,6 @@ function _msh_strip_parametric(m::MixedMesh)
         ancillary_sections=m.ancillary_sections,
         data_sections=m.data_sections,
         partition_data=m.partition_data)
-end
-
-# Per-node `(entityDim, entityTag, params)` records for `$ParametricNodes` —
-# indexed by mesh-node order, matching the dense tags the v2 writers emit.
-function _msh2_node_records(m::MixedMesh)
-    data=m.entity_data
-    data===nothing && throw(ArgumentError(
-        "write_msh: save_parametric requires classified node/entity metadata"))
-    nn=size(m.coords,2)
-    length(data.node_entities)==nn || throw(ArgumentError(
-        "write_msh: node-entity classification does not cover all nodes"))
-    length(data.node_parametric)==nn || throw(ArgumentError(
-        "write_msh: parametric node records do not cover all nodes"))
-    records=Tuple{Int,Int32,Vector{Float64}}[]
-    sizehint!(records,nn)
-    @inbounds for i in 1:nn
-        dim,etag=data.node_entities[i]
-        0<=dim<=3 || throw(ArgumentError(
-            "write_msh: node $i owner dimension $dim is outside 0:3"))
-        params=data.node_parametric[i]
-        values=params===nothing ? Float64[] : params
-        (length(values)==0 || length(values)==dim) || throw(ArgumentError(
-            "write_msh: node $i carries $(length(values)) parameters; " *
-            "expected 0 or owner dimension $dim"))
-        push!(records,(dim,etag,Float64.(values)))
-    end
-    return records
-end
-
-# Topology records `(dim,tag) => (unsigned boundaries, physical tags)` for the
-# MSH 2.2 `$Entities` section. Declared `MixedEntity` records are preferred;
-# without entity_data the section is derived from per-cell elementary tags.
-function _msh2_entity_records(m::MixedMesh)
-    data=m.entity_data
-    records=Dict{Tuple{Int,Int},Tuple{Vector{Int32},Vector{Int32}}}()
-    if data!==nothing
-        for ((dim,tag),entity) in data.entities
-            bounds=Int32[]
-            for b in entity.boundaries
-                b==0 && continue
-                push!(bounds,Int32(abs(b)))
-            end
-            records[(dim,tag)]=(bounds,Int32.(entity.physical_tags))
-        end
-        return records
-    end
-    elementary=m.elementary_entities
-    elementary===nothing && return records
-    for (bi,block) in pairs(m.blocks)
-        dim=msh_dimension(block.msh)
-        0<=dim<=3 || continue
-        tags=elementary[bi]
-        for j in 1:_mixed_ncells(block)
-            etag=tags[j]
-            etag<=0 && continue
-            key=(dim,Int(etag))
-            bounds,phys=get(records,key,(Int32[],Int32[]))
-            pt=block.tags[j]
-            if pt>0 && !(Int32(pt) in phys)
-                phys=copy(phys); push!(phys,Int32(pt))
-            end
-            records[key]=(bounds,phys)
-        end
-    end
-    return records
-end
-
-@inline _mixed_ncells(b)=_block_ncells(b)
-
-# Splice an MSH 2.2 byte stream: optionally insert `$Entities` before `$Nodes`
-# and/or replace `$Nodes` with `$ParametricNodes`.
-# `parametric` is a per-file-node vector of `(entityDim, entityTag, params)` —
-# or a `Dict`-style lookup closure returning those records (session path).
-function _msh2_transform(bytes::Vector{UInt8};binary::Bool,
-                         entities=nothing,parametric=nothing)
-    sm=findfirst(codeunits("\$Nodes\n"),bytes)
-    sm===nothing && throw(ArgumentError(
-        "write_msh: MSH 2.2 stream is missing the \$Nodes section"))
-    (sm[1]==1 || bytes[sm[1]-1]==UInt8('\n')) || throw(ArgumentError(
-        "write_msh: malformed MSH 2.2 \$Nodes marker"))
-    em=findfirst(codeunits("\$EndNodes"),bytes)
-    em===nothing && throw(ArgumentError(
-        "write_msh: MSH 2.2 stream is missing \$EndNodes"))
-    em[1]>sm[end] || throw(ArgumentError(
-        "write_msh: \$EndNodes precedes \$Nodes"))
-    send=em[end]
-    (send<length(bytes) && bytes[send+1]==UInt8('\n')) && (send+=1)
-    # The node count line is text in both ASCII and binary modes.
-    count_eol=findnext(isequal(UInt8('\n')),bytes,sm[end]+1)
-    count_eol===nothing && throw(ArgumentError(
-        "write_msh: truncated MSH 2.2 node count"))
-    count=try
-        parse(Int,String(@view bytes[sm[end]+1:count_eol-1]))
-    catch err
-        err isa InterruptException && rethrow()
-        throw(ArgumentError("write_msh: malformed MSH 2.2 node count"))
-    end
-    count>=0 || throw(ArgumentError("write_msh: negative MSH 2.2 node count"))
-    records_start=count_eol+1
-    io=IOBuffer()
-    write(io,@view bytes[1:sm[1]-1])
-    entities===nothing || _msh2_write_entities(io,entities)
-    if parametric===nothing
-        write(io,@view bytes[sm[1]:send])
-    else
-        length(parametric)==count || throw(ArgumentError(
-            "write_msh: parametric records do not cover all nodes"))
-        if binary
-            records_bytes=count*28
-            records_start+records_bytes-1<=em[1]-1 || throw(ArgumentError(
-                "write_msh: truncated binary MSH 2.2 node records"))
-            length(parametric)==count || throw(ArgumentError(
-                "write_msh: parametric records do not cover all nodes"))
-            println(io,"\$ParametricNodes"); println(io,count)
-            @inbounds for k in 1:count
-                off=records_start+(k-1)*28
-                write(io,@view bytes[off:off+27])   # tag + xyz verbatim
-                dim,etag,params=parametric[k]
-                write(io,Int32(dim)); write(io,Int32(etag))
-                for v in params
-                    write(io,Float64(v))
-                end
-            end
-            write(io,UInt8('\n')); println(io,"\$EndParametricNodes")
-        else
-            println(io,"\$ParametricNodes"); println(io,count)
-            pos=records_start
-            @inbounds for k in 1:count
-                eol=findnext(isequal(UInt8('\n')),bytes,pos)
-                eol===nothing && throw(ArgumentError(
-                    "write_msh: truncated MSH 2.2 node record $k"))
-                eol<=em[1] || throw(ArgumentError(
-                    "write_msh: MSH 2.2 node record $k overruns \$EndNodes"))
-                line_end=eol-1
-                (line_end>=pos && bytes[line_end]==UInt8('\r')) && (line_end-=1)
-                write(io,@view bytes[pos:line_end])    # `tag x y z` verbatim
-                dim,etag,params=parametric[k]
-                @printf(io," %d %d",dim,etag)
-                for v in params
-                    @printf(io," %.17g",v)
-                end
-                write(io,UInt8('\n'))
-                pos=eol+1
-            end
-            println(io,"\$EndParametricNodes")
-        end
-    end
-    write(io,@view bytes[send+1:end])
-    return take!(io)
-end
-
-function _msh2_write_entities(io,
-        entities::Dict{Tuple{Int,Int},Tuple{Vector{Int32},Vector{Int32}}})
-    counts=zeros(Int,4)
-    for (dim,tag) in keys(entities)
-        0<=dim<=3 || throw(ArgumentError(
-            "write_msh: topology entity dimension $dim is outside 0:3"))
-        tag>0 || throw(ArgumentError(
-            "write_msh: topology entity tag must be positive (got $tag)"))
-        counts[dim+1]+=1
-    end
-    println(io,"\$Entities")
-    println(io,counts[1]," ",counts[2]," ",counts[3]," ",counts[4])
-    for dim in 0:3
-        members=sort!(collect(
-            tag for (d,tag) in keys(entities) if d==dim))
-        for tag in members
-            bounds,phys=entities[(dim,tag)]
-            if dim==0
-                print(io,tag," ",length(phys))
-            else
-                print(io,tag," ",length(bounds))
-                for b in bounds
-                    print(io," ",b)
-                end
-                print(io," ",length(phys))
-            end
-            for p in phys
-                print(io," ",p)
-            end
-            # Upstream v2 records carry a trailing space — kept for parity.
-            println(io," ")
-        end
-    end
-    println(io,"\$EndEntities")
-    return nothing
-end
-
-# Map 3-D coordinates to the mesh node index — exact binary reinterpretation,
-# deterministic under the `%.17g` text round-trip. Values are queues so
-# coincident nodes resolve in mesh order. `scaling` is the `Mesh.ScalingFactor`
-# the writer multiplied the serialized coordinates by (one product per value).
-function _msh_coord_index(m::MixedMesh,scaling::Float64=1.0)
-    index=Dict{NTuple{3,Int},Vector{Int}}()
-    @inbounds for i in axes(m.coords,2)
-        key=(reinterpret(Int,m.coords[1,i]*scaling),
-             reinterpret(Int,m.coords[2,i]*scaling),
-             reinterpret(Int,m.coords[3,i]*scaling))
-        push!(get!(index,key,Int[]),i)
-    end
-    return index
-end
-
-"""
-    _msh_rewrite_save_options(path; version, binary, save_parametric,
-                              save_topology, source=nothing,
-                              scaling=1.0) -> nothing
-
-Post-process an MSH file already written by `API.write` so it honours
-`Mesh.SaveParametric`/`Mesh.SaveTopology` (used by the CLI session path, where
-the session writer owns serialization). `source` is the classified `MixedMesh`
-the file was exported from; it is required for MSH 2.2 `save_parametric` and
-supplies the `\$Entities` records for `save_topology`. `scaling` is the
-`Mesh.ScalingFactor` the file's coordinates carry relative to `source`.
-"""
-function _msh_rewrite_save_options(path;version,binary,
-                                   save_parametric,save_topology,
-                                   source=nothing,scaling::Real=1.0)
-    version isa Real || throw(ArgumentError(
-        "write_msh: version must be real"))
-    ver=Float64(version)
-    ver in (2.2,4.1) || throw(ArgumentError(
-        "write_msh: version must be 2.2 or 4.1 (got $version)"))
-    sp=_msh_save_flag(save_parametric,"save_parametric")
-    st=_msh_save_flag(save_topology,"save_topology")
-    if ver==4.1
-        # SaveTopology is a no-op; only a 0-valued SaveParametric acts.
-        sp===false || return nothing
-        m=read_mixed_msh(path)
-        stripped=_msh_strip_parametric(m)
-        write_mixed_msh(path,stripped;version=4.1,binary=binary)
-        return nothing
-    end
-    # ── MSH 2.2 ───────────────────────────────────────────────────────────────
-    (sp===true || st===true) || return nothing
-    bytes=read(path)
-    records=nothing
-    if sp===true
-        source isa MixedMesh || throw(ArgumentError(
-            "write_msh: save_parametric requires the classified source mesh"))
-        data=source.entity_data
-        data===nothing && throw(ArgumentError(
-            "write_msh: save_parametric requires classified node/entity " *
-            "metadata on the source mesh"))
-        factor=Float64(scaling)
-        isfinite(factor) || throw(ArgumentError(
-            "write_msh: scaling must be finite"))
-        records=_msh2_parametric_lookup(bytes,source,binary,factor)
-    end
-    entities=nothing
-    if st===true
-        if source isa MixedMesh
-            entities=_msh2_entity_records(source)
-        else
-            entities=Dict{Tuple{Int,Int},Tuple{Vector{Int32},Vector{Int32}}}()
-        end
-    end
-    out=_msh2_transform(bytes;binary=binary,entities=entities,
-                        parametric=records)
-    # A private sibling, removed on failure, so no existing file is touched
-    # before the complete rewrite replaces `path`.
-    FilePublish.writer_mktemp(dirname(abspath(path))) do tmp,io
-        write(io,out);close(io)
-        Base.rename(tmp,path)
-    end
-    return nothing
-end
-
-# Build per-file-node `(dim,tag,params)` records by matching the file's node
-# coordinates against `source`'s coordinate map.
-function _msh2_parametric_lookup(bytes::Vector{UInt8},source::MixedMesh,
-                               binary::Bool,scaling::Float64=1.0)
-    data=source.entity_data
-    index=_msh_coord_index(source,scaling)
-    sm=findfirst(codeunits("\$Nodes\n"),bytes)
-    sm===nothing && throw(ArgumentError(
-        "write_msh: MSH 2.2 stream is missing the \$Nodes section"))
-    em=findfirst(codeunits("\$EndNodes"),bytes)
-    count_eol=findnext(isequal(UInt8('\n')),bytes,sm[end]+1)
-    count=parse(Int,String(@view bytes[sm[end]+1:count_eol-1]))
-    records=Tuple{Int,Int32,Vector{Float64}}[]
-    sizehint!(records,count)
-    if binary
-        @inbounds for k in 1:count
-            off=count_eol+1+(k-1)*28
-            x=reinterpret(Float64,@view bytes[off+4:off+11])[1]
-            y=reinterpret(Float64,@view bytes[off+12:off+19])[1]
-            z=reinterpret(Float64,@view bytes[off+20:off+27])[1]
-            push!(records,_msh2_lookup_record(index,data,x,y,z,k))
-        end
-    else
-        pos=count_eol+1
-        @inbounds for k in 1:count
-            eol=findnext(isequal(UInt8('\n')),bytes,pos)
-            eol===nothing && throw(ArgumentError(
-                "write_msh: truncated MSH 2.2 node record $k"))
-            line_end=eol-1
-            (line_end>=pos && bytes[line_end]==UInt8('\r')) && (line_end-=1)
-            fields=split(String(@view bytes[pos:line_end]))
-            length(fields)==4 || throw(ArgumentError(
-                "write_msh: malformed MSH 2.2 node record $k"))
-            x=parse(Float64,fields[2]); y=parse(Float64,fields[3])
-            z=parse(Float64,fields[4])
-            push!(records,_msh2_lookup_record(index,data,x,y,z,k))
-            pos=eol+1
-        end
-    end
-    return records
-end
-
-function _msh2_lookup_record(index,data,x,y,z,k)
-    key=(reinterpret(Int,x),reinterpret(Int,y),reinterpret(Int,z))
-    queue=get(index,key,nothing)
-    (queue===nothing || isempty(queue)) && throw(ArgumentError(
-        "write_msh: file node $k at ($x,$y,$z) has no counterpart in the " *
-        "classified source mesh"))
-    i=popfirst!(queue)
-    dim,etag=data.node_entities[i]
-    params=data.node_parametric[i]
-    values=params===nothing ? Float64[] : Float64.(params)
-    (length(values)==0 || length(values)==dim) || throw(ArgumentError(
-        "write_msh: source node $i carries $(length(values)) parameters; " *
-        "expected 0 or owner dimension $dim"))
-    return (dim,etag,values)
 end
 
 function _cell_bounds(m::Mesh,cells::Matrix{Int32},cols)
@@ -2297,6 +1934,16 @@ function Base.getproperty(geometry::_GeoGeometryParts,name::Symbol)
     return getfield(geometry,name)
 end
 
+# The options of one post-processing view. A color is a packed number under
+# the name "Color.<member>".
+struct _GeoViewOptions
+    numbers::Dict{String,Float64}
+    strings::Dict{String,String}
+end
+_GeoViewOptions()=_GeoViewOptions(Dict{String,Float64}(),Dict{String,String}())
+Base.copy(options::_GeoViewOptions)=
+    _GeoViewOptions(copy(options.numbers),copy(options.strings))
+
 mutable struct _GeoNumericContext
     values::Dict{String,Float64}
     lists::Dict{String,Vector{Float64}}
@@ -2368,6 +2015,10 @@ mutable struct _GeoNumericContext
     option_numbers::Dict{Tuple{String,Int,String},Float64}
     # `ColorOption` mirror for `x.Color.f = {r,g,b[,a]}` writes.
     option_colors::Dict{Tuple{String,Int,String},NTuple{4,Int}}
+    # The options of the views that the script has read from lists, by tag,
+    # and those that a new view starts with (`PViewOptions::reference`).
+    view_options::Dict{Int,_GeoViewOptions}
+    view_reference::_GeoViewOptions
     # `Msg::Error`-path diagnostics (option tables, plugin/field actions) —
     # unlike `yymsg(0)` they do not count toward the >20 parser abort cap;
     # they only mark the run as having errors.
@@ -2420,13 +2071,6 @@ mutable struct _GeoNumericContext
     mesh_node_parametric::NodeParameterColumn
     mesh_node_max::UInt64
     mesh_element_max::UInt64
-    # `GEO_Internals::PhysicalGroups` — the raw physical-group records as the
-    # `.geo` parser keeps them: `(dim, raw_signed_tag)` → the raw signed member
-    # tags. `Physical X(n)` looks up `n` here verbatim, so groups `-4` and `4`
-    # coexist. The observable view (`m.physical`) is derived from these records
-    # at each sync point: member `num` resolves entity `abs(num)` and lands in
-    # group `num == 0 ? 0 : abs(tag)` (`orientedPhysicals`).
-    raw_physicals::Dict{Tuple{Int,Int},Vector{Int}}
     # `GEO_Internals::_changed` — set by every geometry/physical mutation,
     # cleared at the end of each synchronize. `SyncModel` syncs
     # unconditionally; `BoundingBox`, `Save`, `Print`, `Merge`, `Delete {..}`
@@ -2516,11 +2160,12 @@ _GeoNumericContext()=_GeoNumericContext(
     _GeoLoopLevel[],_GeoWhileLevel[],
     Dict{Tuple{String,Int,String},String}(),
     Dict{Tuple{String,Int,String},Float64}(),
-    Dict{Tuple{String,Int,String},NTuple{4,Int}}(),0,nothing,0,Int[],nothing,
+    Dict{Tuple{String,Int,String},NTuple{4,Int}}(),
+    Dict{Int,_GeoViewOptions}(),_GeoViewOptions(),0,nothing,0,Int[],nothing,
     String[],String[],String[],0,false,:run,0,Dict{Int,Tuple{Int,Int}}(),
     Tuple{Int,Int,Union{Mesh,MixedMesh}}[],Vector{Int32}[],nothing,
     Union{Nothing,NodeParameter}[],UInt64(0),UInt64(0),
-    Dict{Tuple{Int,Int},Vector{Int}}(),true,true,nothing,
+    true,true,nothing,
     Dict{Int,Any}(),nothing,false,1.0,false,nothing,nothing,nothing,nothing,
     nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}(),false)
 
@@ -6340,8 +5985,8 @@ function _geo_set_option_string!(context::_GeoNumericContext,family::String,
         return _geo_msg_error!(context,
             "Unknown string option '$family.$member'")
     end
-    family=="View" && member=="Name" &&
-        _geo_view_option(:_geo_rename_view!,context,index,value)::Bool && return nothing
+    family=="View" &&
+        return _geo_view_option(:_geo_store_view_string!,context,index,member,value)
     context.option_strings[(family,index,member)]=value
     return nothing
 end
@@ -6648,13 +6293,13 @@ function _geo_sprintf(spec::AbstractString,value::Float64,
     m=match(r"^%([-+ #0]*)(\d*)(?:\.(\d+))?([hlL]*)([diuxXoeEfFgGaAcCsSpn%])",spec)
     m===nothing && throw(ArgumentError(
         "$caller: malformed printf format $spec"))
-    conv=m.captures[5];length_mod=m.captures[4]
+    conv=only(m.captures[5]);length_mod=m.captures[4]
     # The spec head ends at the conversion letter; the rest of the region is
     # literal text emitted after the converted value.
     tail=String(spec[nextind(spec,ncodeunits(m.match)):end])
     conv=='%' && return "%"*tail
     conv=='n' && return tail
-    if conv in ("s","S")
+    if conv in ('s','S')
         # `(char*)double_bits` — NULL (0.0) prints "(null)"; other values are
         # nondeterministic garbage in Gmsh — pinned to "(null)".
         return "(null)"*tail
@@ -6662,11 +6307,12 @@ function _geo_sprintf(spec::AbstractString,value::Float64,
     if conv=='p'
         return "0x"*string(reinterpret(UInt64,value);base=16)*tail
     end
-    if conv=='c'
+    if conv in ('c','C')
+        # A zero byte ends the text of this conversion.
         byte=reinterpret(UInt64,value)%UInt8
-        return (byte==0 ? "" : string(Char(byte)))*tail
+        return byte==0 ? "" : string(Char(byte))*tail
     end
-    if conv in ("e","E","f","F","g","G","a","A")
+    if conv in ('e','E','f','F','g','G','a','A')
         return _geo_printf_numeric(spec,value,caller)
     end
     # integer conversions — read the double's bits through the stated width.
@@ -6678,7 +6324,7 @@ function _geo_sprintf(spec::AbstractString,value::Float64,
     else
         reinterpret(Int32,UInt32(bits & 0xffffffff))
     end
-    conv in ("u","o","x","X") && (int_value=unsigned(int_value))
+    conv in ('u','o','x','X') && (int_value=unsigned(int_value))
     return _geo_printf_numeric(spec,int_value,caller)
 end
 
@@ -6722,20 +6368,20 @@ end
 # the end of the string is dropped. `>`/`>>` file redirection bypasses this
 # pass (the raw `printListOfDouble` buffer is written).
 function _geo_vsnprintf_expand(text::AbstractString)
-    out=IOBuffer();i=firstindex(text);last=lastindex(text)
-    while i<=last
+    out=IOBuffer();i=firstindex(text);stop=lastindex(text)
+    while i<=stop
         c=text[i]
         if c!='%'
             print(out,c);i=nextind(text,i);continue
         end
         j=nextind(text,i)
-        j>last && break # trailing lone `%` is dropped
+        j>stop && break # trailing lone `%` is dropped
         if text[j]=='%'
             print(out,'%');i=nextind(text,j);continue
         end
         # Consume the spec: flags, width, precision, length modifier, letter.
         m=match(r"^[-+ #0]*\d*(?:\.\d+)?[hlL]*[diuxXoeEfFgGaAcCsSpn]",
-                text[j:last])
+                text[j:stop])
         if m===nothing
             i=nextind(text,i);continue # unknown spec — pass `%` through
         end
@@ -6743,13 +6389,13 @@ function _geo_vsnprintf_expand(text::AbstractString)
         letter=last(m.match)
         if letter=='n'
             # writes through a pointer — no output
-        elseif letter in ("s","S")
+        elseif letter in ('s','S')
             print(out,"(null)")
-        elseif letter=='c'
+        elseif letter in ('c','C')
             break # '\0' truncates the C string
         elseif letter=='p'
             print(out,"0x0")
-        elseif letter in ("e","E","f","F","g","G","a","A")
+        elseif letter in ('e','E','f','F','g','G','a','A')
             print(out,_geo_printf_numeric(spec,0.0,"execute_geo: Printf"))
         else
             print(out,_geo_printf_numeric(spec,0,"execute_geo: Printf"))
@@ -8252,10 +7898,17 @@ function _geo_assign_color_option!(context::_GeoNumericContext,family::String,
         return _geo_msg_error!(context,
             "Unknown color option '$family.$member'")
     end
-    context.option_colors[(family,index,member)]=
-        _geo_color_expr_value(rhs,context,caller)
+    color=_geo_color_expr_value(rhs,context,caller)
+    family=="View" &&
+        return _geo_view_option(:_geo_store_view_color!,context,index,member,color)
+    context.option_colors[(family,index,member)]=color
     return nothing
 end
+
+# `ColorOption(GMSH_GET)` of a known option.
+_geo_option_color(context::_GeoNumericContext,family::String,index::Int,member::String)=
+    family=="View" ? _geo_view_option(:_geo_view_color,context,index,member)::NTuple{4,Int} :
+    get(context.option_colors,(family,index,member),(0,0,0,255))
 
 # `x.ColorTable = {colors}` — Gmsh writes the color table of `View[i]` where
 # `i` is the bracket index (the family name is ignored). `GetColorTable`
@@ -8292,8 +7945,6 @@ function _geo_color_expr_value(rhs::AbstractString,
     if (cm=match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*Color\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)$",
                  s))!==nothing
         family=String(cm.captures[1]);member=String(cm.captures[2])
-        key=(family,0,member)
-        haskey(context.option_colors,key) && return context.option_colors[key]
         names=get(_GEO_COLOR_OPTION_NAMES,family,nothing)
         if names===nothing || !(member in names)
             context.soft_unknown_reads || throw(ArgumentError(
@@ -8301,8 +7952,9 @@ function _geo_color_expr_value(rhs::AbstractString,
             _geo_msg_error!(context,names===nothing ?
                 "Unknown color option category '$family'" :
                 "Unknown color option '$family.$member'")
+            return (0,0,0,255)
         end
-        return (0,0,0,255)
+        return _geo_option_color(context,family,0,member)
     end
     name=String(strip(s,'"'))
     haskey(_GEO_COLOR_NAMES,name) && return _GEO_COLOR_NAMES[name]
@@ -8460,8 +8112,8 @@ function _geo_store_option_number!(context::_GeoNumericContext,
                                    member::String,value::Float64,
                                    caller::AbstractString)
     v=_geo_option_store_value(family,member,value,caller)
-    family=="View" && _geo_view_option(:_geo_store_view_number!,
-        context,index,member,v,caller)::Bool && return nothing
+    family=="View" && return _geo_view_option(:_geo_store_view_number!,
+        context,index,member,v,caller)
     if family=="Mesh" && index==0
         alias=if member=="MeshSizeFactor" || member=="CharacteristicLengthFactor"
             v>0 || return nothing
@@ -13736,6 +13388,27 @@ end
     return Int64(0)
 end
 
+# The groups of the entity of a cell in the order of their declaration, with a
+# minus where the group holds the entity reversed. `group_lists` has those of
+# the model that the mesh is from. An entity without groups has the tag of the
+# cell, if there is one.
+function _foreign_cell_groups(m::MixedMesh,bi::Int,j::Int,group_lists)
+    block=m.blocks[bi];data=m.entity_data;tag=block.tags[j]
+    if data!==nothing
+        entity=get(data.entities,(msh_dimension(block.msh),Int(data.block_entities[bi][j])),nothing)
+        groups=entity===nothing ? Int32[] : Elements._msh4_write_physicals(entity,group_lists)
+        isempty(groups) || return groups
+    end
+    return tag==0 ? Int32[] : Int32[tag]
+end
+
+# The first of them, 0 without a group. Gmsh writes the nodes of the reversed
+# cell where it is negative.
+function _foreign_cell_group(m::MixedMesh,bi::Int,j::Int,group_lists)
+    groups=_foreign_cell_groups(m,bi,j,group_lists)
+    return isempty(groups) ? Int32(0) : first(groups)
+end
+
 @inline function _foreign_cell_uid(m::MixedMesh,bi::Int,j::Int,counter::UInt64)
     data=m.entity_data
     data===nothing && return counter
@@ -16221,13 +15894,15 @@ set for untagged cells, so foreign readers do not drop them) and one
 `BOUNDARY CONDITIONS` section per dimension-1 physical group whose cells
 resolve to parent-cell faces/edges through the Gambit side tables
 (unresolvable members warn once and are skipped; unphysical boundary cells
-are dropped like upstream). Boundary sections renumber physical tags to
+are dropped like upstream). A cell is in the sections of all groups of its
+entity, and has the nodes of the reversed cell where the first group holds the
+entity reversed. Boundary sections renumber physical tags to
 their ordinal on re-read unless the fallback name `Physical<Dim><tag>` pins
 the tag. Element types Gambit cannot express (second-order cells, special
 records) reject loudly; point cells are skipped and a mesh with no
 dimension-1+ elements is an error.
 """
-function write_neu(path,input_mesh)
+function write_neu(path,input_mesh;group_lists=nothing)
     caller="write_neu"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -16254,7 +15929,8 @@ function write_neu(path,input_mesh)
     end
     # Emit top-dimension cells; index their boundary faces for BC resolution.
     counter=UInt64(0)
-    emitted=Tuple{Int,Int}[]            # (block, column) of top-dim cells
+    # block, column and node order of the top-dimension cells
+    emitted=Tuple{Int,Int,Union{UnitRange{Int},Vector{Int}}}[]
     emitted_label=Int64[]
     facemap=Dict{Vector{Int32},Vector{Tuple{Int64,Int,Int}}}()
     cellphys=Dict{Int32,Vector{Int64}}()
@@ -16262,17 +15938,23 @@ function write_neu(path,input_mesh)
         msh_dimension(block.msh)==topdim || continue
         gambit,_=_NEU_WRITE_TABLE[block.msh]
         sides=_NEU_SIDES[gambit]
+        order=(1:size(block.nodes,1),Elements._mixed_reverse_permutation(block.msh))
         for j in axes(block.nodes,2)
             counter+=UInt64(1)
             uid=_foreign_cell_uid(m,bi,j,counter)
             uid<=typemax(Int64) || throw(ArgumentError(
                 "$caller: element tag $uid is not representable in .neu"))
             label=Int64(uid)
-            push!(emitted,(bi,j));push!(emitted_label,label)
-            push!(get!(()->Int64[],cellphys,block.tags[j]),label)
+            groups=_foreign_cell_groups(m,bi,j,group_lists)
+            for group in (isempty(groups) ? (Int32(0),) : unique(abs.(groups)))
+                push!(get!(()->Int64[],cellphys,group),label)
+            end
+            # The sides are those of the cell as it is written.
+            positions=order[!isempty(groups) && first(groups)<0 ? 2 : 1]
+            push!(emitted,(bi,j,positions));push!(emitted_label,label)
             for (side,rows) in enumerate(sides)
                 isempty(rows) && continue
-                key=sort!(Int32[block.nodes[r+1,j] for r in rows])
+                key=sort!(Int32[block.nodes[positions[r+1],j] for r in rows])
                 push!(get!(()->Vector{Tuple{Int64,Int,Int}}(),facemap,key),
                       (label,gambit,side))
             end
@@ -16285,8 +15967,8 @@ function write_neu(path,input_mesh)
         block.msh==15 && continue
         msh_dimension(block.msh)==topdim-1 || continue
         for j in axes(block.nodes,2)
-            tag=block.tags[j]
-            tag<=0 && continue
+            groups=filter!(!iszero,unique(abs.(_foreign_cell_groups(m,bi,j,group_lists))))
+            isempty(groups) && continue
             key=sort!(Int32[block.nodes[r,j] for r in 1:size(block.nodes,1)])
             hits=get(facemap,key,nothing)
             if hits===nothing
@@ -16295,8 +15977,8 @@ function write_neu(path,input_mesh)
                 warnface[]=true
                 continue
             end
-            for (label,gtype,side) in hits
-                push!(get!(()->Vector{Tuple{Int64,Int,Int}}(),bcrecs,tag),
+            for (label,gtype,side) in hits, group in groups
+                push!(get!(()->Vector{Tuple{Int64,Int,Int}}(),bcrecs,group),
                       (label,gtype,side))
             end
         end
@@ -16319,14 +16001,14 @@ function write_neu(path,input_mesh)
         end
         println(io,"ENDOFSECTION")
         println(io,"      ELEMENTS/CELLS 2.0.0")
-        for (k,(bi,j)) in enumerate(emitted)
+        for (k,(bi,j,positions)) in enumerate(emitted)
             block=m.blocks[bi]
             gambit,perm=_NEU_WRITE_TABLE[block.msh]
             arity=size(block.nodes,1)
             print(io,@sprintf("%8d %2d %2d ",emitted_label[k],gambit,arity))
             for i in 1:arity
                 i==8 && print(io,"\n               ")
-                row=perm===nothing ? i : perm[i]
+                row=positions[perm===nothing ? i : perm[i]]
                 print(io,@sprintf("%8d",labels[block.nodes[row,j]]))
             end
             println(io)
@@ -17032,13 +16714,13 @@ precision, then `num tag numVert v1 ... vk` element records — dim-2
 cells numbered `1..num2D`, then dim-3 cells renumbered `1..num3D` — in
 block order. `element_tag_type` follows the pinned
 `Mesh.SaveElementTagType` semantics: `1` (default) writes the elementary
-entity tag, `2` writes `abs(physical)` and any negative physical tag
-additionally reverses the connectivity, `3` would write the partition
+entity tag, `2` writes the first physical tag of the entity, `3` would write the partition
 and rejects loudly (the export projection carries no per-cell
 partition); any other value falls back to the elementary tag like
-upstream. Curve and point cells are skipped.
+upstream. Cells of an entity that its first group holds reversed are written
+reversed. Curve and point cells are skipped.
 """
-function write_ir3(path,input_mesh;element_tag_type::Integer=1)
+function write_ir3(path,input_mesh;element_tag_type::Integer=1,group_lists=nothing)
     caller="write_ir3"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -17077,16 +16759,15 @@ function write_ir3(path,input_mesh;element_tag_type::Integer=1)
             for (bi,block) in enumerate(m.blocks)
                 msh_dimension(block.msh)==dim || continue
                 arity=size(block.nodes,1)
+                reversed=Elements._mixed_reverse_permutation(block.msh)
                 @inbounds for j in axes(block.nodes,2)
-                    phys=Int64(block.tags[j])
-                    tag=element_tag_type==2 ? abs(phys) :
+                    group=_foreign_cell_group(m,bi,j,group_lists)
+                    tag=element_tag_type==2 ? abs(group) :
                         _foreign_cell_entity(m,bi,j)
                     num+=1
                     print(io,num," ",tag," ",arity)
-                    column=view(block.nodes,:,j)
-                    verts=phys<0 ? Iterators.reverse(column) : column
-                    for row in verts
-                        print(io," ",row)
+                    for i in 1:arity
+                        print(io," ",block.nodes[group<0 ? reversed[i] : i,j])
                     end
                     println(io)
                 end
@@ -17400,12 +17081,13 @@ entities emit none — still counted in the header, like upstream); with no
 declared physicals the subdomain is the elementary entity tag. Boundary
 indicators are the sorted physical tags (or entity tags when no physicals
 exist) of the top-dimension-minus-one entities containing each node; the
-header lists their union. Upstream's read/write node permutations are not
+header lists their union. The record for a group that holds the entity of the
+cell reversed has the nodes of the reversed cell. Upstream's read/write node permutations are not
 mutual inverses for the non-involution layouts, so a `.diff` round trip
 permutes quad8/quad9, tet10 and hex8/hex20/hex27 connectivity exactly like
 Gmsh itself.
 """
-function write_diff(path,input_mesh;scaling_factor::Real=1.0)
+function write_diff(path,input_mesh;scaling_factor::Real=1.0,group_lists=nothing)
     caller="write_diff"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -17562,15 +17244,16 @@ function write_diff(path,input_mesh;scaling_factor::Real=1.0)
             cdim=msh_dimension(block.msh)
             cdim==written_dim || continue
             name,perm=entry
+            reversed=Elements._mixed_reverse_permutation(block.msh)
             for j in axes(block.nodes,2)
                 etag=_foreign_cell_entity(m,bi,j)
-                subdomains=use_physical ? Int64.(physicals_of(cdim,etag)) :
-                    Int64[etag]
+                subdomains=!use_physical ? Int32[etag] : saveable(cdim,etag) ?
+                    _foreign_cell_groups(m,bi,j,group_lists) : Int32[]
                 for subdomain in subdomains
                     num+=1
-                    print(io,num," ",name," ",subdomain," ")
+                    print(io,num," ",name," ",abs(subdomain)," ")
                     for slot in perm
-                        print(io," ",labels[block.nodes[slot,j]])
+                        print(io," ",labels[block.nodes[subdomain<0 ? reversed[slot] : slot,j]])
                     end
                     print(io,"\n")
                 end
@@ -19556,10 +19239,13 @@ end
 Write a `Mesh`/`MixedMesh` as a MATLAB `load_gmsh2` deck: `msh.nbNod`,
 `msh.POS` (`%.16g` rows), `msh.MAX`/`msh.MIN`, then per-MSH-type
 `msh.<NAME>` connectivity matrices whose trailing column carries the cell's
-physical tag (or elementary tag when zero). Element families without an
-upstream MATLAB name are skipped.
+physical tag. Like Gmsh, a cell has one row for each group of its entity, and
+the tag is negative where the group holds the entity reversed. Without groups,
+or with `save_all=true`, the column has the elementary tags. Element families
+without an upstream MATLAB name are skipped.
 """
-function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractString="")
+function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractString="",
+                 group_lists=nothing,save_all::Bool=false)
     caller="write_m"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -19591,13 +19277,23 @@ function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractSt
             println(io,"msh.",name," =[")
             for (bi,block) in enumerate(m.blocks)
                 (block isa ElementBlock && block.msh==msh) || continue
-                for j in 1:size(block.nodes,2)
-                    tag=Int64(block.tags[j])
-                    trailing=tag!=0 ? abs(tag) : _foreign_cell_entity(m,bi,j)
-                    for k in 1:size(block.nodes,1)
-                        print(io," ",labels[block.nodes[k,j]])
+                # Gmsh lists the cells of an entity once for each of its groups.
+                start=1;count=size(block.nodes,2)
+                while start<=count
+                    entity=_foreign_cell_entity(m,bi,start)
+                    groups=save_all ? Int32[] : _foreign_cell_groups(m,bi,start,group_lists)
+                    stop=start
+                    while stop<count && _foreign_cell_entity(m,bi,stop+1)==entity &&
+                          block.tags[stop+1]==block.tags[start]
+                        stop+=1
                     end
-                    println(io," ",trailing)
+                    for tag in (isempty(groups) ? (entity,) : groups), j in start:stop
+                        for k in 1:size(block.nodes,1)
+                            print(io," ",labels[block.nodes[k,j]])
+                        end
+                        println(io," ",tag)
+                    end
+                    start=stop+1
                 end
             end
             println(io,"];")

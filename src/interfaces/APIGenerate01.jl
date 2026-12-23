@@ -339,7 +339,7 @@ end
 _dim01_record_copy(record::DiscreteEntity)=DiscreteEntity(copy(record.boundary),
     copy(record.node_tags),copy(record.node_coords),copy(record.node_params),
     copy(record.element_types),copy(record.element_tags),copy(record.element_nodes),
-    copy(record.aux_params),copy(record.node_native_params),record.geometry_parametrized)
+    copy(record.aux_params),copy(record.node_native_params),record.geometry_parametrized,record.place)
 
 function _dim01_next_tag!(assembly::_Dim01Assembly,node::Bool)
     previous=node ? assembly.node_max : assembly.cell_max
@@ -940,7 +940,7 @@ function _dim01_point_phase!(assembly,m,entities;create_cells=true,create_nodes=
             create_nodes || late || continue
             point=get(m.points,tag,nothing)
             point===nothing && haskey(m.discrete,(0,tag)) &&
-                (point=(0.0,0.0,0.0))
+                (point=_discrete_place(m.discrete[(0,tag)]))
             point===nothing && continue
             node=_dim01_add_node!(assembly,_dim01_next_tag!(assembly,true),point,owner,Float64[])
             push!(nodes,node)
@@ -2050,11 +2050,12 @@ function _dim01_entities(m,entities,assembly,kept)
         record=_dim01_record(m,entity)
         bounds=if haskey(m.discrete,entity)
             entry=get(boxes,(dim,Int32(tag)),nothing)
-            if entry===nothing
-                (0.0,0.0,0.0,0.0,0.0,0.0)
-            elseif dim==0
-                point=assembly.nodes[entry[1]].point
+            if dim==0
+                point=entry===nothing ? _discrete_place(m.discrete[entity]) :
+                    assembly.nodes[entry[1]].point
                 (point...,point...)
+            elseif entry===nothing
+                (0.0,0.0,0.0,0.0,0.0,0.0)
             else
                 entry[2]
             end
@@ -2504,7 +2505,7 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
             copy(previous.boundary),UInt64[],zeros(3,0),zeros(0,0),
             Int32[],UInt64[],Model.RecordCellNodes(),previous.aux_params,
             runtime_parameters===nothing ? previous.node_native_params :
-                Dict{UInt64,NodeParameter}(),previous.geometry_parametrized)
+                Dict{UInt64,NodeParameter}(),previous.geometry_parametrized,_discrete_place(previous))
         positions=get(positions_by_owner,entity,Int[])
         record.node_tags=copy(data.external_node_tags[positions])
         record.node_coords=mesh.coords[:,positions]

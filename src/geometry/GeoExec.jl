@@ -113,7 +113,7 @@ using ..IO: _geo_fix_relative_path, _geo_print_list_of_double
 using ..IO: _geo_vsnprintf_expand
 using ..IO: _geo_string_rhs, _geo_eval_string_list
 using ..IO: _geo_matching_delim, _GEO_COLOR_NAMES, _geo_braced_end
-using ..IO: _geo_option_number, _geo_option_string
+using ..IO: _geo_option_number, _geo_option_string, _geo_option_color, _geo_view_option
 using ..IO: _geo_msg_error!, _geo_eof_error!, _geo_context_has_variable
 using ..IO: _msg_log_write
 using ..IO: _geo_exec_struct_def!
@@ -158,7 +158,7 @@ using ..Recombine: recombine_triangles
 using ..Elements: read_mixed_msh, MixedMesh, ElementBlock, msh_spec,
                   SpecialElementBlock, MixedElementBlock,
                   msh_dimension, msh_family, msh_num_nodes
-using ..Model: add_discrete_entity!, DiscreteEntity, _record_append_node!,
+using ..Model: add_discrete_entity!, DiscreteEntity, _discrete_place, _record_append_node!,
                _record_append_element!, _model_fresh_element_tag
 using ..MeshTypes: validate
 using ..Mesh3D: adapt_mesh
@@ -1184,9 +1184,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
         _geo_allocator_resync_model!(allocator_state,model)
         allocator_state.physical_group_max=model.physical_tag_max
         allocator_state.live_fields=Set(Int(tag) for tag in keys(context.fields))
-        for ((dimension,entity),physicals) in model.entity_physicals,physical in physicals
-            push!(get!(() -> Int[],context.raw_physicals,(dimension,physical)),entity)
-        end
+        _geo_declare_model_groups!(model)
     end
     context.exec_hook=src->Base.inferencebarrier(_geo_exec_value_term)(
         model,src,context,allocator_state)
@@ -2307,6 +2305,14 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     op=get(_GEO_BOOLEAN_OPS,opname,nothing)
     op===nothing && throw(ArgumentError(
         "execute_geo: Boolean$opname is not implemented"))
+    return _geo_boolean_operate!(m,op,operands,context,allocator_state,caller,standalone)
+end
+
+# The Boolean `op` on operands that are already evaluated, with automatic tags.
+# A `standalone` statement does not use the list of result tags.
+function _geo_boolean_operate!(m::GeoModel,op::Symbol,operands,
+                               context::_GeoNumericContext,allocator_state,
+                               caller::AbstractString,standalone::Bool)
     # Operand expressions have run, but an empty object list performs no
     # geometric edit, including when the tools are points or curves.
     isempty(operands.objects.dimtags) && return Float64[]
@@ -2346,6 +2352,32 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     # `VectorOfPairs2ListOfShapes` flattens outDimTags to the tag list — the
     # term's value carries tags only, dims dropped like upstream.
     return Float64[Float64(t) for (_,t) in out]
+end
+
+# `Coherence` with the OpenCASCADE factory is `BooleanFragments` of the listed
+# Points or, without a list, of all OpenCASCADE entities of the highest
+# dimension (`OCC_Internals::mergeVertices` and `removeAllDuplicates`).
+function _geo_occ_coherence!(m::GeoModel,points,context::_GeoNumericContext,
+                             allocator_state,caller::AbstractString)
+    entities=NTuple{2,Int}[]
+    if points===nothing
+        for (dim,live,store) in ((3,allocator_state.live_occ_volumes,m.volumes),
+                                 (2,allocator_state.live_occ_surfaces,m.surfaces),
+                                 (1,allocator_state.live_occ_curves,m.curves),
+                                 (0,allocator_state.live_occ_points,m.points))
+            for tag in sort!(collect(keys(store)))
+                (tag in live || haskey(m.occ_kernel.bindings,(dim,tag))) &&
+                    push!(entities,(dim,tag))
+            end
+            isempty(entities) || break
+        end
+    else
+        append!(entities,((0,tag) for tag in points))
+    end
+    _geo_boolean_operate!(m,:fragments,
+        (objects=(dimtags=entities,delete=true),tools=(dimtags=NTuple{2,Int}[],delete=true)),
+        context,allocator_state,caller,true)
+    return nothing
 end
 
 # `v() = ShapeFromFile("x.step")` — `OCC_Internals::shapeFromFile`: the
@@ -2812,11 +2844,8 @@ function _geo_selector_entity_term(m::GeoModel,dim::Int,rest::String,
     # point 1 — then the model-level `getVertexByTag` fallback matches the
     # exact tag (including discrete vertices).
     point=get(m.points,tag,get(m.points,abs(tag),nothing))
-    point===nothing && haskey(m.discrete,(0,tag)) && begin
-        record=m.discrete[(0,tag)]
-        isempty(record.node_coords) ||
-            (point=Tuple(record.node_coords[1:3,1]))
-    end
+    point===nothing && haskey(m.discrete,(0,tag)) &&
+        (point=_discrete_place(m.discrete[(0,tag)]))
     if point===nothing
         _geo_yyerror!(context,"Unknown model point with tag $tag")
         return [0.0,0.0,0.0]
@@ -3818,6 +3847,16 @@ function _geo_model_has_mesh_elements(m::GeoModel,context::_GeoNumericContext)
     return false
 end
 
+# The groups that a script finds in its model, as if the script had declared
+# them.
+function _geo_declare_model_groups!(m::GeoModel)
+    empty!(m.raw_physicals)
+    for ((dim,entity),groups) in m.entity_physicals,group in groups
+        push!(get!(() -> Int[],m.raw_physicals,(dim,group)),entity)
+    end
+    return nothing
+end
+
 function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
     # Upstream runs `OCC_Internals::synchronize` before the GEO internals
     # sync at every physical-resolution point (`getElementaryTagsForPhysicalGroups`,
@@ -3826,7 +3865,7 @@ function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
     # binding counts as an existing physical member.
     m.occ_kernel.changed && Base.inferencebarrier(Model._model_occ_synchronize!)(m)
     Base.inferencebarrier(_geo_restore_orientation_constraints!)(m)
-    raw=context.raw_physicals
+    raw=m.raw_physicals
     # `synchronize` clears the entity-level memberships only when the model
     # carries no mesh elements and raw physical groups exist — otherwise
     # previously assigned memberships persist (a `-=` that emptied the last
@@ -3909,7 +3948,7 @@ function _geo_exec_physical_modify!(m::GeoModel,dim::Int,op::AbstractString,
     # The caller-side `yymsg` uses "line" for dim 1 (Gmsh's own strings).
     caller_word=("point","line","surface","volume")[dim+1]
     fail()=_geo_yyerror!(context,"Could not modify physical $caller_word")
-    members=get(context.raw_physicals,(dim,tag),nothing)
+    members=get(m.raw_physicals,(dim,tag),nothing)
     if members===nothing
         op=="-=" && return nothing # `removePhysicalGroup` is not an error
         _geo_msg_error!(context,"Physical $word $tag does not exist")
@@ -3934,7 +3973,7 @@ function _geo_exec_physical_modify!(m::GeoModel,dim::Int,op::AbstractString,
             end
         end
         if isempty(members)
-            delete!(context.raw_physicals,(dim,tag))
+            delete!(m.raw_physicals,(dim,tag))
             # `DeletePhysicalX` routes through `GModel::removePhysicalGroup`
             # with the raw tag: it erases the `(dim, tag)` name binding and
             # strips stored memberships whose `abs` equals the tag from the
@@ -3969,12 +4008,12 @@ function _geo_exec_physical_create!(m::GeoModel,dim::Int,tag::Int,
                                     allocator_state)
     word=("point","curve","surface","volume")[dim+1]
     caller_word=("point","line","surface","volume")[dim+1]
-    if haskey(context.raw_physicals,(dim,tag))
+    if haskey(m.raw_physicals,(dim,tag))
         _geo_msg_error!(context,"Physical $word $tag already exists")
         _geo_yyerror!(context,"Could not modify physical $caller_word")
         return nothing
     end
-    context.raw_physicals[(dim,tag)]=copy(ids)
+    m.raw_physicals[(dim,tag)]=copy(ids)
     _geo_physical_observe_tag!(m,allocator_state,tag)
     # `modifyPhysicalGroup` op 0 reaches `_changed = true` on success.
     context.geo_changed=true
@@ -6989,9 +7028,8 @@ function _geo_periodic_lc(m::GeoModel,context::_GeoNumericContext)
         bounds=_geo_periodic_bounds_add(bounds,point)
     end
     for ((dimension,_),record) in m.discrete
-        dimension==0 && !isempty(record.node_coords) &&
-            (bounds=_geo_periodic_bounds_add(
-                bounds,record.node_coords[1:3,1]))
+        dimension==0 &&
+            (bounds=_geo_periodic_bounds_add(bounds,_discrete_place(record)))
     end
     # Upstream's `bounds()` uses `entities[i]->bounds()` only for
     # OpenCascadeModel natives; built-in entities contribute their (empty)
@@ -8156,15 +8194,17 @@ function _geo_split_curve_impl!(m::GeoModel,curve_tag::Int,
     # raw records are the canonical store here, and the derived view follows
     # at the next sync (memberships stay immediately visible either way).
     carried=get(m.entity_physicals,(1,curve_tag),Int[])
-    for ((dim,ptag),members) in context.raw_physicals
+    for ((dim,ptag),members) in m.raw_physicals
         dim==1 || continue
-        any(==(curve_tag),members) || continue
+        any(member->abs(member)==curve_tag,members) || continue
         rebuilt=Int[]
         for member in members
+            # Gmsh 4.15.2 loses the pieces of a reversed member.
             member==curve_tag ? append!(rebuilt,new_tags) :
+                member==-curve_tag ? append!(rebuilt,.-reverse(new_tags)) :
                 push!(rebuilt,member)
         end
-        context.raw_physicals[(dim,ptag)]=rebuilt
+        m.raw_physicals[(dim,ptag)]=rebuilt
     end
     for ((dim,ptag),members) in m.physical
         dim==1 || continue
@@ -8323,9 +8363,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
                 _geo_yyerror!(context,"Unknown view $index")
                 return nothing
             end
-            before=Int[view.tag for view in store]
             deleteat!(store,index+1)
-            _geo_move_view_options!(context,before)
             return nothing
         end
         _geo_yyerror!(context,"Unknown command 'Delete $base'")
@@ -8337,11 +8375,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
                  s))!==nothing
         if tm.captures[1]=="Empty" && tm.captures[2]=="Views"
             store=get(_GEO_EXEC_VIEWS,context,nothing)
-            if store!==nothing
-                before=Int[view.tag for view in store]
-                filter!(v->!_geo_view_empty(v),store)
-                _geo_move_view_options!(context,before)
-            end
+            store===nothing || filter!(v->!_geo_view_empty(v),store)
             return nothing
         end
         _geo_yyerror!(context,
@@ -8395,7 +8429,6 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         empty!(context.structs);empty!(context.struct_maxtag)
         empty!(context.list_variables)
         empty!(context.unavailable);empty!(context.unavailable_lists)
-        empty!(context.raw_physicals)
         context.stored_list_items=0
         context.mesh=nothing
         context.mesh_node_owner=empty(context.mesh_node_owner)
@@ -8418,7 +8451,6 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         context.mesh_parts=empty(context.mesh_parts)
         context.mesh_geometry_parts=nothing
         Base.inferencebarrier(_geo_forget_mesh_products!)(m,context;reset_tags=true)
-        empty!(context.raw_physicals)
         empty!(context.parametric_surfaces)
         context.parametric_surface=nothing
         context.geo_changed=true
@@ -8429,7 +8461,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         # `resetPhysicalGroups` + `removePhysicalGroups` drop the raw group
         # records, the entity-level memberships and the derived view, but
         # neither the names nor the physical tag counter.
-        empty!(context.raw_physicals);empty!(m.physical)
+        empty!(m.raw_physicals);empty!(m.physical)
         empty!(m.entity_physicals)
         context.geo_changed=true
         return nothing
@@ -8458,7 +8490,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         m.meshing.lc_extend_from_boundary=1
         context.extrude_return_lateral=true
         empty!(context.option_strings);empty!(context.option_numbers)
-        empty!(context.option_colors)
+        empty!(context.option_colors);_geo_view_option(:_geo_reset_view_options!,context)
         return 0
     elseif name=="Meshes"
         Base.inferencebarrier(_geo_delete_meshes!)(m,context)
@@ -9831,17 +9863,20 @@ function _exec_line!(m::GeoModel,line::AbstractString,
     elseif (mm=match(
             r"^Coherence(?:\s+(Geometry|Mesh)|\s+Point\s*\{\s*(.*?)\s*\})?\s*;$",
             line)) !== nothing
-        if mm.captures[2] !== nothing
-            Base.inferencebarrier(merge_vertices!)(m,_geo_exec_entity_tags(
-                mm.captures[2],context,"execute_geo: Coherence Point";
-                abs_refs=true);
-                caller="execute_geo: Coherence Point",
-                remove_degenerated=_geo_auto_coherence(context)>1)
-        elseif mm.captures[1] != "Mesh"
-            Base.inferencebarrier(coherence!)(m;remove_degenerated=_geo_auto_coherence(context)>1)
-        end
         # `Coherence Mesh` deduplicates mesh vertices; no mesh exists during
         # .geo execution, so there is nothing to merge.
+        mm.captures[1]=="Mesh" && return
+        caller="execute_geo: Coherence"
+        points=mm.captures[2]===nothing ? nothing : _geo_exec_entity_tags(
+            mm.captures[2],context,"$caller Point";abs_refs=true)
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            Base.inferencebarrier(_geo_occ_coherence!)(m,points,context,allocator_state,caller)
+        elseif points!==nothing
+            Base.inferencebarrier(merge_vertices!)(m,points;caller="$caller Point",
+                remove_degenerated=_geo_auto_coherence(context)>1)
+        else
+            Base.inferencebarrier(coherence!)(m;remove_degenerated=_geo_auto_coherence(context)>1)
+        end
         return
     elseif (mm=match(
             r"^Mesh\.TransfiniteTri\s*=\s*(.*?)\s*;$",line)) !== nothing
@@ -10012,7 +10047,6 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         Base.inferencebarrier(_geo_reset_model_geometry!)(m)
         Base.inferencebarrier(_geo_reset_geometry_counters!)(m,context)
         empty!(m.physical_names);empty!(m.entity_names)
-        empty!(context.raw_physicals)
         empty!(m.meshing.compounds);context.mesh=nothing
         empty!(context.parametric_surfaces)
         context.parametric_surface=nothing
@@ -10085,6 +10119,9 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             r"^(Alias|AliasWithOptions)\s+View\s*\[\s*(.*?)\s*\]\s*;?\s*$",
             line))!==nothing
         Base.inferencebarrier(_geo_exec_alias_view!)(mm.captures[1],mm.captures[2],context)
+        return
+    elseif (mm=match(r"^CopyOptions\s+View\s*\[\s*(.*?)\s*\]\s*;?\s*$",line))!==nothing
+        Base.inferencebarrier(_geo_exec_copy_view_options!)(mm.captures[1],context)
         return
     elseif (mm=match(r"^Combine\s+(.*?)\s*;?\s*$",line))!==nothing
         Base.inferencebarrier(_geo_exec_combine!)(mm.captures[1],context)
@@ -10723,9 +10760,6 @@ function _geo_parse_color_expr(s::AbstractString,context::_GeoNumericContext,
             _geo_int_value(_geo_eval_numeric(cm.captures[2],context,
                 "$caller color index"),"$caller color index")
         rest=String(cm.captures[4])
-        key=(family,index,member)
-        haskey(context.option_colors,key) &&
-            return context.option_colors[key],rest
         names=get(_GEO_COLOR_OPTION_NAMES,family,nothing)
         if names===nothing || !(member in names)
             context.soft_unknown_reads || throw(ArgumentError(
@@ -10737,9 +10771,7 @@ function _geo_parse_color_expr(s::AbstractString,context::_GeoNumericContext,
             # Gmsh leaves the packed value at 0: transparent black.
             return (0,0,0,0),rest
         end
-        # Known option, never written — `ColorOption(GMSH_GET)` returns the
-        # packed default; the mirror stores the default only once observed.
-        return (0,0,0,255),rest
+        return _geo_option_color(context,family,index,member),rest
     end
     # `String__Index`: a defined string variable supplies the color name;
     # otherwise the word itself is the color name.
@@ -12897,12 +12929,7 @@ end
 # registry is rebuilt from the entities' current physical memberships.
 function _geo_export_discrete_internals!(m::GeoModel,
                                        context::_GeoNumericContext)
-    empty!(context.raw_physicals)
-    for ((dim,entity),pnums) in m.entity_physicals
-        for p in pnums
-            push!(get!(() -> Int[],context.raw_physicals,(dim,p)),entity)
-        end
-    end
+    _geo_declare_model_groups!(m)
     # The derived `m.physical` view is stale until the next sync point.
     context.geo_changed=true
     return nothing
@@ -13671,12 +13698,14 @@ end
 _geo_view_number(x::Real)=repr(Float64(x))
 _geo_view_quote(s::AbstractString)=occursin('"',s) ? "'"*s*"'" : "\""*s*"\""
 
+# Runs an operation of the API on the views of the script and takes its views
+# back as those of the script.
 function _geo_view_operation!(operation,context,caller)
     api=getfield(parentmodule(@__MODULE__),:API)
     store=get!(_GEO_EXEC_VIEWS,context,Any[])
     maximum_tag=get(_GEO_EXEC_VIEW_MAX,context,maximum((view.tag for view in store);init=-1))
     result,maximum_tag,errors=lock(api.STATE_LOCK) do
-        api._geo_view_operation!(operation,store,maximum_tag,caller)
+        api._geo_view_operation!(operation,context,store,maximum_tag,caller)
     end
     empty!(store);append!(store,result);_GEO_EXEC_VIEW_MAX[context]=maximum_tag
     callback=get(_GEO_EXEC_VIEW_CALLBACK,context,nothing)
@@ -13700,9 +13729,8 @@ field_value(field::_GeoPostViewSizeField,x,y,z,::Tuple{T,U}) where
 
 # `Plugin(Name).Opt = value` shares the API plugin option store (upstream has
 # one plugin-option table per name across `.geo` and the API). `Run` executes
-# the plugin with `_GEO_EXEC_VIEWS` standing in for `SESSION_VIEWS` — swapped
-# in under `STATE_LOCK` and restored in `finally`, so a failed run leaves the
-# session store untouched and the geo store keeps its prior contents.
+# the plugin with `_GEO_EXEC_VIEWS` standing in for `SESSION_VIEWS`, so a
+# failed run leaves both as they were.
 # Plugin-published views append to the geo store in creation order, keeping the
 # positional indexing `Background Mesh View[]`/`PostView` fields resolve on.
 function _geo_exec_plugin!(m::GeoModel,line::AbstractString,
@@ -13763,23 +13791,14 @@ function _geo_exec_plugin!(m::GeoModel,line::AbstractString,
     return nothing
 end
 
-# Runs `entry.run_fn` with the geo view store swapped into `SESSION_VIEWS`
-# (geo index → tag) and the execution model+mesh bound as the current slot so
-# model- and mesh-based plugins (SimplePartition, model-data Integrate…)
-# resolve `MODEL_SLOTS`/`CURRENT[]` the same way upstream's `GModel` view of
-# them does. Slot mesh shares `context.mesh`, so in-place producers land on
-# the mid-file mesh. Harvested views return to the geo store in creation order
-# (originals first, in-place mutation survives; published views appended).
-# Everything runs under `STATE_LOCK` and always restores, preserving
-# execution-failure atomicity.
+# Runs `entry.run_fn` on the views of the script with the execution model+mesh
+# bound as the current slot, so model- and mesh-based plugins (SimplePartition,
+# model-data Integrate…) resolve `MODEL_SLOTS`/`CURRENT[]` the same way
+# upstream's `GModel` view of them does. Slot mesh shares `context.mesh`, so
+# in-place producers land on the mid-file mesh. The previous slot always comes
+# back, preserving execution-failure atomicity.
 function _geo_plugin_run!(api,name,m,context,caller)
-    lock(api.STATE_LOCK) do
-        store=get!(_GEO_EXEC_VIEWS,context,Any[])
-        owned_views=haskey(_GEO_EXEC_VIEW_CALLBACK,context) ||
-            any(view->view isa _GeoSessionView,store)
-        saved_views=collect(pairs(api.SESSION_VIEWS))
-        saved_view_max=api.VIEW_TAG_MAX[]
-        saved_errors=api.NATIVE_LOOKUP_QUERY_ERRORS[];saved_message=api.NATIVE_MSG_LAST_ERROR[]
+    _geo_view_operation!(context,caller) do
         saved_current=api.CURRENT[]
         saved_name=api.MODEL_NAME[]
         saved_file=api.MODEL_FILE_NAME[]
@@ -13803,13 +13822,7 @@ function _geo_plugin_run!(api,name,m,context,caller)
                 slot.mesh=actual_input[2];slot.class=actual_input[3]
             end
         end
-        empty!(api.SESSION_VIEWS)
         try
-            api.VIEW_TAG_MAX[]=get(_GEO_EXEC_VIEW_MAX,context,
-                maximum((view.tag for view in store);init=-1))
-            for (index,source) in enumerate(store)
-                api.SESSION_VIEWS[source.tag]=api._geo_session_view(source,caller)
-            end
             api.CURRENT[]=m
             api.MODEL_NAME[]=slot.name
             api.MODEL_FILE_NAME[]=context.file_name
@@ -13834,19 +13847,6 @@ function _geo_plugin_run!(api,name,m,context,caller)
                     produced.num_partitions,produced.element_partitions,caller;topology)
                 _geo_publish_actual_plan!(m,context,plan,caller)
             end
-            tags=api.SESSION_VIEWS.order
-            empty!(store)
-            for tag in tags
-                data=api.SESSION_VIEWS[tag]
-                # Session-backed execution must retain the staged owner and
-                # alias links. Flattening a list alias into a PosView loses
-                # the object binding used by the import publication plan.
-                push!(store,!owned_views && data.model_kind===nothing && data.alias_of===nothing ?
-                    _geo_retag_view(api._native_list_view_pos(data,caller),tag) : _GeoSessionView(tag,data))
-            end
-            _GEO_EXEC_VIEW_MAX[context]=api.VIEW_TAG_MAX[]
-            callback=get(_GEO_EXEC_VIEW_CALLBACK,context,nothing)
-            callback===nothing || callback(api.VIEW_TAG_MAX[])
         finally
             index=findfirst(==(slot),api.MODEL_SLOTS)
             index===nothing || deleteat!(api.MODEL_SLOTS,index)
@@ -13856,12 +13856,6 @@ function _geo_plugin_run!(api,name,m,context,caller)
             api.LAST_MESH[]=saved_mesh
             api.LAST_MESH_CLASS[]=saved_class
             api.LAST_MESH_PARTITION[]=saved_partition
-            empty!(api.SESSION_VIEWS)
-            api.VIEW_TAG_MAX[]=saved_view_max
-            api.NATIVE_LOOKUP_QUERY_ERRORS[]=saved_errors;api.NATIVE_MSG_LAST_ERROR[]=saved_message
-            for (tag,view) in saved_views
-                api.SESSION_VIEWS[tag]=view
-            end
         end
     end
     return nothing
@@ -13888,7 +13882,7 @@ function _geo_view_export(operation,context,caller)
                 value=_geo_option_number(context,String(family),0,String(member))
                 value===nothing || (api.OPTIONS[key]=value)
             end
-            last(api._geo_view_operation!(()->operation(api),store,maximum_tag,caller))
+            last(api._geo_view_operation!(()->operation(api),context,store,maximum_tag,caller))
         finally
             merge!(api.OPTIONS,saved)
         end
@@ -14000,32 +13994,20 @@ function _geo_exec_alias_view!(kind::AbstractString,index_src::AbstractString,
     return nothing
 end
 
-# `View[i].X` options are stored by list index but belong to the view, so an
-# operation that removes or adds views moves them along. `before` holds the
-# view tags of the old list; a view made by the operation brings its options
-# with it (`PostProcessing.CombineCopyOptions`).
-function _geo_move_view_options!(context::_GeoNumericContext,before::Vector{Int})
-    store=get(_GEO_EXEC_VIEWS,context,())
-    Int[view.tag for view in store]==before && return nothing
-    position=Dict(Int(view.tag)=>index-1 for (index,view) in enumerate(store))
-    for table in (context.option_numbers,context.option_strings,context.option_colors)
-        entries=[(key,value) for (key,value) in table if key[1]=="View"]
-        for (key,_) in entries;delete!(table,key);end
-        for ((_,index,member),value) in entries
-            target=0<=index<length(before) ? get(position,before[index+1],-1) : -1
-            target>=0 && (table[("View",target,member)]=value)
-        end
-    end
-    for (index,view) in enumerate(store)
-        (Int(view.tag) in before || !(view isa _GeoSessionView)) && continue
-        for (member,value) in view.data.numbers
-            haskey(_GEO_NUMBER_OPTION_TABLE["View"],member) &&
-                (context.option_numbers[("View",index-1,member)]=value)
-        end
-        for (member,value) in view.data.strings
-            haskey(_GEO_STRING_OPTION_TABLE["View"],member) &&
-                (context.option_strings[("View",index-1,member)]=value)
-        end
+# `CopyOptions View[i,j];` gives view `j` the options of view `i`.
+function _geo_exec_copy_view_options!(indices_src::AbstractString,
+                                      context::_GeoNumericContext)
+    caller="execute_geo: CopyOptions"
+    items=_geo_split_args(indices_src,caller)
+    length(items)==2 || _geo_syntax_abort("]")
+    from,to=(_geo_int_value(_geo_eval_numeric(item,context,caller),caller) for item in items)
+    count=length(get(_GEO_EXEC_VIEWS,context,()))
+    (0<=from<count && 0<=to<count) ||
+        return _geo_yyerror!(context,"Unknown view $from or $to")
+    _geo_view_operation!(context,caller) do
+        api=getfield(parentmodule(@__MODULE__),:API)
+        tags=api.view.get_tags()
+        api.view.copy_options(tags[from+1],tags[to+1])
     end
     return nothing
 end
@@ -14053,18 +14035,9 @@ function _geo_exec_combine!(mode_src::AbstractString,
     api=getfield(parentmodule(@__MODULE__),:API)
     option(name)=!iszero(something(
         _geo_option_number(context,"PostProcessing",0,name),1.0))
-    before=Int[view.tag for view in store]
     _geo_view_operation!(context,caller) do
-        # `Visible` selects the views, and a merged view copies the options
-        # of its first source.
-        for ((family,index,member),value) in context.option_numbers
-            family=="View" && 0<=index<length(before) &&
-                !(member in ("Min","Max","NbTimeStep")) || continue
-            api.SESSION_VIEWS[before[index+1]].numbers[member]=value
-        end
         api.view.combine(mode...,option("CombineRemoveOriginal"),option("CombineCopyOptions"))
     end
-    _geo_move_view_options!(context,before)
     return nothing
 end
 
@@ -14405,10 +14378,8 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,caller::AbstractStrin
             m.discrete[key]
         elseif _has_entity(m,dim,tag)
             nothing
-        elseif tag==0
-            m.discrete[key]=DiscreteEntity()
         else
-            m.discrete[(dim,add_discrete_entity!(m,dim,tag))]
+            _geo_import_entity!(m,key,entity_records)
         end
     end
     node_tag=i->data!==nothing ? data.external_node_tags[i] : UInt64(i)
@@ -14593,8 +14564,9 @@ end
 # window, graphics or build information, so those lines do not appear.
 function _geo_changed_option_lines(context::_GeoNumericContext)
     prefix(family,index)=family=="View" ? "View[$index]." : family*"."
-    # A view answers for its name and for the options that describe its data.
+    # The options of a view are with the view.
     strings=copy(context.option_strings);numbers=copy(context.option_numbers)
+    colors=copy(context.option_colors)
     nviews=length(get(_GEO_EXEC_VIEWS,context,()))
     numbers[("PostProcessing",0,"NbViews")]=nviews
     for index in 0:nviews-1
@@ -14603,6 +14575,9 @@ function _geo_changed_option_lines(context::_GeoNumericContext)
         end
         for member in keys(_GEO_NUMBER_OPTION_TABLE["View"])
             numbers[("View",index,member)]=_geo_option_number(context,"View",index,member)
+        end
+        for (member,color) in _geo_view_option(:_geo_changed_view_colors,context,index)
+            colors[("View",index,member)]=color
         end
     end
     lines=Tuple{Int,Int,Int,String,String}[]
@@ -14619,7 +14594,7 @@ function _geo_changed_option_lines(context::_GeoNumericContext)
         (default===nothing || value==default) ||
             add(family,index,2,member,"$member = $(@sprintf("%.16g",value));")
     end
-    for ((family,index,member),(r,g,b,_)) in context.option_colors
+    for ((family,index,member),(r,g,b,_)) in colors
         add(family,index,3,member,"Color.$member = {$r,$g,$b};")
     end
     return String[last(line) for line in sort!(lines)]

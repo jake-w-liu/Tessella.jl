@@ -1178,9 +1178,8 @@ function _ruled_vertex_parameters(m::GeoModel,tag::Int,point_tag::Int,
     coordinate=get(m.points,point_tag,nothing)
     if coordinate===nothing
         record=get(m.discrete,(0,point_tag),nothing)
-        (record===nothing || isempty(record.node_coords)) &&
-            throw(ArgumentError("$caller: unknown Point[$point_tag]"))
-        coordinate=NTuple{3,Float64}(record.node_coords[:,1])
+        record===nothing && throw(ArgumentError("$caller: unknown Point[$point_tag]"))
+        coordinate=_discrete_place(record)
     end
     info("Reparameterizing point $point_tag on face $tag")
     return _ruled_xyz_to_uv(m,tag,coordinate,1.0,lc,test_xyz,
@@ -1345,10 +1344,7 @@ function _model_value_evaluated(m,::Val{dimension},entity_tag,
                 parametric_coordinates,1,caller,"parametric coordinates")
             isempty(values) || throw(ArgumentError(
                 "$caller: Point parametric coordinates must be empty"))
-            record=m.discrete[(0,entity_tag)]
-            isempty(record.node_coords) && throw(ArgumentError(
-                "$caller: discrete point has no node"))
-            return collect(record.node_coords[:,1])
+            return collect(_discrete_place(m.discrete[(0,entity_tag)]))
         end
         values=_model_evaluation_values(
             parametric_coordinates,1,caller,"parametric coordinates")

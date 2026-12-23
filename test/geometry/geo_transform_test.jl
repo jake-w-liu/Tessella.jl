@@ -311,6 +311,61 @@ end
     @test _transform_error("Point(1)={0,0,0,1}; Coherence Foo;") isa ArgumentError
 end
 
+# The members of the groups of `dim`, and the groups of its entities.
+function _transform_groups(model,dim)
+    M=Tessella.Model
+    return ([tag=>M.model_entities_for_physical_group(model,dim,tag)
+             for (_,tag) in M.model_physical_groups(model,dim)],
+            [tag=>M.model_physical_groups_for_entity(model,dim,tag)
+             for (_,tag) in M.model_entities(model,dim)
+             if !isempty(M.model_physical_groups_for_entity(model,dim,tag))])
+end
+
+@testset "groups of entities that merge or split" begin
+    # Curve 3 is the reverse of Curve 1, and Curve 4 its copy.
+    lines="Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,0,0};Point(4)={2,0,0};" *
+        "Point(5)={0,0,0};Line(1)={1,2};Line(2)={3,4};Line(3)={3,5};Line(4)={1,2};"
+    square="Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={0,1,0};Point(4)={1,1,0};" *
+        "Line(1)={1,2};Line(20)={3,4};Line(21)={4,3};"
+    # As in Gmsh 4.15.2, the entity that stays takes over the groups.
+    for (dim,source,groups,entities) in (
+            (0,lines*"Physical Point(5)={2,3};Physical Point(6)={3};Coherence;",
+                [5=>[2],6=>[2]],[2=>[5,6]]),
+            (1,lines*"Physical Curve(7)={1};Physical Curve(8)={3};Physical Curve(9)={4,2};Coherence;",
+                [7=>[1],8=>[1],9=>[1,2]],[1=>[7,-8,9],2=>[9]]),
+            (1,lines*"Physical Curve(7)={1,3,4};Coherence;Physical Curve(7)-={1};",
+                [7=>[1]],[1=>[-7,7]]),
+            (0,lines*"Physical Point(5)={4};Physical Point(6)={1};Coherence Point{1,4};",
+                [5=>[1],6=>[1]],[1=>[5,6]]),
+            (1,square*"Physical Curve(7)={1};Physical Curve(8)={20};Translate{0,-1,0}{Curve{20};}",
+                [7=>[1],8=>[1]],[1=>[7,8]]),
+            (1,square*"Physical Curve(7)={20};Physical Curve(8)={21,1};Extrude{0,1,0}{Curve{1};}",
+                [7=>[20],8=>[1,20]],[1=>[8],20=>[7,-8]]))
+        @test _transform_groups(_execute_transform_source(source).model,dim)==(groups,entities)
+    end
+    surfaces="Point(5)={0,0,1};Point(6)={1,0,1};Point(7)={0,1,1};Point(8)={1,1,1};" *
+        "Line(2)={2,4};Line(3)={3,1};Line(5)={5,6};Line(6)={6,8};Line(7)={8,7};Line(8)={7,5};" *
+        "Curve Loop(1)={1,2,21,3};Plane Surface(1)={1};Curve Loop(2)={5,6,7,8};Plane Surface(2)={2};"
+    @test _transform_groups(_execute_transform_source(square*surfaces *
+        "Physical Surface(5)={2};Physical Surface(6)={1};Translate{0,0,-1}{Surface{2};}").model,2) ==
+        ([5=>[1],6=>[1]],[1=>[5,6]])
+    # Gmsh loses the minus sign of a member that merges, and a reversed member
+    # of a Curve that is split.
+    @test _transform_groups(_execute_transform_source(lines *
+        "Physical Curve(7)={-3};Physical Curve(8)={-4};Coherence;").model,1) ==
+        ([7=>[1],8=>[1]],[1=>[7,-8]])
+    @test _transform_groups(_execute_transform_source(
+        "Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={2,0,0};Spline(1)={1,2,3};" *
+        "Physical Curve(7)={1};Physical Curve(8)={-1};Split Curve{1} Point{2};").model,1) ==
+        ([7=>[9,10],8=>[9,10]],[9=>[7,-8],10=>[7,-8]])
+    # Groups added to a model without a script.
+    model=_execute_transform_source(lines).model
+    Tessella.Model.add_physical_group!(model,1,[1];tag=9)
+    Tessella.Model.add_physical_group!(model,1,[3];tag=8)
+    @test Tessella.Model.coherence!(model)
+    @test _transform_groups(model,1)==([8=>[1],9=>[1]],[1=>[-8,9]])
+end
+
 @testset ".geo transforms on volume encodings" begin
     # Materialized Box: a π/2 rotation keeps the encoding; a π/4 rotation
     # drops it while preserving the explicit shell.

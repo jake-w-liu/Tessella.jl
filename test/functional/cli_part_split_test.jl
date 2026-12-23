@@ -186,6 +186,8 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
 
         # MSH2 has no partition entity table. Gmsh 4.15.2 writes just the
         # owned tet, with its original entity and negative ghost recipients.
+        # The numbers run through all files. Gmsh does the same if the mesh has
+        # groups; without groups it starts with 1 again in each file.
         for binary in (false,true), ghosts in (false,true)
             flags=["-part","2","-part_split","-format","msh2"]
             binary && push!(flags,"-bin")
@@ -204,11 +206,11 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
                     @test readline(io)=="1"
                     if binary
                         @test [read(io,Int32) for _ in 1:3]==[4,1,length(expected)]
-                        @test read(io,Int32)==1
+                        @test read(io,Int32)==p
                         @test [read(io,Int32) for _ in expected]==expected
                     else
                         fields=parse.(Int,split(readline(io)))
-                        @test fields[1:3]==[1,4,length(expected)]
+                        @test fields[1:3]==[p,4,length(expected)]
                         @test fields[4:end-4]==expected
                     end
                 end

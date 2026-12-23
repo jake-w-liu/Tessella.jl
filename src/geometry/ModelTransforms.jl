@@ -1351,6 +1351,19 @@ function _rewire_entity_refs!(m::GeoModel, dim::Int, mapping::Dict{Int,Int})
         key[1]==dim && any(dropped,members) &&
             (m.physical[key]=unique!(map(survivor,members)))
     end
+    # A member of a declared group and a group of an entity are signed. Unlike
+    # Gmsh 4.15.2, a merge keeps the minus sign that the user gave.
+    for (key,members) in m.raw_physicals
+        key[1]==dim && map!(v->haskey(mapping,abs(v)) ? sign(v)*mapping[abs(v)] : v,
+                            members,members)
+    end
+    for tag in sort!(collect(keys(mapping)))
+        groups=pop!(m.entity_physicals,(dim,tag),nothing)
+        groups===nothing && continue
+        keep=mapping[tag]
+        joined=union!(get!(() -> Int[],m.entity_physicals,(dim,abs(keep))),sign(keep).*groups)
+        sort!(joined;by=abs)
+    end
     embeds=Dict{Tuple{Int,Int},Vector{NTuple{2,Int}}}()
     for (key,entities) in m.embeds
         new_key=moved(key)

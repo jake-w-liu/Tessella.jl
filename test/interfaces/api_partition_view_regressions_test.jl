@@ -337,6 +337,34 @@ end
     @test printed(replace(steps,"\"a\""=>"\"b\"")*steps*
         "View[0].Name=\"x\";\nView[1].Name=\"x\";\nCombine ElementsByViewName;\n"*
         "Printf(\"%g\",PostProcessing.NbViews);\nPrintf(View[0].Name);\n")==["1","x_Combine"]
+    # Options belong to their view. An alias with options, a merged view and
+    # `CopyOptions` copy them, a new view starts with those set without a view.
+    list(name,count)="Printf(\""*join(fill("%g",count)," ")*"\","*
+        join(("View[$i].$name" for i in 0:count-1),",")*");\n"
+    types(count)=list("IntervalsType",count)
+    a="View \"a\" { SP(0,0,0){1}; };\n"
+    @test printed("View.IntervalsType=3;\n"*a*"View[0].IntervalsType=1;\n"*a*a*types(3)*
+        "Delete View[0];\n"*types(2)*"Alias View[0];\n"*types(3)*
+        "View[0].IntervalsType=4;\nAliasWithOptions View[0];\n"*types(4)*
+        "CopyOptions View[0,1];\nView[0].IntervalsType=1;\n"*types(4)*
+        "Delete View[0];\n"^4*a*types(1)*"Delete Options;\n"*types(1)*a*types(2))==
+        ["1 3 3","3 3","3 3 3","4 3 3 4","1 4 3 4","3","2","2 2"]
+    @test printed(steps*"View[0].TimeStep=2;\nView[0].Visible=0;\nView[0].Format=\"f\";\n"*
+        "View[0].Color.Text3D={1,2,3};\nAliasWithOptions View[0];\n"*a*"CopyOptions View[1,2];\n"*
+        list("TimeStep",3)*list("Visible",3)*list("MinVisible",3)*
+        "Printf(StrCat(View[1].Format,View[2].Format));\n";
+        after=()->[g.view.option.getColor(tag,"Text3D") for tag in g.view.getTags()])==
+        (["2 2 2","0 0 0","4 4 1","ff"],fill((1,2,3,255),3))
+    @test printed(a*a*"View[0].IntervalsType=3;\nView[1].IntervalsType=1;\n"*
+        "Plugin(MathEval).View=0;\nPlugin(MathEval).Run;\n"*types(3)*
+        "View[0].Visible=0;\nCombine ElementsFromVisibleViews;\n"*types(2))==["3 1 2","3 1"]
+    @test printed(a*"View \"e\" { };\nView[1].IntervalsType=3;\n"*a*
+        "View[2].IntervalsType=1;\nDelete Empty Views;\n"*types(2))==["2 1"]
+    # A view that does not exist has no options.
+    @test printed(steps*"Printf(\"%g %g\",View[4].IntervalsType,View[4].Max);\nView[4].Visible=0;\n"*
+        "Printf(StrCat(\"name \",View[4].Name));\n")==["0 0","name "]
+    @test printed("Printf(\"%g %g %g\",View.IntervalsType,View[3].NbTimeStep,View.Time);\n"*
+        "View[3].TimeStep=1;\n"*steps*list("TimeStep",1)*list("MinVisible",1))==["2 1 0","1","5"]
     # A merged script reads and changes the views of the session.
     function view()
         tag=g.view.add("s")
@@ -402,6 +430,229 @@ end
                 @test [groups(entity) for entity in held]==before
                 @test [Int.(g.model.getEntitiesForPhysicalGroup(dim,0)) for dim in 0:3]==[[1,2],[1,2],[1,2],[1]]
             end
+        end
+    end
+end
+
+@testset "the interface of a partition on a model Surface" begin
+    # Two cells and the cell between them, which is on a model Curve or
+    # Surface. The interface of the parts has a copy of that cell.
+    model=g.model;mesh=model.mesh
+    function build(dim)
+        foreach(model.addDiscreteEntity,(dim-1,dim,dim),(1,1,2),(Int[],[1],[1]))
+        nodes=Float64[0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1,1]
+        dim==2 && (nodes=Float64[0,0,0, 1,0,0, 0,1,0, 1,1,0])
+        mesh.addNodes(dim,1,1:dim+2,nodes)
+        between=2:dim+1
+        for (element,(entity,type,corners)) in enumerate(dim==2 ?
+                ((1,1,between),(1,2,1:3),(2,2,[2,4,3])) : ((1,2,between),(1,4,1:4),(2,4,2:5)))
+            mesh.addElementsByType(entity,type,[element],corners)
+        end
+        mesh.partition(2,[1,2,3],[1,1,2])
+    end
+    # Entity, partitions, elements and nodes.
+    state()=[(entity,Int.(model.getPartitions(entity...)),elements(entity),
+              [Int.(nodes) for nodes in mesh.getElements(entity...)[3]])
+             for entity in model.getEntities() if !isempty(model.getPartitions(entity...))]
+    expected=(
+        [((0,2),[1,2],[[5]],[[3]]),((0,3),[1,2],[[6]],[[2]]),((1,2),[1],[[1]],[[2,3]]),
+         ((1,3),[1,2],[[4]],[[2,3]]),((2,3),[1],[[2]],[[1,2,3]]),((2,4),[2],[[3]],[[2,4,3]])],
+        [((1,1),[1,2],[[5,6,7]],[[4,2,3,4,2,3]]),((2,2),[1],[[1]],[[2,3,4]]),
+         ((2,3),[1,2],[[4]],[[4,2,3]]),((3,3),[1],[[2]],[[1,2,3,4]]),((3,4),[2],[[3]],[[2,3,4,5]])])
+    mktempdir() do dir
+        file=joinpath(dir,"parts.msh")
+        for dim in 2:3, binary in 0:1
+            session() do
+                build(dim)
+                @test state()==expected[dim-1]
+                g.option.setNumber("Mesh.Binary",binary)
+                g.write(file)
+                g.clear();g.open(file)
+                @test state()==expected[dim-1]
+            end
+        end
+        # Two equal cells of model entities are still an error.
+        session() do
+            build(2);g.write(file)
+            write(file,replace(read(file,String),r"^1 3 1 1$"m=>"1 2 1 1"))
+            report=Tessella.validate(Tessella.Elements.read_mixed_msh(file))
+            @test !report.ok && any(contains("duplicate type 1 cell"),report.messages)
+        end
+    end
+end
+
+@testset "a discrete Point without a node keeps its place" begin
+    model=g.model
+    corners=[[0,0,0],[1,0,0],[1,1,0],[0,1,0]]
+    places()=[model.getValue(0,tag,Float64[]) for (_,tag) in model.getEntities(0)]
+    mktempdir() do dir
+        file=joinpath(dir,"points.msh")
+        # The places of the Points in `\$Entities`.
+        function written()
+            g.write(file)
+            lines=readlines(file)
+            first=findfirst(==("\$Entities"),lines)+1
+            return [parse.(Float64,split(line)[2:4]) for line in lines[first .+ (1:parse(Int,split(lines[first])[1]))]]
+        end
+        session() do
+            g.option.setNumber("Mesh.SaveAll",1)
+            write(file,REVERSED_MSH)
+            g.open(file)
+            # The nodes of the Points go to the entities of the partition.
+            model.mesh.partition(2)
+            @test places()[1:4]==corners && written()==corners
+            g.clear()
+            g.open(file)
+            @test places()[1:4]==corners && written()==corners
+            @test [collect(model.getBoundingBox(0,tag)) for tag in 1:4]==[[p;p] for p in corners]
+            @test (0,2) in model.getEntitiesInBoundingBox(.9,-.1,-.1,1.1,.1,.1,0)
+            model.mesh.unpartition()
+            model.mesh.clear()
+            @test places()==corners && written()==corners
+            model.setCoordinates(3,7,8,9)
+            @test places()[3]==[7,8,9]
+            # The Points move with their nodes. Gmsh 4.15.2 writes the old places.
+            write(file,REVERSED_MSH)
+            g.clear()
+            g.open(file)
+            model.mesh.affineTransform([1,0,0,5, 0,1,0,0, 0,0,1,0])
+            model.mesh.partition(2)
+            @test written()==[p+[5,0,0] for p in corners]
+        end
+        session() do
+            model.addDiscreteEntity(0,1)
+            @test places()==[[0,0,0]]
+            model.setCoordinates(1,1,2,3)
+            @test places()==[[1,2,3]] && written()==[[1,2,3]]
+            model.mesh.generate(1)
+            @test model.mesh.getNodes()[2]==[1,2,3]
+        end
+    end
+end
+
+@testset "Plugin(Crack) of a surface" begin
+    # Four triangles around node 5, between the nodes 6 and 7. The tetrahedra at
+    # node 7 get another node 5, and with an open rim another node 2.
+    model=g.model;mesh=model.mesh
+    crack=[1,2,5, 2,3,5, 3,4,5, 4,1,5]
+    for (rim,last_node,copy) in ((0,8,[1,2,8, 2,3,8, 3,4,8, 4,1,8]),(2,9,[1,8,9, 8,3,9, 3,4,9, 4,1,9]))
+        session() do
+            foreach(model.addDiscreteEntity,(1,2,3),(1,1,1),(Int[],[1],[1]))
+            mesh.addNodes(3,1,1:7,[0,0,0, 1,0,0, 1,1,0, 0,1,0, .5,.5,0, .5,.5,-1, .5,.5,1])
+            mesh.addElementsByType(1,1,[1,2],[1,2, 2,3])
+            mesh.addElementsByType(1,2,3:6,crack)
+            mesh.addElementsByType(1,4,7:14,[1,2,5,7, 2,3,5,7, 3,4,5,7, 4,1,5,7, 2,1,5,6, 3,2,5,6, 4,3,5,6, 1,4,5,6])
+            model.addPhysicalGroup(1,[1],2);model.addPhysicalGroup(2,[1],1)
+            for (name,value) in (("Dimension",2),("PhysicalGroup",1),("OpenBoundaryPhysicalGroup",rim))
+                g.plugin.setNumber("Crack",name,value)
+            end
+            g.plugin.run("Crack")
+            @test sort(mesh.getNodes()[1])==1:last_node
+            @test mesh.getElements(2,1)[3]==[crack] && mesh.getElements(2,2)[3]==[copy]
+            upper=[node for k in 1:3:10 for node in (copy[k:k+2]...,7)]
+            @test mesh.getElements(3,1)[3]==[[upper;2;1;5;6;3;2;5;6;4;3;5;6;1;4;5;6]]
+            @test model.getEntitiesForPhysicalGroup(2,1)==[1,2]
+        end
+    end
+end
+
+@testset "MSH 2.2 files have the parts and the reversed groups" begin
+    model=g.model;option=g.option.setNumber
+    # Six Points, seven Curves and two Surfaces with two triangles each.
+    squares="""
+    Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={2,0,0};Point(4)={2,1,0};Point(5)={1,1,0};Point(6)={0,1,0};
+    Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,5};Line(5)={5,6};Line(6)={6,1};Line(7)={2,5};
+    Curve Loop(1)={1,7,5,6};Plane Surface(1)={1};Curve Loop(2)={2,3,4,-7};Plane Surface(2)={2};
+    Transfinite Curve{:}=2;Transfinite Surface{:};
+    """
+    groups="Physical Curve(6)={-1,2,-3};Physical Surface(4)={1,-2};Physical Surface(3)={1};\n"
+    function section(file,name)
+        lines=readlines(file)
+        return lines[findfirst(==("\$"*name),lines)+1:findfirst(==("\$End"*name),lines)-1]
+    end
+    records(file,name="Elements")=section(file,name)[2:end]
+    # The parts that Gmsh gives the elements, by dimension and entity.
+    parts=[1,2,3,3,3,1, 1,3,3,3,2,1,2, 1,2,3,3]
+    function divide(ghosts)
+        option("Mesh.PartitionCreateGhostCells",ghosts)
+        tags=[tag for dim in 0:2 for tag in only(model.mesh.getElements(dim)[2])]
+        model.mesh.partition(3,tags,parts)
+    end
+    # Number, type, tag count, group, entity, partition count, partition,
+    # minus the partitions of the ghosts, nodes.
+    grouped=["1 1 4 6 1 1 1 2 1","2 1 4 6 2 1 3 2 3","3 1 4 6 3 1 3 4 3",
+        "4 2 6 3 1 3 1 -2 -3 1 2 6","5 2 6 4 1 3 1 -2 -3 1 2 6",
+        "6 2 6 3 1 3 2 -1 -3 6 2 5","7 2 6 4 1 3 2 -1 -3 6 2 5",
+        "8 2 6 4 2 3 3 -1 -2 2 5 3","9 2 5 4 2 2 3 -2 5 4 3"]
+    # The same records without ghosts (4 tags) or without partitions (2).
+    function with_tags(record,count)
+        fields=split(record);nodes=fields[4+parse(Int,fields[3]):end]
+        return join([fields[1:2];count;fields[4:5];count==4 ? [1,fields[7]] : [];nodes]," ")
+    end
+    mktempdir() do dir
+        script=joinpath(dir,"squares.geo");file=joinpath(dir,"a.msh")
+        part(k)=joinpath(dir,"a_$k.msh")
+        function build(lines)
+            write(script,squares*lines)
+            g.clear();g.open(script);model.mesh.generate(2)
+        end
+        partitioned()=@test_logs (:warn,r"MSH 2.2 has no partition entities") g.write(file)
+        session() do
+            option("Mesh.MshFileVersion",2.2)
+            build(groups);g.write(file)
+            @test records(file)==with_tags.(grouped,2)
+            option("Mesh.SaveAll",1);g.write(file);option("Mesh.SaveAll",0)
+            @test records(file)[[7,14,16]]==["7 1 2 0 1 1 2","14 2 2 0 1 1 2 6","16 2 2 0 2 2 3 5"]
+            option("Mesh.SaveTopology",1);g.write(file);option("Mesh.SaveTopology",0)
+            @test section(file,"Entities")==["6 7 2 0";["$tag 0 " for tag in 1:6];
+                "1 2 1 2 1 -6 ";"2 2 2 3 1 6 ";"3 2 3 4 1 -6 ";"4 2 4 5 0 ";"5 2 5 6 0 ";
+                "6 2 6 1 0 ";"7 2 2 5 0 ";"1 4 1 7 5 6 2 3 4 ";"2 4 2 3 4 -7 1 -4 "]
+            divide(0);partitioned()
+            @test records(file)==with_tags.(grouped,4)
+            build(groups);divide(1);option("Mesh.SaveTopology",1);partitioned()
+            option("Mesh.SaveTopology",0)
+            @test records(file)==grouped
+            # The parts and the ghost entities are entities of the model.
+            @test section(file,"Entities")[[1,38,39,40]]==["15 16 8 0","6 0 0 ","7 0 0 ","8 0 0 "]
+            # One file for each part, and one numbering for all of them.
+            option("Mesh.PartitionSplitMeshFiles",1);rm(file);partitioned()
+            @test !isfile(file)
+            count=0
+            for (k,nodes,rows) in ((1,[1,2,6],[1,4,5]),(2,[2,5,6],[6,7]),(3,[2,3,4,5],[2,3,8,9]))
+                @test [parse(Int,split(row)[1]) for row in records(part(k),"Nodes")]==nodes
+                @test records(part(k))==[join([count+i;split(grouped[row])[2:end]]," ")
+                                         for (i,row) in enumerate(rows)]
+                count+=length(rows)
+            end
+            option("Mesh.PartitionSplitMeshFiles",0)
+            # Without groups the file has all elements. Opened again, in ASCII
+            # or binary form, the mesh has its parts and ghosts.
+            for binary in (0,1)
+                build("");divide(1)
+                option("Mesh.Binary",binary);partitioned()
+                rows=binary==0 ? records(file) : String[]
+                @test binary==1 || length(rows)==17 && rows[[2,13,14,17]]==["2 15 4 0 2 1 2 2",
+                    "13 1 4 0 7 1 2 2 5","14 2 6 0 1 3 1 -2 -3 1 2 6","17 2 5 0 2 2 3 -2 5 3 4"]
+                g.clear();g.open(file)
+                @test [(Int.(model.getPartitions(entity...)),only(elements(entity)))
+                       for entity in model.getEntities(2) if entity[2]>2]==
+                    [([1],[14]),([2],[15]),([3],[16,17]),([1],[15,16]),([2],[14,16,17]),([3],[14,15])]
+            end
+        end
+        # Kept numbers, and 0 for the parameters that the mesh does not have.
+        session() do
+            for (dim,tag,nodes,places,type,element,corners) in (
+                    (2,5,[10,20,30],[0,0,0,1,0,0,0,1,0],2,7,[10,20,30]),
+                    (1,3,[40],[2,0,0],1,9,[20,40]),(0,2,[4],[3,0,0],15,1,[4]))
+                model.addDiscreteEntity(dim,tag)
+                model.mesh.addNodes(dim,tag,nodes,Float64.(places))
+                model.mesh.addElementsByType(tag,type,[element],corners)
+            end
+            foreach(name->option("Mesh."*name,1),("PreserveNumberingMsh2","SaveParametric"))
+            option("Mesh.MshFileVersion",2.2);g.write(file)
+            @test section(file,"ParametricNodes")==["5","4 3 0 0 0 2","10 0 0 0 2 5 0 0",
+                "20 1 0 0 2 5 0 0","30 0 1 0 2 5 0 0","40 2 0 0 1 3 0"]
+            @test records(file)==["1 15 2 0 2 4","9 1 2 0 3 20 40","7 2 2 0 5 10 20 30"]
         end
     end
 end

@@ -260,18 +260,25 @@ mutable struct DiscreteEntity
     # Mesh-vertex parameters do not create a discrete CAD parametrization.
     # create_geometry! establishes that separate entity state explicitly.
     geometry_parametrized::Bool
+    # Where a Point without a node is (`_discrete_place`).
+    place::NTuple{3,Float64}
 end
-
-DiscreteEntity(boundary,tags,coords,params,types,elements,nodes,aux,native)=
-    DiscreteEntity(boundary,tags,coords,params,types,elements,nodes,aux,native,false)
-
-DiscreteEntity(boundary,tags,coords,params,types,elements,nodes,aux)=
-    DiscreteEntity(boundary,tags,coords,params,types,elements,nodes,aux,
-        Dict{UInt64,NodeParameter}())
 
 DiscreteEntity() = DiscreteEntity(NTuple{2,Int}[], UInt64[],
     Matrix{Float64}(undef,3,0), Matrix{Float64}(undef,0,0),
-    Int32[], UInt64[], RecordCellNodes(), Dict{UInt64,Vector{Float64}}(), Dict{UInt64,NodeParameter}())
+    Int32[], UInt64[], RecordCellNodes(), Dict{UInt64,Vector{Float64}}(), Dict{UInt64,NodeParameter}(),
+    false, (0.0,0.0,0.0))
+
+# A discrete Point is at its first node. When it loses its nodes, to a partition
+# for example, it stays where it was.
+_discrete_place(record::DiscreteEntity)=isempty(record.node_coords) ? record.place :
+    (record.node_coords[1,1],record.node_coords[2,1],record.node_coords[3,1])
+
+function Base.setproperty!(record::DiscreteEntity,name::Symbol,value)
+    name===:node_coords && isempty(value) &&
+        setfield!(record,:place,_discrete_place(record))
+    return setfield!(record,name,convert(fieldtype(DiscreteEntity,name),value))
+end
 
 function _model_mesh_node_parameters(record::DiscreteEntity,position::Int)
     stored=get(record.node_native_params,record.node_tags[position],nothing)
@@ -369,8 +376,8 @@ _ModelNativeGeoKernel()=_ModelNativeGeoKernel(
 Base.:(==)(a::_ModelNativeGeoKernel,b::_ModelNativeGeoKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeGeoKernel))
 
-const _ModelImportedEntity=NamedTuple{(:kind,:parent,:partitions,:bbox),
-    Tuple{String,Tuple{Int,Int},Vector{Int},NTuple{6,Float64}}}
+const _ModelImportedEntity=NamedTuple{(:kind,:parent,:partitions),
+    Tuple{String,Tuple{Int,Int},Vector{Int}}}
 
 include("ModelPeriodicUIDHistory.jl")
 
@@ -646,6 +653,14 @@ mutable struct GeoModel
     # `add_physical_group!` appends `(t>0 ? tag : -tag)`, and the observable
     # `m.physical` group view derives from its `abs` values.
     entity_physicals::Dict{Tuple{Int,Int},Vector{Int}}
+    # `GEO_Internals::PhysicalGroups` — the groups as a running `.geo` script
+    # declares them: `(dim, raw_signed_tag)` → the raw signed member tags,
+    # which need not exist. `Physical X(n)` looks up `n` here verbatim, so
+    # groups `-4` and `4` coexist. The two views above are derived from these
+    # records at each sync point: member `num` resolves entity `abs(num)` and
+    # lands in group `num == 0 ? 0 : abs(tag)` (`orientedPhysicals`). A script
+    # starts from the groups that its model has.
+    raw_physicals::Dict{Tuple{Int,Int},Vector{Int}}
     physical_tag_max::Int
     box_extents::Dict{Int,NTuple{6,Float64}}
     cylinders::Dict{Int,NamedTuple{(:center,:axis,:radius,:height),
@@ -714,6 +729,7 @@ GeoModel() = GeoModel(Dict{Int,NTuple{3,Float64}}(), Dict{Int,Float64}(),
                       Dict{String,Vector{String}}(),
                       Dict{Tuple{Int,Int},Vector{Int}}(),
                       Dict{Tuple{Int,Int},String}(),
+                      Dict{Tuple{Int,Int},Vector{Int}}(),
                       Dict{Tuple{Int,Int},Vector{Int}}(),
                       0,
                       Dict{Int,NTuple{6,Float64}}(),

@@ -86,7 +86,7 @@ using ..Model: _model_entity_known, _model_fresh_element_tag,
               set_outward_orientation!, set_order!, remove_constraints!,
               add_discrete_entity!, add_discrete_nodes!, add_discrete_elements!,
               add_homology_request!, clear_homology_requests!,
-              model_discrete_entity, model_discrete_entities, DiscreteEntity,
+              model_discrete_entity, model_discrete_entities, DiscreteEntity, _discrete_place,
               classify_surfaces!, compute_homology!, create_geometry!,
               create_topology!
 using ..MeshTypes: Mesh, _tet_topology, node, nnodes, nsegs, ntris, ntets, validate,
@@ -117,7 +117,8 @@ using ..MeshFunctionSpaces: MeshFunctionSpaces, mesh_basis_functions,
                             mesh_number_of_orientations
 using ..Elements: msh_spec, msh_type, msh_properties, MixedMesh,
                   MixedElementBlock, ElementBlock, SpecialElementBlock,
-                  msh_dimension, MSH_CATALOG, _tri_monomials, _qua_monomials
+                  msh_dimension, MSH_CATALOG, _tri_monomials, _qua_monomials,
+                  _mixed_reverse_permutation
 using ..Refine: Refine, refine_uniform
 using ..Transform: affine_transform, _transform_gmsh_affine, _determinant_sign
 using ..Optimize: _laplacian_smooth_tri_cache
@@ -267,6 +268,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     # Gmsh's default: partitioning builds the partition entities' topology.
     "Mesh.PartitionCreateTopology"=>1.0,
     "Mesh.PartitionTopologyFile"=>0.0,
+    "Mesh.PartitionSplitMeshFiles"=>0.0,
     # Without effect, as in Gmsh 4.15.2 (see `_partition_cell_groups!`).
     "Mesh.PartitionCreatePhysicals"=>1.0,
     "Mesh.PartitionCreateGhostCells"=>0.0,
@@ -1085,7 +1087,8 @@ function option(name::AbstractString, value::Real)
                         "General.Terminal","General.Verbosity","General.NumThreads",
                         # Flags whose default is 0 (`opt_geometry_match_geom_and_mesh`,
                         # `opt_mesh_partition_topology_file` store `(int)val`).
-                        "Geometry.MatchGeomAndMesh","Mesh.PartitionTopologyFile")
+                        "Geometry.MatchGeomAndMesh","Mesh.PartitionTopologyFile",
+                        "Mesh.PartitionSplitMeshFiles")
             # Gmsh stores `(int)val` — truncation, not a 0/1 restriction.
             v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
             key=="Mesh.Algorithm3D" && v==2 && (v=1.0)
@@ -4815,7 +4818,7 @@ function _record_uncovered_view(public::_CachePublicTags,record::DiscreteEntity,
         record.element_nodes[element_positions],
         Dict{UInt64,Vector{Float64}}(tag=>params for (tag,params) in record.aux_params if tag in kept),
         Dict{UInt64,NodeParameter}(tag=>params for (tag,params) in record.node_native_params if tag in kept),
-        record.geometry_parametrized)
+        record.geometry_parametrized,_discrete_place(record))
     return filtered
 end
 
@@ -9989,6 +9992,7 @@ include("APINativeRecombine.jl")
 include("APINativeRecombineViews.jl")
 include("APINativeViewPartition.jl")
 include("APINativeViewWriter.jl")
+include("APIPartitionFiles.jl")
 include("APIModelExport.jl")
 include("APIModelImport.jl")
 include("APIModelMerge.jl")
@@ -10599,10 +10603,7 @@ function _view_add_alias(ref_tag,copy_options=false,tag=-1)
         source=_session_view(ref_tag,caller)
         view=_SessionView(source.name)
         view.alias_of=_view_data_owner(source)
-        if copy_options_value
-            view.numbers=copy(source.numbers)
-            view.strings=copy(source.strings)
-        end
+        copy_options_value && _view_take_options!(view,source)
         return _register_view!(view,value,caller)
     end
 end
@@ -11031,8 +11032,7 @@ function _view_copy_options(ref_tag,tag)
     return lock(STATE_LOCK) do
         source=_session_view(ref_tag,caller)
         target=_session_view(tag,caller)
-        target.numbers=copy(source.numbers)
-        target.strings=copy(source.strings)
+        _view_take_options!(target,source)
         return nothing
     end
 end
@@ -11320,11 +11320,8 @@ function _view_combine(what,how,remove=true,copy_options=true)
             merged_tag=_fresh_view_tag()
             SESSION_VIEWS[merged_tag]=merged
             VIEW_TAG_MAX[]=max(VIEW_TAG_MAX[],merged_tag)
-            if copy_options_value
-                first_options=SESSION_VIEWS[first(tags)]
-                merged.numbers=copy(first_options.numbers)
-                merged.strings=copy(first_options.strings)
-            end
+            copy_options_value &&
+                _view_take_options!(merged,SESSION_VIEWS[first(tags)])
             if remove_value
                 for tag in tags;delete!(SESSION_VIEWS,tag);end
             end
