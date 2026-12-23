@@ -63,3 +63,4 @@ end
     @test fine.tris==shear.tris==scalar.tris
     @test fine.coords==shear.coords==scalar.coords
 end
+end
