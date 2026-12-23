@@ -13187,4 +13187,6 @@ client_messages(c)=_onelab_client_messages(c)
 
 end # module onelab
 
+include("APIAlgorithm.jl")
+
 end # module

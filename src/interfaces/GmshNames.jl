@@ -859,6 +859,7 @@ module gmsh
     end # module logger
     module algorithm
         import ..API
-        import .._forward
+        const triangulate = API.algorithm.triangulate
+        const tetrahedralize = API.algorithm.tetrahedralize
     end # module algorithm
 end # module gmsh

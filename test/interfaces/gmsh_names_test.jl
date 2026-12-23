@@ -990,6 +990,47 @@ end
     end
 end
 
+# Delaunay triangulations without a model. Tetrahedra are those of Gmsh 4.15.2 with
+# Mesh.Algorithm3D = 10; its other results leave out thin cells at the hull.
+@testset "gmsh.algorithm" begin
+    A = gmsh.algorithm
+    cells(list,n) = [Int.(list[i:i+n-1]) for i in 1:n:length(list)]
+    points = [0.0,0, 3,0.1, 3.1,3, 0.05,3.2, 1,1, 2,1.1, 2.1,2, 1.05,2.2]   # a hull of area 9.23
+    area(t) = let (a,b,c) = [points[2i-1:2i] for i in t];((b[1]-a[1])*(c[2]-a[2])-(c[1]-a[1])*(b[2]-a[2]))/2 end
+    hole = [5,6,6,7,7,8,8,5];cut = [1,7]
+    for edges in (Int[],hole,cut)
+        triangles = cells(A.triangulate(points,edges),3)
+        @test all(t->area(t) > 0,triangles) && sum(area,triangles) ≈ 9.23
+        sides = Set(minmax(t[k],t[mod1(k+1,3)]) for t in triangles for k in 1:3)
+        @test all(minmax(edges[i],edges[i+1]) in sides for i in 1:2:length(edges))
+    end
+    @test sort.(cells(A.triangulate([0.0,0,1,0,1,1,0,1.1]),3)) == [[1,2,3],[1,3,4]] ||
+          sort(sort.(cells(A.triangulate([0.0,0,1,0,1,1,0,1.1]),3))) == [[1,2,4],[2,3,4]]
+    @test isempty(A.triangulate([0,0,1,0,2,0])) && isempty(A.triangulate([]))
+    @test maximum(A.triangulate([0,0,1,0,0,1,0,0])) == 3
+    for (coordinates,edges) in (([0,0,1],[]),([0,0,1,0,0,1],[1]),([0,0,1,0,0,1],[1,4]),([0,0,1,0,0,NaN],[]))
+        @test_throws ArgumentError A.triangulate(coordinates,edges)
+    end
+    # Schönhardt's prism needs a point inside.
+    prism = Float64[]
+    for (shift,z) in ((0,0),(pi/6,1)),k in 0:2
+        append!(prism,(cos(2pi*k/3+shift),sin(2pi*k/3+shift),z))
+    end
+    walls = [1,3,2,4,5,6]
+    for a in 1:3;b = a%3+1;append!(walls,(a,b,b+3,a,b+3,a+3));end
+    volume(list,x) = sum(cells(list,4)) do t
+        a,b,c,d = [x[3i-2:3i] for i in t];u,v,w = b-a,c-a,d-a
+        (u[1]*(v[2]*w[3]-v[3]*w[2])-u[2]*(v[1]*w[3]-v[3]*w[1])+u[3]*(v[1]*w[2]-v[2]*w[1]))/6
+    end
+    hull = 1.6160254037844386
+    tetrahedra,steiner = A.tetrahedralize(prism)
+    @test isempty(steiner) && volume(tetrahedra,prism) ≈ hull
+    tetrahedra,steiner = A.tetrahedralize(prism,walls)
+    @test length(tetrahedra) == 44 && length(steiner) == 3 && volume(tetrahedra,[prism;steiner]) ≈ hull
+    @test A.tetrahedralize([0,0,0,1,0,0,0,1,0,1,1,0]) == (UInt[],Float64[])
+    @test_throws ArgumentError A.tetrahedralize(prism,[1,2,9])
+end
+
 # What `geo.synchronize`, a script and `removeConstraints` make of the attributes that
 # `geo.mesh` declares and `mesh` sets. Element types are Gmsh 4.15.2's.
 @testset "meshing attributes and synchronization" begin
