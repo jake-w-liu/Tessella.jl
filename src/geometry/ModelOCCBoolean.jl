@@ -3031,6 +3031,70 @@ function _occ_spec_ruv(spec,tol,caller)
                                tol,caller)
 end
 
+# The cells join faces that share an edge, so the wall of a cavity (a solid
+# standing free inside another one) is a cell of its own and became a solid of
+# its own: the box around it kept its full volume and the cavity's wall was
+# published once more as a copy of the enclosed solid. Such a piece has its
+# material outside its shell. Attach that shell to the innermost piece of the
+# same operands around it, as the containment forest of the volume route does.
+function _occ_mixed_attach_voids!(pieces,kept,member,touched,scale,tol,caller)
+    count_of=Dict{UInt64,Int}()
+    for p in pieces
+        count_of[p.srcs]=get(count_of,p.srcs,0)+1
+    end
+    all(==(1),values(count_of)) && return pieces
+    views=Dict{Int,NamedTuple}()
+    view(k)=get!(()->_brep_spec_solid_view(kept,first(pieces[k].comps)),views,k)
+    holds(k,P)=try
+        _brep_point_in_solid(view(k),P,tol,caller)
+    catch cause
+        cause isa InterruptException && rethrow()
+        nothing
+    end
+    # a point of the piece's material next to a face, if it lies outside the shell
+    function void_point(k)
+        sgn=Dict{Int,Int}(member[pieces[k].cell])
+        for fi in first(pieces[k].comps)
+            uv=_occ_spec_ruv(kept[fi],tol,caller)
+            P=_brep_surface_eval(kept[fi].sg,uv[1],uv[2])
+            n=_b3unit(_brep_surface_normal(kept[fi].sg,uv[1],uv[2]))
+            for step in (1e-6,1e-7,1e-8)
+                ε=max(step*scale,8*_BREP_TOL)
+                inner=P .- (ε*sgn[fi]) .* n;outer=P .+ (ε*sgn[fi]) .* n
+                a=holds(k,inner);b=holds(k,outer)
+                a===true && b===false && return nothing
+                a===false && b===true && return inner
+            end
+        end
+        return nothing
+    end
+    voids=Dict{Int,NTuple{3,Float64}}()
+    for (k,p) in enumerate(pieces)
+        count_of[p.srcs]>1 || continue
+        P=void_point(k)
+        P===nothing || (voids[k]=P)
+    end
+    isempty(voids) && return pieces
+    for k in sort!(collect(keys(voids)))
+        around=[j for (j,p) in enumerate(pieces) if p.srcs==pieces[k].srcs &&
+                !haskey(voids,j) && holds(j,voids[k])===true]
+        isempty(around) && continue
+        depth=[count(i->i!=j && _brep_spec_inside(kept,first(pieces[j].comps),
+                                                  view(i),tol,caller),around)
+               for j in around]
+        j=around[argmax(depth)]
+        pieces[j]=merge(pieces[j],(comps=vcat(pieces[j].comps,pieces[k].comps),
+                                   voids=vcat(pieces[j].voids,pieces[k].cell)))
+        # a solid with a new cavity is a rebuilt one
+        for i in eachindex(touched)
+            (pieces[j].srcs&_brep_bit(i))!=0 && (touched[i]=true)
+        end
+        voids[k]=(NaN,NaN,NaN)
+    end
+    return [p for (k,p) in enumerate(pieces)
+            if !(haskey(voids,k) && isnan(voids[k][1]))]
+end
+
 # Materialize the mixed Boolean into the scratch model. Returns
 # (pieces, vol_image, faces, face_image):
 #   pieces     — ordered (vtag, srcs, pseudo, cell) — vtag is the sm volume
@@ -3134,9 +3198,10 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             comps=[comp_faces[x] for x in vg]
             srcs=c.mask&volmask
             push!(pieces,(srcs=srcs,pseudo=0,comps=comps,order=c.order,
-                          cell=ci))
+                          cell=ci,voids=Int[]))
         end
     end
+    pieces=_occ_mixed_attach_voids!(pieces,kept,member,touched,scale,tol,caller)
     vol_image=[Int[] for _ in 1:nops]
     for (pi,p) in enumerate(pieces)
         for i in 1:nops
@@ -3739,7 +3804,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 continue
             end
             sgnof=Dict{Int,Int}()
-            for (fi,sgn) in member[p.cell]
+            for ci in (p.cell,p.voids...), (fi,sgn) in member[ci]
                 sgnof[fi]=sgn
             end
             pshells=Int[]
@@ -4022,8 +4087,12 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
         if isvol[i]
             # the Extent==1 rebind counts only fresh (modified) images —
             # a piece reusing an existing operand is not a modification
+            # — but the solid left around an enclosed operand has that one as
+            # its second image, and takes a fresh tag (Gmsh 4.15.2: a box
+            # around a free box and a sheet, 1 and 13, comes back as 14)
             imgs=Int[pi for pi in vol_image[i] if pieces[pi].pseudo==0]
-            length(imgs)==1 &&
+            length(imgs)==1 && (length(vol_image[i])==1 ||
+                    length(sm.volumes[pieces[imgs[1]].vtag])==1) &&
                 (claim[(3,pieces[imgs[1]].vtag)]=get(claim,
                     (3,pieces[imgs[1]].vtag),i))
         else
