@@ -98,7 +98,8 @@ function _native_geo_kernel_adopt!(m::GeoModel)
         _native_geo_owns(m,2,tag) || continue
         largest[3]=max(largest[3],tag)
         haskey(k.surface_wires,tag) && continue
-        boundary=[m.loops[loop] for loop in loops]
+        # A statement with an unknown loop leaves a Surface without it.
+        boundary=[m.loops[loop] for loop in loops if haskey(m.loops,loop)]
         get(k.copied_surfaces,tag,nothing)==boundary ||
             (k.copied_surfaces[tag]=copy.(boundary))
         haskey(m.surface_types,tag) && (k.filling_centers[tag]=

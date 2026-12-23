@@ -84,7 +84,8 @@ end
     @test sort!(collect(keys(model.volumes)))==[26]
     @test model.loops[13]==collect(1:4)
     @test model.loops[15]==[1,10,-5,-9]
-    @test model.surface_loops[25]==collect(19:24)
+    # The shell that Gmsh 4.15.2 makes of the six faces: all look outward.
+    @test model.surface_loops[25]==[-19,21,20,22,23,24]
     @test model.physical==Dict(
         (0,61)=>collect(1:8),(1,62)=>collect(1:12),
         (2,63)=>collect(19:24),(3,64)=>[26],(0,65)=>[9,10])
@@ -117,7 +118,7 @@ end
         @test length(unique(link.slave_nodes))==length(unique(link.master_nodes))==count
     end
     @test mixed_crc(projected).sha==
-          "67358c9a447ce83fb158f9d3b03439d69be9136f839d601a54abd2fba8f9bff6"
+          "4f5c1af2ceabf716cc9db76bccdf5edce9eda7b1c791d9bc649d7e1363252585"
 
     primitive_source=raw"""
         SetFactory("OpenCASCADE");
@@ -542,4 +543,33 @@ end
     @test wrapped.model.entity_physicals==Dict(
         (0,1)=>[2147483647,-2147483648])
 
+end
+
+# `Curve(n)=` is `Line(n)=`, and Gmsh's lexer has Block, CatmullRom, Ellipsis and
+# `...` for Box, Spline, Ellipse and `:`. Every definition advances its counter;
+# after `Curve(17)` and built-in `Nurbs(17)` newc was 1 again. Counters
+# (newp, newc, newcl, news, newsl, newv) of Gmsh 4.15.2.
+@testset "counters after every kind of definition" begin
+    points="Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,1,0};Point(4)={0,1,0};"
+    for (kernel,old,statement,counters) in (
+            ("Built-in",1,points*"Curve(17)={1,2};",(5,18,18,18,18,18)),
+            ("Built-in",0,points*"Curve(17)={1,2};",(5,18,1,1,1,1)),
+            ("Built-in",1,points*"Nurbs(17)={1,2,3,4} Knots {0,0,0,0,1,1,1,1} Order 3;",(5,18,18,18,18,18)),
+            ("Built-in",1,points*"CatmullRom(5)={1,2,3,4};",(5,6,6,6,6,6)),
+            ("Built-in",1,points*"Ellipsis(5)={2,1,2,4};",(5,6,6,6,6,6)),
+            ("Built-in",1,points*"Line(1)={1,3};Point(7)={0.5,0.5,0};Split Line{1} Point{7};",(8,3,3,3,3,3)),
+            ("OpenCASCADE",1,points*"Curve(17)={1,2};",(5,18,18,18,18,18)),
+            ("OpenCASCADE",1,"Block(3)={0,0,0,1,2,3};",(9,13,13,13,13,13)),
+            ("OpenCASCADE",0,"Block(17)={0,0,0,1,1,1};",(9,13,7,7,2,18)),
+            ("OpenCASCADE",0,"Sphere(17)={0,0,0,1};",(3,4,2,2,2,18)),
+            ("OpenCASCADE",0,"Box(2)={0,0,0,1,1,1};Box(3)={0.5,0,0,1,1,1};" *
+                "BooleanUnion(17)={Volume{2};Delete;}{Volume{3};Delete;};",(9,13,7,7,2,18)))
+        ex=_execute_dynamic_tag_source("SetFactory(\"$kernel\");Geometry.OldNewReg=$old;"*statement*
+            "a()={newp,newc,newcl,news,newsl,newv};")
+        @test isempty(ex.errors)
+        @test Tuple(Int.(ex.lists["a"]))==counters
+    end
+    ex=_execute_dynamic_tag_source("a()={1 ... 5}; b=StrCmp(\"Block ... CatmullRom\",\"Block : Spline\");")
+    @test ex.lists["a"]==1:5
+    @test ex.values["b"]!=0
 end

@@ -2411,8 +2411,7 @@ function _model_occ_retag_shape!(kernel,dimension,from,to,caller)
     kernel.bindings[(dimension,to)]=id
     _model_occ_entity_map_bind!(kernel.entity_maps[dimension+3],to)
     kernel.shape_tags[id]=(dimension,to)
-    kernel.maxima[dimension+3]=maximum(
-        (t for (d,t) in keys(kernel.bindings) if d==dimension);init=0)
+    kernel.maxima[dimension+3]=_model_occ_highest_tag(kernel,dimension)
     kernel.changed=true
     return nothing
 end
