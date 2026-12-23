@@ -6600,15 +6600,13 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
     end
     if (mm=match(r"^Surface\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",s))!==nothing
         # `OCC_Internals::addSurfaceFilling` with the first loop and the points
-        # that the filling passes through.
+        # that the filling passes through, `Using Point {..}` or `In Sphere {p}`.
         caller="execute_geo: Surface"
         (tag,zero_literal)=_geo_exec_def_tag(mm.captures[1],context,"$caller tag")
         (group,rest)=_geo_balanced_group(String(strip(mm.captures[2])),caller)
         wires=_geo_exec_entity_tags(group,context,"$caller loops";
                                     signed=true,allow_empty=true)
-        isempty(strip(rest)) || throw(ArgumentError(
-            "$caller: the constraint $(repr(String(strip(rest)))) of an OpenCASCADE " *
-            "filling is not supported"))
+        points=_geo_occ_filling_points(rest,context,caller)
         _geo_dup_entity!(context,
             haskey(m.surfaces,tag)||haskey(kernel.bindings,(2,tag)),
             :surface,"surface",tag,zero_literal,allocator_state) && return
@@ -6625,8 +6623,9 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
         end
         try
             wire_tag=Base.inferencebarrier(_geo_occ_wire_tag!)(m,wire,kernel,caller)
+            foreach(p->_geo_occ_pipe_vertex!(m,p,kernel,caller),points)
             Base.inferencebarrier(Model._model_occ_surface_filling)(m,
-                _geo_occ_requested_tag(tag,zero_literal),wire_tag)
+                _geo_occ_requested_tag(tag,zero_literal),wire_tag;points)
         catch err
             err isa InterruptException && rethrow()
             err isa ArgumentError || rethrow()
@@ -7009,6 +7008,26 @@ function _geo_occ_center_params(raw::AbstractString,
     length(parts) in allowed || return (nothing,rest)
     values=Float64[_geo_eval_numeric(p,context,caller) for p in parts]
     return (values,rest)
+end
+
+# The Points of a constraint of an OpenCASCADE filling. `Using GeoEntity
+# {type, tag, ..}` also names Surfaces to be tangent to.
+function _geo_occ_filling_points(rest::AbstractString,context::_GeoNumericContext,
+                                 caller::AbstractString)
+    s=String(strip(rest))
+    isempty(s) && return Int[]
+    mm=match(r"^(In\s+Sphere|Using\s+Point|Using\s+GeoEntity)\b",s)
+    mm===nothing && throw(ArgumentError("$caller: unsupported surface constraint $(repr(s))"))
+    (group,left)=_geo_balanced_group(
+        String(strip(s[nextind(s,firstindex(s),ncodeunits(mm.match)):end])),caller)
+    isempty(left) || throw(ArgumentError("$caller: unexpected text after $(mm.match) constraint"))
+    values=isempty(strip(group)) ? Int[] : Int[_geo_signed_gmsh_int_value(v,"$caller $(mm.match)")
+        for v in _geo_numeric_list_values("{"*group*"}",context,"$caller $(mm.match)")]
+    endswith(mm.match,"GeoEntity") || return values
+    kinds=values[1:2:end-1]
+    all(==(0),kinds) || throw(ArgumentError(
+        "$caller: a filling tangent to other Surfaces is not supported"))
+    return values[2:2:end]
 end
 
 # Parse the optional `Surface`/`Ruled Surface` trailing constraint

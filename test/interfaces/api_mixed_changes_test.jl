@@ -234,6 +234,19 @@ end
             Point(5)={3,0,0,1};Point(6)={2,0,0,1};Point(7)={2,1,0,1};Circle(5)={5,6,7};""")
         G.generate(2); G.refine()
         @test types() == Dict(3 => 4, 1 => 12, 15 => 7) && length(nodes()) == 15 && sound()
+        # A refined box takes another mesh of its Volume, on the quadrangles of
+        # refine too. Nodes and cells are Gmsh 4.15.2's.
+        for (subdivision, count, cells) in ((0, 52, Dict(1 => 24, 2 => 96, 4 => 142, 15 => 8)),
+                (1, 148, Dict(1 => 24, 3 => 72, 4 => 417, 7 => 72, 15 => 8)),
+                (2, 8587, Dict(1 => 48, 3 => 288, 5 => 8004, 15 => 8)))
+            A.clear(); A.model.occ.add_box(0, 0, 0, 1, 1, 1); A.model.occ.synchronize()
+            for (name, value) in ("Mesh.MeshSizeMin" => 1, "Mesh.MeshSizeMax" => 1, "Mesh.SubdivisionAlgorithm" => 0)
+                A.option(name, value)
+            end
+            G.generate(3); A.option("Mesh.SubdivisionAlgorithm", subdivision); G.refine(); G.generate(3)
+            @test length(nodes()) == count && types() == cells
+        end
+        A.option("Mesh.SubdivisionAlgorithm", 0); A.option("Mesh.MeshSizeMin", 0); A.option("Mesh.MeshSizeMax", 1e22)
         # An extruded square; the limit counts the elements of all dimensions.
         A.clear(); open_source("""
             Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,1,0};Point(4)={0,1,0};Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};

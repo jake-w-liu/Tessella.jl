@@ -1246,6 +1246,201 @@ function _occ_green_boundary_uv(d1,eg,pc,t,su=0.0,sv=0.0)
     return u,v,(a*cv-b*cu)/det
 end
 
+# area, first moment (3), divergence volume, its first moment (3)
+const _GreenFields=NTuple{8,Float64}
+const _GREEN_ZERO=ntuple(_->0.0,Val(8))
+
+@inline function _green_integrand(p,du,dv,origin)
+    # moments about `origin`: a solid's common divergence frame
+    q=_occ3_sub(p,origin)
+    n=_occ_cross(du,dv);a=_occ_modulus(n);rn=_dot3(q,n)
+    return (a,a*q[1],a*q[2],a*q[3],rn/3,rn*q[1],rn*q[2],rn*q[3])
+end
+
+# The integral of those fields over u, from the start of the patch to (u,v).
+# Between two knots of v it is a smooth function of v, so the part over whole
+# knot spans of u is tabulated at Chebyshev points of the row of knots that
+# holds v, when a row is first asked for, and interpolated there. A border
+# that crosses a patch of 128 x 128 spans asked for the same integrals up to
+# the border again at each of its points, which took 50 s.
+struct _GreenRows{R}
+    rec::R
+    origin::NTuple{3,Float64}
+    ubreaks::Vector{Float64}
+    vbreaks::Vector{Float64}
+    rows::Vector{Union{Nothing,Matrix{_GreenFields}}} # (span start, Chebyshev point)
+    # the B-splines of u and their derivatives at the Gauss points of each
+    # span (spline, point, span) and the first pole of the span
+    values::Array{Float64,3}
+    slopes::Array{Float64,3}
+    poles::Vector{Int}
+end
+
+function _GreenRows(rec,origin::NTuple{3,Float64})
+    s=rec.patch.surface;p=s.degree_u
+    breaks(k,p)=unique!(Float64[x for x in k if k[p+1]<=x<=k[end-p]])
+    u=breaks(s.knots_u,p);v=breaks(s.knots_v,s.degree_v);spans=length(u)-1
+    nodes,_=_occ_natural_gauss_rule(_OCC_GREEN_INNER);q=length(nodes)
+    values=Array{Float64,3}(undef,p+1,2q,spans);slopes=similar(values);poles=zeros(Int,spans)
+    for c in 1:spans
+        h=(u[c+1]-u[c])/2;mid=(u[c]+u[c+1])/2
+        span=clamp(searchsortedlast(s.knots_u,mid),p+1,size(s.controls,1))
+        poles[c]=span-p
+        for k in 1:2q
+            x=k<=q ? mid-h*nodes[k] : mid+h*nodes[k-q]
+            values[:,k,c],slopes[:,k,c]=_green_basis(s.knots_u,p,span,x)
+        end
+    end
+    return _GreenRows(rec,origin,u,v,Vector{Union{Nothing,Matrix{_GreenFields}}}(nothing,length(v)-1),
+        values,slopes,poles)
+end
+
+const _GREEN_CHEBYSHEV=ntuple(k->-cospi((k-1)/15),16)
+
+function (g::_GreenRows)(u::Float64,v::Float64)
+    ub,vb=g.ubreaks,g.vbreaks
+    u==ub[1] && return _GREEN_ZERO
+    column=clamp(searchsortedlast(ub,u),1,length(ub)-1)
+    total=_green_span(g.rec,g.origin,ub[column],u,v)
+    column==1 && return total
+    row=clamp(searchsortedlast(vb,v),1,length(vb)-1)
+    lo,hi=vb[row],vb[row+1]
+    # beyond the patch its evaluator decides
+    lo<=v<=hi || return reduce((a,k)->a.+_green_span(g.rec,g.origin,ub[k],ub[k+1],v),1:column-1;init=total)
+    table=g.rows[row]
+    table===nothing && (table=g.rows[row]=_green_row_table(g,lo,hi))
+    x=2*(v-lo)/(hi-lo)-1
+    numerator=_GREEN_ZERO;denominator=0.0
+    for k in 1:16
+        d=x-_GREEN_CHEBYSHEV[k]
+        d==0.0 && return total.+table[column,k]
+        w=(isodd(k) ? 1.0 : -1.0)*(k==1 || k==16 ? 0.5 : 1.0)/d
+        numerator=numerator.+w.*table[column,k];denominator+=w
+    end
+    return total.+numerator./denominator
+end
+
+function _green_span(rec,origin,a,b,v)
+    nodes,weights=_occ_natural_gauss_rule(_OCC_GREEN_INNER)
+    total=_GREEN_ZERO;h=(b-a)/2;mid=(a+b)/2
+    for i in eachindex(nodes),side in (-1,1)
+        total=total.+(weights[i]*h).*_green_integrand(_occ_surface_d1(rec,mid+side*h*nodes[i],v)...,origin)
+    end
+    return total
+end
+
+function _green_row_table(g::_GreenRows,lo,hi)
+    spans=length(g.ubreaks)-1;table=Matrix{_GreenFields}(undef,spans+1,16)
+    bent=_model_nurbs_reparametrized(g.rec)
+    for k in 1:16
+        v=k==1 ? lo : k==16 ? hi : (lo+hi)/2+(hi-lo)/2*_GREEN_CHEBYSHEV[k]
+        total=table[1,k]=_GREEN_ZERO
+        poles,across=bent ? (NTuple{4,Float64}[],NTuple{4,Float64}[]) : _green_line(g.rec,v)
+        for c in 1:spans
+            total=total.+(bent ? _green_span(g.rec,g.origin,g.ubreaks[c],g.ubreaks[c+1],v) :
+                _green_line_span(g,poles,across,c))
+            table[c+1,k]=total
+        end
+    end
+    return table
+end
+
+# The curve v=const of a patch and the derivative across it: its poles
+# (weighted, with their weights) contracted over v once for all its points.
+function _green_line(rec,v)
+    s=rec.patch.surface;q=s.degree_v;V=s.knots_v;n,m=size(s.controls)
+    span=clamp(searchsortedlast(V,v),q+1,m)
+    while span>q+1 && V[span]==V[span+1];span-=1;end
+    N,D=_green_basis(V,q,span,v)
+    poles=Vector{NTuple{4,Float64}}(undef,n);across=similar(poles)
+    @inbounds for i in 1:n
+        P=Q=(0.0,0.0,0.0,0.0)
+        for r in 0:q
+            w=s.weights[i,span-q+r];c=s.controls[i,span-q+r]
+            h=(c[1]*w,c[2]*w,c[3]*w,w)
+            P=P.+N[r+1].*h;Q=Q.+D[r+1].*h
+        end
+        poles[i]=P;across[i]=Q
+    end
+    return poles,across
+end
+
+function _green_line_span(g::_GreenRows,poles,across,c)
+    _,weights=_occ_natural_gauss_rule(_OCC_GREEN_INNER)
+    total=_GREEN_ZERO;h=(g.ubreaks[c+1]-g.ubreaks[c])/2;q=length(weights)
+    @inbounds for k in 1:2q
+        P=Pu=Pv=(0.0,0.0,0.0,0.0)
+        for r in axes(g.values,1)
+            i=g.poles[c]+r-1;value=g.values[r,k,c]
+            P=P.+value.*poles[i];Pu=Pu.+g.slopes[r,k,c].*poles[i];Pv=Pv.+value.*across[i]
+        end
+        total=total.+(weights[k<=q ? k : k-q]*h).*_green_homogeneous(P,Pu,Pv,g.origin)
+    end
+    return total
+end
+
+@inline function _green_homogeneous(P,Pu,Pv,origin)
+    w=1/P[4];x=(P[1]*w,P[2]*w,P[3]*w)
+    du=((Pu[1]-Pu[4]*x[1])*w,(Pu[2]-Pu[4]*x[2])*w,(Pu[3]-Pu[4]*x[3])*w)
+    dv=((Pv[1]-Pv[4]*x[1])*w,(Pv[2]-Pv[4]*x[2])*w,(Pv[3]-Pv[4]*x[3])*w)
+    return _green_integrand(x,du,dv,origin)
+end
+
+# Values and first derivatives of the `p+1` B-splines that live on a span.
+function _green_basis(knots,p,span,x)
+    N=zeros(p+1);N[1]=1.0;lower=copy(N)
+    for j in 1:p
+        j==p && copyto!(lower,N)
+        saved=0.0
+        for r in 0:j-1
+            a,b=knots[span+r+1],knots[span+1-j+r]
+            t=N[r+1]/(a-b)
+            N[r+1]=saved+(a-x)*t;saved=(x-b)*t
+        end
+        N[j+1]=saved
+    end
+    D=zeros(p+1)
+    for r in 0:p
+        r>0 && (D[r+1]+=p*lower[r]/(knots[span+r]-knots[span+r-p]))
+        r<p && (D[r+1]-=p*lower[r+1]/(knots[span+r+1]-knots[span+r+1-p]))
+    end
+    return N,D
+end
+
+# `cuts` and the parameters between them at which the trace `uv` crosses a
+# knot line of the patch.
+function _occ_green_knot_cuts(uv,cuts,ubreaks,vbreaks)
+    length(ubreaks)==2 && length(vbreaks)==2 && return cuts
+    out=Float64[cuts[1]]
+    for c in 1:length(cuts)-1
+        found=Float64[];steps=8
+        a=cuts[c];p=uv(a)
+        for i in 1:steps
+            b=cuts[c]+(cuts[c+1]-cuts[c])*i/steps;q=uv(b)
+            for (axis,breaks) in ((1,ubreaks),(2,vbreaks))
+                lo,hi=minmax(p[axis],q[axis])
+                for k in searchsortedfirst(breaks,lo):searchsortedlast(breaks,hi)
+                    knot=breaks[k];x,y=a,b;rising=q[axis]>p[axis]
+                    lo<hi || continue
+                    for _ in 1:60
+                        m=(x+y)/2
+                        (m==x || m==y) && break
+                        (uv(m)[axis]<knot)==rising ? (x=m) : (y=m)
+                    end
+                    push!(found,(x+y)/2)
+                end
+            end
+            a=b;p=q
+        end
+        length_=abs(cuts[end]-cuts[1])
+        for t in sort!(found;rev=cuts[end]<cuts[1])
+            abs(t-out[end])>1e-12*length_ && abs(cuts[c+1]-t)>1e-12*length_ && push!(out,t)
+        end
+        push!(out,cuts[c+1])
+    end
+    return out
+end
+
 function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     shape=kernel.shapes[id]; rec=shape.geometry.geometry
     (hasproperty(rec,:patch) && hasproperty(rec,:pcurves)) || return nothing
@@ -1257,43 +1452,18 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     # A closed patch does as well while the wires stay inside its domain.
     closed=_brep_uperiod(rec)>0.0 || _brep_vperiod(rec)>0.0
     inside(range,lo,hi)=range[1]>=lo-1e-9*(hi-lo) && range[2]<=hi+1e-9*(hi-lo)
-    ubreaks=unique!(Float64[k for k in ku if ulo<=k<=uhi])
-    nodes,weights=_occ_natural_gauss_rule(_OCC_GREEN_INNER)
-    function inner(u,v)
-        acc=zeros(8)   # area, first(3), volume, divfirst(3)
-        u==ulo && return acc
-        a0=min(u,ulo); a1=max(u,ulo); sgn=u>=ulo ? 1.0 : -1.0
-        cuts=Float64[a0]
-        for k in ubreaks
-            a0<k<a1 && push!(cuts,k)
-        end
-        push!(cuts,a1)
-        for c in 1:length(cuts)-1
-            h=(cuts[c+1]-cuts[c])/2; mid=(cuts[c+1]+cuts[c])/2
-            for i in eachindex(nodes),si in (-1,1)
-                s=mid+si*h*nodes[i]; w=sgn*weights[i]*h
-                p,du,dv=_occ_surface_d1(rec,s,v)
-                # moments about `origin`: a solid's common divergence frame
-                p=_occ3_sub(p,origin)
-                n=_occ_cross(du,dv); a=_occ_modulus(n); rn=_dot3(p,n)
-                acc[1]+=w*a
-                acc[2]+=w*a*p[1]; acc[3]+=w*a*p[2]; acc[4]+=w*a*p[3]
-                acc[5]+=w*rn/3
-                acc[6]+=w*rn*p[1]; acc[7]+=w*rn*p[2]; acc[8]+=w*rn*p[3]
-            end
-        end
-        return acc
-    end
+    inner=_GreenRows(rec,NTuple{3,Float64}(origin))
+    ubreaks,vbreaks=inner.ubreaks,inner.vbreaks
     g16=_occ_natural_gauss_rule(16)
     patch_d1(u,v)=_occ_surface_d1(rec,u,v)
     boundary_uv(eg,pc,t)=_occ_green_boundary_uv(patch_d1,eg,pc,t)
     function panel(eg,pc,a,b)
-        acc=zeros(8)
+        acc=_GREEN_ZERO
         h=(b-a)/2; mid=(a+b)/2
         for i in eachindex(g16[1]),si in (-1,1)
             t=mid+si*h*g16[1][i]
             u,v,dvt=boundary_uv(eg,pc,t)
-            acc.+=(g16[2][i]*h*dvt).*inner(u,v)
+            acc=acc.+(g16[2][i]*h*dvt).*inner(u,v)
         end
         return acc
     end
@@ -1312,15 +1482,15 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     # the segment the Green sum leaves that gap's strip out (component8.step
     # cut by a plane: a face piece 9.2968 where Gmsh 4.15.2 has 9.2666).
     function gap(p,q)
-        acc=zeros(8)
+        acc=_GREEN_ZERO
         dv=q[2]-p[2]
         for i in eachindex(g16[1]),si in (-1,1)
             s=0.5+si*0.5*g16[1][i]
-            acc.+=(g16[2][i]*0.5*dv).*inner(p[1]+s*(q[1]-p[1]),p[2]+s*dv)
+            acc=acc.+(g16[2][i]*0.5*dv).*inner(p[1]+s*(q[1]-p[1]),p[2]+s*dv)
         end
         return acc
     end
-    total=zeros(8)
+    total=_GREEN_ZERO
     panels=NamedTuple[]
     apart(a,b)=abs(a-b)>1e-9*(vhi-vlo)
     jumps(p,q)=closed && (abs(p[1]-q[1])>(uhi-ulo)/2 || abs(p[2]-q[2])>(vhi-vlo)/2)
@@ -1338,6 +1508,8 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
             closed && !(inside(_brep_pc_urange(pc,t0,t1),ulo,uhi) &&
                 inside(_brep_pc_vrange(pc,t0,t1),vlo,vhi)) && return nothing
             cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(false,false))
+            # the row integrals are smooth between the knot lines only
+            cuts=_occ_green_knot_cuts(t->_occ_pcurve_d0(pc,t),cuts,ubreaks,vbreaks)
             for c in 1:length(cuts)-1
                 a,b=cuts[c],cuts[c+1]
                 push!(panels,(;eg,pc,a,b,whole=panel(eg,pc,a,b)))
@@ -1349,21 +1521,21 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
             elseif jumps(last_uv,(ua,va))
                 return nothing
             elseif apart(va,last_uv[2])
-                total.+=gap(last_uv,(ua,va))
+                total=total.+gap(last_uv,(ua,va))
             end
             last_uv=(ub,vb)
         end
         jumps(last_uv,first_uv) && return nothing
         !isnan(first_uv[1]) && apart(first_uv[2],last_uv[2]) &&
-            (total.+=gap(last_uv,first_uv))
+            (total=total.+gap(last_uv,first_uv))
     end
     # what the panels add up to without sign is the scale of their rounding
     tol=1e-14*sum(p->abs(p.whole[1]),panels;init=0.0)
     for p in panels
-        total.+=adapt(p.eg,p.pc,p.a,p.b,p.whole,tol,0)
+        total=total.+adapt(p.eg,p.pc,p.a,p.b,p.whole,tol,0)
     end
     s=total[1]>=0.0 ? 1.0 : -1.0
-    total.*=s
+    total=total.*s
     total[1]>_OCC_EPS_DIM || return nothing
     return (total[1],(total[2],total[3],total[4]),total[5],
             (total[6],total[7],total[8]))

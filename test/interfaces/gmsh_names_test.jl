@@ -787,7 +787,7 @@ end
         @test_throws ArgumentError occ.addBSplineFilling(wire,14,"Coons")
         @test occ.addTrimmedSurface(10,[wire],true,12) == 12
         @test occ.getMass(2,12) ≈ 1.
-        @test_throws ArgumentError occ.addSurfaceFilling(wire,13,[1])
+        @test_throws ArgumentError occ.addSurfaceFilling(wire,13,[999])
         @test occ.addTrimmedSurface(10,[wire],false,16) == 16
         @test occ.getMass(2,16) ≈ 1.
         @test_throws ArgumentError occ.addTrimmedSurface(10,[wire,wire],false,17)

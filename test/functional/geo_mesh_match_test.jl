@@ -117,6 +117,29 @@ _dim_tets(mesh)=sum(size(b.nodes,2) for b in mesh.blocks if
     end
 end
 
+# A merged mesh is not one that `generate` made: Curves and Surfaces are meshed
+# again with the size that holds now. A Volume that has cells keeps its boundary.
+# Nodes, segments and triangles are Gmsh 4.15.2's, for the file and after generate.
+@testset "generate after a matched merge" for (shape,dim,file,made) in (
+        ("Disk(1) = {0,0,0, 1};",2,(8,7,7),(71,23,117)),("Box(1) = {0,0,0, 1,1,1};",3,(45,24,84),(45,24,84)))
+    G=Tessella.gmsh
+    counts()=(length(G.model.mesh.getNodes()[1]),(length(G.model.mesh.getElementsByType(t)[1]) for t in 1:2)...)
+    mktempdir() do dir
+        path=replace(dir,"\\"=>"/");base="SetFactory(\"OpenCASCADE\");\n$shape\n"
+        write(joinpath(dir,"a.geo"),base*"Mesh.MeshSizeMin=0.9; Mesh.MeshSizeMax=0.9;\nMesh $dim;\nSave \"$path/a.msh\";\n")
+        write(joinpath(dir,"b.geo"),base*"Geometry.MatchGeomAndMesh=1;\nMerge \"$path/a.msh\";\n")
+        G.initialize()
+        try
+            G.option.setNumber("General.Terminal",0)
+            G.open(joinpath(dir,"a.geo"));G.option.restoreDefaults();G.option.setNumber("General.Terminal",0)
+            G.open(joinpath(dir,"b.geo"));@test counts()==file
+            G.model.mesh.generate(dim);@test counts()==made
+        finally
+            G.finalize()
+        end
+    end
+end
+
 @testset "geometry/mesh matching" begin
     mktempdir() do dir
         box_msh=_match_generate_msh(dir,"box",_match_box_geo(1.5))

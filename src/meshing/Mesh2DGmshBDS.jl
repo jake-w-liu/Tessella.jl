@@ -1051,6 +1051,7 @@ _gmsh_bds_neighboring_modified(m::_GmshBDS,p::Int32)=m.modified[p] ||
 
 # The last part of `refineMeshBDS`: up to nine rounds of swaps toward the
 # surface normal and smoothing around the triangles that lean away from it.
+# Returns how many triangles still face the other way.
 function _gmsh_bds_repair_normals!(m::_GmshBDS,face)
     invalid=count(f->_gmsh_bds_face_validity(m,face.normal,f)<0,m.triangles)
     orientation=invalid>length(m.triangles)÷2 ? -1.0 : 1.0
@@ -1066,7 +1067,7 @@ function _gmsh_bds_repair_normals!(m::_GmshBDS,face)
                 m.modified[p]=true
             end
         end
-        bad || break
+        bad || return 0
         original=length(m.edges);index=1
         while index<=2*original && index<=length(m.edges)
             e=m.edges[index];index+=1
@@ -1081,7 +1082,7 @@ function _gmsh_bds_repair_normals!(m::_GmshBDS,face)
                 _gmsh_bds_smooth!(m,face,p,0.5) && (m.modified[p]=true)
         end
     end
-    return m
+    return count(f->orientation*_gmsh_bds_face_validity(m,face.normal,f)<=0,m.triangles)
 end
 
 function _gmsh_bds_refine!(m::_GmshBDS,face,NIT::Int,nodal::Bool)
@@ -1119,6 +1120,5 @@ function _gmsh_bds_refine!(m::_GmshBDS,face,NIT::Int,nodal::Bool)
         IT+=1
         (nb_split==0 && nb_collapse==0) && break
     end
-    face.normal===nothing || _gmsh_bds_repair_normals!(m,face)
-    return nothing
+    return face.normal===nothing ? 0 : _gmsh_bds_repair_normals!(m,face)
 end

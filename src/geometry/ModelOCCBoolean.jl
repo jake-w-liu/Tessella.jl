@@ -2484,7 +2484,7 @@ function _occ_mixed_cells(kept,op::Symbol,nobj::Int,caller)
     end
     cells=NamedTuple[]
     for members in values(classes)
-        mask=UInt64(0)
+        mask=_BrepMask(0)
         for k in members
             fi,ui=uflat[k];mask|=kept[fi].uses[ui][1]
         end
@@ -2518,7 +2518,7 @@ end
 # Sheet-operand credit mask of an emitted face: every sheet operand whose
 # original domain covers any of the face's sampled points.
 function _occ_face_credits(reps,isvol,spec,tol)
-    credit=UInt64(0)
+    credit=_BrepMask(0)
     pts=NTuple{3,Float64}[]
     # a region's interior sample decides alone: an edge midpoint can sit on
     # a partner sheet's rim (two abutting rectangles) without the face
@@ -2813,7 +2813,7 @@ end
 # material outside its shell. Attach that shell to the innermost piece of the
 # same operands around it, as the containment forest of the volume route does.
 function _occ_mixed_attach_voids!(pieces,kept,member,touched,scale,tol,caller)
-    count_of=Dict{UInt64,Int}()
+    count_of=Dict{_BrepMask,Int}()
     for p in pieces
         count_of[p.srcs]=get(count_of,p.srcs,0)+1
     end
@@ -2899,7 +2899,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         scale=max(scale,abs(p[1]),abs(p[2]),abs(p[3]))
     end
     tol3=1e-9*scale
-    volmask=UInt64(0)
+    volmask=_BrepMask(0)
     for i in 1:nops
         isvol[i] && (volmask|=_brep_bit(i))
     end
@@ -3495,19 +3495,19 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         natw=Any[spec.wires for spec in kept]
         # edges two operands share (a block of coincident edges) are made
         # anew by the operation, like split pieces
-        keyops=Dict{Any,UInt64}()
+        keyops=Dict{Any,_BrepMask}()
         keycrv=Dict{Any,Any}()       # key -> one arc on it
-        vtxops=Tuple{NTuple{3,Float64},UInt64}[]
+        vtxops=Tuple{NTuple{3,Float64},_BrepMask}[]
         for (fi,spec) in enumerate(kept)
             emit[fi] || continue
-            bits=UInt64(0)
+            bits=_BrepMask(0)
             oi=get(spec,:oi,0)
             oi>0 && (bits|=_brep_bit(oi))
             for (j,_) in get(spec,:also,())
                 bits|=_brep_bit(j)
             end
             for w in spec.wires, ar in w
-                keyops[ar.key]=get(keyops,ar.key,UInt64(0))|bits
+                keyops[ar.key]=get(keyops,ar.key,_BrepMask(0))|bits
                 haskey(keycrv,ar.key) || (keycrv[ar.key]=ar)
                 key=ar.key
                 (key isa Tuple && length(key)>=4 && key[1]===:e) || continue
@@ -3530,7 +3530,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         function endfirst(key)
             (key isa Tuple && key[1]===:e && key[2] in boxedges) ||
                 return false
-            count_ones(get(keyops,key,UInt64(0)))<=1 || return false
+            count_ones(get(keyops,key,_BrepMask(0)))<=1 || return false
             crv=get(keycrv,key,nothing)
             crv===nothing && return false
             (vshared(crv,key[3]) || vshared(crv,key[4])) && return false
@@ -3668,7 +3668,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 # the face's own cell carries no shell; the solid is the
                 # piece of the cell with the same operand membership
                 ci=get(cellof,(fi,1),0)
-                mask=ci==0 ? UInt64(0) : emitted[ci].mask
+                mask=ci==0 ? _BrepMask(0) : emitted[ci].mask
                 # the cell of a sheet crossing a wall between two solids
                 # joins its pieces on both sides (baffles.geo's Surface 19):
                 # the piece's own membership names its solid
@@ -3679,7 +3679,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 # (baffles.geo's Surface 21, outside the box)
                 oi=get(spec,:oi,0)
                 (oi>0 && !isvol[oi] &&
-                 all(u->(u[1]&volmask)==0,spec.uses)) && (mask=UInt64(0))
+                 all(u->(u[1]&volmask)==0,spec.uses)) && (mask=_BrepMask(0))
                 for po in pieces_out
                     (po.vtag!=0 && emitted[po.cell].mask==mask) || continue
                     inner=get!(Vector{NTuple{2,Int}},m.embeds,(3,po.vtag))

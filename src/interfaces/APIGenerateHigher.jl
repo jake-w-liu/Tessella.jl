@@ -2494,7 +2494,7 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
                                  geometry_cells=nothing,geometry_birth=nothing,
                                  geometry_alternates=nothing,curve_births=Dict{Tuple{Int,Int32},Vector{UInt64}}(),
                                  periodic_pairs=nothing,native_orphan_births=nothing,native_recombine_events=nothing,
-                                 surface_constructor_inputs=nothing,
+                                 surface_constructor_inputs=nothing,start_with=Int[],
                                  surface_forward=nothing,optimize_pyramids::Float64=0.0)
     # Mesh2D resets all face statuses before OnlyEmpty/OnlyVisible dispatch.
     filter!(owner->owner[1]!=2,done)
@@ -2541,6 +2541,9 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
         delete!(constructor_inputs,(2,Int32(tag)))
     end
     units=_higher_surface_units(m,_generate_units(m,2,sort!(meshed)),assembly.caller)
+    # Surfaces of the native producers, which wait for no other Surface.
+    isempty(start_with) || sort!(units;by=unit->minimum(tag->
+        something(findfirst(==(tag),start_with),length(start_with)+1),unit))
     # `General.NumThreads` detaches runs of independent singleton
     # Surfaces: each eligible unit produces its receipt on a transaction copy
     # under `Threads.@threads`, and the unchanged serial merge below replays or
@@ -5006,9 +5009,200 @@ function _higher_geometry_keep_points(parts,assembly,node_tag_map,caller)
     return kept_parts
 end
 
+# ── Boundary segments that cross in the parameter plane of a Surface ────────
+#
+# Two Curves close to each other, or one that is strongly bent, can have a 1-D
+# mesh whose segments cross where the Curves do not. `meshGenerator` and
+# `meshGeneratorPeriodic` then put a node in the middle of those segments, drop
+# the meshes of the Surfaces beside them and try again. Here a pass of the plan
+# ends at such a Surface (`Model._CrossedCurves`) with the segments to halve.
+# The next pass starts from the same model and mesh, halves them before the
+# first Surface and meshes that Surface first, so that a further crossing
+# costs no more than its initial mesh.
+
+# The segments to halve after one pass, by the Curve that others may copy.
+struct _HigherHalvedCurves
+    segments::Dict{Int,Vector{Int}}
+    crossed::Model._CrossedCurves
+end
+
+# The nodes along a Curve, as rows of the assembly.
+function _higher_curve_rows(assembly,lines::_HigherLineCells,curve::Int)
+    rows=Int32[]
+    for position in get(_higher_line_cells!(lines,assembly),Int32(curve),Int[])
+        a,b=assembly.cells[position].nodes
+        isempty(rows) && push!(rows,a)
+        a==rows[end] || throw(ArgumentError(
+            "$(assembly.caller): the Line cells of Curve[$curve] are not one chain"))
+        push!(rows,b)
+    end
+    return rows
+end
+
+# The parameters of those nodes on the Curve.
+function _higher_curve_row_parameters(assembly,m,curve::Int,rows)
+    parameters=map(rows) do row
+        node=assembly.nodes[row]
+        node.owner==(1,Int32(curve)) || return 0.0
+        return node.parameter!==nothing && !isempty(node.parameter) ? Float64(node.parameter[1]) :
+            Float64(Model.model_parametrization(m,1,curve,collect(node.point))[1])
+    end
+    parameters[1],parameters[end]=Model._model_curve_param_bounds(m,curve,assembly.caller)
+    return parameters
+end
+
+function _higher_curve_place(m,curve::Int,t::Float64,caller)
+    geometry=Model._model_native_curve_mesh_geometry(m,curve,caller)
+    return geometry===nothing ?
+        Model._model_curve_part_point(m,curve,t,caller;_native_producer=true) :
+        Model._model_high_order_curve_point(geometry,t,caller)
+end
+
+# The Curve that `curve` copies its mesh from, itself if none, and whether it runs
+# the other way: a periodic master, or the source of an extrusion with Layers.
+function _higher_curve_source(m,curve::Int)
+    relation=get(m.periodic,(1,curve),nothing)
+    relation!==nothing && relation.affine!==nothing &&
+        return Int(abs(relation.master_entity)),relation.reversed
+    link=get(m.meshing.extrude_sources,(1,curve),nothing)
+    link!==nothing && link[1]==1 && haskey(m.meshing.extrude_specs,(1,curve)) &&
+        Model._extrude_gate(m,1,curve)!==nothing && return Int(abs(link[2])),link[2]<0
+    return curve,false
+end
+
+# The segments of `crossed` on the Curves as they were before the Surfaces were
+# meshed (nodes up to `node_max`). Halving a segment that is straight moves
+# nothing: if all of them are, the Surface cannot be meshed.
+function _higher_halved_curves(assembly,m,crossed::Model._CrossedCurves,node_max::UInt64)
+    lines=_HigherLineCells();segments=Dict{Int,Vector{Int}}();bent=crossed.folded
+    refuse()=throw(ArgumentError("$(assembly.caller): "*sprint(showerror,crossed)))
+    for (curve,ends) in crossed.segments
+        curve=Int(curve)
+        rows=filter(row->assembly.nodes[row].tag<=node_max,_higher_curve_rows(assembly,lines,curve))
+        first_,last_=map(tag->findall(row->assembly.nodes[row].tag==tag,rows),ends)
+        (isempty(first_) || isempty(last_)) && refuse()
+        # The ends of a closed Curve are one node.
+        i,j=argmin(((i,j),)->i==j ? typemax(Int) : abs(i-j),
+            vec([(i,j) for i in first_,j in last_]))
+        i==j && refuse()
+        t=_higher_curve_row_parameters(assembly,m,curve,rows)
+        root,against=curve,false
+        while true
+            source,reversed=_higher_curve_source(m,root)
+            source==root && break
+            root=source;against⊻=reversed
+        end
+        for k in min(i,j):max(i,j)-1
+            push!(get!(()->Int[],segments,root),against ? length(rows)-k : k)
+            bent && continue
+            a,b=assembly.nodes[rows[k]].point,assembly.nodes[rows[k+1]].point
+            p=_higher_curve_place(m,curve,0.5*(t[k]+t[k+1]),assembly.caller)
+            along=b.-a;off=p.-a
+            across=(along[2]*off[3]-along[3]*off[2],along[3]*off[1]-along[1]*off[3],
+                along[1]*off[2]-along[2]*off[1])
+            bent=hypot(across...)>hypot(along...)*Model._rounding_tolerance([a,b,p])
+        end
+    end
+    bent || throw(ArgumentError("$(assembly.caller): Curves " *
+        "$(Model._crossed_curve_names(crossed)) of Surface[$(crossed.surface)] cross each other"))
+    return _HigherHalvedCurves(Dict(curve=>unique!(sort!(found)) for (curve,found) in segments),crossed)
+end
+
+# List the nodes `chain` inside a Curve in this order, as Gmsh lists
+# `mesh_vertices` along the new lines: they exchange their rows and their ranks,
+# which number the nodes and pair those of periodic Curves, and keep their tags.
+function _higher_order_curve_nodes!(assembly,ranks,chain,source_node_positions)
+    rows=Int32[assembly.node_positions[tag] for tag in chain]
+    issorted(rows) && return nothing
+    _higher_complete_ranks!(ranks,assembly)
+    nodes=assembly.nodes[rows];ordered=sort!([ranks[tag] for tag in chain])
+    moved=Dict{Int32,Int32}(zip(rows,sort(rows)))
+    for (node,row,rank) in zip(nodes,sort(rows),ordered)
+        assembly.nodes[row]=node
+        assembly.node_positions[node.tag]=row;ranks.table[node.tag]=rank
+    end
+    for cell in assembly.cells
+        any(in(keys(moved)),cell.nodes) && _dim01_cell_set_nodes!(getfield(cell,:store),
+            getfield(cell,:row),Int32[get(moved,node,node) for node in cell.nodes])
+    end
+    replace!(node->get(moved,node,node),source_node_positions)
+    assembly.edits+=1
+    return nothing
+end
+
+# Put a node in the middle, in the parameter, of each of those segments and of
+# the same segments of the Curves that copy the Curve.
+function _higher_halve_curves!(assembly,m,halved::_HigherHalvedCurves,curve_births,geometry_birth,
+                               ranks,source_node_positions)
+    copies=Dict{Int,Vector{Tuple{Int,Bool}}}()
+    for (dim,curve) in union(keys(m.periodic),keys(m.meshing.extrude_sources))
+        dim==1 || continue
+        source,reversed=_higher_curve_source(m,Int(curve))
+        source==curve || push!(get!(()->Tuple{Int,Bool}[],copies,source),(Int(curve),reversed))
+    end
+    lines=_HigherLineCells();chains=Dict{Int32,Vector{UInt64}}()
+    for root in sort!(collect(keys(halved.segments)))
+        pending=[(root,false)]
+        middles=Dict{Tuple{Int,Int},NTuple{3,Float64}}() # by Curve and segment of the root
+        while !isempty(pending)
+            curve,against=popfirst!(pending)
+            append!(pending,((copy,against⊻reversed) for (copy,reversed) in get(copies,curve,())))
+            source,_=_higher_curve_source(m,curve)
+            # The far end of Layers has the places of its source, moved.
+            moved=source==curve || haskey(m.periodic,(1,curve)) ? nothing :
+                (m.meshing.extrude_specs[(1,curve)],Float64(Model._extrude_gate(m,1,curve).heights[end]))
+            rows=_higher_curve_rows(assembly,lines,curve)
+            t=_higher_curve_row_parameters(assembly,m,curve,rows)
+            chain=UInt64[assembly.nodes[row].tag for row in rows]
+            for k in sort!([against ? length(rows)-k : k for k in halved.segments[root]];rev=true)
+                1<=k<length(rows) || throw(ArgumentError("$(assembly.caller): Curve[$curve] " *
+                    "has not as many segments as the Curve it copies"))
+                middle=0.5*(t[k]+t[k+1]);segment=against ? length(rows)-k : k
+                place=moved===nothing ? _higher_curve_place(m,curve,middle,assembly.caller) :
+                    Model._extrude_at(moved[1],middles[(source,segment)],moved[2],assembly.caller)
+                middles[(curve,segment)]=place
+                node=_dim01_add_node!(assembly,_dim01_next_tag!(assembly,true),place,
+                    (1,Int32(curve)),Float64[middle])
+                insert!(chain,k+1,assembly.nodes[node].tag);insert!(t,k+1,middle)
+                geometry_birth===nothing || _dim01_geometry_curve_node!(geometry_birth,assembly,m,curve,node,middle)
+            end
+            geometry_birth!==nothing && haskey(geometry_birth.parameters,curve) &&
+                (geometry_birth.parameters[curve]=t)
+            _higher_order_curve_nodes!(assembly,ranks,chain[2:end-1],source_node_positions)
+            chains[Int32(curve)]=chain
+        end
+    end
+    _higher_surface_curve_remesh!(assembly,m,chains,curve_births;lines)
+    # A Surface that MeshOnlyEmpty would keep lost its boundary: it is empty now.
+    beside=Set((2,Int32(face)) for curve in keys(chains) for face in Model._model_curve_faces(m,Int(curve))
+        if !_dim01_fully_discrete(m,(2,face)) && !_dim01_partition_entity(m,(2,face)))
+    count=length(assembly.cells)
+    filter!(cell->!(cell.owner in beside),assembly.cells)
+    length(assembly.cells)==count || (assembly.edits+=1)
+    return nothing
+end
+
 function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
+        options::Model._ModelMesh1DOptions,caller;arguments...)
+    halved=_HigherHalvedCurves[]
+    while true
+        plan=Base.inferencebarrier(_higher_plan_pass)(source_model,cached,cached_class,
+            dimension,options,caller;halved,arguments...)
+        plan isa _HigherHalvedCurves || return plan
+        # `meshGenerator` calls itself again up to MaxRetries times, and
+        # Mesh2D's loop calls it for a pending face once more than that.
+        retries=max(0,options.max_retries)
+        length(halved)<(retries+1)*(retries+2) || throw(ArgumentError(
+            "$caller: "*sprint(showerror,plan.crossed)))
+        push!(halved,plan)
+    end
+end
+
+# One pass of the plan: the finished plan, or the segments that have to be halved
+# before the Surfaces can be meshed.
+function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
         options::Model._ModelMesh1DOptions,caller;generation_meshing,
-        element_order=1,renumber=true,save_all=false,linear=false,incomplete=false,size_field=nothing,
+        halved::Vector{_HigherHalvedCurves},element_order=1,renumber=true,save_all=false,linear=false,incomplete=false,size_field=nothing,
         metric_surface=nothing,generation_entities=nothing,
         initial_max_node_tag=UInt64(0),initial_max_element_tag=UInt64(0),
         preserve_geometry=false,geometry_layout=:top,geometry_merge=nothing)
@@ -5148,12 +5342,13 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
                 params!==nothing && params.quad_to_tri===:none || continue
                 push!(forward_ordinary,abs(link[2]))
             end
-            forward_prepared=_parallel_surface_prepare(m,forward_units,
+            # Halved Curves are ready only after the Curve phase.
+            forward_prepared=isempty(halved) ? _parallel_surface_prepare(m,forward_units,
                 assembly.caller;metric_surface,scope=nothing,
                 periodic_masters=forward_periodic_masters,
                 ordinary_sources=forward_ordinary,
                 unmerged_nonew_sources=forward_unmerged,
-                size_field,geometry_birth)
+                size_field,geometry_birth) : nothing
             forward_prepared===nothing || (surface_forward=(
                 units=forward_units,prepared=forward_prepared,
                 results=fill!(Vector{Any}(undef,length(forward_units)),nothing),
@@ -5181,6 +5376,7 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
     # Own both spawn tables before starting the producers. A Curve or Surface
     # merge can throw before returning the jobs intended for the next phase.
     volume_spawns=Any[]
+    curve_node_max=UInt64(0)
     try
         try
             if phases.one
@@ -5193,13 +5389,24 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
                         push!(discarded,(3,Int32(entity[2])))
                 end
                 filter!(cell->cell.source_tag===nothing || !(cell.owner in discarded),assembly.cells)
-                _,_,retained_surfaces,volume_forward,surface_certificate=Base.inferencebarrier(_higher_surface_phase!)(assembly,m,options,entities,discarded,done;
-                    volume_spawns,size_field,metric_surface,source_nodes=length(high_order),ranks,old_supports=high_order,
+                for segments in halved
+                    _higher_halve_curves!(assembly,m,segments,curve_births,geometry_birth,
+                        ranks,source_node_positions)
+                end
+                # After the last retry a periodic face keeps the mesh it has.
+                surface_options=Model._mesh1d_options_with(options;max_retries=
+                    max(0,options.max_retries)+1-count(segments->segments.crossed.folded,halved))
+                curve_node_max=assembly.node_max
+                _,_,retained_surfaces,volume_forward,surface_certificate=Base.inferencebarrier(_higher_surface_phase!)(assembly,m,surface_options,entities,discarded,done;
+                    start_with=Int[segments.crossed.surface for segments in Iterators.reverse(halved)],volume_spawns,size_field,metric_surface,source_nodes=length(high_order),ranks,old_supports=high_order,
                     geometry_parts=surface_parts,dimension,geometry_cells,
                     geometry_birth,geometry_alternates,curve_births,periodic_pairs,native_orphan_births,native_recombine_events,
                     surface_constructor_inputs,surface_forward,
                     optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)))
             end
+        catch crossed
+            crossed isa Model._CrossedCurves || rethrow()
+            return _higher_halved_curves(assembly,m,crossed,curve_node_max)
         finally
             # Release the completed Surface receipts before filling Volumes.
             surface_forward===nothing || _parallel_join_spawns!(surface_forward.results)

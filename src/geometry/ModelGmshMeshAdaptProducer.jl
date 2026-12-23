@@ -96,7 +96,8 @@ _gmsh_meshadapt_projection(chart::_GmshOCCChart,m,tag,lc,caller)=
 # `refineMeshBDS` twice on the BDS mesh `bds`, whose point `v` is the model
 # node `node[v]` (0 for none) on the entity `owner(v)` at `world(v)`, and
 # BDS2GMSH. Returns the cells as BDS points, in the mesher's order and
-# winding; `embedded` are the embedded Points' BDS points.
+# winding, and whether some of them stayed turned against the face's normal;
+# `embedded` are the embedded Points' BDS points.
 function _gmsh_meshadapt_cells!(m::GeoModel,tag::Int,bds,node::Vector{Int},owner,world,
         embedded,options,caller;lift,form,background,projection,plane::Bool,
         discrete::Bool=false,normal=nothing,size_field=nothing,
@@ -122,7 +123,7 @@ function _gmsh_meshadapt_cells!(m::GeoModel,tag::Int,bds,node::Vector{Int},owner
         normal=m.meshing.check_surface_normal_validity ? normal : nothing)
     steps=m.meshing.refine_steps
     Mesh2D._gmsh_bds_refine!(bds,face,steps,true)
-    Mesh2D._gmsh_bds_refine!(bds,face,steps,false)
+    folded=Mesh2D._gmsh_bds_refine!(bds,face,steps,false)>0
     # Folding the copies of a seam or pole node leaves cells without area.
     image(q)=q<=length(node) && node[q]!=0 ? node[q] : -Int(q)
     cells=NTuple{3,Int32}[c for c in Mesh2D._gmsh_bds_faces(bds)]
@@ -131,7 +132,7 @@ function _gmsh_meshadapt_cells!(m::GeoModel,tag::Int,bds,node::Vector{Int},owner
         Int32(Mesh2D._gmsh_bds_add_point!(bds,bds.maxpoint+1,U,V,lift(U,V)...))
     end,(a,b)->_gmsh_fold_deviation(lift,(bds.u[a],bds.v[a]),(bds.u[b],bds.v[b]),
         (bds.X[a],bds.Y[a],bds.Z[a]),(bds.X[b],bds.Y[b],bds.Z[b])))
-    return filter!(c->allunique(image.(c)),cells)
+    return filter!(c->allunique(image.(c)),cells),folded
 end
 
 # The product of those cells in the parameter plane, and its nodes in space.
@@ -188,7 +189,8 @@ function _gmsh_meshadapt_production(m::GeoModel,tag::Int,source,limit::UInt64,op
     embedded_points,_=_model_surface_embedding_tags(m,tag,caller)
     embedded_rows=Set{Int}(source.point_positions[point] for point in embedded_points)
     node=Int[ids[v]<0 ? 0 : Int(row_of[v]) for v in eachindex(p.x)]
-    cells=_gmsh_meshadapt_cells!(m,tag,bds,node,v->source.owners[node[v]],
+    # As in Gmsh, only a periodic face is refined for turned triangles.
+    cells,_=_gmsh_meshadapt_cells!(m,tag,bds,node,v->source.owners[node[v]],
         v->source.world[node[v]],[v for v in eachindex(node) if node[v] in embedded_rows],
         options,caller;lift,form,background,projection,plane,discrete,normal,size_field)
     rows=[(tag=source.tags[r],owner=source.owners[r],parameter=source.parameters[r],

@@ -71,7 +71,8 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                     gap>_occ_confusion() && (touched[i]=true)
                     # A tangent contact at an end is found the root of the
                     # rounding away from it: that is the vertex.
-                    push!(ps,gap<=_BREP_TANGENT_REACH && _brep_on_surface(of.sg,ends[near],tol) ?
+                    push!(ps,gap<=_BREP_TANGENT_REACH && _brep_on_surface(of.sg,ends[near],
+                        16*_brep_position_eps(maximum(abs,ends[near]))) ?
                         Float64(near==1 ? e.t0 : e.t1) : t)
                 end
             end
@@ -365,15 +366,13 @@ end
 
 # The kept face regions of a Boolean of `solids`: the first `nobj` operands are
 # the objects, the others the tools. Returns `(kept,sheet_out,touched)`. Each
-# face in `kept` carries `uses::Vector{Tuple{UInt64,Int}}`, the result cells next
+# face in `kept` carries `uses::Vector{Tuple{_BrepMask,Int}}`, the result cells next
 # to it (a mask of the solids there) with the face's sign in the shell of each;
 # `sheet_out` lists the faces that bound no solid. `touched` marks the operands
 # that are modified (OpenCASCADE keeps the tags of the others).
 function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
     tol=_BREP_TOL
-    N=length(solids)
-    N<=62 || throw(ArgumentError(
-        "$caller: at most 62 Boolean operands per operation"))
+    N=length(solids);bits=_brep_bit.(1:N);none=_BrepMask(0)
     (;esplits,secs_pf,sec_edges,sec_ops,imps,extra_arcs,coinc_by_face,contacts,
       touched)=_brep_arrangement(op,solids,isvol,caller)
     mixed=!all(isvol)   # a sheet among the operands
@@ -459,11 +458,11 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                 # The cells on either side of the face: the solids there, and
                 # with the sheets on it the operands that decide whether to
                 # keep it. A sheet is no cell of its own.
-                own=_brep_bit(i)
-                lin=isvol[i] ? own : UInt64(0);lout=UInt64(0)
-                labin=own;labout=isvol[i] ? UInt64(0) : own
+                own=bits[i]
+                lin=isvol[i] ? own : none;lout=none
+                labin=own;labout=isvol[i] ? none : own
                 for (side,ops) in ((1,same_p),(-1,opp_p)), oj in ops
-                    b=_brep_bit(oj)
+                    b=bits[oj]
                     isvol[oj] && (side>0 ? (lin|=b) : (lout|=b))
                     # both sides of a sheet are on every face it shares
                     (side>0 || !isvol[i]) && (labin|=b)
@@ -472,11 +471,11 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                 for k in 1:N
                     (k==i || !isvol[k] || k in same_p || k in opp_p) && continue
                     _brep_point_in_solid(solids[k],P,tol,caller) || continue
-                    b=_brep_bit(k);lin|=b;lout|=b;labin|=b;labout|=b
+                    b=bits[k];lin|=b;lout|=b;labin|=b;labout|=b
                 end
                 keep_in=_brep_label_keep(op,labin,nobj)
                 keep_out=_brep_label_keep(op,labout,nobj)
-                uses=Tuple{UInt64,Int}[]
+                uses=Tuple{_BrepMask,Int}[]
                 if coincident
                     # the lowest-indexed coincident copy carries the wall,
                     # an uncut face before a piece of a cut one —
@@ -512,7 +511,7 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                     # A containing solid participates even if all its own
                     # boundary faces survive. The fused solid has new identity.
                     for k in 1:N
-                        ((lin|lout)&_brep_bit(k))!=0 && (touched[k]=true)
+                        ((lin|lout)&bits[k])!=0 && (touched[k]=true)
                     end
                     empty!(uses)
                 end
@@ -526,7 +525,7 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                 # Beside sheets the walk over the cells finds that.
                 if !mixed
                     for (mask,_) in uses, k in 1:N
-                        (k==i || (mask&_brep_bit(k))==0) && continue
+                        (k==i || (mask&bits[k])==0) && continue
                         (k in same_p || k in opp_p) && continue
                         touched[k]=rebuilt[k]=true
                     end
@@ -554,7 +553,7 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                 if !isvol[i] && (op===:intersection ||
                                  op===:union && length(uses)==2)
                     push!(sheet_out,merge(spec,
-                        (uses=Tuple{UInt64,Int}[],sgn=1)))
+                        (uses=Tuple{_BrepMask,Int}[],sgn=1)))
                     continue
                 end
                 push!(kept,spec)

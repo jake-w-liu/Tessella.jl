@@ -85,8 +85,18 @@ add_plane_surface(wire_tags;tag=-1)=_with_model() do m
     Model._model_occ_add_plane_surface!(m,wire_tags;tag)
 end
 
-add_surface_filling(wire_tag;tag=-1)=_with_model() do m
-    Model._model_occ_surface_filling(m,tag,wire_tag)
+"""
+    add_surface_filling(wire; tag=-1, points=[], degree=2, points_on_curves=15,
+                        iterations=2, tol3d=1e-4)
+
+Fill a wire with the smoothest surface through it and through `points`: the one of
+least bending energy in the derivatives of order `degree`, held at about
+`points_on_curves` points of each curve and at more in up to `iterations` passes
+where the wire is further than `tol3d` from it. A plane wire gives a plane.
+"""
+add_surface_filling(wire_tag;tag=-1,points=Int[],degree=2,points_on_curves=15,iterations=2,
+        tol3d=1e-4)=_with_model() do m
+    Model._model_occ_surface_filling(m,tag,wire_tag;points,degree,points_on_curves,iterations,tol3d)
 end
 
 """

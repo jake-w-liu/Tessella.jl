@@ -7432,7 +7432,7 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
         spec=(sg=ref.sg,sgn=ref.sgn,wires=ref.wires,stag=ref.stag)
         hasproperty(ref,:sev) && (spec=merge(spec,(sev=ref.sev,)))
         if hasproperty(ref,:uses)
-            uses=Tuple{UInt64,Int}[]
+            uses=Tuple{_BrepMask,Int}[]
             for mi in comp, u in kept[mi].uses
                 u in uses || push!(uses,u)
             end
@@ -7500,7 +7500,7 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
         if hasproperty(ref,:uses)
             # N-way specs keep their cell memberships — the merged face
             # carries the union of its members' uses
-            uses=Tuple{UInt64,Int}[]
+            uses=Tuple{_BrepMask,Int}[]
             for mi in comp, u in kept[mi].uses
                 u in uses || push!(uses,u)
             end
@@ -7989,15 +7989,16 @@ end
 # intersection keeps cells inside at least one object and one tool, and
 # fragments keeps every nonempty cell with the partition walls shared.
 
-# Operand-membership masks are UInt64 bit sets over the operand order.
-_brep_bit(i::Int) = UInt64(1) << (i-1)
+# The operands that hold a cell: bit i-1 for operand i, for any number of them.
+const _BrepMask=BigInt
+_brep_bit(i::Int)=_BrepMask(1)<<(i-1)
 
 # Is a cell with membership `label` part of the result? Objects occupy the
 # low `nobj` bits.
-function _brep_label_keep(op::Symbol,label::UInt64,nobj::Int)
+function _brep_label_keep(op::Symbol,label::_BrepMask,nobj::Int)
     label==0 && return false
     (op===:union || op===:fragments) && return true
-    objmask=(UInt64(1)<<nobj)-UInt64(1)
+    objmask=_brep_bit(nobj+1)-1
     if op===:difference
         return (label & objmask)!=0 && (label & ~objmask)==0
     end
@@ -8878,11 +8879,27 @@ function _brep_vertex_contacts!(touched,esplits,solids,coinc,tol)
                 fi=(a,b,fb)==(i,j,fj) ? fa : (b,a,fa)==(i,j,fj) ? fb : 0
                 fi!=0 && any(q->_b3dist(P,q)<=tol,corners(solids[i],solids[i].faces[fi]))
             end && continue
+            _brep_pierces_beside(solids[i],esplits[i],P,f.sg,tol) && continue
             touched[j]=true
             push!(get!(Vector{NTuple{3,Float64}},contacts,(j,fj)),P)
         end
     end
     return contacts
+end
+
+# Does an edge that ends in the vertex P meet the surface `sg` again so near
+# that it does not leave it in between? That vertex stands for the contact.
+function _brep_pierces_beside(S,splits,P,sg,tol)
+    return any(splits) do (eidx,params)
+        e=S.edges[eidx]
+        any((e.t0,e.t1)) do t0
+            _b3dist(_brep_curve_eval(e.curve,t0),P)<=tol && any(params) do t
+                _b3dist(_brep_curve_eval(e.curve,t),P)>tol &&
+                    _brep_on_surface(sg,_brep_curve_eval(e.curve,t),tol) &&
+                    _brep_on_surface(sg,_brep_curve_eval(e.curve,(t+t0)/2),tol)
+            end
+        end
+    end
 end
 
 # How far from a tangent contact the rounding of positions lets it be found.
@@ -9403,9 +9420,9 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     # piece grouping: fuse merges all cells; the cell ops group by mask
     if op===:union
         gspecs=[collect(eachindex(kept))]
-        gmasks=[UInt64(0)]
+        gmasks=[_BrepMask(0)]
     else
-        gmasks=sort!(collect(Set{UInt64}(
+        gmasks=sort!(collect(Set{_BrepMask}(
             u[1] for spec in kept for u in spec.uses)))
         gspecs=[[fi for (fi,spec) in enumerate(kept)
                  if any(u->u[1]==gm,spec.uses)] for gm in gmasks]
@@ -9464,7 +9481,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
         end
         for vg in _brep_volume_groups(inside,inside_count,caller)
             comps=[comp_faces[ci] for ci in vg]
-            srcs=UInt64(0)
+            srcs=_BrepMask(0)
             if op===:union
                 for cf in comps, fi in cf, u in kept[fi].uses
                     srcs|=u[1]
@@ -9574,7 +9591,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     # faces shared between a materialized piece and a preserved (pseudo)
     # operand reuse the operand's existing surface — OCC shares the face
     # TShape, so the neighbor piece's shell references the same Surface
-    piece_of=Dict{UInt64,Int}(p.srcs=>pi for (pi,p) in enumerate(pieces))
+    piece_of=Dict{_BrepMask,Int}(p.srcs=>pi for (pi,p) in enumerate(pieces))
     pseudo_surf=Dict{Int,Set{Int}}()
     pseudo_ctag=Dict{Int,Vector{Int}}()
     for p in pieces

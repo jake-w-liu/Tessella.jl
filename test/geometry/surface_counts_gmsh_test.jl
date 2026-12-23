@@ -171,4 +171,98 @@ end
         @test sum(A.mesh.get_element_qualities(reduce(vcat, labels), "volume")) ≈ 1
     end
 end
+# Curve meshes that cross where their Curves do not: the crossing segments are
+# halved until they do not, and the Surfaces beside them are meshed again. An
+# embedded segment stays although it is not a Delaunay edge. Nodes,
+# segments of each Curve and triangles are Gmsh 4.15.2's.
+const CRESCENT = """
+Point(1)={-1,0,0};Point(2)={0,0.5,0};Point(3)={1,0,0};Point(4)={0,0.45,0};
+Spline(1)={1,2,3};Spline(2)={3,4,1};Curve Loop(1)={1,2};Plane Surface(1)={1};
+Transfinite Curve{1}=3;Transfinite Curve{2}=6;
+"""
+const THIN = """
+n=9; d=0.004;
+For i In {0:n}
+  a=Pi*i/n; Point(1+i)={Cos(a),Sin(a),0};
+EndFor
+For i In {1:n-1}
+  a=Pi*i/n; Point(101+i)={(1-d*Sin(a))*Cos(a),(1-d*Sin(a))*Sin(a),0};
+EndFor
+Spline(1)={1:n+1};Spline(2)={n+1,101+n-1:102:-1,1};Curve Loop(1)={1,2};Plane Surface(1)={1};
+Transfinite Curve{1}=13;Transfinite Curve{2}=20;
+"""
+const SQUARE = """
+Point(1)={0,0,0,1};Point(2)={1,0,0,1};Point(3)={1,1,0,1};Point(4)={0,1,0,1};
+Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1:4};Plane Surface(1)={1};Transfinite Curve{1:4}=2;
+Point(5)={0.1,0.5,0,1};Point(6)={0.9,0.5,0,1};Line(5)={5,6};Transfinite Curve{5}=2;
+"""
+counted() = (length(A.mesh.get_nodes()[1]), [length(only(A.mesh.get_elements(1, c)[2])) for (_, c) in A.model.get_entities(1)],
+    length(A.mesh.get_elements_by_type(2)[1]))
+
+@testset "crossing curve meshes: $name" for (name, counts, text) in [
+        ("crescent", (13, [4, 7], 9), CRESCENT),
+        ("OpenCASCADE crescent", (13, [4, 7], 9), "SetFactory(\"OpenCASCADE\");\n" * CRESCENT),
+        ("many crossings", (93, [28, 49], 75), THIN),
+        ("a meshed neighbour", (23, [4, 7, 1, 4, 2], 26), """
+            Point(5)={1,1,0,.5};Point(6)={-1,1,0,.5};Line(3)={3,5};Line(4)={5,6};Line(5)={6,1};
+            Curve Loop(2)={1,2};Curve Loop(3)={1,3,4,5};Plane Surface(1)={3};Plane Surface(2)={2};""" |>
+            rest -> replace(CRESCENT, "Curve Loop(1)={1,2};Plane Surface(1)={1};" => rest)),
+        ("embedded arc", (16, [2, 2, 1, 1, 4], 22), """
+            Point(1)={0,0,0,1};Point(2)={1,0,0,1};Point(3)={0,1,0,1};Point(4)={-1,0,0,1};Point(5)={0,-1,0,1};
+            Circle(1)={2,1,3};Circle(2)={3,1,4};Circle(3)={4,1,5};Circle(4)={5,1,2};Curve Loop(1)={1:4};Plane Surface(1)={1};Transfinite Curve{1:4}=2;
+            Point(6)={0.6,0.6,0,1};Point(7)={-0.6,0.6,0,1};Circle(5)={6,1,7};Curve{5} In Surface{1};Transfinite Curve{5}=4;"""),
+        ("embedded line, not Delaunay", (8, ones(Int, 5), 10),
+            SQUARE * "Point(7)={0.5,0.45,0,1};Point(8)={0.5,0.55,0,1};Curve{5} In Surface{1};Point{7,8} In Surface{1};")]
+    for steps in ((2,), (1, 2)), threads in (1, 2)
+        session(1e22; Algorithm = 6) do
+            geo(text); A.option("General.NumThreads", threads); foreach(A.mesh.generate, steps)
+            @test counted() == counts
+        end
+    end
+end
+
+@testset "crossing curve meshes that others copy, and Curves that cross" begin
+    # Gmsh loses the copies of the halved Curves. Both ends must stay alike.
+    session(1e22; Algorithm = 6) do
+        geo(CRESCENT * "Extrude{0,0,1}{Surface{1};Layers{2};}"); A.mesh.generate(3)
+        @test counted()[2][1:4] == [4, 7, 4, 7]
+        tetrahedra = only(A.mesh.get_elements(3)[2])
+        @test sum(A.mesh.get_element_qualities(tetrahedra, "volume")) > 0
+        @test minimum(A.mesh.get_element_qualities(tetrahedra, "volume")) > 0
+    end
+    session(1e22; Algorithm = 6) do
+        geo(replace(CRESCENT, "Transfinite" => """
+            Point(11)={-1,0,2};Point(12)={0,0.5,2};Point(13)={1,0,2};Point(14)={0,0.45,2};Spline(11)={11,12,13};Spline(12)={11,14,13};
+            Curve Loop(11)={11,-12};Plane Surface(11)={11};Periodic Surface{11}={1} Translate{0,0,2};
+            Transfinite"""; count = 1)); A.mesh.generate(2)
+        @test counted() == (26, [4, 7, 4, 7], 18)
+        _, slaves, masters, _ = A.mesh.get_periodic_nodes(2, 11)
+        at(tag) = A.mesh.get_node(tag)[1]
+        @test length(slaves) == 11 && all(isapprox(at(s), at(m) + [0, 0, 2]; atol = 1e-7) for (s, m) in zip(slaves, masters))
+        # Like Gmsh, the nodes are listed along the halved Curve.
+        @test issorted(A.mesh.get_nodes(1, 2)[3]) && issorted(A.mesh.get_nodes(1, 2)[1])
+    end
+    for (text, curves) in (("Point(1)={0,0,0};Point(2)={1,1,0};Point(3)={1,0,0};Point(4)={0,1,0};" *
+            "Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1:4};Plane Surface(1)={1};", "1, 3"),
+            (SQUARE * "Point(7)={0.4,0.1,0,1};Point(8)={0.6,0.9,0,1};Line(6)={7,8};Transfinite Curve{6}=2;Curve{5,6} In Surface{1};", "5, 6"))
+        session(1; Algorithm = 6) do
+            geo(text)
+            @test_throws "Curves $curves of Surface[1] cross each other" A.mesh.generate(2)
+        end
+    end
+end
+
+# MeshAdapt gives up on a periodic face with triangles turned against its
+# normal; Gmsh then halves its whole boundary: 26 segments on the cone.
+@testset "a boundary halved for turned triangles" begin
+    for (build, size, segments, nodes) in ((() -> occ.add_cone(0, 0, 0, 0, 0, 1, .5, 0), 1e22, 52, 468),
+            (() -> occ.add_torus(0, 0, 0, 1, .1), .3, 62, 340))
+        session(size; Algorithm = 6, MeshSizeMin = size > 1 ? 0 : size) do
+            build(); occ.synchronize(); A.mesh.generate(2)
+            @test length(A.mesh.get_elements_by_type(1)[1]) == segments
+            @test abs(length(A.mesh.get_nodes()[1]) - nodes) <= nodes ÷ 50
+        end
+    end
+end
+
 end

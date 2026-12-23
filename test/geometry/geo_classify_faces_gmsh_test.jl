@@ -273,24 +273,37 @@ end
 # Gmsh rejects a chart with a triangle flattened to nothing, as the inner half
 # of a torus has around its hole, and splits the patch again. The torus was
 # left in 2 patches on which no mesh could be made.
-@testset "a torus splits in Gmsh's patches" begin
-    n, m = 16, 6
+function add_torus(n, m, r)
     nodes = Float64[]
     for i in 0:n-1, j in 0:m-1
-        s = 1 + 0.3cos(2pi * j / m)
-        append!(nodes, (s * cos(2pi * i / n), s * sin(2pi * i / n), 0.3sin(2pi * j / m)))
+        s = 1 + r * cos(2pi * j / m)
+        append!(nodes, (s * cos(2pi * i / n), s * sin(2pi * i / n), r * sin(2pi * j / m)))
     end
     at(i, j) = mod(i, n) * m + mod(j, m) + 1
     conn = Int[]
     for i in 0:n-1, j in 0:m-1
         append!(conn, (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i, j + 1)))
     end
+    API.model.add_discrete_entity(2, 1)
+    API.mesh.add_nodes(2, 1, collect(1:n*m), nodes)
+    API.mesh.add_elements(2, 1, [2], [collect(1:2n*m)], [conn])
+end
+
+@testset "a torus splits in Gmsh's patches" begin
+    n, m = 16, 6
     API.initialize()
     try
         API.option("General.Terminal", 0)
-        API.model.add_discrete_entity(2, 1)
-        API.mesh.add_nodes(2, 1, collect(1:n*m), nodes)
-        API.mesh.add_elements(2, 1, [2], [collect(1:2n*m)], [conn])
+        # METIS cuts along short edges: triangles of each patch, segments of
+        # each curve between them.
+        for (shape, patches, seams) in (((24, 8, 0.3), [98, 96, 93, 97], [9, 9, 10, 9]),
+                ((16, 6, 0.25), fill(48, 4), fill(6, 4)), ((9, 5, 0.5), [45, 45], [6, 5]))
+            API.clear(); add_torus(shape...)
+            API.mesh.classify_surfaces(pi, true, true, pi)
+            cells(d) = [length(only(API.mesh.get_elements(d, t)[2])) for (_, t) in API.model.get_entities(d)]
+            @test cells(2) == patches && cells(1) == seams
+        end
+        API.clear(); add_torus(n, m, 0.3)
         API.mesh.classify_surfaces(40 * pi / 180, true, true, pi)
         surfaces = [t for (_, t) in API.model.get_entities(2)]
         @test length(surfaces) == 12
