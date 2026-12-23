@@ -1007,8 +1007,7 @@ function _brep_extract(m::GeoModel,tag::Int,caller::AbstractString)
                             # arc-length `[t0,t1]` convention — restretch
                             # the trace to this edge's range.
                             e=edges[eidx]
-                            Δ=e.t1-e.t0
-                            pc=_occ_pcurve_reparam(pc,-e.t0/Δ,1.0/Δ)
+                            pc=_occ_pcurve_record_range(pc,e.t0,e.t1)
                         end
                     else
                         e=edges[eidx]
@@ -10192,7 +10191,8 @@ function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
                             push!(ids,efwd ? c : -c)
                             # stored pcurves are edge-parametrized — mirrored
                             # imprints negate their pcurve's parameter
-                            pcst=ar.neg ? _brep_flip_pc(ar.pc,caller) : ar.pc
+                            pcst=_brep_stored_pc(m,c,
+                        ar.neg ? _brep_flip_pc(ar.pc,caller) : ar.pc)
                             ent=get(pcdict,c,nothing)
                             if efwd
                                 if !(ent===nothing || ent.fwd===nothing)
@@ -10633,7 +10633,8 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                     # so the OCC occurrence orientation flips
                     efwd=ar.fwd ⊻ ar.neg
                     push!(ids,efwd ? c : -c)
-                    pcst=ar.neg ? _brep_flip_pc(ar.pc,caller) : ar.pc
+                    pcst=_brep_stored_pc(m,c,
+                        ar.neg ? _brep_flip_pc(ar.pc,caller) : ar.pc)
                     ent=get(pcdict,c,nothing)
                     if efwd
                         if !(ent===nothing || ent.fwd===nothing)
@@ -10757,6 +10758,17 @@ end
 # arc, a sphere's pole edge on the piece below it) moves its pcurve to `fwd`.
 _brep_pc_slot(e)=e.fwd===nothing ? (fwd=e.rev,rev=nothing) : e
 _brep_pc_slots(pcdict)=Dict{Int,NamedTuple}(c=>_brep_pc_slot(e) for (c,e) in pcdict)
+
+# An arc's trace as faces of `m` store it. A new face can use an operand's own
+# edge, and a line without a record is traced over [0,1] there, while the engine
+# runs it over its length: the trims of such a face came out stretched, and a
+# point next to it was taken to the wrong side.
+function _brep_stored_pc(m::GeoModel,c::Int,pc)
+    rec=get(m.curve_geometry,c,nothing)
+    rec===nothing || !hasproperty(rec,:occ) || return pc
+    _,t0,t1=_brep_edge_curve(m,c)
+    return _occ_pcurve_unit_range(pc,t0,t1)
+end
 
 # The surface record of a rebuilt face. A piece of a patch that covered its
 # whole knot domain (an untrimmed STEP face) is bounded by a section or an

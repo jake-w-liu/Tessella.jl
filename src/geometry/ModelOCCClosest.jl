@@ -60,6 +60,18 @@ end
 _occ_pcurve_unit_range(pc,t0::Float64,t1::Float64)=
     _occ_pcurve_reparam(pc,t0,t1-t0)
 
+# The inverse: a trace over `[0,1]` over the record range `[t0,t1]`. It divides
+# by the length, so a unit direction comes back exactly.
+function _occ_pcurve_record_range(pc,t0::Float64,t1::Float64)
+    neg=hasproperty(pc,:neg2d)
+    base=neg ? pc.neg2d[1] : pc
+    hasproperty(base,:lin2d) || return pc
+    o,d=base.lin2d
+    d=d./(t1-t0)
+    inner=(lin2d=(neg ? o.+t0.*d : o.-t0.*d,d),)
+    return neg ? (neg2d=(inner,),) : inner
+end
+
 function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
                                       seen::Set{UInt64},caller;
                                       snap::Union{Nothing,

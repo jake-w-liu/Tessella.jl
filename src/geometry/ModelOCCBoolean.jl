@@ -233,7 +233,21 @@ end
 
 # A face pcurve of a re-carried edge, on the edge's new parameter
 # (t' = t + shift).
+# A face's trace on scratch curve `ct`, whose edge is published, over that edge's
+# own range: a scratch line without a record is traced over [0,1], and a line
+# read back onto its operand's carrier starts elsewhere.
 function _model_occ_boolean_shift_pc(pub::_ModelOCCBooleanPub,ct::Int,entry)
+    rec=get(pub.sm.curve_geometry,ct,nothing)
+    if rec===nothing || !hasproperty(rec,:occ)
+        eid=pub.ids[(1,ct)]
+        edge=haskey(pub.staged,eid) ? pub.staged[eid] : pub.kernel.shapes[eid]
+        g=edge.geometry.geometry
+        f=entry.fwd===nothing ? nothing :
+            _occ_pcurve_record_range(entry.fwd,Float64(g.t0),Float64(g.t1))
+        r=entry.rev===nothing ? nothing :
+            _occ_pcurve_record_range(entry.rev,Float64(g.t0),Float64(g.t1))
+        return (fwd=f,rev=r)
+    end
     pub.carriers isa _ModelOCCBooleanCarriers || return entry
     shift=get(pub.carriers.shift,ct,0.0)
     shift==0.0 && return entry
@@ -2065,8 +2079,7 @@ function _occ_sheet_rep(m::GeoModel,tag::Int,caller)
                 erec=get(m.curve_geometry,ctag,nothing)
                 if erec===nothing || !hasproperty(erec,:occ)
                     e=edges[eidx]
-                    Δ=e.t1-e.t0
-                    pc=_occ_pcurve_reparam(pc,-e.t0/Δ,1.0/Δ)
+                    pc=_occ_pcurve_record_range(pc,e.t0,e.t1)
                 end
             else
                 e=edges[eidx]
@@ -3998,7 +4011,8 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                         ctag[emap[ar.key]]
                     efwd=ar.fwd ⊻ ar.neg
                     push!(ids,efwd ? c : -c)
-                    pcst=ar.neg ? _brep_flip_pc(ar.pc,caller) : ar.pc
+                    pcst=_brep_stored_pc(m,c,
+                        ar.neg ? _brep_flip_pc(ar.pc,caller) : ar.pc)
                     ent=get(pcdict,c,nothing)
                     if efwd
                         if !(ent===nothing || ent.fwd===nothing)
