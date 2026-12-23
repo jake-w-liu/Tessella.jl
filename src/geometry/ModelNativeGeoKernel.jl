@@ -560,6 +560,13 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
     stage.physical_tag_max=max(m.physical_tag_max,k.loop_max,k.shell_max,k.volume_max,
         _surface_loop_tag_max(m))
     stage.next_tag .= (k.point_max,k.curve_max,max(k.surface_max,m.next_tag[3]),m.next_tag[4])
+    # With `Geometry.CopyMeshingMethod` the copies enter the declared laws of
+    # the Curves and the attributes of the model's Surfaces.
+    stage.meshing.copy_method=m.meshing.copy_method
+    stage.meshing.transfinite_curves=k.transfinite_curves
+    for name in (:transfinite_surfaces,:recombine,:reverse,:algorithm,:size_from_boundary)
+        setfield!(stage.meshing,name,getfield(m.meshing,name))
+    end
     function point!(tag)
         p=get(k.points,tag,nothing)
         p===nothing && throw(ArgumentError("$caller: unknown built-in GEO Point[$tag]"))

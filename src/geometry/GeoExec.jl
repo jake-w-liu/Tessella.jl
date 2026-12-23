@@ -4675,6 +4675,7 @@ function _geo_shape_action!(m::GeoModel, name::AbstractString,
             Base.inferencebarrier(_geo_occ_finish!)(m,context)
             return NTuple{2,Int}[(d,t) for (d,t) in out]
         end
+        _geo_sync_copy_method!(m,context)
         out=try
             Base.inferencebarrier(duplicate_entities!)(m,kept;caller="$caller: Duplicata")
         catch err
@@ -5357,6 +5358,7 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
     # `bl_surface` spec carries the boundary-layer semantics.
     haskey(m.surface_types,tag) &&
         (m.surface_types[top]=m.surface_types[tag])
+    Model._copy_meshing_method!(m,2,tag,top)
     m.meshing.extrude[(2,top)]=params
     # `geo.Mode = COPIED_ENTITY` / `geo.Source = is` — the copy path
     # `MeshExtrudedSurface` takes, and the record `Mesh2DWithBoundaryLayers`
@@ -5757,6 +5759,7 @@ function _geo_exec_extrude_run!(m::GeoModel,entities,params,blmeta,delta,
         end
     end
     entities=kept
+    _geo_sync_copy_method!(m,context)
     if nvec==0
         # `BOUNDARY_LAYER` (`Extrude {shapes; params}`): upstream rejects it
         # in the parser action under OCC before `ExtrudeShapes` runs.
@@ -10863,6 +10866,13 @@ end
 # Generation-scoped `Mesh.*` options are upstream global CTX state read at
 # mesh time; mirror them into the model's meshing attributes before every
 # generation so `Mesh n` statements see the current option values.
+function _geo_sync_copy_method!(m::GeoModel,context::_GeoNumericContext)
+    m.meshing.copy_method=!iszero(_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Geometry",0,"CopyMeshingMethod"),0.0),
+        "execute_geo: Geometry.CopyMeshingMethod"))
+    return nothing
+end
+
 function _geo_sync_mesh_algorithms!(m::GeoModel,context::_GeoNumericContext)
     m.meshing.algorithm_2d=_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"Algorithm"),6.0),
@@ -10877,6 +10887,8 @@ function _geo_sync_mesh_algorithms!(m::GeoModel,context::_GeoNumericContext)
     m.meshing.refine_steps=_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"RefineSteps"),10.0),
         "execute_geo: Mesh.RefineSteps")
+    m.meshing.allow_swap_angle=something(
+        _geo_option_number(context,"Mesh",0,"AllowSwapAngle"),10.0)
     m.meshing.check_surface_normal_validity=!iszero(_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"CheckSurfaceNormalValidity"),1.0),
         "execute_geo: Mesh.CheckSurfaceNormalValidity"))

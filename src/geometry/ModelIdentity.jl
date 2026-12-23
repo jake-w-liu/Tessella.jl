@@ -663,6 +663,7 @@ function _model_identity_meshing(
     migrated.lc_extend_from_boundary=attributes.lc_extend_from_boundary
     migrated.algorithm_switch_on_failure=attributes.algorithm_switch_on_failure
     migrated.refine_steps=attributes.refine_steps
+    migrated.allow_swap_angle=attributes.allow_swap_angle
     migrated.check_surface_normal_validity=attributes.check_surface_normal_validity
     migrated.cross_field_closest_point=attributes.cross_field_closest_point
     migrated.algorithm_2d=attributes.algorithm_2d

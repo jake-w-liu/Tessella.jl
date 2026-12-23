@@ -316,7 +316,7 @@ end
 # store. The higher-dimensional generator must not read a live API session.
 function _model_generation_settings(settings,order;optimize_pyramids=0.0)
     return (;algorithm_switch_on_failure=settings.algorithm_switch_on_failure,
-        refine_steps=settings.refine_steps,
+        refine_steps=settings.refine_steps,allow_swap_angle=settings.allow_swap_angle,
         check_surface_normal_validity=settings.check_surface_normal_validity,
         cross_field_closest_point=settings.cross_field_closest_point,
         algorithm_2d=settings.algorithm_2d,algorithm_3d=settings.algorithm_3d,

@@ -88,6 +88,8 @@ ST(2,-1,0, 2,2,0, -1,2,0){0.1,0.1,0.1};
         @test readback("Mesh.RandomFactor",["-rand","0.5"])==0.5
         @test readback("Mesh.SmoothRatio",["-smooth_ratio","2.2"])==2.2
         @test readback("Mesh.SmoothRatio",["-smoothRatio","2.5"])==2.5
+        @test readback("Mesh.AllowSwapAngle",["-swapangle","20"])==20.0
+        @test readback("Geometry.ScalingFactor",["-scale","2"])==2.0
         @test readback("Mesh.IgnorePeriodicity",["-ignore_periodicity"])==1.0
         @test readback("Mesh.IgnorePeriodicity",["-ignorePeriodicity"])==1.0
         @test readback("Mesh.MeshSizeFromCurvatureIsotropic",

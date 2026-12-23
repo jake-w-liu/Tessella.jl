@@ -118,6 +118,7 @@ function _gmsh_meshadapt_cells!(m::GeoModel,tag::Int,bds,node::Vector{Int},owner
     face=Mesh2D._GmshMeshAdaptFace(;lift,bgm=background,project=projection,plane,discrete,
         extend=extend>0 || extend==-2,curvature=options.from_curvature>0,
         from_points=options.from_points,domain,far,
+        swap_angle=m.meshing.allow_swap_angle,
         normal=m.meshing.check_surface_normal_validity ? normal : nothing)
     steps=m.meshing.refine_steps
     Mesh2D._gmsh_bds_refine!(bds,face,steps,true)

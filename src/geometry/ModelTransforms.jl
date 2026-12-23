@@ -1651,6 +1651,7 @@ function _duplicate_curve!(m::GeoModel, src::Int, caller; reversed::Bool=false,
     src in m.meshing.degenerated && push!(m.meshing.degenerated,t)
     haskey(m.curve_types,src) && (m.curve_types[t]=m.curve_types[src])
     geometry===nothing || (m.curve_geometry[t]=geometry)
+    occ===nothing && _copy_meshing_method!(m,1,src,t;reversed)
     !reversed && occ!==nothing && memo!==nothing && (memo[2][src]=t)
     return t
 end
@@ -1696,6 +1697,7 @@ function _duplicate_surface!(m::GeoModel, src::Int, caller, memo=nothing)
                 for (c,pc) in geometry.pcurves),)))
         m.surface_geometry[t]=geometry
     end
+    occ || _copy_meshing_method!(m,2,src,t)
     occ && memo!==nothing && (memo[3][src]=t)
     return t
 end
@@ -1724,7 +1726,51 @@ function _duplicate_volume!(m::GeoModel, src::Int, caller, memo=nothing)
     haskey(m.spheres,src) && (m.spheres[t]=m.spheres[src])
     haskey(m.cones,src) && (m.cones[t]=m.cones[src])
     haskey(m.booleans,src) && (m.booleans[t]=m.booleans[src])
+    occ || _copy_meshing_method!(m,3,src,t)
     return t
+end
+
+# With `Geometry.CopyMeshingMethod` a copy in the built-in kernel takes the
+# meshing method of its original as in Gmsh's `CopyCurve`, `CopySurface` and
+# `CopyVolume`: not the corners, the arrangement and the smoothing of a
+# transfinite entity.
+function _copy_meshing_method!(m::GeoModel,dim::Int,src::Int,copy::Int;reversed::Bool=false)
+    meshing=m.meshing
+    meshing.copy_method || return nothing
+    if dim==1
+        law=get(meshing.transfinite_curves,src,nothing)
+        # Gmsh refines the copy of a reversed Curve at the wrong end. Here the
+        # nodes of the copy are the copies of the nodes.
+        law===nothing || (meshing.transfinite_curves[copy]=
+            reversed ? merge(law,(reversed=!law.reversed,)) : law)
+        reversed || _copy_entry!(meshing.reverse,(1,src),(1,copy))
+    elseif dim==2
+        law=get(meshing.transfinite_surfaces,src,nothing)
+        if law!==nothing
+            isempty(law.corners) ||
+                @warn "Only automatic transfinite surface specifications can be copied"
+            meshing.transfinite_surfaces[copy]=(arrangement=:left,corners=Int[])
+        end
+        for entries in (meshing.recombine,meshing.reverse,meshing.algorithm,
+                        meshing.size_from_boundary)
+            _copy_entry!(entries,(2,src),(2,copy))
+        end
+    else
+        corners=get(meshing.transfinite_volumes,src,nothing)
+        if corners!==nothing
+            isempty(corners) ||
+                @warn "Only automatic transfinite volume specifications can be copied"
+            meshing.transfinite_volumes[copy]=Int[]
+        end
+        src in meshing.quad_tri && push!(meshing.quad_tri,copy)
+        _copy_entry!(meshing.recombine,(3,src),(3,copy))
+    end
+    return nothing
+end
+
+function _copy_entry!(entries,src,copy)
+    haskey(entries,src) && (entries[copy]=entries[src])
+    return nothing
 end
 
 # ── Extrude ────────────────────────────────────────────────────────────────
@@ -2170,6 +2216,7 @@ function _extrude_surface!(m::GeoModel, is::Int, spec,
     haskey(m.surface_geometry,tag) &&
         (m.surface_geometry[top]=_extrude_occ_surface_transform(
             m.surface_geometry[tag],spec,caller,"Surface[$top]"))
+    _occ_surface_entity(m,tag) || _copy_meshing_method!(m,2,tag,top)
     if params!==nothing
         m.meshing.extrude[(2,top)]=params
         # `geo.Mode = COPIED_ENTITY` / `geo.Source = is` — the copy path

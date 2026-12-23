@@ -8,7 +8,6 @@
 # of the Mesh and Geometry tables, or that `_SILENT_OPTIONS` has them.
 const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "General.ExpertMode"=>"circle and ellipse arcs greater than Pi are refused",
-    "Geometry.CopyMeshingMethod"=>"copies do not take the meshing constraints of their originals",
     "Geometry.ExactExtrusion"=>"extruded entities follow the extrusion",
     "Geometry.OCCAutoEmbed"=>"internal entities are always embedded",
     "Geometry.OCCAutoFix"=>"new entities are always oriented",
@@ -29,7 +28,6 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Geometry.PipeDefaultTrihedron"=>"pipes always use the discrete trihedron",
     "Geometry.ReparamOnFaceRobust"=>"there is one projection algorithm",
     "Geometry.ToleranceBoolean"=>"Booleans have their own tolerances",
-    "Mesh.AllowSwapAngle"=>"MeshAdapt always swaps edges up to 10 degrees",
     "Mesh.AngleToleranceFacetOverlap"=>"boundary recovery always uses the default",
     "Mesh.CgnsConstructTopology"=>"call create_topology after reading",
     "Mesh.CgnsExportCPEX0045"=>"high-order CGNS files use the standard layout",

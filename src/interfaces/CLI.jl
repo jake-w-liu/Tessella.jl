@@ -141,6 +141,10 @@ const _NUMERIC_FLAGS=Dict(
     "-aniso_max"=>("Mesh.AnisoMax",:finite),
     "-anisoMax"=>("Mesh.AnisoMax",:finite),
     "-rand"=>("Mesh.RandomFactor",:finite),
+    "-swapangle"=>("Mesh.AllowSwapAngle",:finite),
+    # `-scale` multiplies the coordinates and mesh sizes of the Points of a
+    # script; `-meshscale` below only the coordinates in the saved mesh.
+    "-scale"=>("Geometry.ScalingFactor",:finite),
     "-smooth_ratio"=>("Mesh.SmoothRatio",:finite),
     "-smoothRatio"=>("Mesh.SmoothRatio",:finite),
     "-epslc1d"=>("Mesh.LcIntegrationPrecision",:positive),
@@ -156,7 +160,7 @@ const _NUMERIC_FLAGS=Dict(
     "-nt"=>("General.NumThreads",:nonnegint),
     # `-meshscale` stores `Mesh.ScalingFactor` — applied to node coordinates
     # at export by every mesh writer upstream (`CreateFile.cpp` passes it to
-    # writeMSH/writeSTL/writeVTK/…). Upstream `-scale` is a different option.
+    # writeMSH/writeSTL/writeVTK/…).
     "-meshscale"=>("Mesh.ScalingFactor",:finite))
 
 # Valueless flags that store `1` into the given numeric option.
@@ -320,17 +324,6 @@ end
 # loud rejection naming the missing functionality instead of falling into the
 # generic "unsupported flag" error (which stays for genuinely unknown words).
 const _REJECTED_FLAGS=Dict{String,String}(
-    # `Mesh.AllowSwapAngle` is consumed upstream only by the BDS
-    # discrete-surface edge-swap pass (meshGFaceBDS edgeSwapTest), which
-    # Tessella's surface pipelines do not expose.
-    "-swapangle"=>"BDS surface edge-swap optimization (Mesh.AllowSwapAngle) is not implemented",
-    # Upstream `-scale` stores `Geometry.ScalingFactor`, which multiplies the
-    # coordinates and mesh size of every built-in `Point` as it is defined, so
-    # size fields and global size bounds keep their values; `-meshscale`
-    # (Mesh.ScalingFactor) scales only the saved coordinates.
-    "-scale"=>"geometry scaling of built-in points and sizes (Geometry.ScalingFactor) " *
-        "is not implemented; -meshscale scales the saved mesh",
-
     "-numsubedges"=>"high-order element display subdivision is GUI-only",
     # Upstream `-debugSurface` restricts surface meshing to a tagged face and
     # dumps `debugSurface.brep`; a diagnostic-only debug knob.

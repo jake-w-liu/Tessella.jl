@@ -376,8 +376,7 @@ end
         # Flags that stay rejected keep an informative upstream-accurate
         # message naming the absent producer. `-match` is implemented
         # (Geometry.MatchGeomAndMesh → GeomMeshMatcher::match).
-        for (flag,fragment) in (("-swapangle","edge-swap"),
-                                ("-watch","GUI"),
+        for (flag,fragment) in (("-watch","GUI"),
                                 ("-debugSurface","debugSurface.brep"))
             err=try
                 Tessella.CLI.main([square_geo,"-2","-o",square_msh,flag])

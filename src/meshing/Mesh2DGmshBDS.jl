@@ -449,6 +449,7 @@ Base.@kwdef struct _GmshMeshAdaptFace{L,B,P,N}
     extend::Bool
     curvature::Bool=false
     from_points::Bool=true
+    swap_angle::Float64=10.0
     normal::N=nothing
     domain::Vector{NTuple{2,Float64}}=NTuple{2,Float64}[]
     far::NTuple{2,Float64}=(0.0,0.0)
@@ -634,7 +635,7 @@ function _gmsh_bds_split_pass!(m::_GmshBDS,face,MAXE)
 end
 
 function _gmsh_bds_swap_pass!(m::_GmshBDS,face)
-    threshold=cos(10.0*pi/180.0)
+    threshold=cos(face.swap_angle*pi/180.0)
     count=0
     original=length(m.edges)
     index=1

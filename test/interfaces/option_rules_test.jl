@@ -330,6 +330,69 @@ end
     end
 end
 
+# The numbers of cells that Gmsh puts on the copies, without and with
+# Geometry.CopyMeshingMethod.
+@testset "copies take the meshing method of their originals" begin
+    square = """
+        Point(1)={0,0,0,.5};Point(2)={1,0,0,.5};Point(3)={1,1,0,.5};Point(4)={0,1,0,.5};
+        Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};
+        """
+    grid = "Transfinite Curve{1,3}=5;Transfinite Curve{2,4}=4;Transfinite Surface{1}"
+    copied = "Translate{0,0,3}{Duplicata{Surface{1};}}"
+    cube = "Extrude{0,0,1}{Surface{1};}Transfinite Curve{:}=4;Transfinite Surface{:};"
+    cells(dim,tag) = sum(length,gmsh.model.mesh.getElements(dim,tag)[2];init=0)
+    quads(tag) = length(gmsh.model.mesh.getElementsByType(3,tag)[1])
+    warned(log) = count(contains("specifications can be copied"),log)
+    session() do
+        for (text,dim,copy,kept,given,recombined,warnings) in [
+                ("Transfinite Curve{1}=8;Translate{0,0,1}{Duplicata{Curve{1};}}",1,5,2,7,false,0),
+                (grid*";Recombine Surface{1};"*copied,2,5,14,12,true,0),
+                (grid*"={1,2,3,4};"*copied,2,5,14,24,false,1),
+                (grid*" Alternate;Smoother Surface{1}=5;"*copied,2,5,14,24,false,0),
+                ("MeshAlgorithm Surface{1}=1;MeshSizeFromBoundary Surface{1}=0;"*copied,2,5,14,8,false,0),
+                (cube*"Transfinite Volume{1};Recombine Surface{:};Translate{0,0,3}{Duplicata{Volume{1};}}",3,27,100,27,false,0),
+                ("Transfinite Curve{1}=8;Extrude{0,0,1}{Curve{1};}",2,8,25,28,false,0),
+                (grid*";Recombine Surface{1};Extrude{0,0,1}{Surface{1};}",2,26,14,12,true,0)]
+            for option in (0,1)
+                script("Geometry.CopyMeshingMethod=$option;\n"*square*text*"\n") do path
+                    log = messages(()->API.open(path))
+                    @test warned(log) == option*warnings
+                end
+                gmsh.model.mesh.generate(dim)
+                @test cells(dim,copy) == (option==0 ? kept : given)
+                dim==2 && @test quads(copy) == (recombined && option==1 ? given : 0)
+            end
+        end
+    end
+    # The same through the API: the copies keep their laws when the geometry is
+    # synchronized again.
+    session() do
+        geo = gmsh.model.geo;gmsh.option.setNumber("Geometry.CopyMeshingMethod",1)
+        for make in (s->geo.translate(geo.copy([(2,s)]),0,0,1),s->geo.extrude([(2,s)],0,0,1))
+            gmsh.model.add("copy")
+            p = [geo.addPoint(x,y,0,.5) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+            l = [geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4]
+            s = geo.addPlaneSurface([geo.addCurveLoop(l)])
+            for (curve,nodes) in zip(l,(6,4,6,4));geo.mesh.setTransfiniteCurve(curve,nodes,"Progression",1.4);end
+            geo.mesh.setTransfiniteSurface(s,"Right");geo.mesh.setRecombine(2,s)
+            make(s);geo.synchronize();geo.synchronize();gmsh.model.mesh.generate(2)
+            @test [cells(1,tag) for tag in 6:9] == [5,3,5,3]
+            @test quads(last(gmsh.model.getEntities(2))[2]) == 15
+        end
+    end
+    # Gmsh puts the small segments at the other end for the copy of a Curve
+    # that is used against its direction.
+    session() do
+        script("Geometry.CopyMeshingMethod=1;\n"*square*
+               "Transfinite Curve{1}=6 Using Progression 1.5;Extrude{0,0,1}{Curve{-1};}\n") do path
+            API.open(path)
+        end
+        gmsh.model.mesh.generate(1)
+        nodes(curve) = sort(gmsh.model.mesh.getNodes(1,curve)[2][1:3:end])
+        @test nodes(5) ≈ nodes(1) atol=1e-12
+    end
+end
+
 @testset "statistics are computed" begin
     session() do
         @test gmsh.option.getNumber("General.MaxX") == 0

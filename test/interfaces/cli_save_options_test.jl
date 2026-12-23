@@ -266,17 +266,22 @@ end
         # spellings on one option reject like the parametric pair.
         @test occursin("duplicate or conflicting",
             _errtext(()->main([geo,"-2","-save_topology","-save_entities"])))
-        # Options whose only documented consumers are absent upstream
-        # backends still reject — the rejection names the missing feature.
-        for flag in ("-swapangle",)
-            @test occursin("not implemented",
-                _errtext(()->main([geo,"-2",flag,"1"])))
+    end
+end
+
+# `-scale` multiplies the points of the script and their sizes, `-meshscale`
+# the saved coordinates: only the first refines a mesh of a given size.
+@testset "scale of the geometry and of the mesh" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"sq.geo");out=joinpath(dir,"sq.msh");write(geo,_SQUARE_GEO)
+        for (flags,nodes) in ((String[],5),(["-scale","2"],5),(["-meshscale","2"],5),
+                              (["-clmax",".3"],30),(["-scale","2","-clmax",".3"],75),
+                              (["-meshscale","2","-clmax",".3"],30))
+            main([geo;"-2";flags;"-o";out])
+            mesh=read_msh(out).mesh
+            @test size(mesh.coords,2)==nodes
+            @test maximum(mesh.coords)==(any(contains("scale"),flags) ? 2 : 1)
         end
-        # Upstream `-scale` sets Geometry.ScalingFactor (built-in points and
-        # their sizes), not Mesh.ScalingFactor: with a fixed MeshSizeMax Gmsh
-        # 4.15.2 refines the scaled square, so -meshscale cannot stand in.
-        @test occursin("Geometry.ScalingFactor",
-            _errtext(()->main([geo,"-2","-scale","2"])))
     end
 end
 

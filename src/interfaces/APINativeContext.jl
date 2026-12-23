@@ -86,8 +86,14 @@ function _native_geo_dim_tags(dim_tags,caller)
     return out
 end
 
-function _native_geo_publish_locked!(m::GeoModel)
+function _native_geo_copy_settings_locked!(m::GeoModel)
     m.old_newreg=!iszero(OPTIONS["Geometry.OldNewReg"])
+    m.meshing.copy_method=!iszero(OPTIONS["Geometry.CopyMeshingMethod"])
+    return nothing
+end
+
+function _native_geo_publish_locked!(m::GeoModel)
+    _native_geo_copy_settings_locked!(m)
     Model._native_geo_kernel_synchronize!(m;
         context_lc=NATIVE_CONTEXT_LC[],geometry_tolerance=OPTIONS["Geometry.Tolerance"])
     return nothing
@@ -96,9 +102,9 @@ end
 function _native_geo_copy(dim_tags)
     caller="API.model.geo.copy"
     entities=_native_geo_dim_tags(dim_tags,caller)
-    return lock(STATE_LOCK) do
+    return _session_call() do
         m=_model_locked()
-        m.old_newreg=!iszero(OPTIONS["Geometry.OldNewReg"])
+        _native_geo_copy_settings_locked!(m)
         Model._native_geo_kernel_copy!(m,entities,caller)
     end
 end
@@ -121,6 +127,8 @@ function _native_geo_after_sweep_locked!(m::GeoModel,points_before,curves_before
     isempty(removed) || Model._native_geo_kernel_rewire!(m)
     for tag in sort!(collect(setdiff(keys(m.curves),curves_before)))
         haskey(kernel.curves,tag) || Model._native_geo_kernel_admit_curve!(m,tag)
+        law=get(m.meshing.transfinite_curves,tag,nothing)
+        law===nothing || Model._native_geo_kernel_declare_transfinite!(m,tag,law)
     end
     kernel.surface_max=max(kernel.surface_max,m.next_tag[3])
     kernel.volume_max=max(kernel.volume_max,m.next_tag[4])
@@ -154,7 +162,7 @@ end
 function _native_geo_sweep(kind::Symbol,dim_tags,arguments;numElements=Int[],
                            heights=Float64[],recombine=false,caller)
     entities=_native_geo_dim_tags(dim_tags,caller)
-    return lock(STATE_LOCK) do
+    return _session_call() do
         m=_model_locked()
         _native_geo_publish_locked!(m)
         params=Model._model_occ_sweep_mesh_params(numElements,heights,recombine,caller)
@@ -200,7 +208,7 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
         "$caller: heights must have one entry per numElements layer"))
     params=(layers=layers,heights=hs,scale_last=false,recombine=recombine,
             quad_to_tri=:none,recomb_laterals=false)
-    return lock(STATE_LOCK) do
+    return _session_call() do
         m=_model_locked()
         _native_geo_publish_locked!(m)
         points_before=Set(keys(m.points));curves_before=Set(keys(m.curves))

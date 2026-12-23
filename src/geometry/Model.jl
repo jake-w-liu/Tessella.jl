@@ -486,9 +486,11 @@ mutable struct ModelMeshingAttributes
     # curved face whose Delaunay-family mesh fails isMeshValid is remeshed
     # with MeshAdapt.
     algorithm_switch_on_failure::Bool
-    # `Mesh.RefineSteps`, the passes of MeshAdapt, and
+    # `Mesh.RefineSteps`, the passes of MeshAdapt, `Mesh.AllowSwapAngle`, the
+    # largest angle in degrees between two triangles whose edge it swaps, and
     # `Mesh.CheckSurfaceNormalValidity`, its repair of folded triangles.
     refine_steps::Int
+    allow_swap_angle::Float64
     check_surface_normal_validity::Bool
     # `Mesh.CrossFieldClosestPoint`: how algorithm 8 finds its directions.
     cross_field_closest_point::Bool
@@ -540,6 +542,8 @@ mutable struct ModelMeshingAttributes
     # The principal curvature vectors that `classify_surfaces!` found at the
     # nodes of the discrete Surfaces, by position (`GModel::getCurvatures`).
     discrete_curvatures::Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}
+    # `Geometry.CopyMeshingMethod`, set where built-in entities are copied.
+    copy_method::Bool
 end
 
 ModelMeshingAttributes() = ModelMeshingAttributes(
@@ -582,6 +586,7 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     1,
     true,
     10,
+    10.0,
     true,
     true,
     6,
@@ -600,7 +605,7 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     Any[],
     Dict{Int,_ModelBoundaryLayerField}(),
     Dict{Int,Set{NTuple{3,Float64}}}(),
-    Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}())
+    Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}(),false)
 
 Base.:(==)(a::ModelMeshingAttributes,b::ModelMeshingAttributes)=
     all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelMeshingAttributes))

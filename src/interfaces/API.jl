@@ -2797,6 +2797,7 @@ function _generation_meshing_options(order::Int)
         algorithm_3d=Int(OPTIONS["Mesh.Algorithm3D"]),
         algorithm_switch_on_failure=!iszero(OPTIONS["Mesh.AlgorithmSwitchOnFailure"]),
         refine_steps=Int(OPTIONS["Mesh.RefineSteps"]),
+        allow_swap_angle=OPTIONS["Mesh.AllowSwapAngle"],
         check_surface_normal_validity=!iszero(OPTIONS["Mesh.CheckSurfaceNormalValidity"]),
         cross_field_closest_point=!iszero(OPTIONS["Mesh.CrossFieldClosestPoint"]),
         flexible_transfinite=!iszero(OPTIONS["Mesh.FlexibleTransfinite"]),
@@ -2825,6 +2826,7 @@ function _apply_generation_meshing_options!(m::GeoModel,settings)
     m.meshing.algorithm_3d=settings.algorithm_3d
     m.meshing.algorithm_switch_on_failure=settings.algorithm_switch_on_failure
     m.meshing.refine_steps=settings.refine_steps
+    m.meshing.allow_swap_angle=settings.allow_swap_angle
     m.meshing.check_surface_normal_validity=settings.check_surface_normal_validity
     m.meshing.cross_field_closest_point=settings.cross_field_closest_point
     m.meshing.flexible_transfinite=settings.flexible_transfinite
