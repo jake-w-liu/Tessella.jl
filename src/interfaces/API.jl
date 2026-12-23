@@ -117,7 +117,8 @@ using ..MeshFunctionSpaces: MeshFunctionSpaces, mesh_basis_functions,
                             mesh_number_of_orientations
 using ..Elements: msh_spec, msh_type, msh_properties, MixedMesh,
                   MixedElementBlock, ElementBlock, SpecialElementBlock,
-                  msh_dimension, MSH_CATALOG, _tri_monomials, _qua_monomials
+                  msh_dimension, MSH_CATALOG, _tri_monomials, _qua_monomials,
+                  _mixed_reverse_permutation
 using ..Refine: Refine, refine_uniform
 using ..Transform: affine_transform, _transform_gmsh_affine, _determinant_sign
 using ..Optimize: _laplacian_smooth_tri_cache
@@ -264,6 +265,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     # Gmsh's default: partitioning builds the partition entities' topology.
     "Mesh.PartitionCreateTopology"=>1.0,
     "Mesh.PartitionTopologyFile"=>0.0,
+    "Mesh.PartitionSplitMeshFiles"=>0.0,
     # Upstream `partitionCreatePhysicals` defaults on: partition entities gain
     # `_part{..}_physical{X}_dim{d}` named groups (see `_partition_create_physicals!`).
     "Mesh.PartitionCreatePhysicals"=>1.0,
@@ -1072,7 +1074,8 @@ function option(name::AbstractString, value::Real)
                         "General.Terminal","General.Verbosity","General.NumThreads",
                         # Flags whose default is 0 (`opt_geometry_match_geom_and_mesh`,
                         # `opt_mesh_partition_topology_file` store `(int)val`).
-                        "Geometry.MatchGeomAndMesh","Mesh.PartitionTopologyFile")
+                        "Geometry.MatchGeomAndMesh","Mesh.PartitionTopologyFile",
+                        "Mesh.PartitionSplitMeshFiles")
             # Gmsh stores `(int)val` — truncation, not a 0/1 restriction.
             v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
             key=="Mesh.Algorithm3D" && v==2 && (v=1.0)
@@ -10059,6 +10062,7 @@ include("APINativeRecombine.jl")
 include("APINativeRecombineViews.jl")
 include("APINativeViewPartition.jl")
 include("APINativeViewWriter.jl")
+include("APIPartitionFiles.jl")
 include("APIModelExport.jl")
 include("APIModelImport.jl")
 include("APIModelMerge.jl")

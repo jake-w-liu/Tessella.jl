@@ -117,9 +117,8 @@ end
             @test first(family_cells(3,-1,4))==UInt64[501,502,502,501]
             A.model.set_current("two tets")
             A.option("Mesh.MshFileVersion",2.2)
-            protected=joinpath(directory,"unsupported.msh");write(protected,"retained")
-            @test_throws ArgumentError A.view.write(view,protected)
-            @test read(protected,String)=="retained"
+            path=joinpath(directory,"parts.msh");A.view.write(view,path);lines=readlines(path)
+            @test "1 4 5 101 11 2 1 -2 1 3 2 4" in lines && "2 4 5 202 22 2 2 -1 1 2 3 5" in lines
         end
         A.mesh.unpartition()
         @test A.model.get_number_of_partitions()==0 && A.model.get_entities()==[(3,11),(3,22)]

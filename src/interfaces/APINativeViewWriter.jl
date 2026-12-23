@@ -144,7 +144,7 @@ function _native_view_writer_section(view,key;scheme::Bool,name=view.name)
         row_nodes,UInt64[],nodal,values,4;logical_extent=context.extent)
 end
 
-function _native_view_writer_rows(section,node_map,element_map;binary::Bool)
+function _native_view_writer_rows(section,node_map,element_map,row_orders;binary::Bool)
     Elements._msh_uid_validate(section)
     mapping=section.name=="NodeData" ? node_map : element_map
     io=IOBuffer()
@@ -153,6 +153,8 @@ function _native_view_writer_rows(section,node_map,element_map;binary::Bool)
     println(io,length(section.reals));foreach(value->@printf(io,"%.16g\n",value),section.reals)
     println(io,length(section.header));foreach(value->println(io,value),section.header)
     offset=1;components=Int(section.header[2])
+    values=section.name=="ElementNodeData" ? Elements._v2_ordered_values(section.tags,
+        section.row_nodes,section.values,components,row_orders) : section.values
     for row in eachindex(section.tags)
         uid=section.tags[row]
         if !haskey(mapping,uid)
@@ -165,11 +167,11 @@ function _native_view_writer_rows(section,node_map,element_map;binary::Bool)
                 "model view writer: binary data UID exceeds Int32"))
             write(io,Int32(emitted))
             section.name=="ElementNodeData" && write(io,Int32(nodes))
-            write(io,@view(section.values[offset:offset+width-1]))
+            write(io,@view(values[offset:offset+width-1]))
         else
             print(io,emitted)
             section.name=="ElementNodeData" && print(io,' ',nodes)
-            for value in @view(section.values[offset:offset+width-1]);@printf(io," %.16g",value);end
+            for value in @view(values[offset:offset+width-1]);@printf(io," %.16g",value);end
             println(io)
         end
         offset+=width
@@ -252,9 +254,7 @@ function _native_view_writer_scheme(mesh;types=nothing,kind=nothing)
     return take!(io)
 end
 
-function _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists)
-    mesh.partition_data===nothing || version==4.1 || throw(ArgumentError(
-        "model view writer: partition and ghost metadata require MSH 4.1"))
+function _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists,v2)
     println(io,"\$MeshFormat");println(io,version," 0 8");println(io,"\$EndMeshFormat")
     Elements._write_mixed_physical_names(io,names,true)
     data=mesh.entity_data
@@ -304,19 +304,11 @@ function _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists)
             end
         end
     end
-    println(io,"\$EndNodes\n\$Elements")
+    println(io,"\$EndNodes")
     if version==2.2
-        cell_count=Elements._assert_mixed_structure(mesh,"model view writer")
-        println(io,cell_count);order,emitted=Elements._mixed_v2_order(mesh)
-        ids=Elements._v2_entity_ids(mesh)
-        for ref in order
-            block=mesh.blocks[ref.block];column=ref.cell
-            owner=Elements._v2_cell_entity(mesh,ids,ref.block,column)
-            print(io,emitted[ref.block][column],' ',block.msh," 2 ",block.tags[column],' ',owner)
-            for node in block.nodes[:,column];print(io,' ',node);end
-            println(io)
-        end
+        Elements._write_v2_elements(io,mesh,v2,false)
     else
+        println(io,"\$Elements")
         runs=Elements._mixed_metadata_element_runs(mesh,data)
         tags=UInt64[uid for block in data.external_element_tags for uid in block]
         println(io,length(runs),' ',length(tags),' ',minimum(tags;init=typemax(UInt64)),' ',maximum(tags;init=UInt64(0)))
@@ -330,8 +322,8 @@ function _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists)
                 println(io)
             end
         end
+        println(io,"\$EndElements")
     end
-    println(io,"\$EndElements")
     (version==4.1 && mesh.partition_data!==nothing) && Elements._write_mixed_ghost_elements(io,
         mesh.partition_data,reduce(vcat,data.external_element_tags;init=UInt64[]),false,true)
     return nothing
@@ -348,14 +340,17 @@ function _native_view_writer_payload(view,group,mesh;version,binary::Bool,save_m
     source_nodes=data.external_node_tags
     source_cells=UInt64[uid for tags in data.external_element_tags for uid in tags]
     node_map=Dict(uid=>uid for uid in source_nodes);element_map=Dict(uid=>uid for uid in source_cells)
-    # Only the binary MSH2 mesh writer expands physical memberships. Share
-    # its layout so those extra records also shift the following view rows.
-    v2=save_mesh && binary && version==2.2 ? Elements._mixed_v2_layout(mesh,false) : nothing
-    if save_mesh && version==2.2
+    group_lists=save_mesh && (version==2.2 || _model_has_reversed_member(group.slot.model)) ?
+        _model_export_group_lists(group.slot.model) : nothing
+    # An MSH 2.2 mesh numbers its records anew: one for each group of a cell.
+    # A cell between partitions has none.
+    v2=save_mesh && version==2.2 ? Elements._mixed_v2_layout(mesh,false,group_lists) : nothing
+    row_orders=v2===nothing ? Dict{UInt64,Vector{Int}}() : Elements._v2_row_orders(mesh,v2)
+    if v2!==nothing
         node_map=Dict(uid=>UInt64(i) for (i,uid) in enumerate(source_nodes))
-        emitted=binary ? v2.write_tags : last(Elements._mixed_v2_order(mesh))
-        element_map=Dict(uid=>emitted[bi][column] for (bi,tags) in enumerate(data.external_element_tags)
-            for (column,uid) in enumerate(tags))
+        element_map=Dict(uid=>v2.write_tags[bi][column] for (bi,tags) in
+            enumerate(data.external_element_tags) for (column,uid) in enumerate(tags)
+            if v2.write_tags[bi][column]!=0)
     end
     if lookup!==nothing
         if view.model_kind=="NodeData"
@@ -367,14 +362,12 @@ function _native_view_writer_payload(view,group,mesh;version,binary::Bool,save_m
     io=IOBuffer()
     if save_mesh
         names=Elements._copy_physical_names(mesh.physical_names,"model view writer")
-        group_lists=version==4.1 && _model_has_reversed_member(group.slot.model) ?
-            _model_export_group_lists(group.slot.model) : nothing
         group_lists===nothing || merge!(names,group_lists.names)
         Elements._assert_mixed_msh_format(mesh,version,binary)
         if !binary
-            _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists)
+            _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists,v2)
         elseif version==2.2
-            Elements._write_mixed_v2_binary(io,mesh,names,true,nothing,v2)
+            Elements._write_mixed_v2(io,mesh,names,true,nothing,v2,true)
         else
             Elements._write_mixed_v4_binary(io,mesh,names,true,nothing,true,group_lists)
             mesh.partition_data===nothing || Elements._write_mixed_ghost_elements(io,
@@ -387,7 +380,7 @@ function _native_view_writer_payload(view,group,mesh;version,binary::Bool,save_m
     end
     write(io,interpolation)
     for section in sections
-        result=_native_view_writer_rows(section,node_map,element_map;binary)
+        result=_native_view_writer_rows(section,node_map,element_map,row_orders;binary)
         write(io,result.bytes)
         result.error===nothing || return (bytes=take!(io),error=result.error)
     end

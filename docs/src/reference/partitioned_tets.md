@@ -32,8 +32,13 @@ describes shared surfaces and the treatment of coincident cells.
 neighboring cells through ghost entities. The owned mesh holds a single
 copy of each material cell. Ghost records reference the same element tags.
 
-Choose MSH4 for partition entities, parents and ghost records. With the
-CLI's `-part_split` option, MSH4 files include the shared interfaces when
-topology is enabled. Split MSH2 files store the owner and negative ghost
-destinations in each owned element's tags. They omit generated interface
-cells. Use `API.open` to import MSH2 partition tags into a session.
+Choose MSH4 for partition entities, parents and ghost records. MSH2 files
+store the owner and negative ghost destinations in each element's tags. They
+omit generated interface cells. Use `API.open` to import MSH2 partition tags
+into a session.
+
+`Mesh.PartitionSplitMeshFiles = 1`, or the CLI's `-part_split` option, writes
+`<name>_1.msh`, `<name>_2.msh` and so on: one file for each partition. MSH4
+files include the shared interfaces when topology is enabled. MSH2 files hold
+the elements that the partition owns. A node has the same number in all of
+them, and no two elements share a number.

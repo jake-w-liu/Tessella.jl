@@ -34,15 +34,15 @@ module CLI
 using ..GeoExec: execute_geo, geo_entity_mesh
 import ..GeoExec
 using ..Mesh3D: adapt_mesh
-using ..IO: write_msh, _msh_rewrite_save_options
+using ..IO: write_msh
 using ..Model: model_periodic_constraints, model_to_mixed, model_entities
 import ..Model
 import ..Elements
-using ..Elements: write_mixed_msh, read_mixed_msh, MixedMesh, MixedEntity,
+using ..Elements: write_mixed_msh, read_mixed_msh, MixedMesh,
                   _scaled_mesh_copy, write_partitioned_topology,
-                  MixedEntityData, MixedPartitionData, MixedGhostElement, MixedPeriodicLink,
-                  ElementBlock, SpecialElementBlock, MixedElementBlock, ElementRef,
-                  msh_dimension, msh_spec, simplex_to_mixed, barycentric_refine, validate
+                  MixedEntityData, MixedPeriodicLink,
+                  ElementBlock, SpecialElementBlock, MixedElementBlock,
+                  msh_spec, simplex_to_mixed, barycentric_refine, validate
 using ..MeshTypes: Mesh
 using ..GeoUnrolled: write_geo_unrolled
 import ..StepExport
@@ -1459,8 +1459,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         save_recorder=(family,member,value)->begin
             family=="Mesh" &&
                 member in ("SaveParametric","SaveTopology","ScalingFactor",
-                           "PartitionTopologyFile","PreserveNumberingMsh2",
-                           "SaveAll") &&
+                           "PartitionTopologyFile","PartitionSplitMeshFiles",
+                           "PreserveNumberingMsh2","SaveAll") &&
                 (save_options[member]=Float64(value))
             return nothing
         end
@@ -1482,6 +1482,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             "PreserveNumberingMsh2",0.0)))
         save_all=!iszero(Float64(get(save_options,"SaveAll",
             get(numeric_options,"Mesh.SaveAll",0.0))))
+        split=!iszero(get(save_options,"PartitionSplitMeshFiles",0.0))
         statreport!==nothing && _geo_stat_report(
             statreport[1],statreport[2],result,dim,first(inputs),
             Float64(time_ns()-exec_t0)/1.e9,
@@ -1530,14 +1531,15 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 (out_extension in (".msh2",".msh22") ? 2.2 :
                  out_extension in (".msh4",".msh41") ? 4.1 : version) : version
             result.mesh===nothing && throw(ErrorException("tessella: no mesh produced"))
+            saving=(;version,binary,save_all,split,preserve_numbering,
+                    parametric=!iszero(save_parametric),topology=!iszero(save_topology))
             if dim==1
                 authority=result.model.meshing.mesh_authority
                 authority!==nothing && authority.mesh!==nothing || throw(ErrorException(
                     "tessella: one-dimensional generation omitted its classified mesh"))
                 _cli_write_generated(destination,_cli_physical_selection(
                         _scaled_mesh_copy(authority.mesh,scaling),save_all;version),
-                    result.model;version,binary,
-                    save_parametric,save_topology,preserve_numbering)
+                    result.model;saving...)
                 failure===nothing || throw(failure)
                 return destination
             end
@@ -1574,11 +1576,10 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 if classified isa MixedMesh
                     mixed_out=_cli_physical_selection(
                         _scaled_mesh_copy(classified,scaling),save_all;version)
-                    _cli_write_generated(destination,mixed_out,result.model;version,binary,
-                        save_parametric,save_topology,preserve_numbering)
+                    _cli_write_generated(destination,mixed_out,result.model;saving...)
                     emit_topology(mixed_out)
                 else
-                    version==2.2 && (save_parametric==1.0 || save_topology==1.0) &&
+                    version==2.2 && (saving.parametric || saving.topology) &&
                         throw(ArgumentError(
                             "tessella: -save_parametric/-save_topology " *
                             "requires a classified mesh (the run produced " *
@@ -1617,8 +1618,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                     "relations $missing_relations"))
                 projected_out=_cli_physical_selection(
                     _scaled_mesh_copy(projected,scaling),save_all;version)
-                _cli_write_generated(destination,projected_out,result.model;version,binary,
-                    save_parametric,save_topology,preserve_numbering)
+                _cli_write_generated(destination,projected_out,result.model;saving...)
                 emit_topology(projected_out)
             end
             failure===nothing || throw(failure)
@@ -1652,7 +1652,7 @@ _cli_physical_selection(mesh,save_all::Bool;version=4.1)=mesh
 # A function barrier per block: the blocks vector is abstractly typed, and the
 # per-cell node read inlined in the caller dispatched (and copied) per cell.
 function _cli_mark_cell_nodes!(keep::BitVector,block,columns)
-    for j in columns,node in _partition_nodes(block,j)
+    for j in columns,node in API._partition_nodes(block,j)
         keep[Int(node)]=true
     end
     return keep
@@ -1671,7 +1671,7 @@ function _cli_physical_selection(mesh::MixedMesh,save_all::Bool;version=4.1)
     end
     any(entity->!isempty(entity.physical_tags),values(data.entities)) ||
         return mesh
-    selections=[findall(owner->physical(_partition_dim(block),owner),
+    selections=[findall(owner->physical(Elements._block_dim(block),owner),
                         data.block_entities[bi])
                 for (bi,block) in enumerate(mesh.blocks)]
     keep=falses(size(mesh.coords,2))
@@ -1698,7 +1698,7 @@ function _cli_physical_selection(mesh::MixedMesh,save_all::Bool;version=4.1)
                                       block.tags[columns]))
         else
             push!(blocks,SpecialElementBlock(block.msh,
-                [inverse[collect(_partition_nodes(block,j))] for j in columns],
+                [inverse[collect(API._partition_nodes(block,j))] for j in columns],
                 block.tags[columns]))
         end
         push!(owners,data.block_entities[bi][columns])
@@ -1723,18 +1723,14 @@ function _cli_physical_selection(mesh::MixedMesh,save_all::Bool;version=4.1)
 end
 
 # Write the mesh of a run. It has the numbers of the groups of each entity.
-# Where a group holds an entity reversed, an MSH 4.1 file lists the groups as
-# the model has them: in their order and with a minus for the reversed ones.
-function _cli_write_generated(path,mesh,model;version,binary,save_parametric,
-                              save_topology,preserve_numbering)
-    lists=version==4.1 && mesh isa MixedMesh && mesh.entity_data!==nothing &&
-        API._model_has_reversed_member(model) ?
+# Where a group holds an entity reversed, the file has the groups as the model
+# has them: in their order and with a minus for the reversed ones.
+function _cli_write_generated(path,mesh::MixedMesh,model;version,binary,save_all,split,
+                              preserve_numbering,parametric,topology)
+    lists=mesh.entity_data!==nothing && API._model_has_reversed_member(model) ?
         API._model_export_group_lists(model) : nothing
-    lists===nothing && return write_msh(path,mesh;version,binary,
-        save_parametric,save_topology,preserve_numbering)
-    target=IO._msh_save_flag(save_parametric,"save_parametric")===false ?
-        IO._msh_strip_parametric(mesh) : mesh
-    Elements._write_mixed_msh(path,target,lists;version,binary)
+    API._write_model_msh(path,version==4.1 && !parametric ? IO._msh_strip_parametric(mesh) : mesh,
+        lists;version,binary,split,ungrouped=save_all,preserve_numbering,parametric,topology)
     return path
 end
 
@@ -2136,9 +2132,8 @@ function _session_main(files,preludes,numeric_options;
     !need_output && output_flags && throw(ArgumentError(
         "tessella: output format flags require a meshing, conversion or save action"))
     # `Mesh.SaveParametric`/`Mesh.SaveTopology`/`Mesh.HighOrderNumLayers` live
-    # in the `.geo` option table but outside `API.DEFAULT_OPTIONS`; the save
-    # pair is applied to the serialized file after `API.write` and all three
-    # are recorded in the session option table directly — so `-setnumber`
+    # in the `.geo` option table but outside `API.DEFAULT_OPTIONS`; they are
+    # recorded in the session option table directly — so `-setnumber`
     # preludes behave like session options rather than `.geo` injections.
     save_option_values=Dict{String,Float64}()
     session_save_names=("Mesh.SaveParametric","Mesh.SaveTopology",
@@ -2180,8 +2175,6 @@ function _session_main(files,preludes,numeric_options;
         name in session_save_names &&
             (save_option_values[name]=value)
     end
-    save_parametric=get(save_option_values,"Mesh.SaveParametric",nothing)
-    save_topology=get(save_option_values,"Mesh.SaveTopology",nothing)
     # Session-table options apply through `API.option`; options that live only
     # in the `.geo` table (`General.NoPopup`, `General.Terminal`) are injected
     # into a leading `.geo` file and are inert on non-.geo inputs.
@@ -2354,6 +2347,16 @@ function _session_main(files,preludes,numeric_options;
                         "requires entity metadata"))
                     write_geo_unrolled(destination,mesh)
                 end
+            elseif part_split===true && part!==nothing && part>1 &&
+                   haskey(API._MSH_EXTENSION_VERSIONS,effective_format)
+                # One MSH file for each part. All names are checked before
+                # the first file is written.
+                stem=splitext(destination)[1]
+                for index in 1:part
+                    _check_cli_output(stem*"_$index.msh",protected_paths)
+                end
+                API.option("Mesh.PartitionSplitMeshFiles",1.0)
+                API.write(stem*effective_format)
             elseif output_format!==nothing &&
                    out_extension!=output_format
                 # `-format` selects the payload format upstream — the `-o`
@@ -2366,9 +2369,6 @@ function _session_main(files,preludes,numeric_options;
                     API.write(tmpname)
                     Base.rename(tmpname,destination)
                 end
-            elseif part_split===true && part!==nothing
-                _write_partition_files(destination;version,binary,
-                    save_parametric,save_topology,protected_paths)
             else
                 API.write(destination)
             end
@@ -2379,471 +2379,6 @@ function _session_main(files,preludes,numeric_options;
     end
     isempty(input_errors) || throw(ArgumentError(join(input_errors,"\n")))
     return need_output ? destination : files[1][1]
-end
-
-# ---------------------------------------------------------------------------
-# Per-partition output: -part_split / -part_split_files / -oneFilePerPart
-#
-# Upstream `Mesh.PartitionSplitMeshFiles` replaces the combined write with one
-# `<stem>_<p>.msh` file per partition — the stem derives from `-o` or the
-# input name and the extension is always `.msh`. Each MSH4 file keeps the full
-# entity and partition declarations but only carries the cells owned by that
-# partition — entities whose `partitions` list contains it — plus the ghost
-# cells it receives, emitted as regular cells on its ghost entity. Its
-# `$GhostElements` section lists those copies with their owner partitions.
-# ---------------------------------------------------------------------------
-
-_partition_ncells(block::ElementBlock)=size(block.nodes,2)
-_partition_ncells(block::SpecialElementBlock)=length(block.tags)
-_partition_dim(block::ElementBlock)=msh_dimension(block.msh)
-_partition_dim(block::SpecialElementBlock)=
-    Elements.MSH_SPECIAL_TYPES[block.msh].dim
-_partition_nodes(block::ElementBlock,cell::Int)=view(block.nodes,:,cell)
-_partition_nodes(block::SpecialElementBlock,cell::Int)=
-    view(block.connectivity,
-         Int(block.offsets[cell]):Int(block.offsets[cell+1])-1)
-
-# Flat element index (1:N across blocks, the `$GhostElements` convention) to
-# its (block, cell) pair.
-function _partition_flat_cell(starts::Vector{Int},index::Int)
-    for block in 1:length(starts)-1
-        index<starts[block+1] && return (block,index-starts[block]+1)
-    end
-    return (length(starts)-1,index-starts[end-1]+1)
-end
-
-# Extract partition `partition` of a partitioned `MixedMesh` as a standalone
-# mesh view: the partition's own cells plus its received ghost cells placed as
-# regular cells on its ghost entity. Node data sections are dropped — their
-# dense element/node payloads cannot be re-indexed by a subset extraction —
-# while ancillary sections, periodic links and physical names carry over.
-function _partition_view(mesh::MixedMesh,partition::Int)
-    data=mesh.entity_data;pdata=mesh.partition_data
-    caller="tessella: -part_split"
-    data===nothing && throw(ArgumentError(
-        "$caller: the partitioned mesh carries no entity classification"))
-    pdata===nothing && throw(ArgumentError(
-        "$caller: the mesh carries no partition entities"))
-    count=Int(pdata.num_partitions)
-    1<=partition<=count || throw(ArgumentError(
-        "$caller: partition $partition is outside 1:$count"))
-    # Ghost entities have the dimension of the mesh. An entity of a lower
-    # dimension can carry the same tag.
-    topdim=maximum((_partition_dim(block) for block in mesh.blocks);init=0)
-    ghost_owner=Dict{Tuple{Int,Int},Int}()    # (dim,tag) -> receiving partition
-    ghost_key=Dict{Int,Tuple{Int,Int}}()      # partition -> (dim,tag)
-    for (tag,part) in pdata.ghost_entities
-        ghost_owner[(topdim,Int(tag))]=Int(part)
-        ghost_key[Int(part)]=(topdim,Int(tag))
-    end
-    starts=Vector{Int}(undef,length(mesh.blocks)+1);starts[1]=1
-    for (bi,block) in pairs(mesh.blocks)
-        starts[bi+1]=starts[bi]+_partition_ncells(block)
-    end
-    nel=starts[end]-1
-    selected=[falses(_partition_ncells(block)) for block in mesh.blocks]
-    for (bi,block) in enumerate(mesh.blocks)
-        entities=data.block_entities[bi];dim=_partition_dim(block)
-        for j in 1:_partition_ncells(block)
-            key=(dim,Int(entities[j]))
-            record=get(pdata.entities,key,nothing)
-            if record===nothing
-                # Cells parked on this partition's ghost entity are already
-                # placed ghost copies — re-splitting a split file keeps them.
-                get(ghost_owner,key,0)==partition && (selected[bi][j]=true)
-            else
-                Int32(partition) in record.partitions && (selected[bi][j]=true)
-            end
-        end
-    end
-    ghost_cells=Tuple{Int,Int}[]
-    for record in pdata.ghost_elements
-        Int32(partition) in record.ghost_partitions || continue
-        source=Int(record.element)
-        1<=source<=nel || throw(ArgumentError(
-            "$caller: ghost element index $source is outside 1:$nel"))
-        (bi,j)=_partition_flat_cell(starts,source)
-        key=(_partition_dim(mesh.blocks[bi]),Int(data.block_entities[bi][j]))
-        if get(ghost_owner,key,0)==partition || selected[bi][j]
-            continue   # placed ghost copy or own cell — already counted
-        end
-        push!(ghost_cells,(bi,j))
-    end
-    # Retained nodes cover every selected and duplicated cell.
-    used=falses(size(mesh.coords,2))
-    for (bi,block) in enumerate(mesh.blocks),j in eachindex(selected[bi])
-        selected[bi][j] || continue
-        for node in _partition_nodes(block,j);used[Int(node)]=true;end
-    end
-    for (bi,j) in ghost_cells
-        for node in _partition_nodes(mesh.blocks[bi],j);used[Int(node)]=true;end
-    end
-    rows=findall(used)
-    inverse=zeros(Int32,size(mesh.coords,2))
-    inverse[rows].=Int32.(eachindex(rows))
-    # New block/cell positions for link remapping and ghost-record indices:
-    # `ghost_target` maps each source flat index to its flat index in the view.
-    block_index=Dict{Int,Int}();cell_index=Dict{Tuple{Int,Int},Int32}()
-    ghost_target=Dict{Int,Int}();flat=0
-    for (bi,block) in enumerate(mesh.blocks)
-        any(selected[bi]) || continue
-        block_index[bi]=length(block_index)+1;position=0
-        for j in eachindex(selected[bi])
-            selected[bi][j] || continue
-            position+=1;flat+=1
-            cell_index[(bi,j)]=Int32(position)
-            ghost_target[starts[bi]+j-1]=flat
-        end
-    end
-    blocks=MixedElementBlock[]
-    owners=Vector{Int32}[];element_tags=Vector{UInt64}[]
-    elementary=Vector{Int32}[]
-    function remap_ref(ref)
-        ref==ElementRef() && return ElementRef()
-        target=(Int(ref.block),Int(ref.cell))
-        haskey(cell_index,target) || return ElementRef()
-        return ElementRef(block_index[target[1]],cell_index[target])
-    end
-    for (bi,block) in enumerate(mesh.blocks)
-        columns=findall(selected[bi]);isempty(columns) && continue
-        if block isa ElementBlock
-            push!(blocks,ElementBlock(block.msh,
-                inverse[block.nodes[:,columns]],block.tags[columns]))
-        else
-            cells=[inverse[collect(_partition_nodes(block,j))] for j in columns]
-            parents=ElementRef[remap_ref(block.parent_refs[j]) for j in columns]
-            domains=Matrix{ElementRef}(undef,2,length(columns))
-            for side in 1:2,(cj,j) in enumerate(columns)
-                domains[side,cj]=remap_ref(block.domain_refs[side,j])
-            end
-            push!(blocks,SpecialElementBlock(block.msh,cells,block.tags[columns];
-                parent_refs=parents,domain_refs=domains))
-        end
-        push!(owners,data.block_entities[bi][columns])
-        push!(element_tags,data.external_element_tags[bi][columns])
-        mesh.elementary_entities===nothing ||
-            push!(elementary,mesh.elementary_entities[bi][columns])
-    end
-    # The view's entity table holds the source's global entities — upstream
-    # keeps the original `$Entities` section — plus the ghost entity the
-    # partition's ghost copies land on, which a mesh read from a file lacks.
-    entities=copy(data.entities)
-    if !isempty(ghost_cells)
-        key=get(ghost_key,partition,nothing)
-        key===nothing && throw(ArgumentError(
-            "$caller: partition $partition receives ghost cells but has no " *
-            "declared ghost entity"))
-        gdim,gtag=key
-        order=Int[];grouped=Dict{Int,Vector{Tuple{Int,Int}}}()
-        for (bi,j) in ghost_cells
-            msh=mesh.blocks[bi].msh
-            msh in order || push!(order,msh)
-            push!(get!(()->Tuple{Int,Int}[],grouped,msh),(bi,j))
-        end
-        for msh in order
-            cells=grouped[msh]
-            if mesh.blocks[cells[1][1]] isa ElementBlock
-                conn=hcat((inverse[_partition_nodes(mesh.blocks[bi],j)]
-                           for (bi,j) in cells)...)
-                push!(blocks,ElementBlock(msh,conn))
-            else
-                conn=[inverse[collect(_partition_nodes(mesh.blocks[bi],j))]
-                      for (bi,j) in cells]
-                push!(blocks,SpecialElementBlock(msh,conn))
-            end
-            push!(owners,fill(Int32(gtag),length(cells)))
-            push!(element_tags,
-                [data.external_element_tags[bi][j] for (bi,j) in cells])
-            mesh.elementary_entities===nothing ||
-                push!(elementary,fill(Int32(gtag),length(cells)))
-            for (bi,j) in cells
-                flat+=1;ghost_target[starts[bi]+j-1]=flat
-            end
-        end
-        # Declare the ghost entity when the entity table lacks it, computing
-        # its bounds from the placed ghost cells' coordinates.
-        haskey(entities,key) || begin
-            nodes=Int[]
-            for (bi,j) in ghost_cells
-                append!(nodes,Int.(_partition_nodes(mesh.blocks[bi],j)))
-            end
-            bounds=isempty(nodes) ? ntuple(_->0.0,6) : ntuple(
-                axis->axis<=3 ?
-                    minimum(mesh.coords[axis,row] for row in nodes) :
-                    maximum(mesh.coords[axis-3,row] for row in nodes),6)
-            entities[key]=MixedEntity(gdim,gtag,bounds)
-        end
-    end
-    metadata=MixedEntityData(entities;
-        node_entities=data.node_entities[rows],
-        node_parametric=data.node_parametric[rows],
-        external_node_tags=data.external_node_tags[rows],
-        block_entities=owners,external_element_tags=element_tags,
-        _native_mesh_tags=data.native_mesh_tags)
-    # Upstream writes one record per ghost copy in the file: the owner
-    # partition plus a single-destination list naming this file's partition.
-    records=MixedGhostElement[]
-    for record in pdata.ghost_elements
-        Int32(partition) in record.ghost_partitions || continue
-        push!(records,MixedGhostElement(
-            ghost_target[Int(record.element)],record.partition,
-            Int32[partition]))
-    end
-    partition2=MixedPartitionData(pdata.num_partitions;entities=pdata.entities,
-        ghost_entities=pdata.ghost_entities,ghost_elements=records)
-    links=MixedPeriodicLink[]
-    for link in mesh.periodic_links
-        all(node->used[Int(node)],link.slave_nodes) &&
-        all(node->used[Int(node)],link.master_nodes) || continue
-        push!(links,MixedPeriodicLink(
-            link.dim,link.slave_entity,link.master_entity,
-            inverse[link.slave_nodes],inverse[link.master_nodes];
-            affine=link.affine))
-    end
-    return MixedMesh(mesh.coords[:,rows],blocks;
-        entity_data=metadata,physical_names=mesh.physical_names,
-        elementary_entities=mesh.elementary_entities===nothing ? nothing : elementary,
-        periodic_links=links,ancillary_sections=mesh.ancillary_sections,
-        partition_data=partition2)
-end
-
-# Map each exported cell to its assigned partition label. `element_partitions`
-# indexes the cached mesh's flat element order; exported cells translate
-# through their public element tags so reordering and `Mesh.SaveAll` filtering
-# keep the mapping exact.
-function _partition_label_assignment(mesh::MixedMesh,partition,public)
-    data=mesh.entity_data
-    data===nothing && return copy(partition.element_partitions)
-    uid_index=Dict{UInt64,Int}()
-    for index in eachindex(partition.element_partitions)
-        uid_index[API._cache_element_tag(public,index)]=index
-    end
-    labels=Vector{Int32}(undef,
-        sum(_partition_ncells,mesh.blocks;init=0))
-    flat=0
-    for (bi,block) in enumerate(mesh.blocks)
-        for uid in data.external_element_tags[bi]
-            flat+=1
-            index=get(uid_index,uid,0)
-            index>0 || throw(ArgumentError(
-                "tessella: -part_split found no partition label for " *
-                "element $uid"))
-            labels[flat]=partition.element_partitions[index]
-        end
-    end
-    return labels
-end
-
-# Label-mode `-part` carries no partition entities: each split file simply
-# holds the elements assigned to the partition on their original entities.
-# `owner_remap` folds a produced partition-child owner back to its declared
-# parent so the file never references entities it does not carry.
-function _partition_label_view(mesh::MixedMesh,labels::Vector{Int32},
-                               partition::Int;v2::Bool=false,owner_remap=nothing)
-    data=mesh.entity_data
-    remap_owner(entity)=owner_remap===nothing ? Int32(entity[2]) :
-        Int32(get(owner_remap,entity,entity)[2])
-    selected=[falses(_partition_ncells(block)) for block in mesh.blocks]
-    flat=0
-    for (bi,block) in enumerate(mesh.blocks),j in 1:_partition_ncells(block)
-        flat+=1;Int32(partition)==labels[flat] && (selected[bi][j]=true)
-    end
-    used=falses(size(mesh.coords,2))
-    for (bi,block) in enumerate(mesh.blocks),j in eachindex(selected[bi])
-        selected[bi][j] || continue
-        for node in _partition_nodes(block,j);used[Int(node)]=true;end
-    end
-    rows=findall(used)
-    inverse=zeros(Int32,size(mesh.coords,2))
-    inverse[rows].=Int32.(eachindex(rows))
-    blocks=MixedElementBlock[]
-    owners=Vector{Int32}[];element_tags=Vector{UInt64}[]
-    elementary=Vector{Int32}[]
-    for (bi,block) in enumerate(mesh.blocks)
-        columns=findall(selected[bi]);isempty(columns) && continue
-        dim=_partition_dim(block)
-        block_owners=data===nothing ? nothing :
-            Int32[remap_owner((dim,Int(owner)))
-                for owner in data.block_entities[bi][columns]]
-        tags=block.tags[columns]
-        if block_owners!==nothing
-            # Folding a partition-child owner back to its declared parent
-            # re-projects the legacy physical tag: the child's projected tag
-            # (a `Mesh.PartitionCreatePhysicals` `_part{..}` group when the
-            # parent is physical-less, the shared parent physical otherwise)
-            # is partition metadata, not the folded entity's own projection.
-            tags=Vector{Int32}(undef,length(columns))
-            for k in eachindex(columns)
-                folded=(dim,Int(block_owners[k]))
-                if folded==(dim,Int(data.block_entities[bi][columns[k]]))
-                    tags[k]=block.tags[columns[k]]
-                else
-                    entity=get(data.entities,folded,nothing)
-                    tags[k]=entity===nothing || isempty(entity.physical_tags) ?
-                        Int32(0) : first(entity.physical_tags)
-                end
-            end
-        end
-        if block isa ElementBlock
-            push!(blocks,ElementBlock(block.msh,
-                inverse[block.nodes[:,columns]],tags))
-        else
-            cells=[inverse[collect(_partition_nodes(block,j))] for j in columns]
-            push!(blocks,SpecialElementBlock(block.msh,cells,tags))
-        end
-        block_owners===nothing || begin
-            push!(owners,block_owners)
-            push!(element_tags,data.external_element_tags[bi][columns])
-        end
-        mesh.elementary_entities===nothing || begin
-            dim=_partition_dim(block)
-            push!(elementary,[remap_owner((dim,Int(owner)))
-                for owner in mesh.elementary_entities[bi][columns]])
-        end
-    end
-    node_owners=data===nothing ? nothing : data.node_entities[rows]
-    parameters=data===nothing ? nothing : data.node_parametric[rows]
-    if owner_remap!==nothing && node_owners!==nothing
-        for i in eachindex(node_owners)
-            owner=node_owners[i]
-            parent=get(owner_remap,owner,owner)
-            owner[1]==parent[1] || (parameters[i]=nothing)
-            node_owners[i]=parent
-        end
-    end
-    metadata=data===nothing ? nothing : MixedEntityData(data.entities;
-        node_entities=node_owners,
-        node_parametric=parameters,
-        external_node_tags=data.external_node_tags[rows],
-        block_entities=owners,external_element_tags=element_tags,
-        _native_mesh_tags=data.native_mesh_tags)
-    links=MixedPeriodicLink[]
-    for link in mesh.periodic_links
-        all(node->used[Int(node)],link.slave_nodes) &&
-        all(node->used[Int(node)],link.master_nodes) || continue
-        push!(links,MixedPeriodicLink(
-            link.dim,link.slave_entity,link.master_entity,
-            inverse[link.slave_nodes],inverse[link.master_nodes];
-            affine=link.affine))
-    end
-    elementary_out=mesh.elementary_entities===nothing ?
-        (v2 && data!==nothing ? copy.(owners) : nothing) : elementary
-    # Partition-encoded `_part{..}` physicals only ever attach to partition
-    # children, which the label view folds away — drop the orphan name records
-    # so the split files carry no partition metadata. A same-named group a
-    # regular entity still references is user data and stays.
-    names=mesh.physical_names
-    if data!==nothing && any(startswith(name,"_part{") for name in values(names))
-        referenced=Set{Tuple{Int,Int}}()
-        for entity in values(data.entities),physical in entity.physical_tags
-            push!(referenced,(Int(entity.dim),Int(physical)))
-        end
-        names=Dict{Tuple{Int,Int},String}(key=>name for (key,name) in names
-            if !startswith(name,"_part{") || key in referenced)
-    end
-    return MixedMesh(mesh.coords[:,rows],blocks;
-        entity_data=metadata,physical_names=names,
-        elementary_entities=elementary_out,
-        periodic_links=links,ancillary_sections=mesh.ancillary_sections)
-end
-
-# MSH2 has no partition entity table. Project ownership children back onto
-# their original elementary entities. Interface entities represent new
-# lower-dimensional cells and are absent from the MSH2 split.
-function _partition_msh2_labels(mesh::MixedMesh,pdata)
-    data=mesh.entity_data
-    remap=Dict{Tuple{Int,Int},Tuple{Int,Int32}}()
-    for (key,entity) in pdata.entities
-        remap[key]=entity.parent
-    end
-    labels=zeros(Int32,sum(_partition_ncells,mesh.blocks;init=0))
-    ghosts=Dict{UInt64,Vector{Int32}}()
-    received=Dict(Int(record.element)=>record.ghost_partitions
-                  for record in pdata.ghost_elements)
-    flat=0
-    for (bi,block) in enumerate(mesh.blocks)
-        owners=data.block_entities[bi];dim=_partition_dim(block)
-        for j in 1:_partition_ncells(block)
-            flat+=1
-            record=get(pdata.entities,(dim,Int(owners[j])),nothing)
-            record===nothing && throw(ArgumentError(
-                "tessella: missing partition owner for element $flat"))
-            record.parent[1]==dim || continue
-            labels[flat]=only(record.partitions)
-            parts=get(received,flat,nothing)
-            parts===nothing || (ghosts[data.external_element_tags[bi][j]]=parts)
-        end
-    end
-    return remap,labels,ghosts
-end
-
-# `-part_split`: write `stem_1.msh`…`stem_N.msh` instead of `destination`. The
-# combined model write is staged into a throwaway file so the split works on
-# exactly what `API.write` would serialize — MSH 4.1 keeps partition and ghost
-# metadata through that read-back regardless of the requested output version.
-function _write_partition_files(destination::String;version,binary,
-                                save_parametric=nothing,save_topology=nothing,protected_paths)
-    parent=dirname(abspath(destination))
-    isdir(parent) || throw(ArgumentError(
-        "tessella: -part_split output directory does not exist: $parent"))
-    temporary=tempname(parent)*".msh"
-    mesh=try
-        API.option("Mesh.MshFileVersion",4.1)
-        API.write(temporary)
-        read_mixed_msh(temporary)
-    finally
-        API.option("Mesh.MshFileVersion",version)
-        rm(temporary;force=true)
-    end
-    stem,_=splitext(destination)
-    pdata=mesh.partition_data
-    # The actual partition count is known only after partitioning. Check all
-    # generated names before publishing even the first part.
-    function check_parts(npart)
-        for part in 1:Int(npart)
-            _check_cli_output(stem*"_$part.msh",protected_paths)
-        end
-    end
-    if pdata===nothing || version==2.2
-        npart,remap,labels,ghosts=if pdata===nothing
-            partition,public=lock(API.STATE_LOCK) do
-                record=API.LAST_MESH_PARTITION[]
-                (record===nothing || record.mesh!==API.LAST_MESH[]) &&
-                    return (nothing,nothing)
-                return (record,API._mesh_public_tags(record.mesh))
-            end
-            partition===nothing && throw(ArgumentError(
-                "tessella: -part_split found no serializable partition state"))
-            (partition.num_partitions,nothing,
-             _partition_label_assignment(mesh,partition,public),
-             Dict{UInt64,Vector{Int32}}())
-        else
-            (Int(pdata.num_partitions),_partition_msh2_labels(mesh,pdata)...)
-        end
-        npart>1 || return API.write(destination)
-        check_parts(npart)
-        for part in 1:Int(npart)
-            view=_partition_label_view(mesh,labels,part;v2=version==2.2,owner_remap=remap)
-            path=stem*"_$part.msh"
-            if version==2.2
-                Elements._write_mixed_msh(path,view,nothing;version,binary,
-                    split=(owner=Int32(part),ghosts=ghosts))
-                _msh_rewrite_save_options(path;version,binary,save_parametric,
-                    save_topology,source=view)
-            else
-                write_msh(path,view;version,binary,save_parametric,save_topology)
-            end
-        end
-        return destination
-    end
-    pdata.num_partitions>1 || return API.write(destination)
-    check_parts(pdata.num_partitions)
-    for part in 1:Int(pdata.num_partitions)
-        view=_partition_view(mesh,part)
-        write_msh(stem*"_$part.msh",view;version,binary,
-                  save_parametric,save_topology)
-    end
-    return destination
 end
 
 include("CLIOnelab.jl")

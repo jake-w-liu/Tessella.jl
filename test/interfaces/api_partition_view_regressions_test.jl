@@ -556,4 +556,105 @@ end
     end
 end
 
+@testset "MSH 2.2 files have the parts and the reversed groups" begin
+    model=g.model;option=g.option.setNumber
+    # Six Points, seven Curves and two Surfaces with two triangles each.
+    squares="""
+    Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={2,0,0};Point(4)={2,1,0};Point(5)={1,1,0};Point(6)={0,1,0};
+    Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,5};Line(5)={5,6};Line(6)={6,1};Line(7)={2,5};
+    Curve Loop(1)={1,7,5,6};Plane Surface(1)={1};Curve Loop(2)={2,3,4,-7};Plane Surface(2)={2};
+    Transfinite Curve{:}=2;Transfinite Surface{:};
+    """
+    groups="Physical Curve(6)={-1,2,-3};Physical Surface(4)={1,-2};Physical Surface(3)={1};\n"
+    function section(file,name)
+        lines=readlines(file)
+        return lines[findfirst(==("\$"*name),lines)+1:findfirst(==("\$End"*name),lines)-1]
+    end
+    records(file,name="Elements")=section(file,name)[2:end]
+    # The parts that Gmsh gives the elements, by dimension and entity.
+    parts=[1,2,3,3,3,1, 1,3,3,3,2,1,2, 1,2,3,3]
+    function divide(ghosts)
+        option("Mesh.PartitionCreateGhostCells",ghosts)
+        tags=[tag for dim in 0:2 for tag in only(model.mesh.getElements(dim)[2])]
+        model.mesh.partition(3,tags,parts)
+    end
+    # Number, type, tag count, group, entity, partition count, partition,
+    # minus the partitions of the ghosts, nodes.
+    grouped=["1 1 4 6 1 1 1 2 1","2 1 4 6 2 1 3 2 3","3 1 4 6 3 1 3 4 3",
+        "4 2 6 3 1 3 1 -2 -3 1 2 6","5 2 6 4 1 3 1 -2 -3 1 2 6",
+        "6 2 6 3 1 3 2 -1 -3 6 2 5","7 2 6 4 1 3 2 -1 -3 6 2 5",
+        "8 2 6 4 2 3 3 -1 -2 2 5 3","9 2 5 4 2 2 3 -2 5 4 3"]
+    # The same records without ghosts (4 tags) or without partitions (2).
+    function with_tags(record,count)
+        fields=split(record);nodes=fields[4+parse(Int,fields[3]):end]
+        return join([fields[1:2];count;fields[4:5];count==4 ? [1,fields[7]] : [];nodes]," ")
+    end
+    mktempdir() do dir
+        script=joinpath(dir,"squares.geo");file=joinpath(dir,"a.msh")
+        part(k)=joinpath(dir,"a_$k.msh")
+        function build(lines)
+            write(script,squares*lines)
+            g.clear();g.open(script);model.mesh.generate(2)
+        end
+        partitioned()=@test_logs (:warn,r"MSH 2.2 has no partition entities") g.write(file)
+        session() do
+            option("Mesh.MshFileVersion",2.2)
+            build(groups);g.write(file)
+            @test records(file)==with_tags.(grouped,2)
+            option("Mesh.SaveAll",1);g.write(file);option("Mesh.SaveAll",0)
+            @test records(file)[[7,14,16]]==["7 1 2 0 1 1 2","14 2 2 0 1 1 2 6","16 2 2 0 2 2 3 5"]
+            option("Mesh.SaveTopology",1);g.write(file);option("Mesh.SaveTopology",0)
+            @test section(file,"Entities")==["6 7 2 0";["$tag 0 " for tag in 1:6];
+                "1 2 1 2 1 -6 ";"2 2 2 3 1 6 ";"3 2 3 4 1 -6 ";"4 2 4 5 0 ";"5 2 5 6 0 ";
+                "6 2 6 1 0 ";"7 2 2 5 0 ";"1 4 1 7 5 6 2 3 4 ";"2 4 2 3 4 -7 1 -4 "]
+            divide(0);partitioned()
+            @test records(file)==with_tags.(grouped,4)
+            build(groups);divide(1);option("Mesh.SaveTopology",1);partitioned()
+            option("Mesh.SaveTopology",0)
+            @test records(file)==grouped
+            # The parts and the ghost entities are entities of the model.
+            @test section(file,"Entities")[[1,38,39,40]]==["15 16 8 0","6 0 0 ","7 0 0 ","8 0 0 "]
+            # One file for each part, and one numbering for all of them.
+            option("Mesh.PartitionSplitMeshFiles",1);rm(file);partitioned()
+            @test !isfile(file)
+            count=0
+            for (k,nodes,rows) in ((1,[1,2,6],[1,4,5]),(2,[2,5,6],[6,7]),(3,[2,3,4,5],[2,3,8,9]))
+                @test [parse(Int,split(row)[1]) for row in records(part(k),"Nodes")]==nodes
+                @test records(part(k))==[join([count+i;split(grouped[row])[2:end]]," ")
+                                         for (i,row) in enumerate(rows)]
+                count+=length(rows)
+            end
+            option("Mesh.PartitionSplitMeshFiles",0)
+            # Without groups the file has all elements. Opened again, in ASCII
+            # or binary form, the mesh has its parts and ghosts.
+            for binary in (0,1)
+                build("");divide(1)
+                option("Mesh.Binary",binary);partitioned()
+                rows=binary==0 ? records(file) : String[]
+                @test binary==1 || length(rows)==17 && rows[[2,13,14,17]]==["2 15 4 0 2 1 2 2",
+                    "13 1 4 0 7 1 2 2 5","14 2 6 0 1 3 1 -2 -3 1 2 6","17 2 5 0 2 2 3 -2 5 3 4"]
+                g.clear();g.open(file)
+                @test [(Int.(model.getPartitions(entity...)),only(elements(entity)))
+                       for entity in model.getEntities(2) if entity[2]>2]==
+                    [([1],[14]),([2],[15]),([3],[16,17]),([1],[15,16]),([2],[14,16,17]),([3],[14,15])]
+            end
+        end
+        # Kept numbers, and 0 for the parameters that the mesh does not have.
+        session() do
+            for (dim,tag,nodes,places,type,element,corners) in (
+                    (2,5,[10,20,30],[0,0,0,1,0,0,0,1,0],2,7,[10,20,30]),
+                    (1,3,[40],[2,0,0],1,9,[20,40]),(0,2,[4],[3,0,0],15,1,[4]))
+                model.addDiscreteEntity(dim,tag)
+                model.mesh.addNodes(dim,tag,nodes,Float64.(places))
+                model.mesh.addElementsByType(tag,type,[element],corners)
+            end
+            foreach(name->option("Mesh."*name,1),("PreserveNumberingMsh2","SaveParametric"))
+            option("Mesh.MshFileVersion",2.2);g.write(file)
+            @test section(file,"ParametricNodes")==["5","4 3 0 0 0 2","10 0 0 0 2 5 0 0",
+                "20 1 0 0 2 5 0 0","30 0 1 0 2 5 0 0","40 2 0 0 1 3 0"]
+            @test records(file)==["1 15 2 0 2 4","9 1 2 0 3 20 40","7 2 2 0 5 10 20 30"]
+        end
+    end
+end
+
 end

@@ -145,6 +145,20 @@ const PRIMARY_NODES = Dict(
         :tri,big(typemax(Int32))+1)
 end
 
+@testset "nodes of a reversed cell" begin
+    # `mesh.reverse` in Gmsh 4.15.2. Type 140 is a trihedron.
+    reversed = ElementsUnderTest._mixed_reverse_permutation
+    for (msh, nodes) in (1 => [2,1], 2 => [1,3,2], 3 => [1,4,3,2], 4 => [2,1,3,4],
+            5 => [3,2,1,4,7,6,5,8], 6 => [2,1,3,5,4,6], 7 => [3,2,1,4,5], 140 => [1,4,3,2],
+            11 => [2,1,3,4,5,7,6,10,9,8], 13 => [2,1,3,5,4,6,7,10,11,8,9,12,13,15,14,16,18,17],
+            14 => [1,4,3,2,5,7,6,8,11,13,9,12,10,14], 21 => [1,3,2,9,8,7,6,5,4,10],
+            29 => [1,3,2,4,10,9,8,7,6,5,11,12,15,16,13,14,17,19,18,20])
+        @test reversed(msh) == nodes
+    end
+    # Reversed twice, a cell of any type is itself again.
+    @test all(msh -> reversed(msh)[reversed(msh)] == 1:EXPECTED_SPECS[msh].nnodes, keys(EXPECTED_SPECS))
+end
+
 @testset "special tags and integer bounds" begin
     @test ElementsUnderTest.MSH_SPECIAL_TYPES == EXPECTED_SPECIAL
     for tag in keys(EXPECTED_SPECIAL)
@@ -3681,7 +3695,9 @@ end
               [(name,nodes,isempty(elements) ? elements : records,counts,implicit,values)
                for (name,nodes,elements,counts,implicit,values) in expected]
         if preserve_numbering && !binary
-            @test occursin("100 1 2 5 9 1 2\n200 1 2 5 9 2 3\n",read(out,String))
+            # Like Gmsh 4.15.2, the file keeps the numbers of the nodes too.
+            @test occursin("\$Nodes\n3\n10 0 0 0\n20 1 0 0\n30 0 1 0\n",read(out,String))
+            @test occursin("100 1 2 5 9 10 20\n200 1 2 5 9 20 30\n",read(out,String))
         end
     end
 

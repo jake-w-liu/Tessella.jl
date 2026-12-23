@@ -23,6 +23,7 @@ import ..FilePublish
 using ..MeshTypes: Mesh, MeshDiagnostic, nsegs, ntris, ntets
 import ..MeshTypes: validate, nnodes
 using ..Transform: _periodic_affine_input
+using LinearAlgebra: I
 using SHA
 using Printf: @printf
 import Printf
@@ -3420,6 +3421,40 @@ function lagrange_nodes(family::Symbol, order::Integer; serendipity=false)
     return lagrange_nodes(tag)
 end
 
+# The corners that span a reference cell together with the first one, and the
+# corners of a cell after `MElement::reverse`. Tetrahedra, prisms and hexahedra
+# above order 2 and pyramids above order 1 exchange u and v; the other cells
+# exchange the corners of the first table.
+const _SPANNING_CORNERS=(lin=(2,),tri=(2,3),qua=(2,4),tet=(2,3,4),pyr=(2,4,5),
+                         pri=(2,3,4),hex=(2,4,5))
+const _REVERSED_CORNERS=(lin=(2,1),tri=(1,3,2),qua=(1,4,3,2),tet=(2,1,3,4),
+                         pyr=(3,2,1,4,5),pri=(2,1,3,5,4,6),hex=(3,2,1,4,7,6,5,8),
+                         trih=(1,4,3,2))
+const _TRANSPOSED_CORNERS=(tet=(1,3,2,4),pyr=(1,4,3,2,5),pri=(1,3,2,4,6,5),
+                           hex=(1,4,3,2,5,8,7,6))
+
+# The nodes of a cell of type `msh` in the order of `MElement::reverse`. All
+# nodes follow the reflection of the reference cell that moves its corners, so
+# a curved cell keeps its geometry.
+function _mixed_reverse_permutation(msh)::Vector{Int}
+    spec=msh_spec(msh);family=spec.family
+    spec.nnodes==1 && return [1]
+    spec.order==1 && return collect(_REVERSED_CORNERS[family])
+    transposed=haskey(_TRANSPOSED_CORNERS,family) && spec.order>(family===:pyr ? 1 : 2)
+    corners=transposed ? _TRANSPOSED_CORNERS[family] : _REVERSED_CORNERS[family]
+    nodes=lagrange_nodes(msh);ends=lagrange_nodes(msh_type(family,1))
+    span=Matrix{Float64}(I,3,3);image=copy(span)
+    for (axis,corner) in enumerate(_SPANNING_CORNERS[family])
+        span[:,axis]=ends[:,corner]-ends[:,1]
+        image[:,axis]=ends[:,corners[corner]]-ends[:,corners[1]]
+    end
+    reflected=(image/span)*(nodes.-ends[:,1]).+ends[:,corners[1]]
+    return map(axes(nodes,2)) do node
+        something(findfirst(other->all(axis->abs(nodes[axis,other]-reflected[axis,node])<1e-9,1:3),
+                            axes(nodes,2)))
+    end
+end
+
 # ── MSH I/O for MixedMesh ─────────────────────────────────────────────────────
 
 # Binary layout authority: Gmsh tag `gmsh_4_15_2`,
@@ -4552,11 +4587,13 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
             seen_names=true
             _read_mixed_physical_names!(acc,io,limits,tessella_extensions)
             phase=Int32(1)
+        elseif header=="\$Entities" && version==2.2
+            # `Mesh.SaveTopology`. Gmsh's MSH 2.2 reader skips the section too:
+            # the elements name their entities and groups.
+            _skip_msh_section(io,"\$EndEntities")
         elseif header=="\$Entities"
             seen_format || throw(ArgumentError(
                 "read_mixed_msh: \$Entities appeared before \$MeshFormat"))
-            version==4.1 || throw(ArgumentError(
-                "read_mixed_msh: \$Entities is only valid in MSH v4.1"))
             (seen_nodes||seen_elements) && throw(ArgumentError(
                 "read_mixed_msh: \$Entities must precede nodes and elements"))
             seen_entities=true
@@ -6738,9 +6775,11 @@ end
 # Gmsh's MSH 2.2 writer emits a cell once per physical group of its entity,
 # as consecutive records with the same type, nodes and elementary tag
 # (`writeElementMSH`); Tessella's writer does the same. Reading them back as
-# separate cells duplicated every such cell. A run of such exact copies is
+# separate cells duplicated every such cell. A run of such copies is
 # merged into its first record, which then carries the run's physical tags as
-# the entity's membership list, the representation MSH 4.1 uses. The
+# the entity's membership list, the representation MSH 4.1 uses. A copy with
+# the nodes of the reversed cell stands for a group that holds the entity
+# reversed relative to the first record, and gets a minus. The
 # memberships must then be a property of the entity: every cell of an
 # elementary entity carries the same set, point entities sit on one node, every
 # cell has a positive elementary tag and every node belongs to a cell (Gmsh
@@ -6754,29 +6793,31 @@ function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
     isempty(ordered) && return nothing
     # Pass 1: mark the copies. A file without them costs a few comparisons
     # per record and allocates nothing per cell.
-    keeps=Vector{Union{Nothing,BitVector}}(nothing,length(ordered))
+    marks=Vector{Union{Nothing,Vector{Int8}}}(nothing,length(ordered))
     run=Int32[]
     any_copy=false
     for (bi,(etype,bucket)) in pairs(ordered)
         haskey(_MSH_CATALOG_LOOKUP,etype) || return nothing
-        ok,keep=_msh2_mark_copies(bucket,Int(msh_spec(etype).nnodes),run)
+        ok,mark=_msh2_mark_copies(bucket,Int(etype),run)
         ok || return nothing
-        keeps[bi]=keep;any_copy|=keep!==nothing
+        marks[bi]=mark;any_copy|=mark!==nothing
     end
     any_copy || return nothing
     viewed=any(entry->entry isa _PendingDataSection && entry.name!="NodeData",acc.preserved)
     # A view section with rows on two copies of one cell tells the copies
     # apart, and the merged cell could keep only one of them: such a file
-    # keeps its copies. Gmsh's own MSH 2.2 output has one row per cell, on
-    # its last copy.
+    # keeps its copies. So does a file whose rows have values at the nodes of
+    # a reversed copy, in the order of those nodes. Gmsh's own MSH 2.2 output
+    # has one row per cell, on its last copy.
     if viewed
-        head_of=Dict{UInt64,UInt64}()
+        head_of=Dict{UInt64,UInt64}();reversed=Set{UInt64}()
         for (bi,(_,bucket)) in pairs(ordered)
-            keep=keeps[bi];keep===nothing && continue
+            mark=marks[bi];mark===nothing && continue
             head_tag=UInt64(0)
-            for j in eachindex(keep)
-                keep[j] ? (head_tag=bucket.external_tags[j]) :
-                    (head_of[bucket.external_tags[j]]=head_tag)
+            for j in eachindex(mark)
+                mark[j]==0 && (head_tag=bucket.external_tags[j];continue)
+                head_of[bucket.external_tags[j]]=head_tag
+                mark[j]<0 && push!(reversed,bucket.external_tags[j])
             end
         end
         heads=Set{UInt64}(values(head_of))
@@ -6790,6 +6831,7 @@ function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
             end
             named=Set{UInt64}()
             for tag in uid.tags
+                entry.name=="ElementNodeData" && tag in reversed && return nothing
                 cell=get(head_of,tag,tag)
                 cell in heads || continue
                 cell in named && return nothing
@@ -6805,7 +6847,7 @@ function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
     for (bi,(etype,bucket)) in pairs(ordered)
         spec=msh_spec(etype)
         _msh2_check_memberships!(memberships,referenced,point_node,coords,bucket,
-            keeps[bi],Int(spec.dim),Int(spec.nnodes)) || return nothing
+            marks[bi],Int(spec.dim),Int(spec.nnodes)) || return nothing
     end
     all(referenced) || return nothing
     # Apply: compact each bucket to its first copies; every cell's legacy tag
@@ -6813,53 +6855,63 @@ function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
     aliases=Tuple{UInt64,UInt64}[]
     for (bi,(etype,bucket)) in pairs(ordered)
         spec=msh_spec(etype)
-        keep=keeps[bi]
-        keep===nothing ||
-            _msh2_compact_copies!(bucket,keep,Int(spec.nnodes),viewed ? aliases : nothing)
+        mark=marks[bi]
+        mark===nothing ||
+            _msh2_compact_copies!(bucket,mark,Int(spec.nnodes),viewed ? aliases : nothing)
         _msh2_entity_tags!(bucket,memberships,Int(spec.dim))
     end
     return (;memberships,aliases)
 end
 
 # The copies in one bucket: records after a run's first one with its type,
-# nodes in the same order, elementary entity and partition and a physical tag
-# the run does not have yet. `(false, nothing)` when a cell has no elementary
-# entity (nothing can be merged then).
-function _msh2_mark_copies(bucket::_MixedReadBucket,width::Int,run::Vector{Int32})
+# nodes in the same order (1) or in that of the reversed cell (-1), elementary
+# entity and partition and a physical tag the run does not have yet; 0 marks
+# the other records. `(false, nothing)` when a cell has no elementary entity
+# (nothing can be merged then).
+function _msh2_mark_copies(bucket::_MixedReadBucket,etype::Int,run::Vector{Int32})
     tags=bucket.tags;entities=bucket.entities;partitions=bucket.partitions
-    nodes=bucket.nodes;count=length(tags)
-    keep=nothing;head=0
+    nodes=bucket.nodes;count=length(tags);width=Int(msh_spec(etype).nnodes)
+    marks=nothing;reversal=nothing;head=0
     empty!(run)
     @inbounds for j in 1:count
-        entities[j]>0 || return false,keep
+        entities[j]>0 || return false,marks
         tag=tags[j]
-        if head>0 && tag>0 && tags[head]>0 && entities[j]==entities[head] &&
-           partitions[j]==partitions[head] && !(tag in run)
-            same=true
+        if head>0 && entities[j]==entities[head] && partitions[j]==partitions[head] &&
+           !(tag in run)
+            mark=Int8(1)
             for i in 1:width
-                nodes[(j-1)*width+i]==nodes[(head-1)*width+i] || (same=false;break)
+                nodes[(j-1)*width+i]==nodes[(head-1)*width+i] || (mark=Int8(0);break)
             end
-            if same
-                keep===nothing && (keep=trues(count))
-                keep[j]=false;push!(run,tag)
+            if mark==0
+                reversal===nothing && (reversal=_mixed_reverse_permutation(etype))
+                mark=Int8(-1)
+                for i in 1:width
+                    nodes[(j-1)*width+i]==nodes[(head-1)*width+reversal[i]] ||
+                        (mark=Int8(0);break)
+                end
+            end
+            if mark!=0
+                marks===nothing && (marks=zeros(Int8,count))
+                marks[j]=mark;push!(run,tag)
                 continue
             end
         end
-        head=j;empty!(run);tag>0 && push!(run,tag)
+        head=j;empty!(run);push!(run,tag)
     end
-    return true,keep
+    return true,marks
 end
 
 function _msh2_check_memberships!(memberships,referenced::BitVector,point_node,
                                   coords::Matrix{Float64},bucket::_MixedReadBucket,
-                                  keep::Union{Nothing,BitVector},dim::Int,width::Int)
+                                  marks::Union{Nothing,Vector{Int8}},dim::Int,width::Int)
     tags=bucket.tags;entities=bucket.entities;nodes=bucket.nodes;count=length(tags)
+    signed(r)=marks!==nothing && marks[r]<0 ? -tags[r] : tags[r]
     current=Int32(-1);list=Int32[]
     j=1
     @inbounds while j<=count
         stop=j
-        if keep!==nothing
-            while stop<count && !keep[stop+1]
+        if marks!==nothing
+            while stop<count && marks[stop+1]!=0
                 stop+=1
             end
         end
@@ -6868,15 +6920,15 @@ function _msh2_check_memberships!(memberships,referenced::BitVector,point_node,
             key=(dim,Int(entity))
             known=get(memberships,key,nothing)
             known===nothing &&
-                (known=memberships[key]=Int32[tags[r] for r in j:stop if tags[r]>0])
+                (known=memberships[key]=Int32[signed(r) for r in j:stop if tags[r]>0])
             list=known;current=entity
         end
-        # The run's tags are distinct, and only a lone record has tag 0.
+        # The run's tags are distinct. Tag 0 stands for no group.
         members=0
         for r in j:stop
             tags[r]>0 || continue
             members+=1
-            tags[r] in list || return false
+            signed(r) in list || return false
         end
         members==length(list) || return false
         for i in 1:width
@@ -6894,13 +6946,13 @@ function _msh2_check_memberships!(memberships,referenced::BitVector,point_node,
     return true
 end
 
-function _msh2_compact_copies!(bucket::_MixedReadBucket,keep::BitVector,width::Int,
+function _msh2_compact_copies!(bucket::_MixedReadBucket,marks::Vector{Int8},width::Int,
                                aliases::Union{Nothing,Vector{Tuple{UInt64,UInt64}}})
     nodes=bucket.nodes;tags=bucket.tags;entities=bucket.entities
     external=bucket.external_tags;partitions=bucket.partitions
     head_tag=UInt64(0);out=0
-    @inbounds for j in eachindex(keep)
-        if !keep[j]
+    @inbounds for j in eachindex(marks)
+        if marks[j]!=0
             aliases===nothing || push!(aliases,(external[j],head_tag))
             continue
         end
@@ -6922,7 +6974,7 @@ function _msh2_entity_tags!(bucket::_MixedReadBucket,memberships,dim::Int)
     @inbounds for j in eachindex(tags)
         if entities[j]!=current
             list=memberships[(dim,Int(entities[j]))]
-            first_tag=isempty(list) ? Int32(0) : first(list);current=entities[j]
+            first_tag=isempty(list) ? Int32(0) : abs(first(list));current=entities[j]
         end
         tags[j]=first_tag
     end
@@ -7416,6 +7468,7 @@ mutable struct _PreservedEmit
     mesh::MixedMesh
     starts::Vector{Int}
     version::Float64
+    row_orders::Dict{UInt64,Vector{Int}}   # see `_v2_row_orders`
 end
 
 function _block_cell_starts(m::MixedMesh)
@@ -7451,20 +7504,22 @@ function _external_element_tags(m::MixedMesh,starts::Vector{Int},v2=nothing)
 end
 
 function _preserved_emit(m::MixedMesh,version::Float64,binary::Bool,
-                         gmsh_compatible::Bool,v2)
-    isempty(m.ancillary_sections) && isempty(m.data_sections) &&
-        return nothing
+                         gmsh_compatible::Bool,v2;views::Bool=true)
+    sections=views ? copy(m.ancillary_sections) :
+        filter(section->section.uid_context===nothing,m.ancillary_sections)
+    datasections=views ? copy(m.data_sections) : MshDataSection[]
+    isempty(sections) && isempty(datasections) && return nothing
     nn=size(m.coords,2); starts=_block_cell_starts(m)
     data=m.entity_data
     node_tags=Vector{UInt64}(undef,nn)
     if version==4.1 && data!==nothing
         copyto!(node_tags,data.external_node_tags)
     else
-        @inbounds for i in 1:nn; node_tags[i]=UInt64(i); end
+        @inbounds for i in 1:nn; node_tags[i]=UInt64(v2===nothing ? i : v2.node_tags[i]); end
     end
     element_tags=_external_element_tags(m,starts,v2)
-    sections=sort!(copy(m.ancillary_sections);by=s->s.anchor,alg=MergeSort)
-    datasections=sort!(copy(m.data_sections);by=s->s.anchor,alg=MergeSort)
+    sort!(sections;by=s->s.anchor,alg=MergeSort)
+    sort!(datasections;by=s->s.anchor,alg=MergeSort)
     if !binary
         for section in sections
             section.binary || continue
@@ -7488,8 +7543,9 @@ function _preserved_emit(m::MixedMesh,version::Float64,binary::Bool,
                     "binary output file; write ASCII output instead"))
         end
     end
+    row_orders=v2===nothing ? Dict{UInt64,Vector{Int}}() : _v2_row_orders(m,v2)
     pw=_PreservedEmit(sections,datasections,node_tags,element_tags,
-                      1,1,binary,gmsh_compatible,m,starts,version)
+                      1,1,binary,gmsh_compatible,m,starts,version,row_orders)
     if binary || gmsh_compatible
         for section in datasections
             (section.name=="ElementNodeData" && !section.implicit_nodes) ||
@@ -7497,6 +7553,17 @@ function _preserved_emit(m::MixedMesh,version::Float64,binary::Bool,
             _data_nodes_match_connectivity(section,pw) || throw(ArgumentError(
                 "write_mixed_msh: \$ElementNodeData section binds values to " *
                 "non-connectivity nodes, which Gmsh's record cannot express"))
+        end
+    end
+    if !isempty(row_orders)
+        cells=reduce(vcat,m.entity_data.external_element_tags;init=UInt64[])
+        map!(pw.data,pw.data) do section
+            section.name=="ElementNodeData" && (section.implicit_nodes || binary ||
+                gmsh_compatible) || return section
+            MshDataSection(section.name,section.strings,section.reals,section.header,
+                section.elements,section.nodes,section.row_nodes,section.implicit_nodes,
+                _v2_ordered_values(cells[section.elements],section.row_nodes,
+                    section.values,Int(section.header[2]),row_orders),section.anchor)
         end
     end
     return pw
@@ -7719,11 +7786,15 @@ node column disagrees with the element connectivity is an explicit blocker for
 Gmsh-compatible and binary output.
 Unsupported combinations are rejected before the destination is replaced.
 MSH v2.2 stores one physical tag per element record. With entity metadata,
-ordinary meshes emit one copy per distinct physical tag in ascending order.
-Each element data row refers to its cell's first copy. Set
-`preserve_numbering=true` to keep stored external element tags when available.
-This option and meshes with special element blocks both use a single record
-per cell with its legacy physical tag. By default,
+ordinary meshes emit one copy per group of the entity, in the order of its
+groups, and the copy for a group that holds the entity reversed has the nodes
+of the reversed cell. Each element data row refers to its cell's first copy.
+Set `preserve_numbering=true` to keep stored external element and node tags
+when available. This option and meshes with special element blocks both use a
+single record per cell with its first group. The format has no partition
+entities: each cell of a partitioned mesh names the entity that was
+partitioned, its partition and the partitions with a ghost copy of it, and the
+cells between partitions are left out. By default,
 element tags that pinned Gmsh 4.15.2 cannot safely consume through its normal
 lifecycle, and quoted or line-breaking names that Gmsh cannot preserve, are
 explicit blockers. Backslashes and tabs are standard literal characters. Set
@@ -7746,9 +7817,17 @@ function write_mixed_msh(path::AbstractString,m::MixedMesh;version=4.1,
                             size_t_bytes,preserve_numbering)
 end
 
+# The groups of a model (`group_lists`) and what else Gmsh's options change in
+# an MSH 2.2 file: `parametric` nodes (`Mesh.SaveParametric`), the `topology`
+# of the entities (`Mesh.SaveTopology`), `ungrouped` cells (`Mesh.SaveAll`) and
+# with `parts` one file `<name>_<part>.msh` for each part
+# (`Mesh.PartitionSplitMeshFiles`). The rows of kept views are not divided
+# among these files.
 function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
                           version=4.1,binary=false,gmsh_compatible=true,
-                          size_t_bytes=8,preserve_numbering=false,split=nothing)
+                          size_t_bytes=8,preserve_numbering=false,
+                          parametric::Bool=false,topology::Bool=false,
+                          ungrouped::Bool=false,parts::Int=0,partitions=nothing)
     version isa Real || throw(ArgumentError(
         "write_mixed_msh: version must be real"))
     _elements_reject_bool(version,"write_mixed_msh: version")
@@ -7760,10 +7839,6 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
     end
     value in (2.2,4.1) || throw(ArgumentError(
         "write_mixed_msh: version must be 2.2 or 4.1"))
-    if split!==nothing
-        value==2.2 && m.entity_data!==nothing && m.elementary_entities!==nothing ||
-            throw(ArgumentError("write_mixed_msh: split MSH2 records require classified elementary entities"))
-    end
     gmsh_compatible isa Bool || throw(ArgumentError(
         "write_mixed_msh: gmsh_compatible must be Bool"))
     binary isa Bool || throw(ArgumentError(
@@ -7839,55 +7914,71 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
     _assert_mixed_msh_format(m,value,binary)
     names=_copy_physical_names(m.physical_names,"write_mixed_msh")
     if group_lists!==nothing
-        value==4.1 && m.entity_data!==nothing || throw(ArgumentError(
-            "write_mixed_msh: the groups of a model require MSH 4.1 entity metadata"))
+        m.entity_data!==nothing || throw(ArgumentError(
+            "write_mixed_msh: the groups of a model require entity metadata"))
         for (key,name) in group_lists.names
             isvalid(name) && !any(c->c in ('\0','\"','\n','\r'),name) || throw(ArgumentError(
                 "write_mixed_msh: invalid physical name for $key"))
             names[key]=name
         end
     end
-    v2=value==2.2 ? _mixed_v2_layout(m,preserve_numbering) : nothing
+    v2=value==2.2 ? _mixed_v2_layout(m,preserve_numbering,group_lists;
+        partitions=partitions===nothing ? _msh2_partitions(m) : partitions,
+        split=parts>0,ungrouped) : nothing
+    if parts>0
+        value==2.2 && v2.partitions!==nothing || throw(ArgumentError(
+            "write_mixed_msh: a split MSH 2.2 file needs a partitioned mesh"))
+        stamp=zeros(Int32,size(m.coords,2))
+        for part in 1:parts
+            layout=_v2_part_layout(m,v2,part,stamp)
+            kept=_preserved_emit(m,value,binary,gmsh_compatible,layout;views=false)
+            _publish_mixed_msh(splitext(path)[1]*"_$part.msh") do io
+                _write_mixed_v2(io,m,names,gmsh_compatible,kept,layout,binary;
+                                parametric,topology,group_lists)
+            end
+        end
+        return path
+    end
     preserved=_preserved_emit(m,value,binary,gmsh_compatible,v2)
+    _publish_mixed_msh(path) do io
+        if value==2.2
+            _write_mixed_v2(io,m,names,gmsh_compatible,preserved,v2,binary;
+                            parametric,topology,group_lists)
+            return nothing
+        end
+        binary ? _write_mixed_v4_binary(io,m,names,gmsh_compatible,
+                                        preserved,wide,group_lists) :
+                 _write_mixed_v4(io,m,names,gmsh_compatible,preserved,group_lists)
+        isempty(m.periodic_links) || _write_mixed_periodic_v4(io,m,binary,wide)
+        if m.partition_data!==nothing && !isempty(m.partition_data.ghost_elements)
+            _write_mixed_ghost_elements(
+                io,m.partition_data,
+                _external_element_tags(m,_block_cell_starts(m)),binary,wide)
+        end
+        _emit_preserved!(io,preserved,5)
+    end
+    return path
+end
+
+# Writes a file beside its destination and then renames it. The rename in one
+# directory replaces the file atomically; a forced mv may remove the
+# destination and retry after a failed rename.
+function _publish_mixed_msh(content,path::AbstractString)
     target=abspath(path); parent=dirname(target)
     isdir(parent) || throw(ArgumentError(
         "write_mixed_msh: parent directory does not exist: $parent"))
     isdir(target) && throw(ArgumentError(
         "write_mixed_msh: destination is a directory: $target"))
     FilePublish.writer_mktemp(parent) do temporary,io
-        if value==2.2
-            binary ? _write_mixed_v2_binary(io,m,names,gmsh_compatible,preserved,v2;split) :
-                     _write_mixed_v2(io,m,names,gmsh_compatible,preserved,v2;split)
-        else
-            binary ? _write_mixed_v4_binary(io,m,names,gmsh_compatible,
-                                            preserved,wide,group_lists) :
-                     _write_mixed_v4(io,m,names,gmsh_compatible,preserved,group_lists)
-        end
-        if !isempty(m.periodic_links)
-            value==4.1 ? _write_mixed_periodic_v4(io,m,binary,wide) :
-                         _write_mixed_periodic_v2(io,m)
-        end
-        if m.partition_data!==nothing &&
-           !isempty(m.partition_data.ghost_elements)
-            _write_mixed_ghost_elements(
-                io,m.partition_data,
-                _external_element_tags(m,_block_cell_starts(m)),binary,wide)
-        end
-        _emit_preserved!(io,preserved,5)
+        content(io)
         flush(io); close(io)
-        # Same-directory rename replaces the file atomically. A forced mv
-        # may remove the destination and retry after a failed rename.
         Base.rename(temporary,target)
     end
-    return path
+    return nothing
 end
 
 function _assert_mixed_msh_format(m::MixedMesh,version::Float64,binary::Bool)
     if m.partition_data!==nothing
-        version==4.1 || throw(ArgumentError(
-            "write_mixed_msh: MSH $version cannot encode " *
-            "\$PartitionedEntities or \$GhostElements partition metadata; " *
-            "write MSH 4.1"))
         m.entity_data!==nothing || throw(ArgumentError(
             "write_mixed_msh: partition metadata requires explicit " *
             "MixedEntityData so partitioned-entity parent links and ghost " *
@@ -7934,31 +8025,29 @@ function _assert_mixed_msh_format(m::MixedMesh,version::Float64,binary::Bool)
     return nothing
 end
 
-function _write_mixed_periodic_v2(io,m::MixedMesh)
+function _write_mixed_periodic_v2(io,m::MixedMesh,layout)
     # Physical selection can retain a periodic surface and its nodes but
     # omit the line and point elements on its boundary. MSH2 has no entity
     # table, so it cannot declare those lower-dimensional relations.
-    explicit=_v2_explicit_entities(m)
-    emitted=Set{Tuple{Int,Int32}}()
-    for (block,tags) in zip(m.blocks,explicit)
-        dim=_block_dim(block)
-        previous=Int32(0)
-        for tag in tags
-            if tag!=previous
-                push!(emitted,(dim,tag))
-                previous=tag
-            end
-        end
+    emitted=Set{Tuple{Int,Int32}}();previous=(-1,Int32(0))
+    for ref in layout.order
+        entity=(_block_dim(m.blocks[ref.block]),layout.elementary[ref.block][ref.cell])
+        entity==previous || (push!(emitted,entity);previous=entity)
     end
-    links=filter(m.periodic_links) do link
-        (link.dim,link.slave_entity) in emitted &&
-            (link.dim,link.master_entity) in emitted
-    end
+    # A file of one part can have a part of the node pairs of a link.
+    whole=length(layout.nodes)==size(m.coords,2)
+    written=whole ? axes(m.coords,2) : Set(layout.nodes)
+    links=[(link,sort!([(Int(layout.node_tags[slave]),Int(layout.node_tags[master]))
+                for (slave,master) in zip(link.slave_nodes,link.master_nodes)
+                if slave in written && master in written]))
+           for link in m.periodic_links if (link.dim,link.slave_entity) in emitted &&
+                                           (link.dim,link.master_entity) in emitted]
+    whole || filter!(entry->!isempty(entry[2]),links)
     isempty(links) && return nothing
-    sort!(links;by=link->(link.dim,link.slave_entity,link.master_entity))
+    sort!(links;by=((link,_),)->(link.dim,link.slave_entity,link.master_entity))
     println(io,"\$Periodic")
     println(io,length(links))
-    for link in links
+    for (link,pairs) in links
         println(io,link.dim," ",link.slave_entity," ",link.master_entity)
         if link.affine!==nothing
             print(io,"Affine")
@@ -7967,7 +8056,6 @@ function _write_mixed_periodic_v2(io,m::MixedMesh)
             end
             println(io)
         end
-        pairs=sort!(collect(zip(link.slave_nodes,link.master_nodes));by=identity)
         println(io,length(pairs))
         for (slave,master) in pairs
             println(io,slave," ",master)
@@ -8204,162 +8292,474 @@ function _v2_explicit_entities(m::MixedMesh)
     return m.entity_data===nothing ? nothing : m.entity_data.block_entities
 end
 
-@inline function _v2_cell_entity(m::MixedMesh,ids,block_index::Int,cell::Int)
-    explicit=_v2_explicit_entities(m)
-    explicit===nothing || return explicit[block_index][cell]
-    block=m.blocks[block_index]
-    return Int32(ids[(_block_dim(block),block.tags[cell])])
+# What MSH 2.2 records of the partitions of a mesh. The format has no
+# partition entities: a cell names the entity that was partitioned, its
+# partition and, with a minus, the partitions that hold a copy of it. Cells
+# between two partitions exist in the partitioned mesh only and are left out
+# (`writeElementsMSH` in GModelIO_MSH2.cpp).
+struct _Msh2Partitions
+    elementary::Vector{Vector{Int32}}   # the entity each cell of a block names
+    owners::Vector{Vector{Int32}}       # its partition; 0: none, -1: left out
+    ghosts::Dict{UInt64,Vector{Int32}}  # partitions with a copy, by element tag
 end
 
-# Gmsh's MSH2 writer emits a cell once per Physical group of its entity, in
-# ascending physical-tag order, numbering the copies consecutively
-# (`writeElementMSH` in GModelIO_MSH2.cpp). Returns the physical lists of the
-# entities that need copies, or `nothing` when every cell is written once
-# (no entity metadata, preserved numbering, or linked special records).
-function _v2_physical_copies(m::MixedMesh,explicit,preserve_numbering::Bool)
-    (preserve_numbering || explicit===nothing) && return nothing
+function _msh2_partitions(m::MixedMesh)
+    partition=m.partition_data
+    partition===nothing && return nothing
     data=m.entity_data
-    data===nothing && return nothing
-    any(block->block isa SpecialElementBlock,m.blocks) && return nothing
-    copies=Dict{Tuple{Int,Int32},Vector{Int32}}()
-    for entity in values(data.entities)
-        length(entity.physical_tags)>1 || continue
-        copies[(entity.dim,entity.tag)]=sort!(unique(entity.physical_tags))
+    # Placed copies of ghost cells are on the ghost entities, which have the
+    # dimension of the mesh.
+    ghost_entities=Set(first.(partition.ghost_entities))
+    top=maximum(_block_dim,m.blocks;init=0)
+    elementary=Vector{Int32}[];owners=Vector{Int32}[]
+    for (block,entities) in zip(m.blocks,data.block_entities)
+        dim=_block_dim(block)
+        named=Vector{Int32}(undef,length(entities));parts=similar(named)
+        name=part=Int32(0)
+        for j in eachindex(entities)
+            if j==1 || entities[j]!=entities[j-1]
+                entity=get(partition.entities,(dim,Int(entities[j])),nothing)
+                if entity===nothing
+                    name=entities[j]
+                    part=dim==top && name in ghost_entities ? Int32(-1) : Int32(0)
+                else
+                    name=entity.parent[2]
+                    part=entity.parent[1]==dim ? only(entity.partitions) : Int32(-1)
+                end
+            end
+            named[j]=name;parts[j]=part
+        end
+        push!(elementary,named);push!(owners,parts)
     end
-    isempty(copies) && return nothing
-    return copies
+    ghosts=Dict{UInt64,Vector{Int32}}();starts=_block_cell_starts(m)
+    for record in partition.ghost_elements
+        block=searchsortedlast(starts,Int(record.element))
+        ghosts[data.external_element_tags[block][record.element-starts[block]+1]]=
+            record.ghost_partitions
+    end
+    return _Msh2Partitions(elementary,owners,ghosts)
 end
 
-# Keep one tag per source cell for links and view data. When physical
-# memberships require copies, that tag identifies the first emitted copy.
-function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool)
-    nel=_assert_mixed_structure(m,"write_mixed_msh")
+# Gmsh's MSH2 writer emits a cell once for each group of its entity, in the
+# order of the entity's list and numbered consecutively, and lists the nodes of
+# the reversed cell for a group that holds the entity reversed
+# (`writeElementMSH` in GModelIO_MSH2.cpp). Returns the groups of the entities
+# whose cells need more than one record with their own tag, or `nothing` when
+# there is none. With preserved numbering or linked special records a cell has
+# one record, which names its first group.
+function _v2_groups(m::MixedMesh,explicit,preserve_numbering::Bool,group_lists)
+    data=m.entity_data
+    (explicit===nothing || data===nothing) && return nothing
+    single=preserve_numbering || any(block->block isa SpecialElementBlock,m.blocks)
+    lists=Dict{Tuple{Int,Int32},Vector{Int32}}()
+    for entities in (data.entities,m.partition_data===nothing ? nothing : m.partition_data.entities)
+        entities===nothing && continue
+        for entity in values(entities)
+            groups=_msh4_write_physicals(entity,group_lists)
+            (isempty(groups) || (length(groups)==1 && groups[1]>=0)) && continue
+            groups=unique(groups)
+            if single
+                filter!(!iszero,groups);isempty(groups) || resize!(groups,1)
+            end
+            (isempty(groups) || (length(groups)==1 && groups[1]>=0)) && continue
+            lists[(entity.dim,entity.tag)]=groups
+        end
+    end
+    return isempty(lists) ? nothing : lists
+end
+
+# The contents of the `$Elements` section and the numbers it uses. `order` has
+# the cells that are written, `write_tags` the number of the first record of
+# each cell (0 for a cell left out), `nodes` the nodes that are written, by
+# number, and `node_tags` the number of each node. `ungrouped` cells have one
+# record without a group (`Mesh.SaveAll`). The cells of a `split` mesh are in the
+# order of its parts, and the nodes keep their numbers in all files.
+function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool,group_lists=nothing;
+                          partitions=_msh2_partitions(m),split::Bool=false,
+                          ungrouped::Bool=false)
+    _assert_mixed_structure(m,"write_mixed_msh")
     explicit=_v2_explicit_entities(m)
-    copies=_v2_physical_copies(m,explicit,preserve_numbering)
+    lists=ungrouped ? nothing : _v2_groups(m,explicit,preserve_numbering,group_lists)
     order,output_tags=_mixed_v2_order(m)
+    if partitions!==nothing
+        owner(ref)=partitions.owners[ref.block][ref.cell]
+        filter!(ref->owner(ref)>=split,order)
+        split && sort!(order;by=owner)
+    end
     write_tags=_v2_write_tags(m,output_tags,preserve_numbering,"write_mixed_msh")
-    if copies!==nothing
+    nel=length(order)
+    if write_tags===output_tags && (lists!==nothing || partitions!==nothing)
         nel=0
         @inbounds for ref in order
-            dim=_block_dim(m.blocks[ref.block])
-            list=get(copies,(dim,explicit[ref.block][ref.cell]),nothing)
-            count=list===nothing ? 1 : length(list)
-            nel<=typemax(Int32)-count || throw(ArgumentError(
+            records=_v2_records(m,explicit,lists,ref)
+            nel<typemax(Int32)-records || throw(ArgumentError(
                 "write_mixed_msh: MSH 2.2 element count exceeds the 32-bit tag range"))
             write_tags[ref.block][ref.cell]=Int32(nel+1)
-            nel+=count
+            nel+=records
         end
     end
-    return (;nel,explicit,copies,order,write_tags)
-end
-
-# MSH 2.2 split output records the owner and negative ghost destinations
-# after the two ordinary tags, once per physical copy. Use the external
-# element tag to follow a cell through the per-file subset and reordering.
-@inline function _v2_split_ghosts(m,split,ref)
-    split===nothing && return nothing
-    isempty(split.ghosts) && return nothing
-    uid=m.entity_data.external_element_tags[ref.block][ref.cell]
-    return get(split.ghosts,uid,nothing)
-end
-@inline _v2_split_tags(split,ghosts)=split===nothing ? 2 :
-    4+(ghosts===nothing ? 0 : length(ghosts))
-
-function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,
-                         layout;split=nothing)
-    println(io,"\$MeshFormat"); println(io,"2.2 0 8"); println(io,"\$EndMeshFormat")
-    _emit_preserved!(io,preserved,0)
-    _write_mixed_physical_names(io,names,gmsh_compatible)
-    _emit_preserved!(io,preserved,1)
-    nn=size(m.coords,2)
-    println(io,"\$Nodes"); println(io,nn)
-    out=_AsciiOut(io)
-    @inbounds for i in 1:nn
-        _aint!(out,i)
-        for k in 1:3
-            _aput!(out,' '); _afloat!(out,Float64(m.coords[k,i]))
+    if partitions!==nothing
+        for (tags,owners) in zip(write_tags,partitions.owners), j in eachindex(tags)
+            owners[j]>=split || (tags[j]=0)
         end
-        _aput!(out,'\n')
+        split || _v2_assert_rows_written(m,write_tags)
     end
-    _aflush!(out)
-    println(io,"\$EndNodes")
-    _emit_preserved!(io,preserved,3)
-    (;nel,explicit,copies,order,write_tags)=layout
-    println(io,"\$Elements"); println(io,nel)
-    ids=explicit===nothing ? _v2_entity_ids(m) : nothing
-    out=_AsciiOut(io); last_key=(-1,Int32(-1)); last_id=Int32(0)
-    @inbounds for ref in order
-        b=m.blocks[ref.block]; j=ref.cell; physical=b.tags[j]
-        ghosts=_v2_split_ghosts(m,split,ref)
-        ntags=_v2_split_tags(split,ghosts)
-        if b isa ElementBlock
-            if explicit===nothing
-                key=(_block_dim(b),physical)
-                key==last_key || (last_id=Int32(ids[key]); last_key=key)
-                entity=last_id
-            else
-                entity=explicit[ref.block][j]
-            end
-            list=copies===nothing ? nothing : get(copies,(_block_dim(b),entity),nothing)
-            nodes=b.nodes
-            for c in 1:(list===nothing ? 1 : length(list))
-                _aint!(out,write_tags[ref.block][j]+Int32(c-1))
-                _aput!(out,' '); _aint!(out,b.msh)
-                _aput!(out,' ')
-                split===nothing ? _aput!(out,'2') : _aint!(out,ntags)
-                _aput!(out,' ')
-                _aint!(out,list===nothing ? physical : list[c])
-                _aput!(out,' '); _aint!(out,entity)
-                if split!==nothing
-                    _aput!(out,' '); _aint!(out,ntags-3)
-                    _aput!(out,' '); _aint!(out,split.owner)
-                    if ghosts!==nothing
-                        for part in ghosts
-                            _aput!(out,' '); _aint!(out,-part)
-                        end
-                    end
-                end
-                for i in 1:size(nodes,1)
-                    _aput!(out,' '); _aint!(out,nodes[i,j])
-                end
-                _aput!(out,'\n')
-            end
-            continue
+    elementary=partitions!==nothing ? partitions.elementary :
+        explicit!==nothing ? explicit : _v2_legacy_entities(m)
+    reversed=Dict{Int,Vector{Int}}()
+    lists===nothing || for ((dim,_),groups) in lists
+        any(<(0),groups) || continue
+        for block in m.blocks
+            block isa ElementBlock && _block_dim(block)==dim &&
+                get!(()->_mixed_reverse_permutation(block.msh),reversed,block.msh)
         end
-        _aflush!(out)
-        entity=_v2_cell_entity(m,ids,ref.block,j)
-        print(io,write_tags[ref.block][j]," ",b.msh)
-        if b isa SpecialElementBlock
-            record=MSH_SPECIAL_RECORDS[b.msh]
-            if split!==nothing
-                # Split views come from MSH4, whose special elements
-                # contain no MSH2-specific parent or domain references.
-                print(io," ",ntags," ",physical," ",entity," ",ntags-3," ",split.owner)
-                if ghosts!==nothing
-                    for part in ghosts; print(io," ",-part); end
-                end
-            elseif record.links===:parent && !_missing_ref(b.parent_refs[j])
-                print(io," 5 ",physical," ",entity," 1 0 ",
-                      _v2_link_tag(write_tags,b.parent_refs[j]))
-            elseif record.links===:domains && !_missing_ref(b.domain_refs[1,j])
-                print(io," 6 ",physical," ",entity," 1 0 ",
-                      _v2_link_tag(write_tags,b.domain_refs[1,j])," ",
-                      _v2_link_tag(write_tags,b.domain_refs[2,j]))
-            else
-                print(io," 2 ",physical," ",entity)
+    end
+    nodes=axes(m.coords,2)
+    node_tags=(preserve_numbering || split) && m.entity_data!==nothing ? _v2_node_tags(m) : nodes
+    issorted(node_tags) || (nodes=sortperm(node_tags))
+    return (;nel,explicit,elementary,lists,partitions,order,write_tags,nodes,node_tags,reversed,
+            ungrouped)
+end
+
+# The number of records of a cell.
+@inline function _v2_records(m::MixedMesh,explicit,lists,ref::_MixedCellRef)
+    lists===nothing && return 1
+    groups=get(lists,(_block_dim(m.blocks[ref.block]),explicit[ref.block][ref.cell]),nothing)
+    return groups===nothing ? 1 : length(groups)
+end
+
+# The layout of one file of a split mesh (`Mesh.PartitionSplitMeshFiles`): the
+# cells of a part and their nodes. `stamp` has the last part of each node.
+function _v2_part_layout(m::MixedMesh,layout,part::Int,stamp::Vector{Int32})
+    owner(ref::_MixedCellRef)=layout.partitions.owners[ref.block][ref.cell]
+    owner(number::Int)=number
+    cells=layout.order[searchsorted(layout.order,part;by=owner)]
+    nel=0;nodes=Int[]
+    for ref in cells
+        nel+=_v2_records(m,layout.explicit,layout.lists,ref)
+        _v2_stamp_nodes!(nodes,stamp,m.blocks[ref.block],ref.cell,Int32(part))
+    end
+    return merge(layout,(;nel,order=cells,nodes=sort!(nodes;by=node->layout.node_tags[node])))
+end
+
+function _v2_stamp_nodes!(nodes,stamp,block,cell::Int,part::Int32)
+    for i in 1:_cell_arity(block,cell)
+        node=Int(_cell_node(block,cell,i))
+        stamp[node]==part || (stamp[node]=part;push!(nodes,node))
+    end
+    return nothing
+end
+
+# The entities of a mesh without a record of them: one for each physical tag.
+function _v2_legacy_entities(m::MixedMesh)
+    ids=_v2_entity_ids(m)
+    return map(m.blocks) do block
+        dim=_block_dim(block);tags=block.tags
+        named=Vector{Int32}(undef,length(tags));id=Int32(0)
+        for j in eachindex(tags)
+            (j==1 || tags[j]!=tags[j-1]) && (id=Int32(ids[(dim,tags[j])]))
+            named[j]=id
+        end
+        named
+    end
+end
+
+function _v2_node_tags(m::MixedMesh)
+    tags=m.entity_data.external_node_tags
+    all(tag->1<=tag<=typemax(Int32),tags) || throw(ArgumentError(
+        "write_mixed_msh: a preserved node tag is outside 1:$(typemax(Int32))"))
+    return Int32.(tags)
+end
+
+# A kept view section must not have a row for a cell that is left out.
+function _v2_assert_rows_written(m::MixedMesh,write_tags)
+    isempty(m.data_sections) && isempty(m.ancillary_sections) && return nothing
+    left=Set{UInt64}();starts=_block_cell_starts(m)
+    for (tags,numbers) in zip(m.entity_data.external_element_tags,write_tags), j in eachindex(tags)
+        numbers[j]==0 && push!(left,tags[j])
+    end
+    isempty(left) && return nothing
+    refuse()=throw(ArgumentError(
+        "write_mixed_msh: MSH 2.2 leaves out the cells between partitions, but " *
+        "a view section has rows for them; write MSH 4.1"))
+    for section in m.data_sections, element in section.elements
+        block=searchsortedlast(starts,Int(element))
+        write_tags[block][element-starts[block]+1]==0 && refuse()
+    end
+    for section in m.ancillary_sections
+        section.uid_context!==nothing && section.name in ("ElementData","ElementNodeData") || continue
+        any(in(left),_msh_uid_decode(section).tags) && refuse()
+    end
+    return nothing
+end
+
+# A row with values at the nodes of a cell names the first record of the cell,
+# which lists the reversed cell when its first group holds the entity
+# reversed. Returns the node order of that record for these cells, by element
+# tag.
+function _v2_row_orders(m::MixedMesh,layout)
+    orders=Dict{UInt64,Vector{Int}}()
+    isempty(layout.reversed) && return orders
+    for ref in layout.order
+        block=m.blocks[ref.block]
+        groups=get(layout.lists,(_block_dim(block),layout.explicit[ref.block][ref.cell]),nothing)
+        groups===nothing || groups[1]>=0 || (orders[
+            m.entity_data.external_element_tags[ref.block][ref.cell]]=layout.reversed[block.msh])
+    end
+    return orders
+end
+
+# The values of rows that hold `components` numbers at each of the first nodes
+# of a cell (its corners or all nodes), in the order of the records.
+function _v2_ordered_values(tags,row_nodes,values,components::Int,orders)
+    isempty(orders) && return values
+    result=copy(values);offset=0
+    for (row,tag) in pairs(tags)
+        count=Int(row_nodes[row]);order=get(orders,tag,nothing)
+        order===nothing || for i in 1:count, component in 1:components
+            result[offset+(i-1)*components+component]=
+                values[offset+(order[i]-1)*components+component]
+        end
+        offset+=count*components
+    end
+    return result
+end
+
+# The links of a special record to its parent or to the two cells whose
+# boundary it is.
+function _v2_links(block::SpecialElementBlock,cell::Int,write_tags)
+    links=MSH_SPECIAL_RECORDS[block.msh].links
+    links===:parent && !_missing_ref(block.parent_refs[cell]) &&
+        return (_v2_link_tag(write_tags,block.parent_refs[cell]),)
+    links===:domains && !_missing_ref(block.domain_refs[1,cell]) &&
+        return (_v2_link_tag(write_tags,block.domain_refs[1,cell]),
+                _v2_link_tag(write_tags,block.domain_refs[2,cell]))
+    return ()
+end
+_v2_links(::ElementBlock,::Int,write_tags)=()
+
+@inline function _v2_ghosts(m::MixedMesh,partitions::_Msh2Partitions,ref::_MixedCellRef)
+    isempty(partitions.ghosts) && return nothing
+    return get(partitions.ghosts,m.entity_data.external_element_tags[ref.block][ref.cell],nothing)
+end
+
+# The number of tags of a record: the group and the entity, then the count of
+# partitions, the owner and the ghosts, then the links. An ASCII record with
+# links names its partitions in any case; the binary form of Tessella and Gmsh
+# has the parent directly after the entity.
+@inline function _v2_tag_count(m::MixedMesh,layout,ref::_MixedCellRef,links,binary::Bool)
+    partitions=layout.partitions
+    owner=partitions===nothing ? Int32(0) : partitions.owners[ref.block][ref.cell]
+    if owner==0
+        return 2+(links===() || binary ? 0 : 2)+length(links)
+    end
+    ghosts=_v2_ghosts(m,partitions,ref)
+    return 4+(ghosts===nothing ? 0 : length(ghosts))+length(links)
+end
+
+# Appends the numbers of one record to `out`: the number of the cell, in ASCII
+# files its type and the count of its tags, the tags and the nodes.
+@inline function _v2_record!(out::Vector{Int32},m::MixedMesh,layout,block,ref::_MixedCellRef,
+                             group::Int32,copy::Int,binary::Bool)
+    j=ref.cell;links=_v2_links(block,j,layout.write_tags)
+    push!(out,layout.write_tags[ref.block][j]+Int32(copy-1))
+    if !binary
+        push!(out,Int32(block.msh))
+        push!(out,Int32(_v2_tag_count(m,layout,ref,links,false)))
+    end
+    push!(out,abs(group));push!(out,layout.elementary[ref.block][j])
+    partitions=layout.partitions
+    owner=partitions===nothing ? Int32(0) : partitions.owners[ref.block][j]
+    if owner!=0
+        ghosts=_v2_ghosts(m,partitions,ref)
+        push!(out,Int32(1+(ghosts===nothing ? 0 : length(ghosts))));push!(out,owner)
+        ghosts===nothing || for part in ghosts
+            push!(out,-part)
+        end
+    elseif links!==() && !binary
+        push!(out,Int32(1));push!(out,Int32(0))
+    end
+    for link in links
+        push!(out,link)
+    end
+    arity=_cell_arity(block,j);node_tags=layout.node_tags
+    block isa SpecialElementBlock && MSH_SPECIAL_RECORDS[block.msh].variable && push!(out,Int32(arity))
+    if group<0
+        block isa ElementBlock || throw(ArgumentError(
+            "write_mixed_msh: MSH 2.2 cannot list the nodes of a reversed cell of type $(block.msh)"))
+        for i in layout.reversed[block.msh]
+            push!(out,Int32(node_tags[_cell_node(block,j,i)]))
+        end
+    else
+        for i in 1:arity
+            push!(out,Int32(node_tags[_cell_node(block,j,i)]))
+        end
+    end
+    return nothing
+end
+
+# Writes the records of the cells `order[position:last]` that are in the block
+# of the first one. Returns the position after them.
+function _v2_block_records!(sink,buffer::Vector{Int32},m::MixedMesh,layout,block,
+                            position::Int,last::Int,binary::Bool)
+    order=layout.order;index=order[position].block;dim=_block_dim(block)
+    lists=layout.lists;groups=nothing;entity=Int32(0);listed=false
+    @inbounds while position<=last && order[position].block==index
+        ref=order[position];position+=1
+        if lists!==nothing
+            current=layout.explicit[index][ref.cell]
+            if !listed || current!=entity
+                entity=current;listed=true
+                groups=get(lists,(dim,entity),nothing)
             end
-            record.variable && print(io," ",_cell_arity(b,j))
+        end
+        if groups===nothing
+            group=layout.ungrouped ? Int32(0) : block.tags[ref.cell]
+            _v2_record!(buffer,m,layout,block,ref,group,1,binary)
+            _v2_flush!(sink,buffer,false)
         else
-            print(io," 2 ",physical," ",entity)
+            for copy in eachindex(groups)
+                _v2_record!(buffer,m,layout,block,ref,groups[copy],copy,binary)
+                _v2_flush!(sink,buffer,false)
+            end
         end
-        for i in 1:_cell_arity(b,j)
-            print(io," ",_cell_node(b,j,i))
+    end
+    return position
+end
+
+# ASCII records go out one by one, binary ones in large pieces.
+@inline function _v2_flush!(out::_AsciiOut,buffer::Vector{Int32},last::Bool)
+    isempty(buffer) && return nothing
+    for (i,value) in pairs(buffer)
+        i==1 || _aput!(out,' ')
+        _aint!(out,value)
+    end
+    _aput!(out,'\n');empty!(buffer)
+    return nothing
+end
+@inline function _v2_flush!(io::IO,buffer::Vector{Int32},last::Bool)
+    (last || length(buffer)>=1<<14) || return nothing
+    write(io,buffer);empty!(buffer)
+    return nothing
+end
+
+# A binary file states the type and the number of tags once for a run of
+# records. Returns the last cell of the run and its number of records.
+function _v2_binary_run(m::MixedMesh,layout,position::Int)
+    order=layout.order
+    shape(ref)=(m.blocks[ref.block].msh,_v2_tag_count(m,layout,ref,
+        _v2_links(m.blocks[ref.block],ref.cell,layout.write_tags),true))
+    head=shape(order[position]);last=position;records=0
+    while true
+        ref=order[last]
+        records+=_v2_records(m,layout.explicit,layout.lists,ref)
+        (last<length(order) && shape(order[last+1])==head) || break
+        last+=1
+    end
+    return last,records,head
+end
+
+function _write_v2_elements(io,m::MixedMesh,layout,binary::Bool)
+    println(io,"\$Elements"); println(io,layout.nel)
+    order=layout.order;buffer=Int32[]
+    sink=binary ? io : _AsciiOut(io)
+    position=1
+    while position<=length(order)
+        last=length(order)
+        if binary
+            last,records,(type,ntags)=_v2_binary_run(m,layout,position)
+            write(io,Int32(type)); write(io,Int32(records)); write(io,Int32(ntags))
         end
+        while position<=last
+            position=_v2_block_records!(sink,buffer,m,layout,
+                m.blocks[order[position].block],position,last,binary)
+        end
+        _v2_flush!(sink,buffer,true)
+    end
+    binary ? write(io,UInt8('\n')) : _aflush!(sink)
+    println(io,"\$EndElements")
+    return nothing
+end
+
+# The `$Nodes` section, or with `Mesh.SaveParametric` `$ParametricNodes`: the
+# entity of each node and its parameters. A node of a Curve has one and a node
+# of a Surface two; like Gmsh, the file has 0 where the mesh has none.
+function _write_v2_nodes(io,m::MixedMesh,layout,binary::Bool,parametric::Bool)
+    data=m.entity_data
+    parametric && data===nothing && throw(ArgumentError(
+        "write_mixed_msh: parametric nodes require the entities of the nodes " *
+        "(MixedMesh.entity_data)"))
+    section=parametric ? "ParametricNodes" : "Nodes"
+    println(io,"\$",section); println(io,length(layout.nodes))
+    out=_AsciiOut(io)
+    for i in layout.nodes
+        x,y,z=m.coords[1,i],m.coords[2,i],m.coords[3,i]
+        tag=Int32(layout.node_tags[i])
+        if binary
+            write(io,tag,x,y,z)
+        else
+            _aint!(out,tag)
+            for value in (x,y,z)
+                _aput!(out,' '); _afloat!(out,value)
+            end
+        end
+        if parametric
+            dim,entity=data.node_entities[i];values=data.node_parametric[i]
+            values===nothing || length(values)==dim || throw(ArgumentError(
+                "write_mixed_msh: node $tag of dimension-$dim entity $entity " *
+                "has $(length(values)) parameters"))
+            if binary
+                write(io,Int32(dim),Int32(entity))
+            else
+                _aput!(out,' '); _aint!(out,dim); _aput!(out,' '); _aint!(out,entity)
+            end
+            for k in 1:(dim in (1,2) ? dim : 0)
+                value=values===nothing ? 0.0 : Float64(values[k])
+                binary ? write(io,value) : (_aput!(out,' '); _afloat!(out,value))
+            end
+        end
+        binary || _aput!(out,'\n')
+    end
+    binary ? write(io,UInt8('\n')) : _aflush!(out)
+    println(io,"\$End",section)
+    return nothing
+end
+
+# The `$Entities` section of MSH 2.2 (`Mesh.SaveTopology`): the boundary of
+# each entity with its orientation, and the groups. A mesh without a record of
+# its entities lists the ones that its elements name.
+function _write_v2_topology(io,m::MixedMesh,layout,group_lists)
+    rows=[Dict{Int32,Tuple{Vector{Int32},Vector{Int32}}}() for _ in 0:3]
+    data=m.entity_data
+    if data===nothing
+        for (block,named) in zip(m.blocks,layout.elementary), j in eachindex(named)
+            named[j]>0 || continue
+            groups=get!(()->(Int32[],Int32[]),rows[_block_dim(block)+1],named[j])[2]
+            block.tags[j]==0 || block.tags[j] in groups || push!(groups,block.tags[j])
+        end
+    else
+        partition=m.partition_data
+        for entities in (data.entities,partition===nothing ? nothing : partition.entities)
+            entities===nothing || for entity in values(entities)
+                bounds=filter(!iszero,entity.boundaries)
+                rows[entity.dim+1][entity.tag]=(entity.dim==1 ? abs.(bounds) : bounds,
+                    _msh4_write_physicals(entity,group_lists))
+            end
+        end
+        # Ghost entities have neither a boundary nor a group.
+        partition===nothing || for (tag,_) in partition.ghost_entities
+            rows[maximum(_block_dim,m.blocks)+1][tag]=(Int32[],Int32[])
+        end
+    end
+    println(io,"\$Entities"); println(io,join(length.(rows)," "))
+    for dim in 0:3, tag in sort!(collect(keys(rows[dim+1])))
+        bounds,groups=rows[dim+1][tag]
+        print(io,tag," ")
+        dim==0 || (print(io,length(bounds)," "); foreach(bound->print(io,bound," "),bounds))
+        print(io,length(groups)," "); foreach(group->print(io,group," "),groups)
         println(io)
     end
-    _aflush!(out)
-    println(io,"\$EndElements")
-    _emit_preserved!(io,preserved,4)
+    println(io,"\$EndEntities")
     return nothing
 end
 
@@ -8371,122 +8771,24 @@ function _write_mixed_binary_format(io,version::AbstractString,data_size::Int)
     return nothing
 end
 
-# Physical copies and split files require variable record counts. A binary
-# run has one element type and a fixed number of tags for every record.
-function _write_mixed_v2_binary_runs(io,m::MixedMesh,order,explicit,copies,preserved,
-                                     write_tags,split)
-    position=1
-    @inbounds while position<=length(order)
-        first_block=m.blocks[order[position].block]
-        ntags=_v2_split_tags(split,_v2_split_ghosts(m,split,order[position]))
-        last=position
-        while last<length(order) && m.blocks[order[last+1].block].msh==first_block.msh
-            _v2_split_tags(split,_v2_split_ghosts(m,split,order[last+1]))==ntags || break
-            last+=1
-        end
-        records=0
-        for index in position:last
-            ref=order[index]; block=m.blocks[ref.block]
-            list=copies===nothing ? nothing :
-                get(copies,(_block_dim(block),explicit[ref.block][ref.cell]),nothing)
-            records+=list===nothing ? 1 : length(list)
-        end
-        arity=_cell_arity(first_block,order[position].cell)
-        write(io,Int32(first_block.msh)); write(io,Int32(records)); write(io,Int32(ntags))
-        packed=Vector{Int32}(undef,records*(1+ntags+arity)); at=0
-        for index in position:last
-            ref=order[index]; block=m.blocks[ref.block]; j=ref.cell
-            entity=explicit[ref.block][j]
-            list=copies===nothing ? nothing : get(copies,(_block_dim(block),entity),nothing)
-            ghosts=_v2_split_ghosts(m,split,ref)
-            for c in 1:(list===nothing ? 1 : length(list))
-                packed[at+1]=write_tags[ref.block][j]+Int32(c-1)
-                packed[at+2]=list===nothing ? block.tags[j] : list[c]
-                packed[at+3]=entity; at+=3
-                if split!==nothing
-                    packed[at+1]=ntags-3; packed[at+2]=split.owner; at+=2
-                    if ghosts!==nothing
-                        for part in ghosts
-                            at+=1; packed[at]=-part
-                        end
-                    end
-                end
-                for i in 1:arity
-                    at+=1; packed[at]=_cell_node(block,j,i)
-                end
-            end
-        end
-        write(io,packed)
-        position=last+1
+function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,layout,
+                         binary::Bool;parametric::Bool=false,topology::Bool=false,
+                         group_lists=nothing)
+    if binary
+        _write_mixed_binary_format(io,"2.2",8)
+    else
+        println(io,"\$MeshFormat"); println(io,"2.2 0 8"); println(io,"\$EndMeshFormat")
     end
-    write(io,UInt8('\n')); println(io,"\$EndElements")
-    _emit_preserved!(io,preserved,4)
-    return nothing
-end
-
-function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,
-                                layout;split=nothing)
-    _write_mixed_binary_format(io,"2.2",8)
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
     _emit_preserved!(io,preserved,1)
-    nn=size(m.coords,2)
-    println(io,"\$Nodes"); println(io,nn)
-    @inbounds for i in 1:nn
-        write(io,Int32(i))
-        write(io,m.coords[1,i]); write(io,m.coords[2,i]); write(io,m.coords[3,i])
-    end
-    write(io,UInt8('\n')); println(io,"\$EndNodes")
+    topology && _write_v2_topology(io,m,layout,group_lists)
+    _write_v2_nodes(io,m,layout,binary,parametric)
     _emit_preserved!(io,preserved,3)
-    (;nel,explicit,copies,order,write_tags)=layout
-    println(io,"\$Elements"); println(io,nel)
-    ids=explicit===nothing ? _v2_entity_ids(m) : nothing
-    if copies!==nothing || split!==nothing
-        return _write_mixed_v2_binary_runs(io,m,order,explicit,copies,preserved,
-                                           write_tags,split)
-    end
-    position=1
-    @inbounds while position<=length(order)
-        first_ref=order[position]; first_block=m.blocks[first_ref.block]
-        parent_link=first_block isa SpecialElementBlock &&
-                    MSH_SPECIAL_RECORDS[first_block.msh].links===:parent &&
-                    !_missing_ref(first_block.parent_refs[first_ref.cell])
-        ntags=parent_link ? 3 : 2
-        last=position
-        while last<length(order)
-            next_ref=order[last+1]; next_block=m.blocks[next_ref.block]
-            next_parent=next_block isa SpecialElementBlock &&
-                        MSH_SPECIAL_RECORDS[next_block.msh].links===:parent &&
-                        !_missing_ref(next_block.parent_refs[next_ref.cell])
-            next_block.msh==first_block.msh && (next_parent ? 3 : 2)==ntags || break
-            last+=1
-        end
-        write(io,Int32(first_block.msh)); write(io,Int32(last-position+1))
-        write(io,Int32(ntags))
-        total=0
-        for index in position:last
-            ref=order[index]
-            total+=3+(ntags==3 ? 1 : 0)+_cell_arity(m.blocks[ref.block],ref.cell)
-        end
-        packed=Vector{Int32}(undef,total); at=0
-        for index in position:last
-            ref=order[index]; block=m.blocks[ref.block]; j=ref.cell
-            packed[at+1]=write_tags[ref.block][j]; packed[at+2]=block.tags[j]
-            packed[at+3]=_v2_cell_entity(m,ids,ref.block,j); at+=3
-            if ntags==3
-                at+=1; packed[at]=_v2_link_tag(write_tags,block.parent_refs[j])
-            end
-            for i in 1:_cell_arity(block,j)
-                at+=1; packed[at]=_cell_node(block,j,i)
-            end
-        end
-        write(io,packed)
-        position=last+1
-    end
-    length(order)==nel || throw(ErrorException(
-        "write_mixed_msh: internal v2 binary element count mismatch"))
-    write(io,UInt8('\n')); println(io,"\$EndElements")
+    _write_v2_elements(io,m,layout,binary)
     _emit_preserved!(io,preserved,4)
+    isempty(m.periodic_links) || _write_mixed_periodic_v2(io,m,layout)
+    _emit_preserved!(io,preserved,5)
     return nothing
 end
 

@@ -324,6 +324,12 @@ function _msh_uid_writer_section(section::MshAncillarySection,writer)
     data=writer.mesh.entity_data
     if writer.version==2.2 && data!==nothing
         node=uid.name=="NodeData"
+        if uid.name=="ElementNodeData" && !isempty(writer.row_orders)
+            uid=MshUIDDataSection(uid.name,uid.strings,uid.reals,uid.header,uid.tags,
+                uid.row_nodes,uid.nodes,uid.implicit_nodes,
+                _v2_ordered_values(uid.tags,uid.row_nodes,uid.values,Int(uid.header[2]),
+                    writer.row_orders),uid.anchor;logical_extent=uid.logical_extent)
+        end
         source=node ? data.external_node_tags :
             reduce(vcat,data.external_element_tags;init=UInt64[])
         target=node ? writer.node_tags : writer.element_tags

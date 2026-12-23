@@ -902,47 +902,6 @@ function _mixed_prune_unused(mesh,class)
     return _mixed_select_columns(mesh,class,selections;node_order=findall(used))
 end
 
-# Reversal maps every interpolation node through the same reference reflection
-# as the primary vertices, preserving the polynomial map for curved elements.
-function _mixed_reverse_permutation(msh)
-    spec=msh_spec(msh);reference=Elements.lagrange_nodes(msh)
-    spec.family===:pnt && return [1]
-    primary=Elements.msh_num_nodes(msh_type(spec.family,1))
-    corner_order=Int32.(1:primary)
-    if (spec.family===:tet || spec.family===:pri) && spec.order>2
-        # The generic high-order classes reflect u/v. Linear and quadratic
-        # tetrahedra and prisms use a different first-two-corner reflection.
-        corner_order[2],corner_order[3]=corner_order[3],corner_order[2]
-        if spec.family===:pri
-            corner_order[5],corner_order[6]=corner_order[6],corner_order[5]
-        end
-    elseif (spec.family===:hex && spec.order>2) ||
-           (spec.family===:pyr && spec.order>1)
-        # MHexahedronN and MPyramidN reflect u/v; the fixed hex classes
-        # and the linear pyramid instead swap corners one and three.
-        corner_order[2],corner_order[4]=corner_order[4],corner_order[2]
-        if spec.family===:hex
-            corner_order[6],corner_order[8]=corner_order[8],corner_order[6]
-        end
-    else
-        _record_reverse_connectivity!(Int32(msh_type(spec.family,1)),corner_order)
-    end
-    result=Vector{Int}(undef,spec.nnodes)
-    for node in 1:spec.nnodes
-        weights=MeshFunctionSpaces._first_order_values(Val(spec.family),
-            reference[1,node],reference[2,node],reference[3,node],"API.mesh.reverse",node)
-        reflected=ntuple(axis->sum(weights[i]*reference[axis,corner_order[i]]
-                                   for i in 1:primary),3)
-        target=findfirst(i->all(axis->isapprox(reference[axis,i],reflected[axis];
-                                      atol=64eps(Float64),rtol=64eps(Float64)),1:3),
-                         1:spec.nnodes)
-        target===nothing && throw(ArgumentError(
-            "API.mesh.reverse: unsupported reference reflection for MSH $msh"))
-        result[node]=target
-    end
-    return result
-end
-
 function _mixed_reverse_cache(mesh,class;selected=nothing,tags=nothing)
     blocks=ElementBlock[]
     for (bi,(msh,dim,offset,cells,owners)) in enumerate(_cache_catalog(mesh,class))
