@@ -1198,7 +1198,8 @@ end
 # imported STEP part 1e-4 off. f collects |p_u×p_v|, p|p_u×p_v| and
 # p·(p_u×p_v). Returns (area, ∬p dA, ∬p·n/3, ∬p (p·n)) for the counter-
 # clockwise domain, or `nothing` where the method does not apply (a
-# periodic patch, a missing pcurve).
+# periodic patch, a missing pcurve). Producers store the wire of a hole in
+# either direction; the wire with the largest area is the outer one.
 const _OCC_GREEN_INNER=16
 
 # The boundary point of a Green's-theorem walk: the edge's own 3-D point at
@@ -1320,12 +1321,13 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
         end
         return acc
     end
-    total=zeros(8)
+    wires=Vector{Float64}[]
     panels=NamedTuple[]
     apart(a,b)=abs(a-b)>1e-9*(vhi-vlo)
     jumps(p,q)=closed && (abs(p[1]-q[1])>(uhi-ulo)/2 || abs(p[2]-q[2])>(vhi-vlo)/2)
-    for wire_id in shape.children
+    for (index,wire_id) in enumerate(shape.children)
         first_uv=(NaN,NaN);last_uv=(NaN,NaN)
+        total=zeros(8);push!(wires,total)
         for (eid,rev) in kernel.shapes[wire_id].geometry.uses
             etag=get(kernel.shape_tags,eid,nothing)
             etag===nothing && return nothing
@@ -1340,7 +1342,7 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
             cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(false,false))
             for c in 1:length(cuts)-1
                 a,b=cuts[c],cuts[c+1]
-                push!(panels,(;eg,pc,a,b,whole=panel(eg,pc,a,b)))
+                push!(panels,(;index,eg,pc,a,b,whole=panel(eg,pc,a,b)))
             end
             ua,va,_=boundary_uv(eg,pc,t0)
             ub,vb,_=boundary_uv(eg,pc,t1)
@@ -1360,10 +1362,13 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     # what the panels add up to without sign is the scale of their rounding
     tol=1e-14*sum(p->abs(p.whole[1]),panels;init=0.0)
     for p in panels
-        total.+=adapt(p.eg,p.pc,p.a,p.b,p.whole,tol,0)
+        wires[p.index].+=adapt(p.eg,p.pc,p.a,p.b,p.whole,tol,0)
     end
-    s=total[1]>=0.0 ? 1.0 : -1.0
-    total.*=s
+    outer=argmax(abs(wire[1]) for wire in wires)
+    total=zeros(8)
+    for (index,wire) in enumerate(wires)
+        total.+=((wire[1]<0.0)==(index==outer) ? -1.0 : 1.0).*wire
+    end
     total[1]>_OCC_EPS_DIM || return nothing
     return (total[1],(total[2],total[3],total[4]),total[5],
             (total[6],total[7],total[8]))

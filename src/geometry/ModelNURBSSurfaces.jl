@@ -526,17 +526,19 @@ function _model_surface_iso_d2(g,u)
     return values[g.axis+3]
 end
 
+# The parameters of the face for those of its patch.
+function _model_nurbs_public_parameters(g,u::Float64,v::Float64)
+    _model_nurbs_reparametrized(g) || return u,v
+    ru,rv=g.reparam.u,g.reparam.v
+    return ru===nothing ? u : _occ_conic_reparam_inv(ru,u),
+           rv===nothing ? v : _occ_conic_reparam_inv(rv,v)
+end
+
 function _model_nurbs_surface_project(g,point)
     domain=_model_nurbs_projection_domain(g)
     result=domain===nothing ? _model_nurbs_projection_cached(g.patch,point) :
         _model_nurbs_projection_cached(g.patch,point,domain...)
-    u,v=result.uv[1],result.uv[2]
-    if hasproperty(g,:reparam) && g.reparam!==nothing
-        ru,rv=g.reparam.u,g.reparam.v
-        u=ru===nothing ? u : _occ_conic_reparam_inv(ru,u)
-        v=rv===nothing ? v : _occ_conic_reparam_inv(rv,v)
-    end
-    return u,v,result.xyz
+    return _model_nurbs_public_parameters(g,result.uv[1],result.uv[2])...,result.xyz
 end
 
 function _model_nurbs_surface_support(m,surface,nodes,key,caller;

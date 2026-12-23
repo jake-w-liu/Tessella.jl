@@ -2149,14 +2149,21 @@ Count concatenated physical or parametric points inside an explicit native entit
 Line endpoints count as inside. Physical Plane coordinates use the trimmed interior,
 excluding boundary loops; parameters of built-in surfaces use the rectangular
 parameter bounds. A physical point is on a built-in Line or Plane when it is within
-1e-8 times the model size of it.
+1e-8 times the model size of it. The boundary of a Volume counts as inside; Gmsh
+finds no point inside a built-in Volume.
 """
 function model_is_inside(m::GeoModel,dim,tag,coordinates,parametric=false)
     caller="model_is_inside"
     parametric isa Bool || throw(ArgumentError(
         "$caller: parametric must be Bool"))
     dimension,entity_tag=_model_evaluation_entity(
-        m,dim,tag,(0,1,2),caller)
+        m,dim,tag,(0,1,2,3),caller)
+    if dimension==3
+        # A Volume has no parameters, so that Gmsh finds none inside.
+        parametric && return 0
+        return _model_volume_count_inside(m,entity_tag,
+            _model_evaluation_values(coordinates,3,caller,"coordinates"),caller)
+    end
     if dimension==0
         if parametric
             point_values=_model_evaluation_values(

@@ -1213,8 +1213,32 @@ _get_parametrization_bounds(dim,tag)=_with_model() do current
     model_parametrization_bounds(current,dim,tag)
 end
 
-_is_inside(dim,tag,coord,parametric=false)=_with_model() do current
-    model_is_inside(current,dim,tag,coord,parametric)
+function _is_inside(dim,tag,coord,parametric=false)
+    return lock(STATE_LOCK) do
+        current=_model_locked()
+        dimension,entity=Model._model_metadata_entity(current,dim,tag,"API.model.is_inside")
+        # Without a geometry the elements decide, as in Gmsh.
+        parametric===false && dimension>0 && _dim01_fully_discrete(current,(dimension,entity)) &&
+            return _mesh_entity_contains_locked(dimension,entity,coord,"API.model.is_inside")
+        model_is_inside(current,dim,tag,coord,parametric)
+    end
+end
+
+# How many of the points lie in elements of the entity. A point that several elements
+# share belongs to the first that the search returns.
+function _mesh_entity_contains_locked(dimension::Int,entity::Int,coord,caller)
+    values=Model._model_evaluation_values(coord,3,caller,"coordinates")
+    isempty(values) && return 0
+    mesh,class=_mesh_query_pair_locked(caller)
+    tree=_location_octree_locked(mesh,class,caller)
+    owners=[block[5] for block in _cache_catalog(mesh,class)]
+    return count(1:3:length(values)) do index
+        found=_location_find(tree,(values[index],values[index+1],values[index+2]),dimension,true,caller)
+        found==0 && return false
+        column=tree.elements.column[found]
+        owner=owners[tree.elements.block[found]]
+        checkbounds(Bool,owner,column) && owner[column]==entity
+    end
 end
 
 _get_closest_point(dim,tag,coord)=_with_model() do current

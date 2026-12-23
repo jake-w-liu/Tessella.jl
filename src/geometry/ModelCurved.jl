@@ -4829,12 +4829,29 @@ end
 
 # `BRepClass_FClassifier::State` — rejected → OUT, no wires → IN, else the
 # classifier state.
+# Parity over all the wires, because the wire of a hole is stored in either direction. A
+# wire across the seam of a closed patch runs on past the end of its domain, so that
+# every period of the point is tried.
+function _model_nurbs_face_state(m::GeoModel,stag::Int,g,P,Tol)
+    wires=_model_face_wires(m,stag,g)
+    periods(p)=p>0.0 ? (0.0,-p,p) : (0.0,)
+    for du in periods(_brep_uperiod(g)),dv in periods(_brep_vperiod(g))
+        u,v=P[1]+du,P[2]+dv;crossings=0
+        for wire in wires,(pc,a,b) in wire
+            _brep_pc_near(pc,minmax(a,b)...,(u,v),Tol) && return :on
+            crossings+=_brep_pc_ray_crossings(pc,a,b,u,v,Tol)
+        end
+        isodd(crossings) && return :in
+    end
+    return :out
+end
+
 function _occ_face_state(m::GeoModel,stag::Int,g,P,Tol)
     if _model_nurbs_surface(g)
         lower,upper=_model_nurbs_surface_bounds(g)
         all(axis->lower[axis]-Tol<=P[axis]<=upper[axis]+Tol,1:2) || return :out
         any(axis->abs(P[axis]-lower[axis])<=Tol || abs(P[axis]-upper[axis])<=Tol,1:2) && return :on
-        return :in
+        return get(g,:trimmed,false) && haskey(g,:pcurves) ? _model_nurbs_face_state(m,stag,g,P,Tol) : :in
     end
     rejected,nowires,st,_=_occ_face_classify(m,stag,g,P,Tol)
     rejected && return :out
