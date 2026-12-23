@@ -2528,7 +2528,8 @@ function _merge_entity_meshes(parts,caller::AbstractString;
     volume_parts=count(part->ntets(part[2])>0,parts)
     # Flat tetrahedra stay: Gmsh emits them for a sweep in its source's plane.
     diag=validate(merged;require_positive_tets=require_positive_tets,allow_flat_tets=true,
-                  tri_owners=tri_owners,require_tet_topology=volume_parts<=1 && !tet_topology_certified)
+                  tri_owners=tri_owners,require_tet_topology=volume_parts<=1 && !tet_topology_certified,
+                  touching=true)
     if !diag.ok && volume_parts==0 && surface_model!==nothing && node_entities!==nothing
         # Resolve CAD point contacts in each surface's own vertex numbering
         # before checking the merged, entity-local links.
@@ -2545,7 +2546,8 @@ function _merge_entity_meshes(parts,caller::AbstractString;
         first_column=0
         for (_,mesh) in parts
             ntets(mesh)==0 && continue
-            ok,reason=MeshTypes._tet_topology(tets[:,first_column+1:first_column+ntets(mesh)])
+            ok,reason=MeshTypes._tet_topology(
+                tets[:,first_column+1:first_column+ntets(mesh)];touching=true)
             ok || throw(ErrorException("$caller: merged mesh is invalid — non-manifold tet complex: $reason"))
             first_column+=ntets(mesh)
         end

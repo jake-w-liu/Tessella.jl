@@ -190,14 +190,14 @@ end
     @test all(x[1]^2 / a² + x[2]^2 / b² ≈ 1 for x in (value(swapped, t) for t in range(lo, hi; length=9)))
 end
 
-@testset "coherence merges equal ellipse arcs only" begin
+@testset "removing duplicates merges equal ellipse arcs only" begin
     first = (; angle1=0, angle2=π / 2)
     for (second, curves) in ((first, 1), ((; angle1=π / 2, angle2=2π), 2),
                              ((; first..., zAxis=[0, 0, 1], xAxis=[sqrt(0.75), 0.5, 0]), 2))
         fresh()
         occ.add_ellipse(0, 0, 0, 2, 1; first...); occ.add_ellipse(0, 0, 0, 2, 1; second...)
+        occ.remove_all_duplicates()
         occ.synchronize()
-        A._with_model(M.coherence!)
         @test length(A.model.get_entities(1)) == curves
     end
 end

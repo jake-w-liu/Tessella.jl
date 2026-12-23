@@ -525,8 +525,7 @@ _region_grid(pts, regions) = _aabb_grid(_region_boxes(pts, regions)...)
 function certify_exact(m::Mesh,pts::Vector{RBv},regions,nouter::Int,needed,seg2regs,
                        budget::_RecoveryBudget,
                        regidx::_AABBGrid=_region_grid(pts,regions))
-    v=validate(m); v.ok || return (false, "invalid mesh: "*join(v.messages,"; "))
-    is_closed_manifold(m) || return (false, "not closed manifold")
+    v=validate(m;touching=true); v.ok || return (false, "invalid mesh: "*join(v.messages,"; "))
     key2pid=Dict{NTuple{3,Float64},Int}()
     for i in 1:length(pts)
         k=(Float64(pts[i][1]),Float64(pts[i][2]),Float64(pts[i][3]))
@@ -758,7 +757,7 @@ function _certify_partition_exact(surfaces,m,preimage,regions,
         ids=Int[t for t in axes(m.tets,2) if m.tet_tag[t]==Int32(r)]
         isempty(ids)&&return (false,"effective region $r received no tet")
         tm=m.tets[:,ids];part=Mesh(m.coords;tets=tm)
-        d=validate(part;pinch_link_chi=MeshTypes._pinch_link_chi(surfaces[r],m.coords))
+        d=validate(part;touching=true)
         d.ok||return (false,"effective region $r is not a tetrahedral manifold — "*join(d.messages,"; "))
         bf=first(boundary_faces(tm))
         for f in bf
@@ -831,7 +830,7 @@ function _finalize_partition(surfaces,pts,etets,regions,tet_limit::Int,
     tets=Matrix{Int32}(undef,4,length(keep))
     for (j,t) in enumerate(keep),i in 1:4;tets[i,j]=Int32(t[i]);end
     out=Mesh(coords;tets=tets,tet_tag=tags)
-    diag=validate(out)
+    diag=validate(out;touching=true)
     diag.ok || throw(ErrorException("$caller: produced an invalid mesh — "*join(diag.messages,"; ")))
     counts=Dict{Int32,Int}()
     for tag in tags;counts[tag]=get(counts,tag,0)+1;end
@@ -1022,7 +1021,7 @@ function _recover_prismatic_partition(surfaces,limits::_RecoveryLimits,
     pre=preall[uv];coords=_float_coords(pre,"recover_partition_cdt")
     tm=Matrix{Int32}(undef,4,length(tv))
     for (j,q) in enumerate(tv),i in 1:4;tm[i,j]=nid[q[i]];end
-    out=Mesh(coords;tets=tm,tet_tag=tags);d=validate(out)
+    out=Mesh(coords;tets=tm,tet_tag=tags);d=validate(out;touching=true)
     d.ok||throw(ErrorException("recover_partition_cdt: prismatic partition is invalid — "*join(d.messages,"; ")))
     regions=build_regions(regionpts,facets)
     ok,reason=_certify_partition_exact(surfaces,out,pre,regions,budget,regionpts)

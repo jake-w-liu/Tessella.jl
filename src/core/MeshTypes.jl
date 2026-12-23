@@ -628,34 +628,74 @@ end
     return n
 end
 
-# `pinch_link_chi` maps a vertex row to an alternative expected link Euler
-# characteristic.  A boundary vertex whose incident tets meet it in K separate
-# cones — produced when the region's own surface self-touches at an isolated
-# point — has a connected link that is a sphere minus K discs (χ = 2-K)
-# rather than a single disc.  Callers compute K from coincident surface node
-# rows; the link must still be connected with a circular boundary.
-function _tet_topology(tets::AbstractMatrix{<:Integer};
-                       pinch_link_chi::AbstractDict{Int32,Int}=Dict{Int32,Int}())
+# With `touching`, parts of the boundary may meet in points or along edges, as
+# they do where a cavity stands on the wall of its solid. The vertices at which
+# the boundary faces touch are then exempt from the conditions on their links;
+# every other vertex is held to them.
+function _tet_topology(tets::AbstractMatrix{<:Integer};touching::Bool=false)
     # A valid complex is certified by the global tables below; anything they
     # do not accept goes through the vertex-by-vertex audit, which decides
     # and names the defect.
     if tets isa Matrix{Int32}
-        tables = isempty(pinch_link_chi) ? _tet_tables() : nothing
+        tables = _tet_tables()
         if tables === nothing
-            _tet_topology_accepts(tets, pinch_link_chi) && return (true, "ok")
+            _tet_topology_accepts(tets) && return (true, "ok")
         else
             # The certificate reads the connectivity only, so a complex that
             # passed it is not certified again while its columns are the same.
             stamp = (size(tets, 2), _tet_content_key(tets))
             stamp in tables.certified && return (true, "ok")
-            if _tet_topology_accepts(tets, pinch_link_chi)
+            if _tet_topology_accepts(tets)
                 length(tables.certified) >= 4 && popfirst!(tables.certified)
                 push!(tables.certified, stamp)
                 return (true, "ok")
             end
         end
     end
-    return _tet_topology_audit(tets; pinch_link_chi=pinch_link_chi)
+    ok, reason = _tet_topology_audit(tets)
+    (ok || !touching) && return ok, reason
+    faces, incidence = boundary_faces(tets)
+    incidence > 2 && return ok, reason
+    exempt = _touching_vertices(reinterpret(reshape,Int32,faces))
+    (exempt === nothing || !any(exempt)) && return ok, reason
+    return _tet_topology_audit(tets; exempt)
+end
+
+# Where the triangles that bound regions touch each other: around such a vertex
+# they form several rings, or one of its edges lies on four or more of them.
+# `nothing` if an edge lies on an odd number of triangles, which bound nothing.
+function _touching_vertices(tris::AbstractMatrix{<:Integer})
+    nt=size(tris,2)
+    3nt<=typemax(Int32) || return nothing
+    edges=Vector{NTuple{3,Int32}}(undef,3nt)
+    @inbounds for t in 1:nt,k in 1:3
+        a=Int32(tris[k,t]);b=Int32(tris[k==3 ? 1 : k+1,t])
+        edges[3(t-1)+k]=(min(a,b),max(a,b),Int32(t))
+    end
+    sort!(edges;alg=QuickSort)
+    touching=falses(nt==0 ? 0 : Int(maximum(tris)))
+    parent=collect(Int32,1:3nt)      # union-find over the corners 3(t-1)+slot
+    corner(v,t)=Int32(3(t-1)+(tris[1,t]==v ? 1 : tris[2,t]==v ? 2 : 3))
+    i=1
+    @inbounds while i<=3nt
+        a,b,t=edges[i];j=i+1
+        while j<=3nt && edges[j][1]==a && edges[j][2]==b;j+=1;end
+        isodd(j-i) && return nothing
+        if j-i==2
+            other=edges[i+1][3]
+            _uf_union!(parent,corner(a,t),corner(a,other))
+            _uf_union!(parent,corner(b,t),corner(b,other))
+        else
+            touching[a]=touching[b]=true
+        end
+        i=j
+    end
+    root=zeros(Int32,length(touching))
+    @inbounds for t in 1:nt,k in 1:3
+        v=tris[k,t];r=_uf_find!(parent,Int32(3(t-1)+k))
+        root[v]==0 ? (root[v]=r) : (root[v]==r || (touching[v]=true))
+    end
+    return touching
 end
 
 # ── Tables of one tetrahedron complex, built once ────────────────────────────
@@ -765,15 +805,13 @@ end
 #   circular link boundary        every edge of a boundary face lies in
 #                                 exactly two boundary faces
 #   Euler characteristic          neighbours - faces + tetrahedra at the
-#                                 vertex: 2 inside, 1 (or the pinch value) on
-#                                 the boundary
+#                                 vertex: 2 inside, 1 on the boundary
 #   no duplicate tetrahedron      the two tetrahedra of an interior face have
 #                                 different opposite vertices
 #
 # A `false` is not a verdict: sparse or non-positive labels and every defect
 # are left to the audit.
-function _tet_topology_accepts(tets::Matrix{Int32},
-                               pinch_link_chi::AbstractDict{Int32,Int})
+function _tet_topology_accepts(tets::Matrix{Int32})
     nt = size(tets, 2)
     (size(tets, 1) == 4 && 0 < nt <= (typemax(Int32) >> 3)) || return false
     nv = 0
@@ -899,14 +937,14 @@ function _tet_topology_accepts(tets::Matrix{Int32},
     end
     @inbounds for v in 1:nv
         degree[v] == 0 && continue
-        expected = on_boundary[v] ? get(pinch_link_chi, Int32(v), 1) : 2
+        expected = on_boundary[v] ? 1 : 2
         neighbours[v] - faces[v] + degree[v] == expected || return false
     end
     return true
 end
 
-function _tet_topology_audit(tets::AbstractMatrix{<:Integer};
-                             pinch_link_chi::AbstractDict{Int32,Int}=Dict{Int32,Int}())
+# `exempt` marks the vertices whose links need not be a sphere or a disk.
+function _tet_topology_audit(tets::AbstractMatrix{<:Integer};exempt=nothing)
     nt = size(tets, 2)
     nt == 0 && return (false, "tet complex is empty")
     nt <= typemax(Int32) ||
@@ -981,6 +1019,10 @@ function _tet_topology_audit(tets::AbstractMatrix{<:Integer};
             k = l
         end
 
+        if exempt !== nothing && v <= length(exempt) && exempt[v]
+            i = j
+            continue
+        end
         root = _uf_find!(parent, Int32(1))
         @inbounds for k in 2:degree
             _uf_find!(parent, Int32(k)) == root ||
@@ -1000,7 +1042,7 @@ function _tet_topology_audit(tets::AbstractMatrix{<:Integer};
             end
         end
         chi = nlinkverts - nedges + degree
-        expected = isempty(boundaryverts) ? 2 : get(pinch_link_chi,v,1)
+        expected = isempty(boundaryverts) ? 2 : 1
         chi == expected ||
             return (false, "vertex $v link has Euler characteristic $chi (expected $expected)")
         i = j
@@ -1123,35 +1165,6 @@ function _tri_topology(tris::AbstractMatrix{<:Integer},
     return (true,"ok")
 end
 
-# A region boundary that self-touches at an isolated point is emitted with one
-# node row per touching component, so the volume fill sees K coincident surface
-# rows at that position.  The region's tetrahedra meet at the deduplicated
-# vertex in K cones: the star stays a ball but its link is a sphere minus K
-# discs (Euler characteristic 2-K) rather than a single disc.  `_pinch_link_chi`
-# maps the fill vertex at each coincident surface position to that expected
-# link defect, so the `_tet_topology` audit accepts precisely the surface's
-# own pinch — and only where the complex vertex coincides with the surface's
-# coincident rows.
-function _pinch_link_chi(surface::Mesh,coords::AbstractMatrix)
-    counts=Dict{NTuple{3,Float64},Int}()
-    for i in unique(vec(surface.tris))
-        p=(surface.coords[1,i],surface.coords[2,i],surface.coords[3,i])
-        counts[p]=get(counts,p,0)+1
-    end
-    any(>(1),values(counts)) || return Dict{Int32,Int}()
-    rows=Dict{NTuple{3,Float64},Int32}()
-    for i in axes(coords,2)
-        rows[(coords[1,i],coords[2,i],coords[3,i])]=Int32(i)
-    end
-    chi=Dict{Int32,Int}()
-    for (p,k) in counts
-        k<2 && continue
-        v=get(rows,p,zero(Int32))
-        v==0 || (chi[v]=2-k)
-    end
-    chi
-end
-
 # ════════════════════════════════════════════════════════════════════════════════
 # Bounding box, validation, checksum
 # ════════════════════════════════════════════════════════════════════════════════
@@ -1251,7 +1264,7 @@ Base.show(io::IO, d::MeshDiagnostic) =
 
 """
     validate(m; require_positive_tets=true,
-             require_manifold_tris=(ntets(m)==0)) -> MeshDiagnostic
+             require_manifold_tris=(ntets(m)==0), touching=false) -> MeshDiagnostic
 
 Completeness contract: a mesh is either validated or carries a
 precise diagnostic — never a silent defect. Checks index bounds (already enforced
@@ -1259,7 +1272,11 @@ at construction), non-degenerate cells, positive tet volumes, finite coordinates
 and non-manifold cells. Standalone surface meshes require a 2-manifold by default.
 In a volume mesh, triangles are lower-dimensional physical/embedded cells: their
 union need not be a 2-manifold, so only finiteness, degeneracy, and global duplication
-are checked unless `require_manifold_tris=true` is requested explicitly. Empty-region
+are checked unless `require_manifold_tris=true` is requested explicitly. With
+`touching=true` the boundary may meet itself in points or along edges, as it does where a
+cavity stands on the wall of its solid: a surface mesh must then have an even number of
+triangles at every edge, and a volume mesh a sphere or a disk around every vertex at
+which its boundary does not touch itself. Empty-region
 detection is the caller's job (it must count tets *per region*); `validate` reports the
 global tet count so "no empty volumes" can never be vacuously true.
 """
@@ -1347,7 +1364,7 @@ function validate(m::Mesh; require_positive_tets::Bool=true,
                   allow_duplicate_cells::Bool=false,
                   tri_owners::Union{Nothing,AbstractVector{<:Integer}}=nothing,
                   _tri_boundary_fans=nothing,
-                  pinch_link_chi::AbstractDict{Int32,Int}=Dict{Int32,Int}())
+                  touching::Bool=false)
     msgs = String[]
     _mesh_structure_messages!(msgs,m) || return MeshDiagnostic(false,msgs)
     workers=_parallel_workers()
@@ -1428,11 +1445,12 @@ function validate(m::Mesh; require_positive_tets::Bool=true,
             push!(msgs,"non-manifold triangle complex: duplicate triangle")
         elseif require_manifold_tris
             topok,reason=_tri_topology(m.tris,tri_owners,_tri_boundary_fans)
-            topok || push!(msgs,"non-manifold triangle complex: $reason")
+            topok || touching && tri_owners===nothing && _touching_vertices(m.tris)!==nothing ||
+                push!(msgs,"non-manifold triangle complex: $reason")
         end
     end
     if ntets(m) > 0 && require_tet_topology
-        topok, reason = _tet_topology(m.tets; pinch_link_chi=pinch_link_chi)
+        topok, reason = _tet_topology(m.tets; touching)
         topok || push!(msgs, "non-manifold tet complex: $reason")
     end
     return MeshDiagnostic(isempty(msgs), msgs)

@@ -4537,10 +4537,16 @@ function _higher_transfinite_node_owners!(owners::Vector{Tuple{Int,Int32}},sourc
     return owners
 end
 
+# Whether `rows`, the order in which a producer emitted the vertices of an
+# entity, still holds every corner of its cells. The middle nodes of a raised
+# order are no vertices of that producer.
 function _higher_rows_cover_product(product,rows)
     bound=Set(rows)
-    for block in product.blocks,node in block.nodes
-        product.rows[node] in bound || return false
+    for block in product.blocks
+        corners=Elements._msh_primary_nodes(msh_family(block.msh))
+        for node in @view block.nodes[1:corners,:]
+            product.rows[node] in bound || return false
+        end
     end
     return true
 end

@@ -22,7 +22,7 @@ module Mesh3D
 
 using ..Predicates: orient3, insphere, orient2,
                     _ThreadSlots, _thread_slot
-using ..MeshTypes: nnodes, Mesh, tet_dihedral_extrema, validate, is_closed_manifold, boundary_edges, boundary_faces, tet_signed_volume, _pinch_link_chi,
+using ..MeshTypes: nnodes, Mesh, tet_dihedral_extrema, validate, is_closed_manifold, boundary_edges, boundary_faces, tet_signed_volume,
                    _tet_tables, _tet_tables_faces!, _sort_face_bucket!
 import ..InitialTet, ..TetgenBR
 using ..Elements: MixedMesh, ElementBlock,
@@ -1962,7 +1962,7 @@ function _refine_to_size(m::Mesh, field::AbstractSizeField;
     F=Matrix{Int32}(undef,3,length(keepf)); ft=Vector{Int32}(undef,length(keepf))
     @inbounds for (j,f) in enumerate(keepf); q=triv[f];F[1,j]=nid[q[1]];F[2,j]=nid[q[2]];F[3,j]=nid[q[3]];ft[j]=tritag[f];end
     out=Mesh(C;segs=S,tris=F,tets=M,seg_tag=st,tri_tag=ft,tet_tag=tetags)
-    diag=validate(out)
+    diag=validate(out;touching=true)
     diag.ok || throw(ErrorException("refine_to_size: produced an invalid mesh — " * join(diag.messages,"; ")))
     return out
 end
@@ -1997,7 +1997,7 @@ function _require_surface_input3(surface::Mesh,caller::AbstractString)
     size(surface.tris,2)>0 || throw(ArgumentError("$caller: surface has no triangles"))
     size(surface.tets,2)==0 || throw(ArgumentError(
         "$caller: a boundary surface must not contain tetrahedra"))
-    d=validate(surface)
+    d=validate(surface;touching=true)
     d.ok || throw(ArgumentError("$caller: input surface is invalid — " * join(d.messages,"; ")))
     referenced=falses(size(surface.coords,2))
     @inbounds for f in axes(surface.tris,2),slot in 1:3
@@ -2644,7 +2644,7 @@ function insert_steiner3(mesh::Mesh,p)
     existing=_node_at3(mesh,point)
     existing!=0 && return mesh,existing
     out=insert_interior_points(mesh,(point,);caller)
-    diagnostic=validate(out)
+    diagnostic=validate(out;touching=true)
     diagnostic.ok || throw(ErrorException("$caller: insertion produced an invalid mesh — "*
         join(diagnostic.messages,"; ")))
     before,after=_tet_volume_sum3(mesh,caller),_tet_volume_sum3(out,caller)
@@ -3159,7 +3159,7 @@ function _joint_surface_fill(surfaces::AbstractVector{Mesh},combined::Mesh)
     region=[t==0 ? nothing : region_of(_tet_centroid(m,t)) for t in largest]
     keep=findall(c->region[c]!==nothing,result.component)
     out=Mesh(m.coords;tets=m.tets[:,keep],tet_tag=Int32[region[result.component[t]] for t in keep])
-    validate(out).ok || return nothing
+    validate(out;touching=true).ok || return nothing
     return _regions_fault3(surfaces,out)===nothing ? out : nothing
 end
 
@@ -3175,7 +3175,7 @@ function _joint_delaunay(surfaces::AbstractVector{Mesh},points)
         r===nothing || (push!(keep,t);push!(tags,Int32(r)))
     end
     out=Mesh(m.coords;tets=m.tets[:,keep],tet_tag=tags)
-    validate(out).ok || return nothing
+    validate(out;touching=true).ok || return nothing
     return _regions_fault3(surfaces,out)===nothing ? out : nothing
 end
 
@@ -3194,7 +3194,7 @@ function _regions_fault3(surfaces::AbstractVector{Mesh},m::Mesh)
             for k in 1:4;tm[k,j]=m.tets[k,t];end
         end
         part=Mesh(m.coords;tets=tm)
-        d=validate(part;pinch_link_chi=_pinch_link_chi(surfaces[r],m.coords))
+        d=validate(part;touching=true)
         d.ok || return "effective region $r is not a tetrahedral manifold — " *
                                   join(d.messages,"; ")
         coord2pid=Dict{NTuple{3,Float64},Int32}()
@@ -4004,7 +4004,7 @@ end
 # fill can cap a non-convex PLC while remaining a perfectly valid convex-hull mesh.
 function _certify_surface_fill(surface::Mesh, m)
     if _fill_boundary_is_surface(surface, m)
-        v = validate(m)
+        v = validate(m; touching=true)
         return v.ok ? (true, "ok") : (false, "invalid tet mesh: $(join(v.messages, "; "))")
     end
     Px, Py, Pz, facets = _rb_dedup_surface(surface)

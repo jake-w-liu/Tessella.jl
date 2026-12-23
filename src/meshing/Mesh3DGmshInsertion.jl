@@ -1008,7 +1008,7 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
     end
     output=Mesh(coordinates;segs=Int32.(rowmap[mesh.segs]),tris=Int32.(rowmap[mesh.tris]),tets=tets,
         seg_tag=copy(mesh.seg_tag),tri_tag=copy(mesh.tri_tag),tet_tag=output_tags)
-    audit && (validate(output).ok || throw(ErrorException("$caller: invalid replacement mesh")))
+    audit && (validate(output;touching=true).ok || throw(ErrorException("$caller: invalid replacement mesh")))
     _single_tet_faces(output.tets)==_single_tet_faces(mesh.tets) ||
         throw(ErrorException("$caller: exterior boundary changed"))
     return return_numbers ? _GmshDelaunay3Product(output,output_numbers,number,vertex_numbers,vertex_number) : output

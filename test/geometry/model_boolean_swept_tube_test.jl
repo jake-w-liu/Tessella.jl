@@ -158,9 +158,9 @@ end
 end
 
 # The miter trace was fitted to an absolute 1e-10, which cost a 30 μm
-# elbow 1e-7 of its volume. 30 segments and 31 balls are the most one
-# Boolean takes.
-@testset "Round sweeps at micro scale, rounded input and the operand bound" begin
+# elbow 1e-7 of its volume. 31 segments and 32 balls are more operands than
+# the bits of one mask.
+@testset "Round sweeps at micro scale, rounded input and many operands" begin
     zigzag(n)=[(Float64(i),Float64(isodd(i)),0.1*i) for i in 0:n]
     for (P,r) in (([(0.,0.,0.),(3e-4,0.,0.),(3e-4,3e-4,0.)],3e-5),
                   (TEN_DIGIT_WIRE,0.1),(zigzag(30),0.05),(zigzag(31),0.05))
@@ -175,13 +175,9 @@ end
                 occ.add_sphere(p...,r;tag=n+i)
             end
             tools=[(3,k) for k in 2:2n+1]
-            if n>30
-                @test_throws ArgumentError occ.fuse([(3,1)],tools)
-            else
-                out,_=occ.fuse([(3,1)],tools)
-                @test length(out)==1
-                @test occ.get_mass(only(out)...)≈tube_volume(P,r) rtol=1e-9
-            end
+            out,_=occ.fuse([(3,1)],tools)
+            @test length(out)==1
+            @test occ.get_mass(only(out)...)≈tube_volume(P,r) rtol=1e-9
         finally
             A.finalize()
         end

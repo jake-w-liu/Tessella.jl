@@ -5210,7 +5210,20 @@ function _occ_curve_closest(m::GeoModel,g,tag::Int,q::NTuple{3,Float64},
         topt==tmax ?
         _occ_curve_golden(m,g,tag,q,topt-dt,topt-dt/2.0,topt,caller) :
         _occ_curve_golden(m,g,tag,q,topt-dt,topt,topt+dt,caller)
-    return t,_model_curve_point(m,tag,t,caller)
+    # The search compares distances, which leaves the parameter wrong by the
+    # root of the rounding; Newton's method on their derivative removes that.
+    point=_model_curve_point(m,tag,t,caller)
+    for _ in 1:8
+        r=_arc_sub(point,q)
+        d1=_occ_curve_first_der(m,g,tag,t,caller)
+        slope=_dot3(d1,d1)+_dot3(r,_occ_curve_second_der(m,g,tag,t,caller))
+        slope>0.0 || break
+        next=clamp(t-_dot3(r,d1)/slope,tmin,tmax)
+        candidate=_model_curve_point(m,tag,next,caller)
+        next!=t && _occ_modulus(_arc_sub(candidate,q))<_occ_modulus(r) || break
+        t=next;point=candidate
+    end
+    return t,point
 end
 
 # The Moore–Penrose inverse of the 3×3 `[du; dv; 0]` Jacobian that

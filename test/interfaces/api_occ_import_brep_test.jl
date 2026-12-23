@@ -310,8 +310,10 @@ end
     @test value(1, 1, 0.21) ≈ [2.0414317239075026, 0.20459929336141333, 0] atol = 3e-14          # Gmsh
     @test A.model.get_derivative(1, 1, [0.21]) ≈ [0.3933371162572466, 0.9811505872352092, 0] atol = 3e-14
     check_curve(1, t -> hyperbola(rational(t)[1]), t -> dhyperbola(rational(t)[1]) * rational(t)[2]; tol=5e-14)
-    foot, _ = A.model.get_closest_point(1, 1, hyperbola(0.21))
-    @test foot ≈ hyperbola(0.21) atol = 3e-11
+    for s in (-0.6, 0.21, 0.5)
+        foot, _ = A.model.get_closest_point(1, 1, hyperbola(s))
+        @test foot ≈ hyperbola(s) atol = 1e-14
+    end
 end
 
 @testset "hyperbolas: an extruded face" begin

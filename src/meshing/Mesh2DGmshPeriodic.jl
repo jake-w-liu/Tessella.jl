@@ -70,12 +70,13 @@ end
 
 """
     _gmsh_periodic_initial_bds(u, v, ids, deg, tag, loops, counterpart,
-                               doc_h, doc_v, doc_data, box)
+                               doc_h, doc_v, doc_data, box, embedded)
 
 The BDS mesh of `meshGeneratorPeriodic` after edge recovery and exterior
 removal. Points `1:length(u)` are the boundary BDS points (`ids` their BDS
 numbers, `deg`/`tag` their model entity), `box` the four box corners; the
-DocRecord points `(doc_h, doc_v)` carry the BDS point `doc_data` each. Returns
+DocRecord points `(doc_h, doc_v)` carry the BDS point `doc_data` each. The
+segments `embedded` lie inside the face and are kept as edges. Returns
 the mesh, or `nothing` when an edge cannot be recovered (Gmsh then splits the
 1-D mesh and retries).
 """
@@ -83,7 +84,7 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
         ids::Vector{Int},deg::Vector{Int8},tag::Vector{Int},
         loops::Vector{Vector{Int32}},counterpart::Vector{Int32},
         doc_h::Vector{Float64},doc_v::Vector{Float64},doc_data::Vector{Int},
-        box::NTuple{4,NTuple{2,Float64}})
+        box::NTuple{4,NTuple{2,Float64}},embedded=NTuple{2,Int32}[])
     m=_GmshBDS()
     n=length(u)
     for p in 1:n
@@ -98,6 +99,12 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
     for (a,b,c) in triangles
         _gmsh_bds_add_triangle!(m,Int32(a),Int32(b),Int32(c))
     end
+    inner=map(embedded) do (a,b)
+        e=_gmsh_bds_recover_edge!(m,a,b)
+        e==0 || (m.edge_deg[e]=1)
+        e
+    end
+    any(iszero,inner) && return nothing
     for loop in loops
         k=length(loop)
         for j in 1:k
@@ -106,6 +113,8 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
             m.edge_deg[e]=1
         end
     end
+    # both sides of an embedded edge belong to the face
+    for e in inner;m.edge_deg[e]=-1;end
     classes=zeros(Int8,length(m.face_edges))
     for t in m.triangles
         m.face_deleted[t] && continue
@@ -125,6 +134,7 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
             break
         end
     end
+    for e in inner;m.edge_deg[e]=1;end
     for t in m.triangles
         if classes[t]==2
             m.face_g[t]=true
@@ -210,13 +220,14 @@ function _gmsh_point_inside_parametric_domain(boundary::Vector{NTuple{2,Float64}
 end
 
 """
-    _gmsh_cells_triangulation(x, y, cells, boundaries)
+    _gmsh_cells_triangulation(x, y, cells, boundaries, internals=())
 
 A `Triangulation` holding exactly `cells` (counter-clockwise rows in `x, y`),
-closed by hull ghosts, with `boundaries` as its constrained segments.
+closed by hull ghosts, with `boundaries` as its constrained segments and
+`internals` as segments kept inside the domain.
 """
 function _gmsh_cells_triangulation(x::Vector{Float64},y::Vector{Float64},
-                                   cells::Vector{NTuple{3,Int32}},boundaries)
+                                   cells::Vector{NTuple{3,Int32}},boundaries,internals=())
     T=Triangulation(copy(x),copy(y))
     for (a,b,c) in cells
         _newtri!(T,a,b,c)
@@ -252,6 +263,10 @@ function _gmsh_cells_triangulation(x::Vector{Float64},y::Vector{Float64},
         "periodic initial mesh: cells do not form a closed hull"))
     for (a,b) in boundaries
         push!(T.seg,_skey(Int32(a),Int32(b)))
+    end
+    for (a,b) in internals
+        key=_skey(Int32(a),Int32(b))
+        key in T.seg || push!(T.internal,key)
     end
     T.last=Int32(1)
     _assert_consistent(T,"periodic initial mesh conversion")
