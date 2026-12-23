@@ -110,6 +110,13 @@ end
     @test _err_lines(err)==
         ["Error   : '$path', line 4: Unknown variable 'undef_var'",
          "Error   : '$path', line 5: Unknown variable 'undef2'"]
+    # The same without blanks at the start of the lines.
+    for (source,line) in (("x[] = {1,\nundef};\n",3),("x[] = {1,\n\nundef,\n2};\n",4),
+                          ("x = 1+\nundef;\n",3),("x = 1+\nundef\n+2;\n",4)),
+        (ending,shift) in (("\n",0),("\r\n",1))
+        path,(result,err)=_execute_captured(replace("a = 1;\n"*source,"\n"=>ending))
+        @test _err_lines(err)==["Error   : '$path', line $(line-shift): Unknown variable 'undef'"]
+    end
 end
 
 @testset "Include and Call report their own file and line" begin

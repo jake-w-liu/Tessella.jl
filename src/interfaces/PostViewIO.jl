@@ -9,7 +9,7 @@
 
 using ..SizeField: PostViewField, PostViewAnisoField, AbstractField
 using ..Elements: lagrange_nodes
-using ..IO: _GEO_NUMBER_OPTION_TABLE, _msg_log_write
+using ..IO: _GEO_NUMBER_OPTION_TABLE, _msg_emit
 using LinearAlgebra: inv
 using Printf: @printf, @sprintf
 using ..GmshLibm: _gm_acos,_gm_asin,_gm_atan,_gm_cosh,_gm_log10,_gm_pow,_gm_sinh,_gm_tan,
@@ -499,13 +499,14 @@ function _pos_resolve_schemes(kinds::AbstractVector,
 end
 
 """
-    PosView(name; tag=0, time=Float64[], elements=PosElement[],
+    PosView(name; tag=0, file_name="", time=Float64[], elements=PosElement[],
             texts=PosText[], interpolations=[], scheme_positions=[])
 
 A parsed `.pos` view: `elements` are [`PosElement`](@ref) records in file
 order, `time` lists the `TIME` step values (required to have one entry per
 data step when given, padded with `0:n-1` when omitted), `tag` is the view tag
 used by `PostView` field resolution (`read_pos` assigns `1:length(views)`).
+`file_name` is the path of the file that the view was read from.
 `interpolations` preserves `INTERPOLATION_SCHEME` matrices as read
 (list-of-rows matrices, 2 or 4 per scheme) and `scheme_positions` the number
 of element records preceding each scheme (defaults: all schemes last, which
@@ -525,13 +526,14 @@ record must share the same step count.
 struct PosView
     name::String
     tag::Int
+    file_name::String
     time::Vector{Float64}
     elements::Vector{PosElement}
     texts::Vector{PosText}
     interpolations::Vector{Vector{Matrix{Float64}}}
     scheme_positions::Vector{Int}
     function PosView(name::AbstractString;
-                     tag::Integer=0,
+                     tag::Integer=0,file_name::AbstractString="",
                      time::AbstractVector{<:Real}=Float64[],
                      elements::AbstractVector=PosElement[],
                      texts::AbstractVector=PosText[],
@@ -709,7 +711,7 @@ struct PosView
                 steps_time
             end
         end
-        return new(view_name,view_tag,normalized_time,element_list,text_list,
+        return new(view_name,view_tag,String(file_name),normalized_time,element_list,text_list,
                    scheme_list,positions)
     end
 end
@@ -946,6 +948,26 @@ mutable struct _PosReader
     # `_GEO_NUMBER_OPTION_TABLE` defaults (session option state); `nothing`
     # reads defaults only.
     options::Union{Nothing,Dict{String,Float64}}
+    # Gets the message of a record that is left out.
+    on_error::Any
+    file_name::String
+    feeds::Tuple{Int,Int}       # a byte and the number of line feeds before it
+end
+
+_pos_print_error(message)=(_msg_emit(:error,message,true,5.0);nothing)
+
+# The file and the line of byte `at` as Gmsh gives them: it counts the line
+# feeds that it has read, with that of the line itself unless a '\r' precedes it.
+function _pos_place(r::_PosReader,at)
+    isempty(r.file_name) && return ""
+    data=r.lx.data;from,feeds=r.feeds
+    for i in from:at-1
+        feeds+=data[i]==0x0a
+    end
+    r.feeds=(at,feeds)
+    stop=findnext(==(0x0a),data,at)
+    own=stop!==nothing && data[stop-1]!=0x0d
+    return "'$(r.file_name)', line $(feeds+own): "
 end
 
 @inline function _pos_peek!(r::_PosReader)
@@ -1288,6 +1310,9 @@ function _pos_matrix!(r::_PosReader,limits::_PosReadLimits,
     return matrix
 end
 
+# The type of a record by the first two letters of its word; `nothing` if there is none.
+_pos_record_type(word)=ncodeunits(word)<2 ? nothing : get(_POS_RECORD_TYPES,word[1:2],nothing)
+
 function _pos_unknown_record(word::AbstractString,caller::AbstractString,at::Int)
     word in ("For","EndFor","If","EndIf","While","EndWhile","Function",
         "Return","Macro","Call") && return ArgumentError(
@@ -1372,8 +1397,7 @@ function _pos_parse_view(r::_PosReader,tag::Int,limits::_PosReadLimits,
             push!(scheme_positions,length(raw_elements))
             _pos_expect!(r,:semi)
         else
-            spec=ncodeunits(word)>=2 ?
-                get(_POS_RECORD_TYPES,word[1:2],nothing) : nothing
+            spec=_pos_record_type(word)
             if spec===nothing
                 # Upstream (`pos.yy`) reports `Unknown element type '<word>'`
                 # on the error channel and skips the record when it keeps
@@ -1382,10 +1406,7 @@ function _pos_parse_view(r::_PosReader,tag::Int,limits::_PosReadLimits,
                 # a syntax error that aborts the view, so it stays a throw.
                 _pos_peek!(r).kind!=:lparen &&
                     throw(_pos_unknown_record(word,caller,t.at))
-                pos_record_error="$caller: unknown view record " *
-                    "'$word' at byte $(t.at)"
-                print(stderr,"Error   : $pos_record_error\n")
-                _msg_log_write("Error   : ",pos_record_error)
+                r.on_error(_pos_place(r,t.at)*"Unknown element type '$word'")
                 _pos_number_list!(r,:lparen,:rparen,caller)
                 _pos_peek!(r).kind==:lbrace ||
                     throw(_pos_unknown_record(word,caller,t.at))
@@ -1411,7 +1432,7 @@ function _pos_parse_view(r::_PosReader,tag::Int,limits::_PosReadLimits,
                 "$caller: view records exceed max_elements=$(limits.elements)"))
     end
     _pos_expect!(r,:semi)
-    return _pos_assemble_view(name,tag,time,raw_elements,texts,
+    return _pos_assemble_view(name,tag,r.file_name,time,raw_elements,texts,
                               schemes,scheme_positions,caller)
 end
 
@@ -1419,7 +1440,7 @@ end
 # family scheme bindings in file order (INTERPOLATION_SCHEME positions plus
 # order-2 name suffixes), then validate each record's geometry and value
 # widths against its family's bound scheme — PViewDataList::_stat semantics.
-function _pos_assemble_view(name::AbstractString,tag::Int,
+function _pos_assemble_view(name::AbstractString,tag::Int,file_name::String,
                             time::Vector{Float64},raw::Vector{_PosRawElement},
                             texts::Vector{PosText},
                             schemes::Vector{Vector{Matrix{Float64}}},
@@ -1464,14 +1485,15 @@ function _pos_assemble_view(name::AbstractString,tag::Int,
         elements[i]=PosElement(record.kind,coords,values;
                                suffix=record.suffix,scheme=scheme)
     end
-    return PosView(name;tag=tag,time=time,elements=elements,texts=texts,
+    return PosView(name;tag=tag,file_name,time=time,elements=elements,texts=texts,
                    interpolations=schemes,scheme_positions=scheme_positions)
 end
 
 function _pos_parse(data::Vector{UInt8},limits::_PosReadLimits,
                     caller::AbstractString,
-                    options::Union{Nothing,Dict{String,Float64}})::Vector{PosView}
-    r=_PosReader(_PosLexer(data,1),nothing,caller,options)
+                    options::Union{Nothing,Dict{String,Float64}},on_error,
+                    file_name::AbstractString="")::Vector{PosView}
+    r=_PosReader(_PosLexer(data,1),nothing,caller,options,on_error,file_name,(1,0))
     views=PosView[]
     while true
         t=_pos_take!(r)
@@ -1529,9 +1551,10 @@ end
 
 function _read_pos(io::IO,limits::_PosReadLimits,file_limit::Int,
                    caller::AbstractString,
-                   options::Union{Nothing,Dict{String,Float64}})
+                   options::Union{Nothing,Dict{String,Float64}},on_error,
+                   file_name::AbstractString="")
     data=_pos_read_bounded(io,file_limit,caller)
-    return _pos_parse(data,limits,caller,options)
+    return _pos_parse(data,limits,caller,options,on_error,file_name)
 end
 
 """
@@ -1560,8 +1583,9 @@ The reader is strict: malformed syntax, wrong node counts, value counts that
 are not a multiple of `nodes×components`, inconsistent or missing time steps,
 non-finite numbers, and resource-limit violations all raise `ArgumentError`.
 Records with an unknown type name that keep the `<type>(<coords>){<values>};`
-shape are handled like upstream (`pos.yy`): an `Error` diagnostic goes to
-stderr and the record is skipped while the rest of the view still loads;
+shape are handled like upstream (`pos.yy`): the record is skipped, `on_error` is
+called with the message (which goes to stderr without it) and the rest of the
+view still loads;
 any other token sequence after an unknown name aborts the view. Resources are bounded
 before record structures are allocated: `max_file_bytes` (path only, checked
 against the file size), `max_views`, `max_elements` (records per view),
@@ -1578,7 +1602,7 @@ function read_pos(io::IO;
                   max_string_bytes=_POS_MAX_STRING_BYTES,
                   max_interpolation_entries=typemax(Int32),
                   max_file_bytes=typemax(Int),
-                  options=nothing)
+                  options=nothing,on_error=_pos_print_error)
     caller="read_pos"
     limits=_PosReadLimits(
         _pos_limit(max_views,caller,"max_views";ceiling=Int(typemax(Int32))),
@@ -1592,7 +1616,7 @@ function read_pos(io::IO;
                    "max_interpolation_entries";ceiling=Int(typemax(Int32))))
     file_limit=_pos_limit(max_file_bytes,caller,"max_file_bytes")
     return _read_pos(io,limits,file_limit,caller,
-                     _pos_option_map(options,caller))
+                     _pos_option_map(options,caller),on_error)
 end
 
 function read_pos(path::AbstractString;
@@ -1604,7 +1628,7 @@ function read_pos(path::AbstractString;
                   max_string_bytes=_POS_MAX_STRING_BYTES,
                   max_interpolation_entries=typemax(Int32),
                   max_file_bytes=typemax(Int),
-                  options=nothing)
+                  options=nothing,on_error=_pos_print_error)
     caller="read_pos"
     limits=_PosReadLimits(
         _pos_limit(max_views,caller,"max_views";ceiling=Int(typemax(Int32))),
@@ -1622,7 +1646,7 @@ function read_pos(path::AbstractString;
         "$caller: file exceeds max_file_bytes=$file_limit"))
     return open(path,"r") do io
         _read_pos(io,limits,file_limit,caller,
-                  _pos_option_map(options,caller))
+                  _pos_option_map(options,caller),on_error,path)
     end
 end
 

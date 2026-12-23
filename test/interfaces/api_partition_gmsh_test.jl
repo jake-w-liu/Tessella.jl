@@ -139,10 +139,16 @@ element_data(m=A.LAST_MESH[]) = (tags = reduce(vcat, m.entity_data.external_elem
                 writer === A.write && @test element_data(Tessella.read_mixed_msh(path)) == Dict(507 => 10.0, 508 => 20.0)
                 A.model.set_current(model)
             end
-            # The old format has no parts: the file that is there stays.
-            A.option("Mesh.MshFileVersion", 2.2); write(path, "kept")
-            @test_throws ArgumentError A.view.write(view, path)
-            @test read(path, String) == "kept"
+            # The old format has no entities of the parts, but the part of every element and its ghosts.
+            shares() = Set((d, Set(place.(n) for (_, n) in values(owned(d, t))), Int.(A.model.get_partitions(d, t)), last.(ghosts((d, t))))
+                           for (d, t) in A.model.get_entities() if d >= 2 && kind((d, t)) != "Discrete")
+            before = shares(); A.option("Mesh.MshFileVersion", 2.2)
+            for binary in (0, 1)
+                A.option("PostProcessing.Binary", binary); A.view.write(view, path)
+                A.model.add("old format"); A.open(path)
+                @test shares() == before
+                A.model.set_current(model)
+            end
         end
     end
 end

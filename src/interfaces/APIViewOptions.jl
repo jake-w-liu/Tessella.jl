@@ -55,8 +55,7 @@ end
 function _view_option_string(view,name)
     name=IO._geo_option_name("View",name)
     name=="Name" && return view.name
-    name=="FileName" && view.model_kind!==nothing && !haskey(view.strings,name) &&
-        return view.name*".msh"
+    name=="FileName" && return view.file_name
     stored=get(view.strings,name,nothing)
     return stored===nothing ? get(IO._GEO_STRING_OPTION_TABLE["View"],name,"") : stored
 end
@@ -352,7 +351,8 @@ function _geo_view_string(context,index,member)
     default===nothing && return nothing
     source,options=_geo_script_view(context,index)
     options===nothing && return ""
-    member=="Name" && return source===nothing ? "" : String(source.name)
+    member in ("Name","FileName") && return source===nothing ? "" :
+        member=="Name" ? String(source.name) : String(source.file_name)
     return get(options.strings,member,default)
 end
 

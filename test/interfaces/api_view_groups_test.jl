@@ -25,7 +25,7 @@ last_error() = A.NATIVE_MSG_LAST_ERROR[]
 
         @test V.get_string(alias, "Name") == "source"
         V.set_string(alias, "Name", "renamed"); V.set_number(alias, "Scale", 2.5); V.set_number(v, "InterpolationScheme", 1.0)
-        @test V.get_string(v, "Name") == "source" && V.get_number(v, "Scale") == 0
+        @test V.get_string(v, "Name") == "renamed" && V.get_number(v, "Scale") == 0
         @test V.get_number(V.add_alias(v, true), "InterpolationScheme") == 1 && V.get_number(V.add_alias(v, false), "InterpolationScheme") == 0
         used = V.add("used"); @test V.get_list_data(used) == ([], []) && V.add_alias(v, false, 777) == 777 && V.add_alias(v, false, used) == used
         @test V.get_list_data(used)[1] == ["SL", "ST", "SQ"]

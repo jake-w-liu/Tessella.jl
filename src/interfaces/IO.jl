@@ -2112,7 +2112,7 @@ mutable struct _GeoNumericContext
     # `gmsh_yylineno` bookkeeping for `_exec_geo_statements!`: the statement
     # source string currently executing (`exec_stmt_src`, kept as the object
     # so SubString captures map back through `.string`), the byte offsets
-    # inside it that stand for source line breaks (`exec_stmt_nl`), the
+    # inside it just after each source line break (`exec_stmt_nl`), the
     # physical 1-based file line where it starts (`exec_stmt_line`), the
     # per-line lone-`'\n'` flags for its file lines (`exec_stmt_lf` — a
     # LF-terminated line's feed is consumed in its own YY_INPUT refill, so
@@ -2232,6 +2232,27 @@ function _msg_log_write(prefix::AbstractString,message::AbstractString)
     return nothing
 end
 
+# The first General.Verbosity at which a kind of message appears, and its prefix.
+const _MSG_KINDS=(error=(1,"Error   : "),warning=(2,"Warning : "),direct=(3,""),
+    info=(4,"Info    : "),debug=(99,"Debug   : "))
+
+# `Msg::Error`, `Warning`, `Direct` and `Info`: every line of output of a session
+# or a script. It goes into the `-log` file and to the logger; General.Terminal
+# only decides about the terminal. Returns the text, or nothing if the verbosity
+# leaves the message out.
+function _msg_emit(kind::Symbol,message::AbstractString,terminal::Bool,verbosity::Real)
+    level,prefix=_MSG_KINDS[kind]
+    verbosity<level && return nothing
+    kind in (:error,:info) && _MSG_INFO_RESOURCES[] &&
+        (message=message*_msg_resource_suffix())
+    if terminal
+        stream=kind in (:error,:warning) ? stderr : stdout
+        print(stream,prefix,message,"\n");flush(stream)
+    end
+    _msg_log_write(prefix,message)
+    return message
+end
+
 # User-mode process CPU seconds — the `Cpu()` upstream's `GetResources`
 # reports (Windows process user FILETIME, POSIX `ru_utime`).
 function _msg_cpu_time()
@@ -2293,16 +2314,19 @@ function _geo_record_error!(context::_GeoNumericContext,message::AbstractString)
     return nothing
 end
 
+# A message of a script. It reaches the terminal unless the session, the command
+# line or the script has set General.Terminal to 0.
+function _geo_message!(context::_GeoNumericContext,kind::Symbol,message::AbstractString)
+    context.stderr_diagnostics && _msg_emit(kind,message,
+        !iszero(get(context.option_numbers,("General",0,"Terminal"),1.0)),
+        something(_geo_option_number(context,"General",0,"Verbosity"),5.0))
+    return nothing
+end
+
 # `yymsg(0, ...)` also contributes to the parser's per-file error limit.
 function _geo_yyerror!(context::_GeoNumericContext,message::AbstractString)
     context.suppress_diagnostics && return nothing
-    if context.stderr_diagnostics
-        printed=_geo_diag_prefix(context)*message
-        # `-cpu` appends `PrintResources` inside `Msg::Error` too.
-        text=_MSG_INFO_RESOURCES[] ? printed*_msg_resource_suffix() : printed
-        print(stderr,"Error   : ",text,"\n");flush(stderr)
-        _msg_log_write("Error   : ",text)
-    end
+    _geo_message!(context,:error,_geo_diag_prefix(context)*message)
     push!(context.exec_errors,String(message))
     return _geo_record_error!(context,message)
 end
@@ -2311,11 +2335,7 @@ end
 # same `'file', line N:` prefix as the parse errors, execution continues.
 function _geo_yywarn!(context::_GeoNumericContext,message::AbstractString)
     context.suppress_diagnostics && return nothing
-    if context.stderr_diagnostics
-        printed=_geo_diag_prefix(context)*message
-        print(stderr,"Warning : ",printed,"\n");flush(stderr)
-        _msg_log_write("Warning : ",printed)
-    end
+    _geo_message!(context,:warning,_geo_diag_prefix(context)*message)
     push!(context.exec_warnings,String(message))
     return nothing
 end
@@ -2324,38 +2344,22 @@ end
 # unknown physical members, partition/degenerate-entity notes).
 function _geo_msg_warn!(context::_GeoNumericContext,message::AbstractString)
     context.suppress_diagnostics && return nothing
-    if context.stderr_diagnostics
-        print(stderr,"Warning : ",message,"\n");flush(stderr)
-        _msg_log_write("Warning : ",message)
-    end
+    _geo_message!(context,:warning,message)
     push!(context.exec_warnings,String(message))
     return nothing
 end
 
 # `Msg::Info` — `Info    : <msg>` on stdout at `General.Verbosity ≥ 4` (the
 # default is 5). Recorded nowhere upstream — purely observable output.
-# `-cpu` appends upstream's `PrintResources` suffix before every channel.
-function _geo_yyinfo!(context::_GeoNumericContext,message::AbstractString)
-    something(_geo_option_number(context,"General",0,"Verbosity"),5.0)<4 &&
-        return nothing
-    text=_MSG_INFO_RESOURCES[] ? message*_msg_resource_suffix() : message
-    print(stdout,"Info    : ",text,"\n");flush(stdout)
-    _msg_log_write("Info    : ",text)
-    return nothing
-end
+_geo_yyinfo!(context::_GeoNumericContext,message::AbstractString)=
+    _geo_message!(context,:info,message)
 
 # `yymsg(2, ...)` — a *parser-level* info diagnostic: `Msg::Info` carrying the
 # same `'file', line N:` prefix as `yyerror`/`yymsg(0/1)` (e.g. the `Split
 # Curve(c) {...}` deprecation notice).
 function _geo_yymsg_info!(context::_GeoNumericContext,message::AbstractString)
     context.suppress_diagnostics && return nothing
-    something(_geo_option_number(context,"General",0,"Verbosity"),5.0)<4 &&
-        return nothing
-    printed=_geo_diag_prefix(context)*message
-    text=_MSG_INFO_RESOURCES[] ? printed*_msg_resource_suffix() : printed
-    print(stdout,"Info    : ",text,"\n");flush(stdout)
-    _msg_log_write("Info    : ",text)
-    return nothing
+    return _geo_message!(context,:info,_geo_diag_prefix(context)*message)
 end
 
 # `Msg::Error` outside the parser diagnostics channel — option-table lookups,
@@ -2363,11 +2367,7 @@ end
 # does not bump `gmsh_yyerrorstate` (no >20 abort).
 function _geo_msg_error!(context::_GeoNumericContext,message::AbstractString)
     context.suppress_diagnostics && return nothing
-    if context.stderr_diagnostics
-        text=_MSG_INFO_RESOURCES[] ? message*_msg_resource_suffix() : message
-        print(stderr,"Error   : ",text,"\n");flush(stderr)
-        _msg_log_write("Error   : ",text)
-    end
+    _geo_message!(context,:error,message)
     context.msg_error_count+=1
     return _geo_record_error!(context,message)
 end
@@ -3585,7 +3585,7 @@ function _geo_lex_token!(parser::_GeoExprParser)
             off=parser.src_off+lastindex(source)
             j=0
             for p in parser.context.exec_stmt_nl
-                p<off || break
+                p<=off || break
                 j+=1
             end
             lf=parser.context.exec_stmt_lf
@@ -3599,14 +3599,15 @@ function _geo_lex_token!(parser::_GeoExprParser)
     start=i;c=source[i];i=nextind(source,i)
     if parser.line0>0
         # The reported `gmsh_yylineno - 1` for this token: the statement's
-        # first line (minus one), plus the recorded line-break offsets
-        # strictly before the token, plus one when that file line's feed
+        # first line (minus one), plus the recorded line breaks before the
+        # token (a break is recorded as the offset of the byte after it,
+        # where a token may start), plus one when that file line's feed
         # was consumed in its own refill (lone `'\n'` — LF, not CRLF or an
         # unterminated last line).
         off=parser.src_off+start-1
         j=0
         for p in parser.context.exec_stmt_nl
-            p<off || break
+            p<=off || break
             j+=1
         end
         lf=parser.context.exec_stmt_lf
@@ -4866,7 +4867,7 @@ function _geo_stmt_src_loc(context::_GeoNumericContext,src::AbstractString)
     end
     line=context.exec_stmt_line
     for p in context.exec_stmt_nl
-        p<off || break
+        p<=off || break
         line+=1
     end
     return (line,off)

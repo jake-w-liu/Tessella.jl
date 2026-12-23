@@ -9941,6 +9941,7 @@ end
 
 mutable struct _SessionView
     name::String
+    file_name::String
     numbers::Dict{String,Float64}
     strings::Dict{String,String}
     list_types::Vector{String}
@@ -9960,32 +9961,25 @@ mutable struct _SessionView
     probe_cache::Any    # see `_ViewProbeCache` in APIViewProbe.jl
 end
 
-_SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,model_contexts,
-        model_kind,model_step_ranges,list_time)=
-    _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,
-        model_contexts,model_kind,model_step_ranges,list_time,
-        String[],Dict{String,Vector{String}}(),
-        Dict{String,Vector{Float64}}(),Dict{String,Int}(),
-        Dict{Int32,Vector{Matrix{Float64}}}(),nothing,nothing)
-
-_SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,model_contexts,
-        model_kind,model_step_ranges)=
-    _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,
-        model_contexts,model_kind,model_step_ranges,Float64[])
-
-_SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,model_contexts)=
-    _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,
-        model_contexts,nothing,_NativeViewStepRange[])
-
-_SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data)=
-    _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,
-        Dict{Tuple{Int,String},NamedTuple}())
+# As in Gmsh, data that come from no file are named after the view.
+_view_file_name(name,kind)=name*(kind===nothing ? ".pos" : ".msh")
 
 # A new view starts with the options that the session has for new views.
-_SessionView(name::AbstractString,options=SESSION_OPTIONS[].view)=_SessionView(
-    String(name),copy(options.numbers),copy(options.strings),
+_SessionView(name::AbstractString,options=SESSION_OPTIONS[].view;
+        kind=nothing,file_name=_view_file_name(name,kind))=_SessionView(
+    String(name),String(file_name),copy(options.numbers),copy(options.strings),
     String[],Dict{String,Int}(),Dict{String,Vector{Float64}}(),
-    Dict{Tuple{Int,String},Tuple{Vector{UInt64},Vector{Float64},Int}}())
+    Dict{Tuple{Int,String},Tuple{Vector{UInt64},Vector{Float64},Int}}(),
+    Dict{Tuple{Int,String},NamedTuple}(),kind,_NativeViewStepRange[],Float64[],
+    String[],Dict{String,Vector{String}}(),Dict{String,Vector{Float64}}(),Dict{String,Int}(),
+    Dict{Int32,Vector{Matrix{Float64}}}(),nothing,nothing)
+
+# The name and the file name belong to the data, which a view shares with its
+# aliases.
+_view_name_owner(view,name)=name===:name || name===:file_name ? _view_data_owner(view) : view
+Base.getproperty(view::_SessionView,name::Symbol)=getfield(_view_name_owner(view,name),name)
+Base.setproperty!(view::_SessionView,name::Symbol,value)=setfield!(
+    _view_name_owner(view,name),name,convert(fieldtype(_SessionView,name),value))
 
 # View tags are stable handles. Plugins and GEO also address views by their
 # zero-based position in PView::list. Explicit tags need not be increasing,
@@ -10059,7 +10053,7 @@ function _view_add(name,tag=-1)
         "$caller: name must be a string"))
     value=_mesh_query_integer(tag,caller,"tag")
     return lock(STATE_LOCK) do
-        return _register_view!(_SessionView(name),value,caller)
+        return _register_view!(_SessionView(name;file_name=""),value,caller)
     end
 end
 
@@ -10078,8 +10072,11 @@ end
 # shared data reachable through every remaining alias. Alias-of-alias
 # creation stores the resolved owner, keeping the chain one level deep.
 function _view_data_owner(view::_SessionView)
-    while view.alias_of!==nothing;view=view.alias_of;end
-    return view
+    while true
+        owner=getfield(view,:alias_of)
+        owner===nothing && return view
+        view=owner
+    end
 end
 
 # `Delete Empty Views` removes session views with no actual list, model or
@@ -10121,10 +10118,10 @@ _view_get_tags()=lock(STATE_LOCK) do
     Int32.(SESSION_VIEWS.order)
 end
 
-# The alias shares the reference view's data; its own name and options start
-# from the reference view's (name) or defaults/copies (numbers and strings,
-# depending on `copyOptions`). An explicit positive tag replaces the view
-# already registered under it, matching upstream `view.addAlias`.
+# The alias shares the reference view's data with their name. Its options start
+# with the defaults or, with `copyOptions`, with those of the reference view. An
+# explicit positive tag replaces the view already registered under it, matching
+# upstream `view.addAlias`.
 function _view_add_alias(ref_tag,copy_options=false,tag=-1)
     caller="API.view.add_alias"
     copy_options_value=_mesh_query_bool(copy_options,caller,"copyOptions")
@@ -10167,7 +10164,9 @@ function _view_add_list_data(tag,data_type,num_ele,data)
         time_plan.steps===nothing || (view.numbers["NbTimeStep"]=Float64(time_plan.steps))
         view.model_data=model_data;view.model_contexts=model_contexts
         view.model_step_ranges=model_ranges
-        reset_model && (view.model_kind=nothing)
+        if reset_model
+            view.model_kind=nothing;view.file_name=_view_file_name(view.name,nothing)
+        end
         return nothing
     end
 end
@@ -10255,6 +10254,7 @@ function _view_add_model_data(tag,step,model_name,data_type,tags,data,
         view.model_data=storage.data
         view.model_contexts=storage.contexts
         view.model_step_ranges=storage.ranges
+        view.model_kind==data_type || (view.file_name=_view_file_name(view.name,data_type))
         view.model_kind=String(data_type)
         view.list_types=list_types;view.list_counts=list_counts
         view.list_data=list_data;view.list_time=list_time
@@ -10506,6 +10506,7 @@ function _view_append_text(tag,coord,data,style)
         if view.model_kind!==nothing
             empty!(view.model_data);empty!(view.model_contexts)
             empty!(view.model_step_ranges);view.model_kind=nothing
+            view.file_name=_view_file_name(view.name,nothing)
             view.numbers["NbTimeStep"]=0.0
         end
         count=get(view.list_string_counts,key,0)
@@ -10774,8 +10775,7 @@ function _view_combine_model_time(owners,label)
     reference=first(owners)
     all(owner->owner.model_kind==reference.model_kind,owners) || return _view_combine_error(
         "Cannot combine views with different types of model data")
-    view=_SessionView(label*"_Combine")
-    view.model_kind=reference.model_kind
+    view=_SessionView(label*"_Combine";kind=reference.model_kind)
     step=0
     for owner in owners
         for key in sort!(collect(keys(owner.model_data));by=first)

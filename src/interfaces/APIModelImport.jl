@@ -137,7 +137,8 @@ function _model_import_views(slot,caller;sections=nothing,options=SESSION_OPTION
         key=(name,kind)
         position=get(positions,key,0)
         if position==0
-            push!(views,_SessionView(name,options));position=length(views);positions[key]=position
+            push!(views,_SessionView(name,options;file_name=slot.file_name))
+            position=length(views);positions[key]=position
         end
         view=views[position]
         step=Int(section.header[1]);components=Int(section.header[2])

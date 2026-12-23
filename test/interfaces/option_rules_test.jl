@@ -178,6 +178,81 @@ end
               values(Tables._OPTIONS_WITHOUT_EFFECT))
 end
 
+# What Gmsh 4.15.2 prints and logs for the same script, apart from the colors
+# and from the lines about the file itself.
+@testset "General.Terminal silences the terminal, not the logger" begin
+    text = """
+    Printf("a");
+    Warning("w");
+    x=y;
+    Error("e");
+    General.Verbosity=2;
+    Printf("b");
+    Warning("v");
+    General.Verbosity=1;
+    Warning("u");
+    Error("f");
+    """
+    # The lines on the two streams while `f` runs.
+    function printed(f)
+        mktempdir() do dir
+            open(joinpath(dir,"out"),"w") do out
+                open(joinpath(dir,"err"),"w") do err
+                    redirect_stdio(f;stdout=out,stderr=err)
+                end
+            end
+            readlines(joinpath(dir,"out")),readlines(joinpath(dir,"err"))
+        end
+    end
+    script(text) do path
+        unknown = "'$path', line 3: Unknown variable 'y'"
+        out = ["a"];err = ["Warning : w","Error   : $unknown","Error   : e","Warning : v","Error   : f"]
+        log = ["Direct: a","Warning: w","Error: $unknown","Error: e","Warning: v","Error: f"]
+        for terminal in (1,0)
+            session() do
+                gmsh.option.setNumber("General.AbortOnError",0);gmsh.logger.start()
+                gmsh.option.setNumber("General.Terminal",terminal)
+                @test printed(()->gmsh.open(path)) == (terminal == 1 ? (out,err) : (String[],String[]))
+                @test filter(!startswith("Info"),gmsh.logger.get()) == log
+                gmsh.logger.stop()
+            end
+        end
+        # The command line prints unless it is told not to.
+        shell(arguments...) = printed(()->try;Tessella.CLI.main([path,"-0",arguments...]);catch;end)
+        @test shell()[1][1] == "a" && issubset(err,shell()[2])
+        @test shell("-setnumber","General.Terminal","0") == (String[],String[])
+    end
+    # `Delete Options` sets the defaults, and that of General.Terminal is 0.
+    script("Printf(\"a\");\nDelete Options;\nPrintf(\"b\");\n") do path
+        @test printed(()->Tessella.execute_geo(path)) == (["a"],String[])
+    end
+    # A record of unknown type in a `.pos` file is an error like any other. Its line is one less
+    # with Windows line ends, as in Gmsh.
+    script("View \"v\" {\nSP(0,0,0){1};\nXX(0,0,0){1};\n};\nMerge \"a.pos\";\nPrintf(\"%g\",PostProcessing.NbViews);\n") do path
+        pos = joinpath(dirname(path),"a.pos");write(pos,"View \"p\" {\nSP(0,0,0){1};\nYY(0,0,0){1};\n};\n")
+        windows = joinpath(dirname(path),"b.pos");write(windows,replace(read(pos,String),"\n"=>"\r\n"))
+        message = "'$pos', line 3: Unknown element type 'YY'"
+        for (file,message) in ((pos,message),(windows,"'$windows', line 2: Unknown element type 'YY'")),
+                (abort,views) in ((2,0),(0,1)), read in (gmsh.open,gmsh.merge)
+            session() do
+                gmsh.option.setNumber("General.AbortOnError",abort);gmsh.logger.start()
+                abort == 0 ? read(file) : @test_throws message read(file)
+                @test length(gmsh.view.getTags()) == views
+                @test filter(!startswith("Info"),gmsh.logger.get()) == ["Error: $message"]
+                @test gmsh.logger.getLastError() == message
+                gmsh.logger.stop()
+            end
+        end
+        session() do
+            @test_throws "Unknown element type 'XX'" gmsh.open(path)
+            gmsh.option.setNumber("General.AbortOnError",0);gmsh.logger.start();gmsh.open(path)
+            @test filter(!startswith("Info"),gmsh.logger.get()) ==
+                ["Error: '$path', line 3: Unknown element type 'XX'","Error: $message","Direct: 2"]
+            gmsh.logger.stop()
+        end
+    end
+end
+
 @testset "options of the command line" begin
     script("Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};Print.GeoLabels=Print.GeoLabels+1;") do path
         out = path*".msh"

@@ -377,20 +377,21 @@ end
         after=()->[numbers("TimeStep","Time","MinVisible","MaxVisible","IntervalsType");
             g.view.option.getString(first(g.view.getTags()),"Name")])==
         (["3 1","-2 9 5 7 0 0 0 1 2 3 3 1 1"],[2,2,4,9,3,"r"])
-    # `Save` lists the options that are not at their defaults. Gmsh also names
-    # the file of the view.
+    # `Save` lists the options that are not at their defaults.
     mktempdir() do dir
         saved(text)=session() do
             write(joinpath(dir,"view.geo"),text*"Save \"view.opt\";\n")
             g.open(joinpath(dir,"view.geo"))
-            sort([line for line in readlines(joinpath(dir,"view.opt")) if startswith(line,"View[")])
+            sort([replace(line,joinpath(dir,"view.geo")=>"view.geo") for line in readlines(joinpath(dir,"view.opt"))
+                if startswith(line,"View[")])
         end
+        file="FileName = \"view.geo\""
         @test saved(steps*"View[0].TimeStep=1;\nView[0].IntervalsType=3;\nView[0].Name=\"x\";\n")==
-            ["View[0]."*line*";" for line in ("IntervalsType = 3","Max = 9","MaxVisible = 7","MaxX = 1",
+            ["View[0]."*line*";" for line in (file,"IntervalsType = 3","Max = 9","MaxVisible = 7","MaxX = 1",
                 "MaxY = 2","MaxZ = 3","Min = -2","MinVisible = 5","Name = \"x\"","NbTimeStep = 3",
                 "Time = 0.5","TimeStep = 1")]
         @test saved("View \"b\" { ST(0,0,0,1,0,0,0,1,5){1,2,3}; };\n")==
-            ["View[0]."*line*";" for line in ("Max = 3","MaxVisible = 3","MaxX = 1","MaxY = 1","MaxZ = 5",
+            ["View[0]."*line*";" for line in (file,"Max = 3","MaxVisible = 3","MaxX = 1","MaxY = 1","MaxZ = 5",
                 "Min = 1","MinVisible = 1","Name = \"b\"","Time = 0")]
     end
 end
@@ -653,6 +654,48 @@ end
             @test section(file,"ParametricNodes")==["5","4 3 0 0 0 2","10 0 0 0 2 5 0 0",
                 "20 1 0 0 2 5 0 0","30 0 1 0 2 5 0 0","40 2 0 0 1 3 0"]
             @test records(file)==["1 15 2 0 2 4","9 1 2 0 3 20 40","7 2 2 0 5 10 20 30"]
+        end
+    end
+end
+
+# The same calls give these names and files in Gmsh 4.15.2.
+@testset "a view and its aliases have the name and the file of their data" begin
+    session() do
+        mktempdir() do dir
+            file(name)=joinpath(dir,name);option=g.view.option
+            names()=[(option.getString(tag,"Name"),option.getString(tag,"FileName")) for tag in g.view.getTags()]
+            view=g.view.add("a");alias=g.view.addAlias(view)
+            g.view.addListData(view,"ST",1,[0,1,0,0,0,1,0,0,0,1,2,3])
+            option.setString(alias,"Name","in");option.setString(view,"FileName","x")
+            @test names()==[("in",""),("in","")]
+            g.view.write(view,file("in.pos"));g.view.remove(view);option.setString(alias,"Name","b")
+            @test names()==[("b","")]
+            write(file("view.geo"),"""
+                View "s" { ST(0,0,0,1,0,0,0,1,0){1,2,3}; };
+                Merge "in.pos";
+                Alias View[2];
+                View[3].Name="t";
+                Plugin(Isosurface).Value=2;
+                Plugin(Isosurface).View=1;
+                Plugin(Isosurface).Run;
+                View[1].FileName="x";
+                Printf(StrCat(View[2].Name,"|",View[1].FileName));
+                """)
+            g.logger.start();g.open(file("view.geo"))
+            @test "Direct: t|"*file("view.geo") in g.logger.get()
+            g.logger.stop()
+            @test names()==[("b",""),("s",file("view.geo")),("t",file("in.pos")),("t",file("in.pos")),
+                ("s_Levelset_0",file("view.geo_Levelset_0.pos"))]
+            # Data of another kind replace the file name.
+            g.clear();g.model.addDiscreteEntity(0,1);g.model.mesh.addNodes(0,1,[1],[0,0,0])
+            g.model.mesh.addElementsByType(1,15,[1],[1]);view=g.view.add("m")
+            add(step,kind)=g.view.addHomogeneousModelData(view,step,g.model.getCurrent(),kind,[1],[2.0])
+            add(0,"NodeData");option.setString(view,"Name","n");add(1,"NodeData")
+            @test names()==[("n","m.msh")]
+            g.view.addListData(view,"SP",1,[0,0,0,1]);option.setString(view,"Name","o")
+            @test names()==[("o","n.pos")]
+            add(0,"ElementData");option.setString(view,"Name","p");add(0,"NodeData")
+            @test names()==[("p","p.msh")]
         end
     end
 end

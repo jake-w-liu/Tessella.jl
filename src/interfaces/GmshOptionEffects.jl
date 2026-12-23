@@ -69,7 +69,7 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Mesh.MeshSizeFromParametricPoints"=>"control points do not set the mesh size",
     "Mesh.OldInitialDelaunay2D"=>"there is one initial triangulation",
     "Mesh.PartitionConvertMsh2"=>"partitioned MSH 2.2 files always get partition entities",
-    "Mesh.PartitionOldStyleMsh2"=>"MSH 2.2 files have the original entities",
+    "Mesh.PartitionOldStyleMsh2"=>"MSH 2.2 files have the original entities, and parts no groups of their own",
     "Mesh.QuadqsScalingOnTriangulation"=>"there is no quasi-structured quadrangle mesher",
     "Mesh.QuadqsSizemapMethod"=>"there is no quasi-structured quadrangle mesher",
     "Mesh.QuadqsTopologyOptimizationMethods"=>"there is no quasi-structured quadrangle mesher",
@@ -96,8 +96,9 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
 
 # Options of the Mesh and Geometry tables that change only what Gmsh shows or
 # prints, its speed, or nothing in Gmsh 4.15.2. The other values of
-# Reproducible and SnapPoints ask for what is always done here: meshes are
-# reproducible, and Points are not moved onto Curves.
+# Reproducible, SnapPoints and PartitionCreatePhysicals ask for what is always
+# done here: meshes are reproducible, Points are not moved onto Curves, and
+# parts get no physical groups of their own.
 const _SILENT_OPTIONS=Dict{String,Vector{String}}(
     "Geometry"=>split("""
         Clip CurveLabels CurveSelectWidth CurveType CurveWidth Curves

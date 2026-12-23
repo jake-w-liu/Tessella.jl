@@ -135,6 +135,7 @@ Use `gmsh.option.setNumber(name, value)` for a session option and
 `gmsh.option` also accepts a name such as `View[0].NbIso` for the first
 view. View options start with Gmsh's defaults. `Min`, `Max`, their visible
 counterparts and the extents `MinX` to `MaxZ` are computed from the data.
+A view and its aliases share one name.
 `gmsh.view.getModelData(tag, step)` returns the data type, tags, rows,
 time and component count. `getHomogeneousModelData` returns the same
 fields with a flat data vector and zero padding for shorter rows.
@@ -145,9 +146,10 @@ geometry or files in Gmsh but has no effect in Tessella prints one warning
 per session when it is set to something else than its default.
 
 After `gmsh.logger.start()`, `gmsh.logger.get()` returns the messages of the
-session, including those of opened, merged and parsed scripts. A script that
-fails leaves this list as it was, and `gmsh.logger.getLastError()` returns
-its error.
+session, including those of opened, merged and parsed scripts. Setting
+`General.Terminal` to 0 keeps these messages off the terminal, but not out of
+the list. A script that fails leaves this list as it was, and
+`gmsh.logger.getLastError()` returns its error.
 
 Repeated `gmsh.initialize()` calls keep an existing session. The command-line,
 configuration and GUI arguments are accepted for compatibility and have no

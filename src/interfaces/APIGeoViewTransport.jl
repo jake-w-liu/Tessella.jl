@@ -110,7 +110,7 @@ function _geo_script_views(context,store,caller)
             GeoExec._GeoSessionView(tag,view)
         else
             context.view_options[tag]=IO._GeoViewOptions(view.numbers,view.strings)
-            GeoExec._geo_retag_view(_native_list_view_pos(view,caller),tag)
+            GeoExec._geo_retag_view(_native_list_view_pos(view,caller),tag;file_name=view.file_name)
         end for (tag,view) in views]
 end
 
