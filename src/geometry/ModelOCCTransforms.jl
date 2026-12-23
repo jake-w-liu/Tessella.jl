@@ -335,15 +335,14 @@ function _model_occ_rekey_pcurves!(kernel:: _ModelNativeOCCKernel,newshapes,
                         rec.plane_rec.pcurves,tagmap),)),))
             end
             kernel.shapes[id]=_ModelOCCShape(2,
-                (kind=shape.geometry.kind,geometry=rec),shape.children)
+                merge(shape.geometry,(geometry=rec,)),shape.children)
         elseif shape.dimension==1
             rec=shape.geometry.geometry
             (haskey(rec,:face) && haskey(rec.face,:pcurves)) || continue
-            kernel.shapes[id]=_ModelOCCShape(1,
-                (kind=shape.geometry.kind,
-                 geometry=merge(rec,(face=merge(rec.face,
+            kernel.shapes[id]=_ModelOCCShape(1,merge(shape.geometry,
+                (geometry=merge(rec,(face=merge(rec.face,
                      (pcurves=_model_occ_rekey_dict(
-                         rec.face.pcurves,tagmap),)),))),
+                         rec.face.pcurves,tagmap),)),)),)),
                 shape.children)
         end
     end
@@ -538,6 +537,8 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         geometry=_model_occ_remap_uses(
             _model_occ_transform_geometry(m,shape,t,caller,what;
                 oldtag=get(oldtags,id,0),converted),remap)
+        shape.dimension==0 && (geometry=merge(geometry,
+            (mesh_size=something(_model_occ_vertex_size(kernel,id),0.0),)))
         if shape.dimension==-2 && _linear_det(t.linear)<0
             # The natural normal ∂u×∂v of every face points against the image
             # of the old one, so the shell uses the face the other way round,

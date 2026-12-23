@@ -2181,9 +2181,6 @@ function _geo_occ_forget!(kernel,id)
     return nothing
 end
 
-include("GeoOrthogonalFragments.jl")
-
-# Apply the operands left after the standalone orthogonal fragment pass.
 # OCC solids and lower-dimensional operands use the OCC kernel like the API's
 # `model.occ` Booleans, whose publication numbers the result as Gmsh does
 # (compsolid2, transform and t18 get Gmsh's tags). Volumes with untyped
@@ -2290,7 +2287,7 @@ end
 # Boolean term (the `(t) =` tagged form is a statement, not a term).
 function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
                                 context::_GeoNumericContext,
-                                allocator_state=nothing,standalone::Bool=false)
+                                allocator_state=nothing)
     source=String(strip(raw))
     mm=match(r"^Boolean(Difference|Union|Intersection|Fragments|Section|Fuse|Coherence|Common|Cut)\b(.*)$",source)
     mm===nothing && return nothing
@@ -2315,47 +2312,16 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     op=get(_GEO_BOOLEAN_OPS,opname,nothing)
     op===nothing && throw(ArgumentError(
         "execute_geo: Boolean$opname is not implemented"))
-    return _geo_boolean_operate!(m,op,operands,context,allocator_state,caller,standalone)
+    return _geo_boolean_operate!(m,op,operands,context,allocator_state,caller)
 end
 
 # The Boolean `op` on operands that are already evaluated, with automatic tags.
-# A `standalone` statement does not use the list of result tags.
 function _geo_boolean_operate!(m::GeoModel,op::Symbol,operands,
                                context::_GeoNumericContext,allocator_state,
-                               caller::AbstractString,standalone::Bool)
+                               caller::AbstractString)
     # Operand expressions have run, but an empty object list performs no
     # geometric edit, including when the tools are points or curves.
     isempty(operands.objects.dimtags) && return Float64[]
-    # A captured Boolean result requires the upstream ordered image list.
-    # The orthogonal arrangement keeps input tags like Gmsh's preserved
-    # numbering; it rebuilds the model destructively, so it applies only when
-    # both operands are deleted and no mesh size Field exists. Captures,
-    # diagonal lines and every other model use the BREP kernel.
-    mixed=op===:fragments && any(e->e[1]<2,
-        Iterators.flatten((operands.objects.dimtags,operands.tools.dimtags)))
-    # A single fragment list uses an empty tool block. There is no
-    # tool to preserve in that form, even when Delete is omitted.
-    if mixed && operands.objects.delete &&
-            (isempty(operands.tools.dimtags) || operands.tools.delete) &&
-            (context.fields===nothing || isempty(context.fields))
-        plan=try
-            Base.inferencebarrier(_geo_orthogonal_fragments)(
-                m,operands.objects.dimtags,operands.tools.dimtags;capture=!standalone)
-        catch err
-            err isa ArgumentError || rethrow()
-            _geo_occ_fail!(context,err,"Could not apply boolean operator")
-            return Float64[]
-        end
-        if plan isa GeoModel
-            _geo_occ_prepare_kernel!(plan,allocator_state)
-            for name in fieldnames(GeoModel)
-                setfield!(m,name,getfield(plan,name))
-            end
-            _geo_occ_allocator_resync!(allocator_state,m)
-            context.geo_changed=true
-            return Float64[]
-        end
-    end
     out=Base.inferencebarrier(_geo_boolean_apply!)(m,op,operands.objects,operands.tools;
         context=context,allocator_state=allocator_state,caller=caller)
     context.geo_changed=true
@@ -2386,7 +2352,7 @@ function _geo_occ_coherence!(m::GeoModel,points,context::_GeoNumericContext,
     end
     _geo_boolean_operate!(m,:fragments,
         (objects=(dimtags=entities,delete=true),tools=(dimtags=NTuple{2,Int}[],delete=true)),
-        context,allocator_state,caller,true)
+        context,allocator_state,caller)
     return nothing
 end
 
@@ -6219,7 +6185,9 @@ function _geo_occ_bind_volume!(m::GeoModel,tag::Int,kernel,caller)
     Model._model_occ_bind_shape!(kernel,3,tag,vid,
         Model._ModelOCCShape(3,(kind=:solid,),shell_ids))
     kernel.next_shape=vid+UInt64(1)
-    haskey(m.box_extents,tag) && Model._occ_explorer_box!(kernel,vid)
+    box=haskey(m.box_extents,tag)
+    (box || any(x->haskey(x,tag),(m.cylinders,m.spheres,m.cones))) &&
+        Model._occ_explorer_primitive!(kernel,vid;wedge=box)
     return vid
 end
 
@@ -9510,7 +9478,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         body=String(strip(line))
         endswith(body,";") &&
             (body=String(strip(body[firstindex(body):prevind(body,lastindex(body))])))
-        Base.inferencebarrier(_geo_exec_boolean_term)(m,body,context,allocator_state,true)
+        Base.inferencebarrier(_geo_exec_boolean_term)(m,body,context,allocator_state)
         return
     elseif (mm=match(r"^OnelabRun\s*\(\s*(.*?)\s*\)\s*;?\s*$",line)) !== nothing
         nargs=_geo_eval_string_list(mm.captures[1],context,
@@ -9681,15 +9649,14 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                 m.point_size[point]=stored
                 Base.inferencebarrier(Model._native_geo_kernel_update_point!)(m,point)
             end
-            Base.inferencebarrier(Model._model_occ_set_vertex_sizes!)(m,point_tags,stored)
+            foreach(t->Model._model_occ_set_vertex_size!(m.occ_kernel,t,stored),point_tags)
             return
         end
         Base.inferencebarrier(set_point_mesh_size!)(m,point_tags,mesh_size)
         # Gmsh also sets the size on the OpenCASCADE vertex, so it stays
         # with the vertex through later Booleans (baffles.geo sizes its
         # boxes' corners 0.2 before the fragment)
-        Base.inferencebarrier(Model._model_occ_set_vertex_sizes!)(
-            m,point_tags,Float64(mesh_size))
+        foreach(t->Model._model_occ_set_vertex_size!(m.occ_kernel,t,Float64(mesh_size)),point_tags)
         return
     elseif (mm=match(
             r"^Transfinite\s+(?:Curve|Line)\s*(.*?)\s*=\s*(.*?)\s*;$",

@@ -38,7 +38,7 @@ function _model_occ_add_curve!(m::GeoModel,points,family;tag=-1,degree=3,
         maximum=kernel.maxima[3]
         maximum<=typemax(Int32)-2 || throw(ArgumentError(
             "$caller: OCC endpoint tag allocation exceeds Int32"))
-        size=kernel.shapes[first(point_ids)].geometry.mesh_size
+        size=something(_model_occ_vertex_size(kernel,first(point_ids)),0.0)
         for (ordinal,parameter) in enumerate(ends)
             point=first(_model_occ_curve_d2(curve,parameter))
             push!(pending,(0,maximum+ordinal,shape_ids[ordinal],

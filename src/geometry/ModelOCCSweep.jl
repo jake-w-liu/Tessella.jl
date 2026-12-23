@@ -109,7 +109,7 @@ function _model_occ_sweep_vertex!(sw::_ModelOCCSweep,kernel,src_id)
     tag=_model_occ_sweep_tag!(sw,kernel,0)
     _model_occ_sweep_bind!(sw,0,tag,id,
         _ModelOCCShape(0,(point=point,
-                          mesh_size=source.geometry.mesh_size),UInt64[]))
+                          mesh_size=something(_model_occ_vertex_size(kernel,src_id),0.0)),UInt64[]))
     sw.vmap[src_id]=id
     return id
 end
@@ -395,7 +395,7 @@ function _model_occ_extrude_disk!(m::GeoModel,kernel,sw,face_id,d,xp,caller)
     tv_tag=_model_occ_sweep_tag!(sw,kernel,0)
     _model_occ_sweep_bind!(sw,0,tv_tag,top_vid,
         _ModelOCCShape(0,(point=top_vtx,mesh_size=
-            kernel.shapes[src_vid].geometry.mesh_size),UInt64[]))
+            something(_model_occ_vertex_size(kernel,src_vid),0.0)),UInt64[]))
     rim_id=_model_occ_sweep_id!(sw,kernel)
     # OCC explores the lateral face's swept-vertex edge before the
     # translated circle: a disk's prism has seam 2 and top circle 3
@@ -988,7 +988,7 @@ function _model_occ_revol_vertex!(sw,kernel,src_id,p,n,Ma,loca,spec)
     _model_occ_sweep_bind!(sw,0,tag,id,
         _ModelOCCShape(0,(point=_extrude_rotate_point(
                               spec.axis,spec.origin,spec.angle,pt),
-                          mesh_size=source.geometry.mesh_size),UInt64[]))
+                          mesh_size=something(_model_occ_vertex_size(kernel,src_id),0.0)),UInt64[]))
     sw.vmap[src_id]=id
     return id
 end

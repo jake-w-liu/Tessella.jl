@@ -619,6 +619,7 @@ Base.:(==)(a::ModelMeshingAttributes,b::ModelMeshingAttributes)=
     all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelMeshingAttributes))
 
 include("ModelOCCEntityMap.jl")
+include("PointIndex.jl")
 include("ModelOCCShapeTypes.jl")
 
 mutable struct GeoModel
@@ -1249,10 +1250,12 @@ include("ModelOCCQueries.jl")
 include("ModelOCCMeasures.jl")
 include("ModelOCCClosest.jl")
 include("ModelOCCSweep.jl")
-include("PointIndex.jl")
 include("ModelBoolean.jl")
 include("ModelOCCBoolean.jl")
 include("ModelOCCBooleanLowDim.jl")
+include("ModelOCCBooleanSelect.jl")
+include("ModelOCCBooleanBind.jl")
+include("ModelOCCBooleanUnchanged.jl")
 include("ModelOCCNurbsConvert.jl")
 include("ModelOCCLoft.jl")
 include("ModelOCCPlateFilling.jl")

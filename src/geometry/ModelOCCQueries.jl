@@ -400,9 +400,8 @@ function _model_occ_get_surface_loops(m::GeoModel,volume_tag)
 end
 
 # `occ.mesh.setSize` — `OCC_Internals::setMeshSize`: only dimension-0
-# entities are handled and unbound tags are ignored silently. The vertex
-# attribute rides the point record's `mesh_size`, which `synchronize`
-# already transports to `m.point_size`.
+# entities are handled and unbound tags are ignored silently. `synchronize`
+# takes the size to `m.point_size`.
 function _model_occ_set_size!(m::GeoModel,dim_tags,size)
     caller="OCC.mesh.set_size"
     s=_finite_scalar(size,caller,"size")
@@ -410,13 +409,7 @@ function _model_occ_set_size!(m::GeoModel,dim_tags,size)
     for entry in dim_tags
         d=_model_occ_dimension(first(entry),caller)
         d==0 || continue
-        t=_model_occ_requested_tag(last(entry),caller)
-        id=get(kernel.bindings,(0,t),nothing)
-        id===nothing && continue
-        g=kernel.shapes[id].geometry
-        kernel.shapes[id]=_ModelOCCShape(0,
-            merge(g,(mesh_size=s,)),kernel.shapes[id].children)
-        kernel.changed=true
+        _model_occ_set_vertex_size!(kernel,_model_occ_requested_tag(last(entry),caller),s)
     end
     return nothing
 end

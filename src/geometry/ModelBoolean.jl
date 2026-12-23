@@ -5060,6 +5060,29 @@ function _brep_uv_arrange(arcs,nnodes::Int,tol,caller)
     return cycles
 end
 
+# A way around that comes back to a node has closed a loop there, a hole that
+# touches the outer wire or a lobe of the face that hangs on by a point:
+# OpenCASCADE's wire splitter makes a wire of it, and goes on with the rest.
+function _brep_part_cycles(arcs,cycles)
+    out=eltype(cycles)[]
+    for cycle in cycles
+        path=eltype(cycle)[];seen=Dict{Int,Int}()      # node -> length of the path there
+        for (k,fwd) in cycle
+            node=fwd ? arcs[k].a : arcs[k].b
+            back=get(seen,node,nothing)
+            if back!==nothing
+                push!(out,path[back+1:end])
+                resize!(path,back)
+                filter!(((_,n),)->n<=back,seen)
+            end
+            seen[node]=length(path)
+            push!(path,(k,fwd))
+        end
+        push!(out,path)
+    end
+    return out
+end
+
 # Signed uv area of a cycle (∮u dv − v du)/2 via Green's theorem on arcs.
 # (u,v) counts from a point of the cycle: a fitted arc ends its fit residual
 # off the node, and about the chart's origin that gap weighs as much as the
@@ -5974,7 +5997,7 @@ end
 # the periodic seam) and extract kept-region wires by leftmost-turn traversal.
 # Returns (regions, arcs, cycles) — each region is a Vector of cycles (outer
 # first); a cycle is a Vector of (arc_index, forward).
-function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
+function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;joined=nothing)
     uper=_brep_uperiod(f.sg)
     vper=_brep_vperiod(f.sg)
     raw=NamedTuple[]
@@ -6178,6 +6201,23 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
     end
     isempty(arcs) && return NamedTuple[],arcs,Vector{Tuple{Int,Bool}}[]
     cycles=_brep_uv_arrange(arcs,length(nodes),tol,caller)
+    # so does a piece that joins two loops, a hole to the outer wire: the way
+    # around the face runs it both ways (OpenCASCADE keeps it as an internal
+    # edge, and the two loops apart)
+    while true
+        joins=Int[]
+        for cy in cycles
+            way=Set{Int}()
+            for (k,_) in cy
+                k in way ? push!(joins,k) : push!(way,k)
+            end
+        end
+        isempty(joins) && break
+        joined===nothing || append!(joined,arcs[sort!(joins)])
+        deleteat!(arcs,sort!(joins))
+        cycles=_brep_uv_arrange(arcs,length(nodes),tol,caller)
+    end
+    cycles=_brep_part_cycles(arcs,cycles)
     regions,_=_brep_group_cycles(arcs,cycles,solid.edges,f,tol,caller)
     return regions,arcs,cycles
 end
@@ -7630,6 +7670,11 @@ end
 
 function _brep_unify_union(kept,tol,caller;same_uses::Bool=false)
     kept=_brep_cylinder_rechart(kept,tol)
+    # an edge where more than two faces meet (crossing sheets) stays
+    meeting=Dict{Any,Int}()
+    for s in kept, key in unique(ar.key for w in s.wires for ar in w)
+        meeting[key]=get(meeting,key,0)+1
+    end
     reps=Int[];gid=zeros(Int,length(kept))
     for (i,s) in enumerate(kept)
         j=findfirst(reps) do r
@@ -7661,6 +7706,7 @@ function _brep_unify_union(kept,tol,caller;same_uses::Bool=false)
         split_seams=same_uses || vperg>0
         keyowner=Dict{Any,Tuple{Int,Any}}()
         for mi in mem,w in kept[mi].wires,ar in w
+            meeting[ar.key]>2 && continue
             o=get(keyowner,ar.key,nothing)
             if o===nothing
                 keyowner[ar.key]=(mi,ar)
@@ -8257,7 +8303,13 @@ end
 #
 # `sheet`: the source is a sheet, whose wire is stored as its chain and
 # whose edges (BRepBuilderAPI_MakeEdge) iterate from their start.
-function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, sections=(),shared=nothing)
+#
+# `every`: returns instead of the keys the start of every cycle, plain loops
+# included, as `cycle => (key,direction,plain)`. `listing` are the curves in the
+# order the splitter gets them, if it is not that of the wires, `joined` those
+# that connect two loops, and `end_first` those that list their end vertex first.
+function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, sections=(),shared=nothing,
+                          every::Bool=false,listing=nothing,joined=(),end_first=nothing)
     isempty(regions) && return nothing
     (isempty(f.wires) || isempty(f.wires[1])) && return nothing
     # A section, a sheet edge, or a linear imprint across a planar cut
@@ -8269,7 +8321,7 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, section
             push!(own,S.ctags[eidx])
         end
     end
-    any(arcs) do ar
+    every || any(arcs) do ar
         !(ar.key isa Tuple && ar.key[1]===:e) ||
             ((sheet || (shared!==nothing && ar.crv.kind===:line)) && !(ar.key[2] in own))
     end || return nothing
@@ -8311,7 +8363,8 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, section
         end
         push!(pts,q);return length(pts)
     end
-    na=length(arcs)
+    bounding=length(arcs)
+    arcs=vcat(arcs,collect(joined));na=length(arcs)
     vlo=Vector{Int}(undef,na);vhi=Vector{Int}(undef,na)
     for (k,ar) in enumerate(arcs)
         lo,hi=ar.vt0<=ar.vt1 ? (ar.vt0,ar.vt1) : (ar.vt1,ar.vt0)
@@ -8341,11 +8394,16 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, section
                 break
             end
         end
+        end_first===nothing || (first_hi=ar.key[2] in end_first)
         pair=first_hi ? (vhi[k],vlo[k]) : (vlo[k],vhi[k])
         for d in ((k,true),(k,false))
-            haskey(used,d) || continue
+            haskey(used,d) || k>bounding || continue
             push!(ent,d);push!(sv,pair)
         end
+    end
+    for ct in something(listing,()), k in 1:na
+        key=arcs[k].key
+        key isa Tuple && key[1]===:e && key[2]==ct && add_arc!(k)
     end
     for w in f.wires
         n=length(w)
@@ -8415,7 +8473,7 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, section
         end
     end
     # a block that is one plain loop is stored as collected
-    deg=zeros(Int,nv);bv=zeros(Int,nv)
+    deg=zeros(Int,nv);plain=falses(nb)
     for b in 1:nb
         fill!(deg,0)
         for j in border
@@ -8424,7 +8482,8 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, section
                 deg[v]+=1
             end
         end
-        all(d->d==0 || d==2,deg) && return nothing
+        plain[b]=all(d->d==0 || d==2,deg)
+        plain[b] && !every && return nothing
     end
     # each block's vertex order and per-vertex edge lists (SplitBlock), from
     # the block's edges in level order: Gmsh 4.15.2 lists a square's pieces
@@ -8445,15 +8504,31 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, section
     best=fill((typemax(Int),typemax(Int),typemax(Int)),ncyc)
     bstart=zeros(Int,ncyc)
     for j in 1:ne
-        d=ent[j];c=used[d]
+        d=ent[j];c=get(used,d,0)
+        c==0 && continue
         v=startv(d)
         p=get(pos,(j,v),0)
         p==0 && continue
         key=(blk[j],vrank[v],p)
         key<best[c] && (best[c]=key;bstart[c]=j)
     end
+    for j in Iterators.reverse(border)
+        plain[blk[j]] && haskey(used,ent[j]) && (bstart[used[ent[j]]]=j)
+    end
     order=sortperm(collect(eachindex(regions));by=ri->best[regions[ri][1]])
     out=regions[order]
+    if every
+        starts=Dict{Int,Tuple{Any,Bool,Bool}}()
+        for rg in out, c in rg
+            bstart[c]==0 && continue
+            d=ent[bstart[c]];smooth=plain[blk[bstart[c]]]
+            q=findfirst(==(d),nat[c])
+            q===nothing && continue
+            k,fwd=nat[c][smooth ? q : mod1(q-1,length(nat[c]))]
+            starts[c]=(arcs[k].key,fwd,smooth)
+        end
+        return out,starts
+    end
     firsts=Tuple{Any,Bool}[]
     for rg in out
         c=rg[1]

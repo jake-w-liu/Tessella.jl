@@ -161,6 +161,7 @@ function _model_occ_add_cylinder!(m::GeoModel,x,y,z,dx,dy,dz,r;
     for (dimension,ptag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
     end
+    _occ_explorer_primitive!(kernel,solid_id)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
@@ -357,6 +358,7 @@ function _model_occ_add_cylinder_sector!(m::GeoModel,kernel,allocated,base,
     for (dimension,ptag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
     end
+    _occ_explorer_primitive!(kernel,solid_id)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
@@ -525,6 +527,7 @@ function _model_occ_add_cone!(m::GeoModel,x,y,z,dx,dy,dz,r1,r2;
     for (dimension,ptag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
     end
+    _occ_explorer_primitive!(kernel,solid_id)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
@@ -806,6 +809,7 @@ function _model_occ_add_cone_sector!(m::GeoModel,kernel,allocated,base,axis,
     for (dimension,ptag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
     end
+    _occ_explorer_primitive!(kernel,solid_id)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
@@ -908,6 +912,7 @@ function _model_occ_add_sphere!(m::GeoModel,xc,yc,zc,radius;
     for (dimension,ptag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
     end
+    _occ_explorer_primitive!(kernel,solid_id)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
@@ -1186,6 +1191,7 @@ function _model_occ_add_sphere_sector!(m,kernel,allocated,center,r,
     for (dimension,ptag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
     end
+    _occ_explorer_primitive!(kernel,solid_id)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
@@ -1386,6 +1392,7 @@ function _model_occ_add_torus!(m::GeoModel,x,y,z,r1,r2;
     for (dimension,ptag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
     end
+    _occ_explorer_primitive!(kernel,solid_id)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end

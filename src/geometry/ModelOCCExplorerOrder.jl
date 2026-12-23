@@ -570,24 +570,28 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
     return frev_new
 end
 
-# A `.geo` Box bound into the kernel later (its faces' wires and edges are
-# `add_box!`'s, which are OpenCASCADE's): the explorer order of
-# `BRepPrim_GWedge`, as `_model_occ_add_box!` records it.
-function _occ_explorer_box!(kernel,vid)
+# The order in which `TopExp_Explorer` meets the edges of a primitive's faces
+# and the vertices of its edges, which every later renumbering starts from. An
+# edge lists its end vertex first, a face its wire's first edge and then the
+# rest backwards; the faces a solid of revolution (BRepPrim_OneAxis) uses
+# reversed, its bottom and the side its angle ends at, list their wire as it
+# runs from the second edge on (Gmsh 4.15.2, from copies of single faces).
+function _occ_explorer_primitive!(kernel,vid;wedge::Bool=false)
     shells=kernel.shapes[vid].children
     length(shells)==1 || return nothing
-    faces=_occ_xp_faces(kernel,vid)
-    length(faces)==6 || return nothing
-    for f in faces
-        ws=kernel.shapes[f].children
-        (length(ws)==1 && length(kernel.shapes[ws[1]].children)==4) ||
-            return nothing
-    end
-    for f in faces
-        us=kernel.shapes[kernel.shapes[f].children[1]].geometry.uses
-        kernel.explorer[f]=UInt64[us[1][1],us[4][1],us[3][1],us[2][1]]
-        for (e,_) in us
-            kernel.explorer[e]=reverse(kernel.shapes[e].children)
+    for (f,backwards) in kernel.shapes[only(shells)].geometry.uses
+        wires=kernel.shapes[f].children
+        length(wires)==1 || return nothing
+        wire=kernel.shapes[only(wires)]
+        edges=_occ_xp_use_ids(wire.geometry.uses)
+        against=backwards && !wedge
+        kernel.explorer[f]=unique(against ? circshift(edges,-1) :
+            vcat(edges[1:1],reverse(edges[2:end])))
+        against && (kernel.shapes[only(wires)]=_ModelOCCShape(-1,
+            merge(wire.geometry,(backwards=true,)),wire.children))
+        for e in edges
+            a,b=kernel.shapes[e].children
+            a==b || (kernel.explorer[e]=UInt64[b,a])
         end
     end
     return nothing

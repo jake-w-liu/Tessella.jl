@@ -22,9 +22,9 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
     for i in 1:N, j in beside[i]
         j>i || continue
         Si=solids[i];Sj=solids[j]
-        # Two sheets that cross are split only by a fuse and by fragments: a
-        # cut returns the object whole, and a common would be a curve.
-        apart=!isvol[i] && !isvol[j] && (op===:difference || op===:intersection)
+        # what two crossing sheets have in common is a curve, and no part of a
+        # common of sheets
+        apart=!isvol[i] && !isvol[j] && op===:intersection
         for (fi,fI) in enumerate(Si.faces), (fj,fJ) in enumerate(Sj.faces)
             _brep_boxes_apart(face_boxes[i][fi],face_boxes[j][fj],reach) && continue
             if _brep_faces_coincident(fI.sg,fJ.sg)

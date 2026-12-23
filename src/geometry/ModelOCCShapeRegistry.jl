@@ -30,8 +30,42 @@ function _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
     _model_occ_entity_map_bind!(kernel.entity_maps[dimension+3],tag)
     kernel.bindings[dimension,tag]=id
     kernel.shape_tags[id]=(dimension,tag)
-    kernel.shapes[id]=shape
     kernel.maxima[dimension+3]=max(kernel.maxima[dimension+3],tag)
+    kernel.changed=true
+    if dimension==0 && !isequal(shape.geometry.mesh_size,0.0)
+        # the size a vertex is made with goes to its place
+        _point_index_add!(kernel.sizes,shape.geometry.point,(id,shape.geometry.mesh_size))
+        shape=_ModelOCCShape(0,merge(shape.geometry,(mesh_size=0.0,)),shape.children)
+    end
+    kernel.shapes[id]=shape
+    return nothing
+end
+
+# Gmsh 4.15.2 keeps the mesh sizes of OpenCASCADE vertices by place
+# (`OCCAttributesRTree`): a vertex that has none of its own takes the first one
+# stored where it is, also that of a vertex moved or removed since. So a corner
+# keeps its size through a Boolean that makes it anew, and the corner of a box
+# takes the size of a point there. Places are the same within 1e-8.
+const _OCC_SIZE_REACH=1e-8
+# The mesh size of a vertex, or `nothing`.
+function _model_occ_vertex_size(kernel,id::UInt64)
+    own=Ref{Union{Nothing,Float64}}(nothing);first_here=Ref{Union{Nothing,Float64}}(nothing)
+    _point_index_near(kernel.sizes,kernel.shapes[id].geometry.point,_OCC_SIZE_REACH) do _,(vertex,size)
+        first_here[]===nothing && (first_here[]=size)
+        vertex==id && own[]===nothing && (own[]=size)
+    end
+    return something(own[],first_here[],Some(nothing))
+end
+
+# `OCC_Internals::setMeshSize`: the size replaces every one stored there, and a
+# tag that is not bound is ignored.
+function _model_occ_set_vertex_size!(kernel,tag::Int,size::Float64)
+    id=get(kernel.bindings,(0,tag),nothing)
+    id===nothing && return nothing
+    p=kernel.shapes[id].geometry.point
+    _point_index_delete!(kernel.sizes,p,2*_OCC_SIZE_REACH)
+    # 0.0 stands for no size, -0.0 for an explicit zero
+    _point_index_add!(kernel.sizes,p,(id,size==0 ? -0.0 : size))
     kernel.changed=true
     return nothing
 end
@@ -192,7 +226,8 @@ function _model_occ_synchronize!(m::GeoModel)
                 kernel.mirrored_points[tag]=g.point
             end
         end
-        g.mesh_size>0 && (m.point_size[tag]=g.mesh_size)
+        size=_model_occ_vertex_size(kernel,id)
+        size===nothing || (m.point_size[tag]=size)
     end
     for ((dimension,tag),id) in sort!(collect(kernel.bindings);by=first)
         dimension==1 || continue
@@ -295,8 +330,12 @@ function _model_occ_synchronize!(m::GeoModel)
             # embeds them
             # (and internal edges and vertices: a curve or point fragmented
             # with the solid)
-            for face in get(shape.geometry,:internal,())
-                entry=get(kernel.shape_tags,face,nothing)
+            # (and the ends of those edges: the explorer meets them as internal)
+            inside=get(shape.geometry,:internal,())
+            ends=UInt64[x for e in inside if kernel.shapes[e].dimension==1
+                          for x in kernel.shapes[e].children]
+            for id in Iterators.flatten((ends,inside))
+                entry=get(kernel.shape_tags,id,nothing)
                 entry===nothing && continue
                 (entry[1]==2 ? haskey(m.surfaces,entry[2]) :
                  entry[1]==1 ? haskey(m.curves,entry[2]) :
@@ -363,7 +402,8 @@ _model_occ_kernel_copy(kernel)=_ModelNativeOCCKernel(copy(kernel.bindings),
     map(e->_ModelOCCEntityMap(copy(e.heads),copy(e.links)),kernel.entity_maps),
     copy(kernel.maxima),kernel.next_shape,copy(kernel.removed),
     kernel.changed,copy(kernel.shell_loops),copy(kernel.mirrored_points),
-    copy(kernel.former_tags),copy(kernel.explorer),copy(kernel.face_loops),copy(kernel.unbound))
+    copy(kernel.former_tags),copy(kernel.explorer),copy(kernel.face_loops),copy(kernel.unbound),
+    copy(kernel.sizes))
 
 function _model_occ_transaction(f,m::GeoModel)
     kernel=m.occ_kernel
@@ -427,9 +467,10 @@ function _model_occ_shape_is_owned(kernel,id,parents=_model_occ_parents(kernel),
     return above(id)
 end
 
-function _model_occ_unbind!(kernel,id,recursive)
+# The entries in `preserve` stay, and so does what lies below them.
+function _model_occ_unbind!(kernel,id,recursive;preserve=())
     dimensions=Set{Int}()
-    _model_occ_unbind!(kernel,id,recursive,_model_occ_parents(kernel),dimensions)
+    _model_occ_unbind!(kernel,id,recursive,_model_occ_parents(kernel),dimensions,preserve)
     for dimension in dimensions
         kernel.maxima[dimension+3]=maximum((t for (d,t) in keys(kernel.bindings)
                                           if d==dimension);init=0)
@@ -437,9 +478,9 @@ function _model_occ_unbind!(kernel,id,recursive)
     return nothing
 end
 
-function _model_occ_unbind!(kernel,id,recursive,parents,dimensions)
+function _model_occ_unbind!(kernel,id,recursive,parents,dimensions,preserve)
     entry=get(kernel.shape_tags,id,nothing)
-    entry===nothing && return nothing
+    (entry===nothing || entry in preserve) && return nothing
     _model_occ_shape_is_owned(kernel,id,parents) && return nothing
     dimension,tag=entry
     _model_occ_entity_map_unbind!(kernel.entity_maps[first(entry)+3],last(entry))
@@ -450,7 +491,7 @@ function _model_occ_unbind!(kernel,id,recursive,parents,dimensions)
     kernel.changed=true
     if recursive
         for child in kernel.shapes[id].children
-            _model_occ_unbind!(kernel,child,true,parents,dimensions)
+            _model_occ_unbind!(kernel,child,true,parents,dimensions,preserve)
         end
     end
     return nothing

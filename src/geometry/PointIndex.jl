@@ -6,15 +6,28 @@ struct _PointIndex{T}
 end
 _PointIndex{T}(cell::Float64) where {T}=
     _PointIndex{T}(cell,Dict{NTuple{3,Int64},Vector{Tuple{NTuple{3,Float64},T}}}())
+Base.:(==)(a::_PointIndex,b::_PointIndex)=a.cell==b.cell && a.items==b.items
+Base.copy(index::_PointIndex{T}) where {T}=
+    _PointIndex{T}(index.cell,Dict(place=>copy(found) for (place,found) in index.items))
 
 # Cells for points that lie within `scale` of the origin, wide against the
 # distances asked for and narrow against those between different points.
 _point_index_cell(scale::Float64)=max(1e-5*scale,floatmin(Float64)*1e20)
 
-_point_index_place(index::_PointIndex,p)=ntuple(k->floor(Int64,p[k]/index.cell),Val(3))
+_point_index_place(index::_PointIndex,p)=
+    ntuple(k->floor(Int64,clamp(p[k]/index.cell,-9e18,9e18)),Val(3))
 
 function _point_index_add!(index::_PointIndex{T},p::NTuple{3,Float64},value) where {T}
     push!(get!(Vector{Tuple{NTuple{3,Float64},T}},index.items,_point_index_place(index,p)),(p,value))
+    return index
+end
+
+function _point_index_delete!(index::_PointIndex,p::NTuple{3,Float64},reach::Float64)
+    lo=_point_index_place(index,p.-reach);hi=_point_index_place(index,p.+reach)
+    for i in lo[1]:hi[1],j in lo[2]:hi[2],k in lo[3]:hi[3]
+        found=get(index.items,(i,j,k),nothing)
+        found===nothing || filter!(((q,_),)->maximum(abs,q.-p)>reach,found)
+    end
     return index
 end
 

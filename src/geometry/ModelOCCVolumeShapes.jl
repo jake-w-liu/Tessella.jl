@@ -495,8 +495,7 @@ function _model_occ_sew_surface_loop!(m::GeoModel,face_ids,allocated,caller)
                     vg=shapes[g].geometry
                     vnew[g]=(take!(),c0)
                     push!(pending,(0,c0,vnew[g][1],_ModelOCCShape(0,
-                        (point=vg.point,
-                         mesh_size=get(vg,:mesh_size,0.0)),UInt64[])))
+                        (point=vg.point,mesh_size=0.0),UInt64[])))
                 end
             end
             for cv in shapes[r].children
@@ -830,17 +829,7 @@ function _model_occ_add_box!(m::GeoModel,x,y,z,dx,dy,dz;tag=-1)
     for (dimension,tag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
     end
-    # `TopExp_Explorer` order of `BRepPrim_GWedge`'s shapes (what a fillet
-    # or chamfer of the box renumbers from): a face's first wire edge, then
-    # the rest of the wire walked backwards; an edge's end vertex first.
-    for (index,loop) in enumerate(face_loops)
-        kernel.explorer[face_ids[index]]=
-            UInt64[edge_ids[abs(loop[j])] for j in (1,4,3,2)]
-    end
-    for i in 1:12
-        kernel.explorer[edge_ids[i]]=
-            UInt64[vertex_ids[ep[i][2]],vertex_ids[ep[i][1]]]
-    end
+    _occ_explorer_primitive!(kernel,solid_id;wedge=true)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
@@ -953,6 +942,7 @@ function _model_occ_add_wedge_layout!(kernel,allocated,world,ex,ey,ez,lt,
     for (dimension,tag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
     end
+    _occ_explorer_primitive!(kernel,solid_id;wedge=true)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
