@@ -5011,6 +5011,8 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
         fill(Float64(radii),length(curve_tags))
     # `OCC_Internals::_fillet`: one radius serves every curve
     length(rs)==1 && (rs=fill(rs[1],length(curve_tags)))
+    length(rs)==2length(curve_tags) && throw(ArgumentError(
+        "$caller: two radii per curve (a radius that varies along the curve) are not supported"))
     length(rs)==length(curve_tags) || throw(ArgumentError(
         "$caller: radii and curveTags must have the same length"))
     all(>(0.0),rs) || throw(ArgumentError(

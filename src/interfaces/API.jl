@@ -1645,6 +1645,9 @@ add_bspline(points,id=-1;tag=id)=_with_model(m->Model._native_geo_kernel_add_con
 """Declare a Bézier curve with the given GEO control points."""
 add_bezier(points,id=-1;tag=id)=_with_model(m->Model._native_geo_kernel_add_control_curve!(
     m,points,:bezier,tag,"API.model.geo.add_bezier"))
+"""Declare one Curve of straight segments through the given GEO points."""
+add_polyline(points,id=-1;tag=id)=_with_model(m->Model._native_geo_kernel_add_control_curve!(
+    m,points,:line,tag,"API.model.geo.add_polyline"))
 """Order signed curves into a closed loop, reversing curves when `reorient` is true."""
 add_curve_loop(curves,id=-1,orient=false;tag=id,reorient=orient)=
     _add_native_geo_curve_loop(curves;tag,reorient)

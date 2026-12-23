@@ -1,5 +1,4 @@
 # Explicit cell/row frontend shared by native API, model records and GEO.
-# Geometry providers build an STL from CAD only when the actual entity has one.
 function _model_box_edge_geometry(m,edge)
     origin=m.points[edge[1]]
     endpoint=m.points[edge[2]]
@@ -98,70 +97,31 @@ function _model_orientation_entities(m,regions)
     return surfaces,Set{Int}(regions)
 end
 
-function _model_orientation_occ_plane(m::GeoModel,tag::Int)
-    geometry=get(m.surface_geometry,tag,nothing)
-    if geometry!==nothing && hasproperty(geometry,:occ)
-        return geometry.occ===:plane
+# Which Surfaces of an OpenCASCADE Volume have a normal that points into it. The
+# shell uses each Surface with its natural normal outward, or reversed (a
+# negative tag); `reversed` turns the normal the Surface reports. The natural
+# normal is ∂u×∂v, and the axis of a plane, which its wire fixes.
+function _model_orientation_shell_inward(m::GeoModel,region::Int)
+    inward=Dict{Int,Bool}()
+    for (_,signed) in model_boundary(m,[(3,region)],false,true,false)
+        geometry=get(m.surface_geometry,abs(signed),nothing)
+        geometry!==nothing && hasproperty(geometry,:occ) || return nothing
+        turned=geometry.occ===:plane &&
+            _dot3(_occ_cross(geometry.X,geometry.Y),geometry.axis)<0
+        inward[abs(signed)]=xor(signed<0,get(geometry,:reversed,false),turned)
     end
-    return false
+    return inward
 end
 
-function _model_orientation_cad_stl(m::GeoModel,tag::Int;old_ruled_surface::Bool=false)
-    caller="Model mesh orientation CAD STL"
-    geometry=get(m.surface_geometry,tag,nothing)
-    occ=geometry!==nothing && hasproperty(geometry,:occ)
-    _model_orientation_occ_plane(m,tag) || begin
-        occ && throw(ArgumentError(
-            "$caller: Surface $tag requires the native trimmed $(geometry.occ) CAD STL provider"))
-        return nothing
-    end
-    loops=m.surfaces[tag]
-    length(loops)==1 || throw(ArgumentError(
-        "$caller: Surface $tag requires a trimmed planar CAD STL with interior loops"))
-    all(curve->_curve_type(m,abs(curve))===:line,m.loops[only(loops)]) ||
-        throw(ArgumentError("$caller: Surface $tag requires a curved-boundary planar CAD STL"))
-    vertices=first(_surface_loop_vertex_chain(m,only(loops),caller))
-    length(vertices)>=3 || throw(ArgumentError("$caller: Surface $tag has no planar polygon"))
-    values=model_normal(m,tag,[0.0,0.0];old_ruled_surface)
-    normal=(values[1],values[2],values[3])
-    # A convex trimmed Plane has an exact polygon triangulation. Concave and
-    # multiply trimmed CAD faces require their own admitted provider.
-    sign=0
-    for index in eachindex(vertices)
-        a,b,c=vertices[index],vertices[mod1(index+1,length(vertices))],
-              vertices[mod1(index+2,length(vertices))]
-        turn=_model_orientation_dot(_model_orientation_cross(
-            _model_orientation_sub(b,a),_model_orientation_sub(c,b)),normal)
-        iszero(turn) && continue
-        current=turn>0 ? 1 : -1
-        if sign==0
-            sign=current
-        elseif sign!=current
-            throw(ArgumentError("$caller: Surface $tag requires a concave planar CAD STL provider"))
-        end
-    end
-    sign!=0 || throw(ArgumentError("$caller: Surface $tag has degenerate CAD boundary"))
-    triangles=_ModelMeshOrientationTriangle[]
-    sizehint!(triangles,length(vertices)-2)
-    for index in 2:length(vertices)-1
-        a,b,c=vertices[1],vertices[index],vertices[index+1]
-        push!(triangles,sign>0 ? (a,b,c) : (a,c,b))
-    end
-    return triangles
-end
-
-function _model_orientation_stl(m::GeoModel,tag,coords,cells,cache;
-        old_ruled_surface::Bool=false)
+# Any other Surface is found by rays through its first mesh.
+function _model_orientation_stl(tag,coords,cells,cache)
     previous=get(cache,tag,nothing)
     previous!==nothing && !isempty(previous) && return previous
-    cad=_model_orientation_cad_stl(m,tag;old_ruled_surface)
-    triangles=cad===nothing ? _ModelMeshOrientationTriangle[] : cad
-    if cad===nothing
-        for cell in cells
-            cell.msh in (2,9) || continue
-            push!(triangles,ntuple(slot->ntuple(axis->
-                coords[axis,cell.nodes[slot]],3),3))
-        end
+    triangles=_ModelMeshOrientationTriangle[]
+    for cell in cells
+        cell.msh in (2,9) || continue
+        push!(triangles,ntuple(slot->ntuple(axis->
+            coords[axis,cell.nodes[slot]],3),3))
     end
     isempty(triangles) || (cache[tag]=triangles)
     return triangles
@@ -271,11 +231,12 @@ function _model_prepare_mesh_orientation(m::GeoModel,regions,coords,surface_cell
         "Model mesh orientation: public node labels do not align with coordinate rows"))
     cache=copy(m.meshing.orientation_stl)
     flags=Dict(tag=>flag for ((dim,tag),flag) in m.meshing.reverse if dim==2)
-    changed=Dict{Int,Vector{Int32}}();diagnostics=String[]
+    changed=Dict{Int,Vector{Int32}}();diagnostics=String[];completed=Set{Int}()
     inputs=Dict{Int,Vector{_ModelMeshOrientationCell}}()
     for region in regions
         boundaries=model_boundary(m,[(3,region)],false,false,false)
         surfaces=_ModelMeshOrientationSurface[]
+        inward=_model_orientation_shell_inward(m,region)
         for (dimension,tag) in boundaries
             dimension==2 || throw(ArgumentError(
                 "Model mesh orientation: Volume $region has a non-Surface boundary"))
@@ -284,14 +245,17 @@ function _model_prepare_mesh_orientation(m::GeoModel,regions,coords,surface_cell
                     get(surface_cells,tag,_ModelMeshOrientationCell[]),node_owners,
                     node_parameters;old_ruled_surface,node_tags,diagnostics)
             end
-            stl=_model_orientation_stl(m,tag,coords,cells,cache;old_ruled_surface)
+            stl=inward===nothing ? _model_orientation_stl(tag,coords,cells,cache) :
+                _ModelMeshOrientationTriangle[]
             push!(surfaces,_ModelMeshOrientationSurface(tag,coords,cells,stl;
-                mode=_model_orientation_surface_mode(m,tag)))
+                mode=_model_orientation_surface_mode(m,tag),
+                inward=inward===nothing ? nothing : inward[tag]))
         end
         result=_model_mesh_orientation_plan(region,surfaces;
             scaling=_model_orientation_region_scale(m,region,coords,volume_nodes),
             reverse_flags=flags,rng)
         flags=result.reverse_flags
+        result.completed && push!(completed,region)
         append!(diagnostics,result.diagnostics)
         merge!(changed,result.cells)
         # Shared Surface cells can be visited by another requested region.
@@ -310,7 +274,8 @@ function _model_prepare_mesh_orientation(m::GeoModel,regions,coords,surface_cell
     end
     reverse=copy(m.meshing.reverse)
     for (tag,flag) in flags;reverse[(2,tag)]=flag;end
-    return (cells=changed,reverse=reverse,stl=cache,diagnostics=diagnostics)
+    return (cells=changed,reverse=reverse,stl=cache,diagnostics=diagnostics,
+        completed=completed)
 end
 
 function _model_publish_mesh_orientation!(m::GeoModel,plan)

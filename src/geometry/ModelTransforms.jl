@@ -713,10 +713,12 @@ function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tens
         # (materialized OCC Box face) survives the same way: the transform
         # keeps the record a parametrized plane, so the encoding that routed
         # the source face still applies to the image.
+        # The axis stays the natural normal, which a reflection turns.
+        axis=_occ_linear_apply(t,g.axis)
         record=(occ=:plane,
                 center=_finite_result(
                     _occ_trsf_apply(t,g.center),caller),
-                axis=_occ_linear_apply(t,g.axis),
+                axis=_linear_det(t.linear)<0 ? .-axis : axis,
                 X=_occ_linear_apply(t,g.X),
                 Y=_occ_linear_apply(t,g.Y),
                 reversed=g.reversed,pcurves=g.pcurves,uvb=g.uvb)
@@ -1041,6 +1043,11 @@ end
             _coherence_spatial_component(p[3],origin[3],tolerance))
 end
 
+# The entities that built-in coherence compares: OpenCASCADE has its own.
+_coherence_tags(m::GeoModel,dim::Int,store)=
+    sort!([tag for tag in keys(store) if !haskey(m.occ_kernel.bindings,(dim,tag)) &&
+                                         !((dim,tag) in m.occ_kernel.unbound)])
+
 # Run the three merge passes and return each dimension's dropped=>survivor
 # tag map so callers can resolve post-merge entity tags.
 function _coherence_merge!(m::GeoModel, tol::Real=_COHERENCE_RTOL;
@@ -1149,7 +1156,8 @@ function _merge_points!(m::GeoModel,eps;keep_points=nothing)
                 (m.meshing.point_bl[tag]=(true,0))
         end
     end
-    order=sort!(collect(keys(m.points)))
+    order=_coherence_tags(m,0,m.points)
+    isempty(order) && return mapping
     if eps==0.0
         seen=Dict{Tuple{Bool,Int},Dict{NTuple{3,Float64},Int}}()
         for tag in order
@@ -1221,7 +1229,7 @@ function _merge_curves!(m::GeoModel)
     seen=Dict{Tuple{Symbol,Int,Vector{Int},Any,Int},Int}()
     dir=Dict{Int,Vector{Int}}()
     mapping=Dict{Int,Int}()
-    for tag in sort!(collect(keys(m.curves)))
+    for tag in _coherence_tags(m,1,m.curves)
         cps=get(m.curve_control_points,tag,Int[])
         a,b=m.curves[tag]
         dkey=isempty(cps) ? Int[a,b] : copy(cps)
@@ -1294,7 +1302,7 @@ function _merge_surfaces!(m::GeoModel)
     # lateral's curve source keep their own classes.
     seen=Dict{Tuple{Vector{Int},Int},Int}()
     mapping=Dict{Int,Int}()
-    for tag in sort!(collect(keys(m.surfaces)))
+    for tag in _coherence_tags(m,2,m.surfaces)
         flat=Int[]
         for l in m.surfaces[tag]; append!(flat,abs.(m.loops[l])); end
         sort!(flat)

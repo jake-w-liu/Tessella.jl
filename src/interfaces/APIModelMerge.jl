@@ -166,7 +166,7 @@ function _model_merge_fields()
         boundary_layer_fields=copy(BOUNDARY_LAYER_FIELDS[]))
 end
 
-function _model_merge_prepare(path,extension=_model_import_kind(path);abort_on_error=false)
+function _model_merge_prepare(path,extension=IO._import_kind(path);abort_on_error=false)
     caller="API.merge";current=_model_locked();index=_current_slot_index_locked()
     index!=0 || throw(ArgumentError("$caller: current model has no session slot"))
     source=MODEL_SLOTS[index]
@@ -178,17 +178,10 @@ function _model_merge_prepare(path,extension=_model_import_kind(path);abort_on_e
     options=copy(OPTIONS);diagnostics=_model_import_diagnostics(options)
     fields=_model_merge_fields()
     view_receipt=Ref{Any}(nothing)
-    result=if extension==".msh" || extension in IO._HDF_MESH_EXTENSIONS
+    result=if _model_import_is_mesh(extension)
         GeoExec._geo_stage_mesh_merge(path,model,seed;
             context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],options)
-    elseif extension in (".unv",".mesh",".meshb",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
-        IO._stage_foreign_mesh_merge(path,model,seed;
-            read_unv_groups=!iszero(get(options,"Mesh.ReadGroupsOfElements",1.0)),
-            context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[])
-    elseif extension==".stl"
-        IO._stage_stl_mesh_merge(path,model,seed;
-            context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[])
-    elseif extension in (".step",".stp",".igs",".iges",".brep",".xao")
+    elseif extension in IO._CAD_EXTENSIONS
         _model_import_stage_cad_file(path,options;model,seed,caller)
     else
         Base.invokelatest(_model_import_execute_geo,path,0,options,diagnostics;legacy=true,
@@ -250,7 +243,7 @@ end
 function _merge_with_exit(filename::AbstractString;abort_on_error::Bool=false)
     path=_model_import_filename(filename,"API.merge")
     return lock(STATE_LOCK) do
-        extension=_model_import_kind(path)
+        extension=IO._import_kind(path)
         if extension==".pos"
             _model_locked()
             return _list_model_merge!(path,"API.merge")

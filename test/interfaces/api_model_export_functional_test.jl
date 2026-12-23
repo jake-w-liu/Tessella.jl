@@ -98,7 +98,6 @@ function exercise(directory)
         A.initialize()
         try
             A.option("General.Terminal",0);A.open_geo!(script);A.option("Mesh.SaveAll",1)
-            original_ancillary=deepcopy(A.LAST_MESH[].ancillary_sections)
             for binary in (0,1)
                 A.option("Mesh.Binary",binary);before=state();path=joinpath(directory,"metadata-$binary.msh")
                 A.write(path);mesh=E.read_mixed_msh(path);data=mesh.entity_data
@@ -113,12 +112,8 @@ function exercise(directory)
                 cell_section=only(filter(s->s.name=="ElementData",mesh.data_sections))
                 @test data.external_node_tags[only(node_section.nodes)]==1006 && node_section.values==[3.25]
                 @test flat[only(cell_section.elements)]==1029 && cell_section.values==[42.]
-                # Binary readers distinguish the separator newline from the
-                # captured payload. Compare actual published bytes with the
-                # literal imported cache payload instead of a guessed suffix.
-                original=only(original_ancillary)
-                @test length(mesh.ancillary_sections)==1 && occursin(
-                    "\$"*original.name*"\n"*String(original.payload),read(path,String))
+                # The section is an attribute of the model
+                @test occursin("\$Comments\nretained export receipt\n\$EndComments\n",read(path,String))
                 @test state()==before
             end
             # MSH 2.2 has no partition entities: a cell names its Volume, its

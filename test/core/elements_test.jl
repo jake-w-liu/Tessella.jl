@@ -3846,7 +3846,7 @@ end
     @test_throws ArgumentError ElementsUnderTest.MixedMesh(
         [0.0 1.0;0.0 0.0;0.0 0.0],[line_block()];
         ancillary_sections=[ElementsUnderTest.MshAncillarySection(
-            "Bad Name",false,UInt8[],Int32(0))])
+            "Bad\nName",false,UInt8[],Int32(0))])
     @test_throws ArgumentError ElementsUnderTest.MixedMesh(
         [0.0 1.0;0.0 0.0;0.0 0.0],[line_block()];
         data_sections=[ElementsUnderTest.MshDataSection(

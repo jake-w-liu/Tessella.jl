@@ -156,7 +156,7 @@ end
                       Set(data.entities[(2,1)].physical_tags)
                 @test validate(reread).ok
 
-                # Preserved numbering keeps exactly one record per cell.
+                # Preserved numbering gives both records of a cell one number.
                 @test write_mixed_msh(path,projected;version=version,
                                        binary=binary,preserve_numbering=true)==path
                 numbered=read_mixed_msh(path)
@@ -164,8 +164,7 @@ end
                 triangles=only(filter(block->block.msh==2,numbered.blocks))
                 @test triangles.tags==projected.blocks[3].tags
                 @test triangles.nodes==projected.blocks[3].nodes
-                @test mixed_crc(numbered).sha==
-                      "211d43589c3bd10419805963fd50e053323f5406be0673fdf22768d63d25f57f"
+                @test numbered.entity_data.entities[(2,1)].physical_tags==Int32[13,14]
             else
                 @test validate(reread).ok
                 @test reread.entity_data!==nothing

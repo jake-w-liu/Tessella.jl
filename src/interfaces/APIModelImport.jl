@@ -189,11 +189,7 @@ function _model_import_stage_cad_file(path,options;model=nothing,seed=nothing,
     # Use the same native CAD import/synchronization as GEO Merge. Keep the
     # CAD kernel outside inference of the ordinary file dispatcher, and load
     # the filename directly without constructing an executable GEO wrapper.
-    if lowercase(splitext(path)[2])==".xao"
-        Base.invokelatest(_model_import_xao_geometry!,staged,path,caller)
-    else
-        Base.invokelatest(Model._model_occ_import_shapes,staged,path;caller)
-    end
+    Base.invokelatest(GeoExec._geo_read_cad_file!,staged,path,caller)
     Base.invokelatest(Model._model_occ_synchronize!,staged)
     Base.invokelatest(GeoExec._geo_sync_native_context!,staged,context)
     return (model=staged,mesh=context.mesh,params=nothing,transfinite_tri=nothing,
@@ -203,42 +199,20 @@ function _model_import_stage_cad_file(path,options;model=nothing,seed=nothing,
         native_element_lookup_receipt=context.native_element_lookup_receipt)
 end
 
-# The reader a file goes to. A known extension decides it; any other name is
-# recognized by its first line as Gmsh's MergeFile does: an MSH header
-# (`$MeshFormat`, `$Comments`, MSH 1 `$NOD`/`$PTS`/`$PARA`/`$ELM`), a
-# post-processing view (`$PostFormat`, `$View`), and a `.geo` script otherwise.
-function _model_import_kind(path)
-    extension=lowercase(splitext(path)[2])
-    extension in _MODEL_IMPORT_EXTENSIONS && return extension
-    header=try
-        Base.open(io->String(Base.read(io,256)),path)
-    catch err
-        err isa InterruptException && rethrow()
-        ""
-    end
-    any(prefix->startswith(header,prefix),("\$PTS","\$NO","\$PARA","\$ELM","\$MeshFormat","\$Comments")) &&
-        return ".msh"
-    any(prefix->startswith(header,prefix),("\$PostFormat","\$View")) && return ".pos"
-    return ".geo"
-end
+_model_import_is_mesh(extension)=extension==".msh" ||
+    extension in IO._HDF_MESH_EXTENSIONS || extension in IO._FOREIGN_MESH_EXTENSIONS
 
 function _model_import_prepare(path,dimension;legacy=false,abort_on_error=false)
     caller=legacy ? "API.open_geo!" : "API.open"
     options=copy(OPTIONS);diagnostics=_model_import_diagnostics(options)
-    extension=_model_import_kind(path)
+    extension=IO._import_kind(path)
     extension==".pos" && return _list_model_open_prepare(path,caller)
     view_receipt=Ref{Any}(nothing)
-    result=if extension==".msh" || extension in IO._HDF_MESH_EXTENSIONS
+    mesh_input=_model_import_is_mesh(extension)
+    result=if mesh_input
         GeoExec._geo_stage_mesh_file(path;
             context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],options)
-    elseif extension in (".unv",".mesh",".meshb",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
-        IO._stage_foreign_mesh_file(path;
-            read_unv_groups=!iszero(get(options,"Mesh.ReadGroupsOfElements",1.0)),
-            context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[])
-    elseif extension==".stl"
-        IO._stage_stl_mesh_file(path;
-            context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[])
-    elseif extension in (".step",".stp",".igs",".iges",".brep",".xao")
+    elseif extension in IO._CAD_EXTENSIONS
         _model_import_stage_cad_file(path,options;caller)
     else
         # A filename selects this parser at runtime. Keep GEO's meshing/plugin
@@ -246,21 +220,16 @@ function _model_import_prepare(path,dimension;legacy=false,abort_on_error=false)
         Base.invokelatest(_model_import_execute_geo,path,dimension,options,diagnostics;
             legacy,view_receipt,abort_on_error)
     end
-    # A staged `.msh`, foreign-mesh or STL model is built fresh by
-    # `_geo_stage_mesh_file` (the foreign readers stage through it too) and
-    # aliased nowhere else, so the plan can adopt it without a deep copy of
-    # its mesh (a third of opening a 500k-tetrahedron .mesh file).
-    detached=extension==".msh" || extension==".stl" ||
-        extension in IO._HDF_MESH_EXTENSIONS || extension in
-        (".unv",".mesh",".meshb",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",
-         ".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
+    # A staged mesh model is built fresh by `_geo_stage_mesh_file` and aliased
+    # nowhere else, so the plan can adopt it without a deep copy of its mesh (a
+    # third of opening a 500k-tetrahedron .mesh file).
     return _model_import_prepare_result(result,path,options,diagnostics;legacy,caller,
-        geo_views=view_receipt[],detached_result=detached)
+        geo_views=view_receipt[],detached_result=mesh_input)
 end
 
 function _model_import_prepare_result(result,path,options,diagnostics;legacy=false,
         caller="API.open",detached_result=false,view_sections=nothing,geo_views=nothing)
-    extension=_model_import_kind(path)
+    extension=IO._import_kind(path)
     model=detached_result ? result.model : deepcopy(result.model)
     authority=model.meshing.mesh_authority
     mesh=authority!==nothing && authority.mesh!==nothing ? authority.mesh :
@@ -410,11 +379,6 @@ function _model_import_publish!(plan;legacy=false,preserve_namespace=legacy)
     return nothing
 end
 
-const _MODEL_IMPORT_EXTENSIONS=(".geo",".msh",".pos",".unv",".mesh",".meshb",
-    ".stl",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",
-    ".vtk",".wrl",".off",".obj",".ply",".ply2",".step",".stp",".igs",".iges",
-    ".xao",".brep",IO._HDF_MESH_EXTENSIONS...)
-
 function _model_import_filename(filename,caller;geo_only=false)
     filename isa AbstractString && !isempty(filename) && !occursin('\0',filename) ||
         throw(ArgumentError("$caller: filename must be a nonempty NUL-free string"))
@@ -544,7 +508,7 @@ function _open_with_exit(filename;abort_on_error::Bool=false)
         # current model's entities through the merge stage (upstream
         # `GeomMeshMatcher::match` keeps the current model, so the publish is
         # slot-reusing like `API.merge`).
-        if _model_import_kind(path)==".msh" &&
+        if IO._import_kind(path)==".msh" &&
                 !iszero(get(OPTIONS,"Geometry.MatchGeomAndMesh",0.0)) &&
                 _current_slot_index_locked()!=0 &&
                 !isempty(Model.model_entities(current))

@@ -939,6 +939,8 @@ function _model_occ_add_wedge_layout!(kernel,allocated,world,ex,ey,ez,lt,
                 world(loc_local...),_arc_sub(world(Xl...),o),
                 _arc_sub(world(Yl...),o))
         end
+        # like the box's, the faces the shell uses reversed look outward
+        geometry=merge(geometry,(reversed=revs[index],))
         push!(pending,(2,kernel.maxima[5]+index,face_ids[index],
             _ModelOCCShape(2,(kind=:plane,geometry=geometry),
                            UInt64[wire_ids[index]])))

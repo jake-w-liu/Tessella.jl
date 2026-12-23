@@ -1401,7 +1401,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
     step_output=effective_format in StepExport.EXTENSIONS
     foreign_output=effective_format!==nothing &&
         effective_format in _FOREIGN_OUTPUT_EXTENSIONS
-    session_input=extension!=".geo" && extension in API._MODEL_IMPORT_EXTENSIONS
+    session_input=extension!=".geo" && extension in IO._IMPORT_EXTENSIONS
     session=_reuse_session || session_input || length(files)>1 || refine_seen || combine_seen ||
         adapt_seen || barycentric_seen ||
         save_seen || reclassify!==nothing || reparam!==nothing ||

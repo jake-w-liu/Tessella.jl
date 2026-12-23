@@ -70,7 +70,7 @@ end
             G.option.setNumber("Mesh.IgnoreParametrization", 1)
             G.clear()
             G.open(joinpath(directory, "made0.msh"))
-            @test_throws Exception G.model.getCurvature(2, curved, [0.0, 0.0])
+            @test G.model.getCurvature(2, curved, [0.0, 0.0]) == [0.0]      # as Gmsh
 
             # A damaged section is an error, not a guess.
             G.option.setNumber("Mesh.IgnoreParametrization", 0)

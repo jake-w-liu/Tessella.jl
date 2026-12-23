@@ -295,7 +295,8 @@ function _model_mesh_node_parameters(record::DiscreteEntity,position::Int)
 end
 
 Base.:(==)(a::DiscreteEntity,b::DiscreteEntity)=
-    all(n->getfield(a,n)==getfield(b,n),fieldnames(DiscreteEntity))
+    _discrete_place(a)==_discrete_place(b) &&
+    all(n->n===:place || getfield(a,n)==getfield(b,n),fieldnames(DiscreteEntity))
 
 # `Layers`/`Recombine`/`ScaleLast`/`QuadTri*` parameters of a built-in
 # `Extrude` shape list, mirrored from Gmsh's `ExtrudeParams::mesh` record and
@@ -7854,11 +7855,12 @@ function _mesh_model_surface_once(m::GeoModel,t::Int,forced,min_angle_deg,
                                                    Float64}=
                                       Dict{Tuple{Int,Float64},Float64}(),
                                   _periodic_positions=nothing)
-    if haskey(m.meshing.transfinite_surfaces,t) &&
-       _model_transfinite_source_admitted(m,t,_mesh_input,caller)
-        return _transfinite_surface_mesh(
+    if haskey(m.meshing.transfinite_surfaces,t)
+        _model_transfinite_source_admitted(m,t,_mesh_input,caller) && return _transfinite_surface_mesh(
             m,t,param_sizes,caller;size_field,_mesh_input,_mesh_node_high_water,
             _return_surface_production,_geometry_points),NTuple{2,Int}[]
+        @warn "Surface[$t] gets an ordinary mesh instead of a transfinite one: opposite sides have " *
+              "different numbers of nodes, or a side is a single Point"
     end
     # Compile an unstructured producer only after transfinite admission fails.
     (Base.inferencebarrier(_mesh_model_surface_unstructured_once)(m,t,forced,min_angle_deg,caller;
@@ -8425,9 +8427,9 @@ function _transfinite_volume_gmsh_corners(m::GeoModel,boundaries,neighbors)
     length(loops)==1 || return nothing
     edges=Int[abs(c) for c in m.loops[only(loops)]]
     length(edges)==4 || return nothing
-    spec=get(m.meshing.transfinite_surfaces,face,nothing)
-    bottom=if spec!==nothing && length(spec.corners)==4
-        copy(spec.corners)
+    corners=haskey(m.meshing.transfinite_surfaces,face) ? _transfinite_surface_spec(m,face).corners : Int[]
+    bottom=if length(corners)==4
+        corners
     else
         a,b=m.curves[edges[1]]
         found=[a,b]
@@ -9109,30 +9111,71 @@ function _volume_metric_insertion_field(m::GeoModel,size_field,options,
     return BoundedSize(raw;size_min=lo,size_max=hi,factor=options.lc_factor)
 end
 
-# Rotate/reverse a transfinite surface's discretized side chains so the first
-# pinned corner leads the boundary walk — the model-level half of Gmsh's
-# `findTransfiniteCorners` explicit-corner branch. `corners` must contain
-# exactly the loop's junction Point tags in forward or reversed cyclic order;
-# a reversed order flips the walk as Gmsh's m_vertices reversal does.
+# The explicit corners of a transfinite surface in the order in which its grid
+# meets them. As in Gmsh's `MeshTransfiniteSurface`, the list names the
+# corners, its first entry is where the walk around the loop starts, and the
+# second one turns the walk when another corner comes before it. A list that
+# names something else than junctions is returned as it is, to be refused.
+function _transfinite_walk_corners(junctions,corners)
+    (length(corners)>=2 && allunique(corners) && issubset(corners,junctions)) ||
+        return collect(Int,corners)
+    start=findfirst(==(corners[1]),junctions)::Int
+    met=Int[p for p in circshift(junctions,1-start) if p in corners]
+    return met[2]==corners[2] ? met : [met[1];reverse(met[2:end])]
+end
+
+_transfinite_junctions(m::GeoModel,signed_curves)=
+    Int[signed>0 ? m.curves[signed][1] : m.curves[-signed][2] for signed in signed_curves]
+
+# The record of a transfinite surface with its corners in walking order.
+function _transfinite_surface_spec(m::GeoModel,t::Int)
+    spec=m.meshing.transfinite_surfaces[t]
+    (isempty(spec.corners) || length(m.surfaces[t])!=1) && return spec
+    curves=Int[s for s in m.loops[only(m.surfaces[t])] if !(abs(s) in m.meshing.degenerated)]
+    return (arrangement=spec.arrangement,
+            corners=_transfinite_walk_corners(_transfinite_junctions(m,curves),spec.corners))
+end
+
+# Whether the sides that must have the same number of nodes do, from the
+# number of cells on each boundary curve. Gmsh meshes the surface without the
+# grid otherwise. What the grid cannot take at all is left to its diagnostics.
+function _transfinite_sides_agree(m::GeoModel,t::Int,signed_curves,cells)
+    corners=_transfinite_surface_spec(m,t).corners
+    sides=cells
+    if !isempty(corners)
+        junctions=_transfinite_junctions(m,signed_curves)
+        allunique(junctions) && allunique(corners) && issubset(corners,junctions) || return true
+        n=length(cells)
+        start=findfirst(==(corners[1]),junctions)::Int
+        offsets=[mod(findfirst(==(p),junctions)-start,n) for p in corners]
+        backward=!issorted(offsets)
+        backward && (offsets[2:end]=reverse(offsets[2:end]))
+        push!(offsets,n)
+        sides=[sum(cells[mod1(start+k,n)] for k in offsets[i]:offsets[i+1]-1)
+               for i in eachindex(corners)]
+        backward && reverse!(sides)
+    end
+    length(sides)==4 && return sides[1]==sides[3] && sides[2]==sides[4]
+    length(sides)==3 || return true
+    # The collapsed corner is the first one, or the second when Gmsh chooses.
+    return sides[1]==sides[3] || (isempty(corners) && sides[1]==sides[2])
+end
+
+# Side chains of a transfinite surface from the first pinned corner on, in
+# the direction of the corners, which `_transfinite_walk_corners` has ordered.
 function _apply_pinned_surface_corners(m::GeoModel,t::Int,
                                        signed_curves,curve_points,
                                        corners,nside,caller)
     length(corners)==nside || throw(ArgumentError(
         "$caller: transfinite Surface[$t] corner list has $(length(corners)) " *
         "entries for a $nside-curve boundary"))
-    junctions=Int[signed>0 ? m.curves[signed][1] : m.curves[-signed][2]
-                  for signed in signed_curves]
+    junctions=_transfinite_junctions(m,signed_curves)
     sort(corners)==sort(junctions) || throw(ArgumentError(
         "$caller: transfinite Surface[$t] corner list must be the boundary " *
         "junction Points $junctions (got $corners)"))
     start=findfirst(==(corners[1]),junctions)::Int
-    if all(i->corners[i]==junctions[mod1(start+i-1,nside)],1:nside)
+    corners[2]==junctions[mod1(start+1,nside)] &&
         return [curve_points[mod1(start+i-1,nside)] for i in 1:nside]
-    end
-    all(i->corners[i]==junctions[mod1(start-i+1,nside)],1:nside) ||
-        throw(ArgumentError(
-            "$caller: transfinite Surface[$t] corner list order is " *
-            "inconsistent with the curve loop orientation"))
     return [reverse(curve_points[mod1(start-i,nside)]) for i in 1:nside]
 end
 
@@ -9143,7 +9186,7 @@ end
 # `mesh_transfinite_triangle_collapsed` (the legacy `Mesh.TransfiniteTri=0`
 # collapsed-quadrilateral algorithm, the default) or `mesh_transfinite_triangle`
 # (the compact `TransfiniteTri=1` algorithm, selected by `set_transfinite_tri!`
-# and requiring equal node counts on all three sides).
+# and used where all three sides have the same number of nodes, as in Gmsh).
 # The `Plane Surface` mean plane under upstream `GFace::computeMeanPlane`
 # semantics: two on-curve samples per boundary edge at 1/3 and 2/3 of the
 # edge's parameter bounds — curve control points never enter — then the
@@ -9208,7 +9251,7 @@ end
 function _transfinite_surface_sides(m::GeoModel,t::Int,
                                     caller::AbstractString;_mesh_input=nothing,
                                     _geometry_points=nothing)
-    spec=m.meshing.transfinite_surfaces[t]
+    spec=_transfinite_surface_spec(m,t)
     get(m.embeds,(2,t),NTuple{2,Int}[]) |> isempty || throw(ArgumentError(
         "$caller: transfinite Surface[$t] cannot carry embedded entities"))
     loops=m.surfaces[t]
@@ -9274,8 +9317,7 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
         signed<0 && reverse!(points)
         curve_points[position]=points
     end
-    junctions=Int[signed>0 ? m.curves[signed][1] : m.curves[-signed][2]
-                  for signed in signed_curves]
+    junctions=_transfinite_junctions(m,signed_curves)
     composite=nothing
     if composite_sides
         curve_points,composite=_transfinite_composite_sides(
@@ -9395,18 +9437,12 @@ end
 function _transfinite_composite_sides(m::GeoModel,t::Int,signed_curves,
                                       curve_points,corners,caller)
     n=length(signed_curves)
-    starts=Int[signed>0 ? m.curves[signed][1] : m.curves[-signed][2]
-               for signed in signed_curves]
+    starts=_transfinite_junctions(m,signed_curves)
     allunique(corners) && all(c->c in starts,corners) || throw(ArgumentError(
         "$caller: transfinite Surface[$t] corners $corners must be boundary " *
         "junction Points $starts"))
     position=Dict(p=>k for (k,p) in enumerate(starts))
-    offsets=[mod(position[c]-position[corners[1]],n) for c in corners]
-    forward=issorted(offsets)
-    backward=offsets[1]==0 && issorted(offsets[2:end];rev=true)
-    forward || backward || throw(ArgumentError(
-        "$caller: transfinite Surface[$t] corner list order is inconsistent " *
-        "with the curve loop orientation"))
+    forward=issorted([mod(position[c]-position[corners[1]],n) for c in corners])
     # Backward traversal walks reversed curves: curve k ends at starts[k].
     order=forward ? [mod1(position[corners[1]]+i,n) for i in 0:n-1] :
         [mod1(position[corners[1]]-1-i,n) for i in 0:n-1]
@@ -9596,12 +9632,7 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         project=ruled_tri ? _transfinite_ruled_tri_project(m,t,caller) :
             nothing
         recombined=_model_surface_recombined(m,t)
-        kernel=if m.meshing.transfinite_tri==1
-            (length(s1)==length(s2) && length(s1)==length(s3)) ||
-                throw(ArgumentError(
-                    "$caller: transfinite Surface[$t] has mismatched " *
-                    "boundary curve node counts ($(length(s1)), " *
-                    "$(length(s2)), $(length(s3)))"))
+        kernel=if m.meshing.transfinite_tri==1 && length(s1)==length(s2)==length(s3)
             # `Recombine Surface` selects the `_patch` variant, which emits
             # quadrangle blocks where the arrangement pairs base triangles.
             if recombined

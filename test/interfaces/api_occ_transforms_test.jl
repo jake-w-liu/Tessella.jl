@@ -137,9 +137,10 @@ end
     occ.add_sphere(1, 0, 0, 0.5); occ.synchronize()
     occ.dilate([(3, 1)], 0, 0, 0, 2, 2, 2); occ.synchronize()
     @test box(3, 1) ≈ [1, -1, -1, 3, 1, 1] atol = 1e-12
-    @test_throws "not representable" occ.dilate([(3, 1)], 0, 0, 0, 2, 1, 1)
-    @test mass(3, 1) ≈ 4π / 3 rtol = 1e-12
-    @test center(3, 1) ≈ [2, 0, 0] rtol = 1e-12
+    occ.dilate([(3, 1)], 0, 0, 0, 2, 1, 1); occ.synchronize()
+    @test box(3, 1) ≈ [2, -1, -1, 6, 1, 1] atol = 1e-12
+    @test mass(3, 1) ≈ 8π / 3 rtol = 1e-12
+    @test center(3, 1) ≈ [4, 0, 0] atol = 1e-12
 end
 
 @testset "mirror: poles and shells" begin

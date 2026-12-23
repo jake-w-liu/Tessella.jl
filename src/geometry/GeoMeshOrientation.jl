@@ -10,7 +10,6 @@ function _geo_orientation_source_flags!(m,tags)
     for region in tags,(dimension,tag) in Model.model_boundary(m,[(3,region)],false,false,false)
         dimension==2 || continue
         haskey(m.discrete,(2,tag)) && continue
-        Model._model_orientation_occ_plane(m,tag) && continue
         geometry=get(m.surface_geometry,tag,nothing)
         geometry!==nothing && hasproperty(geometry,:occ) && continue
         get!(m.meshing.orientation_geo_reverse,tag,
@@ -132,12 +131,12 @@ end
 
 # A later generation turns a retained Surface whose flag differs from the one
 # its cells carry (`_orient_generated_cells!`). The plan has already turned the
-# cells of a Region, unless one of its faces has no STL and it is skipped.
+# cells of a Region, unless one of its faces has no mesh and it is skipped.
 function _geo_orientation_applied_flags!(m,regions,plan)
     applied=m.meshing.applied_surface_reverse
     for region in regions
         surfaces,_=Model._model_orientation_entities(m,[region])
-        all(tag->haskey(plan.stl,tag),surfaces) || continue
+        region in plan.completed || continue
         for tag in surfaces
             Model._model_orientation_surface_mode(m,tag)===:cad || continue
             get(plan.reverse,(2,tag),false) ? push!(applied,tag) : delete!(applied,tag)

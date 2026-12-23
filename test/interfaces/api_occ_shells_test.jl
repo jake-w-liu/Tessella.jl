@@ -149,11 +149,14 @@ end
     @test_throws "unknown" occ.heal_shapes([(2, 99999)])
     bound() = [length(occ.get_entities(d)) for d in 0:3]
     @test bound() == [24, 24, 6, 0]
-    occ.heal_shapes([(2, f) for f in faces]; fixSmallEdges=false, sewFaces=false)
+    @test occ.heal_shapes([(2, f) for f in faces]; fixSmallEdges=false, sewFaces=false)[1:6] == [(2, f) for f in 1:6]
     @test bound() == [8, 24, 6, 0]                        # welding vertices joins no edges
-    occ.heal_shapes([(2, f) for f in faces])
+    @test occ.heal_shapes([(2, f) for f in faces]; makeSolids=false)[1] == (2, 1)
     @test counts() == [8, 12, 6, 0]
-    v = occ.add_volume([occ.add_surface_loop(faces)])
+    healed = occ.heal_shapes()                            # the closed shell becomes a Volume
+    @test counts() == [8, 12, 6, 1] && healed[1] == (3, 1) && length(healed) == 27
+    v = 1
     @test mass(3, v) ≈ 1 atol = 1e-12
+    @test occ.heal_shapes() == healed                     # nothing is left to heal
     @test collect(occ.get_center_of_mass(3, v)) ≈ [0.5, 0.5, 0.5] atol = 1e-12
 end

@@ -103,12 +103,12 @@ function _occ_sphere_face_bbox(kernel,shape,rec)
     return bounds
 end
 
-# The wires of a face as (pcurve, t0, t1) uses, of a kernel shape or a model Surface.
+# The wires of a face as (pcurve, start, end) uses, of a kernel shape or a model Surface.
 function _occ_shape_face_wires(kernel,shape,rec)
     use(eid,rev)=begin
         ent=rec.pcurves[kernel.shape_tags[eid][2]]
         eg=kernel.shapes[eid].geometry.geometry
-        ((rev && ent.rev!==nothing) ? ent.rev : ent.fwd,eg.t0,eg.t1)
+        ((rev && ent.rev!==nothing) ? ent.rev : ent.fwd,(rev ? (eg.t1,eg.t0) : (eg.t0,eg.t1))...)
     end
     return [[use(eid,rev) for (eid,rev) in kernel.shapes[wire].geometry.uses]
             for wire in shape.children]
@@ -117,22 +117,47 @@ end
 function _model_face_wires(m::GeoModel,tag::Int,rec)
     use(signed)=begin
         ent=rec.pcurves[abs(signed)];eg=m.curve_geometry[abs(signed)]
-        ((signed<0 && ent.rev!==nothing) || ent.fwd===nothing ? ent.rev : ent.fwd,eg.t0,eg.t1)
+        ((signed<0 && ent.rev!==nothing) || ent.fwd===nothing ? ent.rev : ent.fwd,
+         (signed<0 ? (eg.t1,eg.t0) : (eg.t0,eg.t1))...)
     end
     return [[use(signed) for signed in m.loops[abs(loop)]] for loop in m.surfaces[tag]]
 end
 
-# Even-odd containment of a chart point in the wires of a face —
-# inside the outer wire, outside every hole wire. Periodic charts are tried
-# on the neighbouring u lifts as well, since a wire may sit one period off
-# the canonical `[0,2π)` inverse.
-function _occ_face_uv_inside(wires,u,v)
-    return any((0.0,_OCC_TWO_PI,-_OCC_TWO_PI)) do lift
-        all(enumerate(wires)) do (wi,wire)
-            isodd(sum(_brep_pc_ray_crossings(pc,t0,t1,u+lift,v,_BREP_TOL)
-                      for (pc,t0,t1) in wire))==(wi==1)
+# A wire of a chart of period 2π in u as one closed polygon: each pcurve
+# goes on from the end of the last one, at the period that is nearest to it.
+function _occ_wire_polygon(wire)
+    polygon=NTuple{2,Float64}[]
+    for (pc,first_t,last_t) in wire
+        ts=_brep_pc_grid(pc,minmax(first_t,last_t)...)
+        first_t>last_t && reverse!(ts)
+        points=NTuple{2,Float64}[Tuple(_brep_pc_eval(pc,t)) for t in ts]
+        if isempty(polygon)
+            append!(polygon,points)
+        else
+            shift=_OCC_TWO_PI*round((polygon[end][1]-points[1][1])/_OCC_TWO_PI)
+            append!(polygon,((p[1]+shift,p[2]) for p in @view(points[2:end])))
         end
     end
+    return polygon
+end
+
+# Whether a chart point, at any period, is inside a polygon. Neighbouring sides
+# share their corner, so a corner level with the point counts once.
+function _occ_polygon_contains(polygon,u,v)
+    lo,hi=extrema(first,polygon)
+    return any(ceil(Int,(lo-u)/_OCC_TWO_PI):floor(Int,(hi-u)/_OCC_TWO_PI)) do period
+        x=u+period*_OCC_TWO_PI;inside=false;a=polygon[end]
+        for b in polygon
+            (a[2]>v)!=(b[2]>v) && a[1]+(v-a[2])*(b[1]-a[1])/(b[2]-a[2])>x && (inside=!inside)
+            a=b
+        end
+        inside
+    end
+end
+
+# Containment of a chart point in a face: inside the outer wire, outside every hole.
+_occ_face_uv_inside(polygons,u,v)=all(enumerate(polygons)) do (index,polygon)
+    _occ_polygon_contains(polygon,u,v)==(index==1)
 end
 
 # The box of a trimmed sphere face: that of its edges and of the six
@@ -140,11 +165,12 @@ end
 # point on a pole or on the seam is on an edge.)
 function _occ_sphere_trimmed_box(rec,edge_boxes,wires)
     bounds=reduce(_model_bounds_union,edge_boxes;init=_MODEL_EMPTY_BOUNDS)
+    polygons=map(_occ_wire_polygon,wires)
     for axis in 1:3, s in (-1.0,1.0)
         p=ntuple(k->k==axis ? rec.center[k]+s*rec.radius : rec.center[k],3)
         uv=_brep_surface_uv(rec,p)
         _brep_uv_singular(rec,uv,1e-9) && continue
-        _occ_face_uv_inside(wires,uv[1],uv[2]) &&
+        _occ_face_uv_inside(polygons,uv[1],uv[2]) &&
             (bounds=_model_bounds_union(bounds,_model_occ_box_point(p)))
     end
     return bounds

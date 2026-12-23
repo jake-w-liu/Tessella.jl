@@ -6564,6 +6564,44 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
         Base.inferencebarrier(_geo_occ_finish!)(m,context)
         return
     end
+    if (mm=match(r"^Surface\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",s))!==nothing
+        # `OCC_Internals::addSurfaceFilling` with the first loop and the points
+        # that the filling passes through.
+        caller="execute_geo: Surface"
+        (tag,zero_literal)=_geo_exec_def_tag(mm.captures[1],context,"$caller tag")
+        (group,rest)=_geo_balanced_group(String(strip(mm.captures[2])),caller)
+        wires=_geo_exec_entity_tags(group,context,"$caller loops";
+                                    signed=true,allow_empty=true)
+        isempty(strip(rest)) || throw(ArgumentError(
+            "$caller: the constraint $(repr(String(strip(rest)))) of an OpenCASCADE " *
+            "filling is not supported"))
+        _geo_dup_entity!(context,
+            haskey(m.surfaces,tag)||haskey(kernel.bindings,(2,tag)),
+            :surface,"surface",tag,zero_literal,allocator_state) && return
+        if length(wires)!=1
+            _geo_yyerror!(context,
+                "OpenCASCADE surface filling requires a single curve loop")
+            return
+        end
+        wire=only(wires)
+        if !(wire>0 && (haskey(m.loops,wire) || haskey(kernel.bindings,(-1,wire))))
+            _geo_msg_error!(context,"Unknown OpenCASCADE curve loop with tag $wire")
+            _geo_yyerror!(context,"Could not add surface")
+            return
+        end
+        try
+            wire_tag=Base.inferencebarrier(_geo_occ_wire_tag!)(m,wire,kernel,caller)
+            Base.inferencebarrier(Model._model_occ_surface_filling)(m,
+                _geo_occ_requested_tag(tag,zero_literal),wire_tag)
+        catch err
+            err isa InterruptException && rethrow()
+            err isa ArgumentError || rethrow()
+            _geo_occ_fail!(context,err,"Could not add surface")
+            return
+        end
+        Base.inferencebarrier(_geo_occ_finish!)(m,context)
+        return
+    end
     if (mm=match(
             r"^(BSpline|Bezier)\s+Surface\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",s))!==nothing
         family=String(mm.captures[1])
@@ -9022,7 +9060,13 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             line)) !== nothing
         # `Surface` and the deprecated `Ruled Surface` alias both execute
         # Gmsh's `addSurfaceFilling`: the first wire's curve count selects the
-        # patch kind (4 -> ruled, 3 -> triangular).
+        # patch kind (4 -> ruled, 3 -> triangular). Under OpenCASCADE `Surface`
+        # is its filling; the alias stays a built-in Surface.
+        if mm.captures[1]===nothing && allocator_state!==nothing &&
+                allocator_state.factory===:opencascade
+            Base.inferencebarrier(_geo_exec_occ_shape_def!)(m,line,context,allocator_state)
+            return
+        end
         caller="execute_geo: $(mm.captures[1]===nothing ? "" : "Ruled ")Surface"
         (tag,zero_literal)=_geo_exec_def_tag(
             mm.captures[2],context,"$caller tag")
@@ -10225,6 +10269,11 @@ function _geo_exec_set_factory!(raw::AbstractString,m::GeoModel,
         all(iszero,m.occ_kernel.maxima) ? _geo_first_entity_base(context) : 0
     _geo_allocator_set_factory!(allocator_state,factory,base)
     m.next_tag .= max.(m.next_tag,base)
+    unbound=empty!(m.occ_kernel.unbound)
+    for (dim,live) in enumerate((allocator_state.live_occ_points,allocator_state.live_occ_curves,
+                                 allocator_state.live_occ_surfaces,allocator_state.live_occ_volumes)),tag in live
+        haskey(m.occ_kernel.bindings,(dim-1,tag)) || push!(unbound,(dim-1,tag))
+    end
     return nothing
 end
 
@@ -13923,12 +13972,19 @@ function _geo_exec_combine!(mode_src::AbstractString,
     return nothing
 end
 
+function _geo_read_cad_file!(m::GeoModel,file::AbstractString,caller)
+    lowercase(splitext(file)[2])==".xao" ?
+        getfield(parentmodule(@__MODULE__),:API)._model_import_xao_geometry!(m,file,caller) :
+        Model._model_occ_import_shapes(m,file;caller)
+    return nothing
+end
+
 # OCC shape merge — STEP/IGES dispatch lives behind `invokelatest` so the
 # importer's compile graph never enters `_geo_exec_include!` inference (the
 # executor ↔ include recursion would otherwise carry the whole OCC chain).
 @noinline function _geo_include_occ_shapes!(m::GeoModel,file::AbstractString,
                                             context::_GeoNumericContext)
-    Model._model_occ_import_shapes(m,file;caller="OCC.importShapes")
+    _geo_read_cad_file!(m,file,"OCC.importShapes")
     _geo_occ_finish!(m,context)
     return nothing
 end
@@ -13946,7 +14002,8 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         _geo_msg_error!(context,"Unable to open file '$path'")
         return nothing
     end
-    ext=as_geo ? ".geo" : lowercase(splitext(file)[2])
+    io_mod=getfield(parentmodule(@__MODULE__),:IO)
+    ext=as_geo ? ".geo" : io_mod._import_kind(file)
     if ext==".pos"
         # `Merge`/`Include` of a `.pos` file appends its views to the model's
         # view list (upstream `PView` load order); `Background Mesh View[i]`
@@ -13961,39 +14018,17 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         end
         return nothing
     end
-    if ext in getfield(parentmodule(@__MODULE__),:IO)._HDF_MESH_EXTENSIONS
-        return _geo_import_mesh_file!(m,context,file,caller)
-    end
-    if ext==".msh" || ext==".stl"
+    if ext==".msh" || ext in io_mod._HDF_MESH_EXTENSIONS ||
+            ext in io_mod._FOREIGN_MESH_EXTENSIONS
         # `GModel::readMSH` imports the file's elementary entities as discrete
         # model entities carrying their cells, and the cells join the mid-file
         # mesh as well. `read_mixed_msh` keeps every element family plus the
         # MSH2 elementary / MSH4 entity classification the simplex `read_msh`
-        # folds away. `.stl` takes the same channel: `read_stl` welds the
-        # facet soup into a surface `Mesh`, a temporary MSH 2.2 bridge encodes
-        # it under the next Surface tag, and the importer publishes it
-        # as a discrete Surface — matching `GModel::readSTL`'s discreteFace.
-        # OpenFile matches only MSH and CGNS files to the model, so
-        # `Geometry.MatchGeomAndMesh` leaves an STL surface as it is.
-        if ext==".stl"
-            io_mod=getfield(parentmodule(@__MODULE__),:IO)
-            temporary=io_mod._stl_bridge_temp(file,io_mod._stl_merge_surface_tag(m))
-            try
-                _geo_import_mesh_file!(m,context,temporary,caller;match=false)
-            finally
-                rm(temporary;force=true)
-            end
-            return nothing
-        end
-        # OpenFile resets Geometry.MatchMeshScaleFactor to 1 whenever it
-        # reads an MSH file without matching it to the model.
-        _geo_match_active(m,context) ||
-            (context.option_numbers[("Geometry",0,"MatchMeshScaleFactor")]=1.0)
-        _geo_import_mesh_file!(m,context,file,caller)
-        return nothing
+        # folds away.
+        return _geo_import_mesh_file!(m,context,file,caller)
     end
-    if ext in (".step",".stp",".igs",".iges")
-        # `GModel::readOCCSTEP`/`readOCCIGES` — STEP and IGES always
+    if ext in io_mod._CAD_EXTENSIONS
+        # `GModel::readOCCSTEP`/`readOCCIGES` — CAD files always
         # import through the OCC kernel upstream, whatever the active
         # factory. The native importer binds into the OCC kernel;
         # synchronize publishes the merged solids immediately (same
@@ -14006,9 +14041,6 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         Base.invokelatest(_geo_include_occ_shapes!,m,file,context)
         return nothing
     end
-    ext==".geo" || throw(ArgumentError(
-        "$caller: merging '$ext' files is not supported " *
-        "(only .geo, .msh, .stl, .pos, .step, .stp, .igs and .iges)"))
     statements,stmt_locs=_geo_exec_statements(file)
     parent_file=context.file_name
     parent_base=context.file_error_base

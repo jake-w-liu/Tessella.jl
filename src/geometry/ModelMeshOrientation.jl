@@ -67,10 +67,13 @@ struct _ModelMeshOrientationSurface
     cells::Vector{_ModelMeshOrientationCell}
     stl::Vector{_ModelMeshOrientationTriangle}
     mode::Symbol
+    inward::Union{Nothing,Bool}
 end
 
+# `inward` tells whether the normal of the Surface points into the Volume,
+# where the geometry knows it; `stl` is read where it does not.
 function _ModelMeshOrientationSurface(tag::Integer,coords,cells,stl;
-        mode::Symbol=:cad)
+        mode::Symbol=:cad,inward::Union{Nothing,Bool}=nothing)
     caller="Model mesh orientation Surface"
     !(tag isa Bool) && 1<=tag<=typemax(Int) || throw(ArgumentError(
         "$caller: Surface tag must be a positive Int"))
@@ -102,7 +105,7 @@ function _ModelMeshOrientationSurface(tag::Integer,coords,cells,stl;
                          _model_orientation_point(triangle[2],caller),
                          _model_orientation_point(triangle[3],caller)))
     end
-    return _ModelMeshOrientationSurface(Int(tag),coordinates,copy(cells),triangles,mode)
+    return _ModelMeshOrientationSurface(Int(tag),coordinates,copy(cells),triangles,mode,inward)
 end
 
 @inline _model_orientation_sub(a,b)=(a[1]-b[1],a[2]-b[2],a[3]-b[3])
@@ -219,6 +222,26 @@ function _model_orientation_cad_groups(surface)
     return nonbl,bl,hasbl
 end
 
+# Whether the normal of `surface` points into the Volume: a ray along it from a
+# triangle of the Surface then crosses the boundary an odd number of times. A
+# ray through an edge of a triangle is thrown again in another direction.
+function _model_orientation_ray_inward(surface,surfaces,scale,perturbation,rng,
+        max_retries,region_tag,caller)
+    for _ in 1:max_retries
+        count=0
+        for triangle in surface.stl
+            count+=_model_orientation_ray_count(
+                _model_orientation_scaled(triangle,scale),surfaces,scale,perturbation)
+            count>=0 && break
+        end
+        count<0 || return isodd(count),perturbation
+        perturbation=_model_orientation_perturbation(rng)
+    end
+    throw(ArgumentError(
+        "$caller: no robust ray intersection for Surface $(surface.tag) " *
+        "of Volume $region_tag after $max_retries attempts"))
+end
+
 """
 Prepare the actual GRegion Surface flag and orientMeshGFace cell updates.
 
@@ -279,26 +302,16 @@ function _model_mesh_orientation_plan(region_tag::Integer,
         push!(diagnostics,"Bad scaling in outward orientation for Volume $region_tag; using unit scale")
     end
     for surface in surfaces
-        isempty(surface.stl) || continue
+        surface.inward===nothing && isempty(surface.stl) || continue
         push!(diagnostics,"No valid STL triangulation found for Surface $(surface.tag); skipping outward orientation for Volume $region_tag")
         return (reverse_flags=flags,cells=cells,diagnostics=diagnostics,completed=false)
     end
     for surface in surfaces
-        count=-1;attempt=0
-        while count<0
-            attempt+=1
-            attempt<=max_retries || throw(ArgumentError(
-                "$caller: no robust ray intersection for Surface $(surface.tag) " *
-                "of Volume $region_tag after $max_retries attempts"))
-            count=0
-            for triangle in surface.stl
-                count+=_model_orientation_ray_count(
-                    _model_orientation_scaled(triangle,scale),surfaces,scale,perturbation)
-                count>=0 && break
-            end
-            count<0 && (perturbation=_model_orientation_perturbation(rng))
-        end
-        reverse=isodd(count)
+        reverse=surface.inward===nothing ? begin
+            inward,perturbation=_model_orientation_ray_inward(
+                surface,surfaces,scale,perturbation,rng,max_retries,region_tag,caller)
+            inward
+        end : surface.inward
         flags[surface.tag]=reverse
         nonbl=0;bl=0
         if surface.mode==:cad && !isempty(surface.cells)

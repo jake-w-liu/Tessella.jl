@@ -399,6 +399,7 @@ function remove_entities!(m::GeoModel,dim_tags,recursive=false)
     isempty(removed) && return 0
     state=_model_removal_state(m,removed)
 
+    setdiff!(m.occ_kernel.unbound,removed)
     m.points=state.points
     m.point_size=state.point_size
     m.point_w=state.point_w
@@ -613,6 +614,7 @@ function _geo_delete_entities!(m::GeoModel,dim_tags;recursive::Bool=false)
     state=_model_removal_state(m,inset;keep_dangling_loops=true,
                                keep_stale_physical=true)
 
+    setdiff!(m.occ_kernel.unbound,removed)
     m.points=state.points
     m.point_size=state.point_size
     m.point_w=state.point_w

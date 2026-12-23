@@ -433,6 +433,8 @@ module gmsh
             const add_bspline = addBSpline
             addBezier(args...; kwargs...) = API.model.geo.add_bezier(args...; kwargs...)
             const add_bezier = addBezier
+            addPolyline(args...; kwargs...) = API.model.geo.add_polyline(args...; kwargs...)
+            const add_polyline = addPolyline
             addCurveLoop(args...; kwargs...) = API.model.geo.add_curve_loop(args...; kwargs...)
             const add_curve_loop = addCurveLoop
             addCurveLoops(curves) = API.model.geo.add_curve_loops(curves)

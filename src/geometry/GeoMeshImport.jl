@@ -665,9 +665,14 @@ function _geo_import_zero_groups!(m,groups,prior=nothing)
     return nothing
 end
 
-function _geo_import_mesh_file!(m,context,file,caller;match::Bool=true)
+function _geo_import_mesh_file!(m,context,file,caller)
     io_mod=getfield(parentmodule(@__MODULE__),:IO)
-    extension=lowercase(splitext(file)[2])
+    extension=io_mod._import_kind(file)
+    if extension in io_mod._FOREIGN_MESH_EXTENSIONS
+        return io_mod._with_mesh_bridge(file,m,context,caller) do bridge
+            _geo_import_msh_file!(m,context,bridge,caller;switch_tags=false)
+        end
+    end
     if extension in io_mod._HDF_MESH_EXTENSIONS
         # OpenFile matches a CGNS mesh to the model, and reads MED as it is.
         extension==".cgns" && _geo_match_active(m,context) && throw(ArgumentError(
@@ -695,10 +700,17 @@ function _geo_import_mesh_file!(m,context,file,caller;match::Bool=true)
     # mesh onto the current model's entities instead of merging it. OpenFile
     # tests the option before any read, so matching pairs entities by geometry
     # even when the file reuses the model's tags.
-    match && _geo_match_active(m,context) &&
+    _geo_match_active(m,context) &&
         return _geo_match_mesh_file!(m,context,file,caller)
+    # OpenFile resets Geometry.MatchMeshScaleFactor to 1 whenever it
+    # reads an MSH file without matching it to the model.
+    context.option_numbers[("Geometry",0,"MatchMeshScaleFactor")]=1.0
+    return _geo_import_msh_file!(m,context,file,caller;
+        switch_tags=_geo_mesh_switch_tags(context))
+end
+
+function _geo_import_msh_file!(m,context,file,caller;switch_tags::Bool)
     _geo_import_cleared_native_factory!(m,context,file,caller) && return nothing
-    switch_tags=_geo_mesh_switch_tags(context)
     mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags,
         ignore_periodicity_msh2=_geo_mesh_ignore_periodicity(context))
     return _geo_publish_import_mesh!(m,context,mixed,identities,caller)

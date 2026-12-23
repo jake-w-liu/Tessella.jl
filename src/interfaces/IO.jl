@@ -13311,13 +13311,6 @@ function _unv_restore_groups!(model,extra)
     return nothing
 end
 
-# Mesh.SwitchElementTags of the session being imported into (read by the UNV
-# reader, like upstream's readUNV).
-function _foreign_switch_tags()
-    api=getfield(parentmodule(@__MODULE__),:API)
-    return !iszero(get(api.OPTIONS,"Mesh.SwitchElementTags",0.0))
-end
-
 # Largest entity tag over every dimension of the merge target — upstream's
 # `getMaxElementaryNumber(-1)` before the file's own entities exist.
 function _model_max_entity_tag(model)
@@ -13346,47 +13339,60 @@ function _model_max_entity_tag(model)
     return result
 end
 
-function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv_groups=true,
-                                  switch_tags::Bool=_foreign_switch_tags())
-    unv_groups=_unv_extra_groups(path)
-    node_labels,coords,records,pnames=_read_foreign_records(path,"API.open";unv_groups,
-        read_unv_groups,switch_tags)
-    temporary=_foreign_surface(path) && !isempty(node_labels) ?
-        _surface_bridge_temp(node_labels,coords,records,1) :
-        _foreign_bridge_temp(node_labels,coords,records;physical_names=pnames)
-    geo=getfield(parentmodule(@__MODULE__),:GeoExec)
-    try
-        result=geo._geo_stage_mesh_file(temporary;
-            context_lc=context_lc,forced_bbox=forced_bbox)
-        _unv_restore_groups!(result.model,unv_groups)
-        result.model.name=String(splitext(basename(String(path)))[1])
-        return result
-    finally
-        rm(temporary;force=true)
-    end
+# The files that `open`, `merge` and a script read, besides scripts, views and
+# MSH: meshes that come as an MSH file made here, and CAD.
+const _FOREIGN_MESH_EXTENSIONS=(".stl",".unv",".mesh",".meshb",".su2",".bdf",".nas",
+    ".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
+const _CAD_EXTENSIONS=(".step",".stp",".igs",".iges",".brep",".xao")
+
+# The reader a file goes to. A known extension decides it; any other name is
+# recognized by its first line as Gmsh's MergeFile does: an MSH header
+# (`$MeshFormat`, `$Comments`, MSH 1 `$NOD`/`$PTS`/`$PARA`/`$ELM`), a
+# post-processing view (`$PostFormat`, `$View`), and a `.geo` script otherwise.
+# MergeFile leaves an empty file alone whatever its name, as an empty script does.
+function _import_kind(path)
+    filesize(path)==0 && return ".geo"
+    extension=lowercase(splitext(path)[2])
+    extension in _IMPORT_EXTENSIONS && return extension
+    header=open(io->String(read(io,256)),path)
+    any(prefix->startswith(header,prefix),("\$PTS","\$NO","\$PARA","\$ELM","\$MeshFormat","\$Comments")) &&
+        return ".msh"
+    any(prefix->startswith(header,prefix),("\$PostFormat","\$View")) && return ".pos"
+    return ".geo"
 end
 
-function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=false,read_unv_groups=true,
-                                   switch_tags::Bool=_foreign_switch_tags())
+# Give `f` an MSH file with the mesh of a file of another format, numbered as
+# Gmsh adds it to `model`: nodes and elements follow the present ones, and a
+# format without entities makes the next Surface.
+function _with_mesh_bridge(f,path,model,context,caller)
+    option(family,member,default)=
+        something(_geo_option_number(context,family,0,member),default)
+    stl=lowercase(splitext(path)[2])==".stl"
+    surface=stl || _foreign_surface(path) ? _stl_merge_surface_tag(model) : 1
     unv_groups=_unv_extra_groups(path)
-    surface=_foreign_surface(path) ? _stl_merge_surface_tag(model) : 1
-    node_labels,coords,records,pnames=_read_foreign_records(path,"API.merge";unv_groups,
-        read_unv_groups,switch_tags,entity_base=_model_max_entity_tag(model),surface)
-    # File-local labels are not session UIDs; shift them past the live
-    # maxima so a merge never collides with existing nodes or elements.
-    offsets=(node_offset=Int64(seed.mesh_node_max),element_offset=Int64(seed.mesh_element_max))
-    temporary=_foreign_surface(path) && !isempty(node_labels) ?
-        _surface_bridge_temp(node_labels,coords,records,surface;offsets...) :
-        _foreign_bridge_temp(node_labels,coords,records;offsets...,physical_names=pnames)
-    geo=getfield(parentmodule(@__MODULE__),:GeoExec)
-    try
-        result=geo._geo_stage_mesh_merge(temporary,model,seed;
-            context_lc=context_lc,forced_bbox=forced_bbox)
-        _unv_restore_groups!(result.model,unv_groups)
-        return result
-    finally
-        rm(temporary;force=true)
+    names=Dict{Tuple{Int,Int},String}()
+    # Gmsh's OpenFile hands readSTL `Geometry.Tolerance` as the welding
+    # tolerance relative to the bounding-box diagonal.
+    if stl
+        node_labels,coords,records=_stl_bridge_records(path,surface;
+            merge_tol=option("Geometry","Tolerance",1e-8))
+    else
+        node_labels,coords,records,names=_read_foreign_records(path,caller;unv_groups,surface,
+            read_unv_groups=!iszero(option("Mesh","ReadGroupsOfElements",1.0)),
+            switch_tags=!iszero(option("Mesh","SwitchElementTags",0.0)),
+            entity_base=_model_max_entity_tag(model))
     end
+    offsets=(node_offset=Int64(context.mesh_node_max),element_offset=Int64(context.mesh_element_max))
+    bridge=_foreign_surface(path) && !isempty(node_labels) ?
+        _surface_bridge_temp(node_labels,coords,records,surface;offsets...) :
+        _foreign_bridge_temp(node_labels,coords,records;offsets...,physical_names=names)
+    try
+        f(bridge)
+    finally
+        rm(bridge;force=true)
+    end
+    _unv_restore_groups!(model,unv_groups)
+    return nothing
 end
 
 # ── Writers ────────────────────────────────────────────────────────────────────
@@ -13714,22 +13720,7 @@ function write_meshb(path,input_mesh;version::Integer=0)
     return path
 end
 
-# ── STL session staging ──────────────────────────────────────────────────────
-# `.stl` open/merge routes through the same atomic MSH 2.2 bridge as the
-# `.unv`/`.mesh` foreign readers: `read_stl`'s welded surface is re-encoded
-# as one elementary entity of Tri3 records, which the native importer then
-# publishes as a discrete Surface — the same ownership `API.mesh.import_stl`
-# produces for a session file.
-
-# Gmsh's OpenFile hands readSTL `Geometry.Tolerance` (default 1e-8) as the
-# welding tolerance relative to the bounding-box diagonal.
-_stl_session_tolerance()=Float64(get(
-    getfield(parentmodule(@__MODULE__),:API).OPTIONS,"Geometry.Tolerance",1e-8))
-
-function _stl_bridge_records(path,tag::Integer;
-                             merge_tol::Real=_stl_session_tolerance())
-    # OpenFile has nothing to read in an empty file and reports nothing.
-    filesize(path)==0 && return Int64[],Float64[],_TextMeshCell[]
+function _stl_bridge_records(path,tag::Integer;merge_tol::Real)
     # Gmsh's readSTL makes one MVertex per facet corner, numbered in file
     # order, keeps the first at each position and deletes the others, so a
     # node's number is the index of the first corner at its position.
@@ -13774,45 +13765,6 @@ function _stl_merge_surface_tag(model)
         end
     end
     return maximum(occupied;init=0)+1
-end
-
-# Temporary MSH 2.2 encoding of an STL file: every facet lands on the given
-# elementary tag so the importer creates that discrete Surface.
-function _stl_bridge_temp(path,tag::Integer;
-                          merge_tol::Real=_stl_session_tolerance())
-    node_labels,coords,records=_stl_bridge_records(path,tag;merge_tol)
-    return _foreign_bridge_temp(node_labels,coords,records)
-end
-
-function _stage_stl_mesh_file(path;context_lc=1.0,forced_bbox=false)
-    temporary=_stl_bridge_temp(path,1)
-    geo=getfield(parentmodule(@__MODULE__),:GeoExec)
-    try
-        result=geo._geo_stage_mesh_file(temporary;
-            context_lc=context_lc,forced_bbox=forced_bbox)
-        result.model.name=String(splitext(basename(String(path)))[1])
-        return result
-    finally
-        rm(temporary;force=true)
-    end
-end
-
-function _stage_stl_mesh_merge(path,model,seed;
-                               context_lc=1.0,forced_bbox=false)
-    # File-local labels are not session UIDs; the bridge offsets them past the
-    # live maxima while the STL surface takes the next entity tag.
-    node_labels,coords,records=_stl_bridge_records(
-        path,_stl_merge_surface_tag(model))
-    temporary=_foreign_bridge_temp(node_labels,coords,records;
-        node_offset=Int64(seed.mesh_node_max),
-        element_offset=Int64(seed.mesh_element_max))
-    geo=getfield(parentmodule(@__MODULE__),:GeoExec)
-    try
-        return geo._geo_stage_mesh_merge(temporary,model,seed;
-            context_lc=context_lc,forced_bbox=forced_bbox)
-    finally
-        rm(temporary;force=true)
-    end
 end
 
 """
@@ -19837,5 +19789,8 @@ function write_celum(path,m;kwargs...)
 end
 
 include("HierarchicalMeshes.jl")
+
+const _IMPORT_EXTENSIONS=(".geo",".msh",".pos",_FOREIGN_MESH_EXTENSIONS...,
+    _CAD_EXTENSIONS...,_HDF_MESH_EXTENSIONS...)
 
 end # module IO

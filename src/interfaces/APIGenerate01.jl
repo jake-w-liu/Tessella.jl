@@ -2497,6 +2497,7 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
     for entity in entities
         dim,tag=entity
         previous=_dim01_record(m,entity)
+        positions=get(positions_by_owner,entity,Int[])
         # Every mesh payload below is rebuilt from actual identity rows.
         # Copy the boundary without cloning the node and cell arrays that this
         # reconciliation replaces. The parameter registries are only read
@@ -2505,8 +2506,8 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
             copy(previous.boundary),UInt64[],zeros(3,0),zeros(0,0),
             Int32[],UInt64[],Model.RecordCellNodes(),previous.aux_params,
             runtime_parameters===nothing ? previous.node_native_params :
-                Dict{UInt64,NodeParameter}(),previous.geometry_parametrized,_discrete_place(previous))
-        positions=get(positions_by_owner,entity,Int[])
+                Dict{UInt64,NodeParameter}(),previous.geometry_parametrized,
+            isempty(positions) ? _discrete_place(previous) : previous.place)
         record.node_tags=copy(data.external_node_tags[positions])
         record.node_coords=mesh.coords[:,positions]
         parameters=Base.view(data.node_parametric,positions)

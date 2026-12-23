@@ -52,3 +52,22 @@ const _AC_INPUTS = (
         end
     end
 end
+
+# `GEO_Internals` never compares or removes an entity of the OpenCASCADE
+# kernel, bound or not; counts and tags are Gmsh 4.15.2's.
+@testset "built-in coherence leaves OpenCASCADE entities alone" begin
+    source = """
+        SetFactory("OpenCASCADE");
+        Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};Box(1)={2,0,0,1,1,1};Point(100)={5,5,5};
+        SetFactory("Built-in");
+        Point(200)={0,0,0};Point(201)={1,0,0};Line(200)={200,201};
+        Point(202)={5,5,5};Point(203)={5,5,5};Point(204)={2,0,0};
+        Coherence;
+        """
+    model = mktemp() do path, io
+        write(io, source); close(io)
+        execute_geo(path; mesh_dim=0).model
+    end
+    @test (length(model.points), length(model.curves), length(model.surfaces)) == (15, 14, 6)
+    @test issubset((200, 201, 202, 204), keys(model.points)) && !haskey(model.points, 203)
+end

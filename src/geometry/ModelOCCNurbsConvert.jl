@@ -69,7 +69,11 @@ function _model_occ_nurbs_curve_record(geometry,caller)
         return merge(geometry,(occ=:copied_curve,converted_from=:line,
                 curve=_model_occ_nurbs_line(geometry,caller)))
     elseif occ in (:circle,:ellipse)
-        return merge(geometry,(occ=:copied_curve,converted_from=occ,
+        # The curve has the rational parameter now: the circle's own evaluator
+        # would answer with the angle.
+        return merge(Base.structdiff(geometry,
+                (native_geometry=nothing,native_arithmetic=nothing)),
+            (occ=:copied_curve,converted_from=occ,
                 curve=_model_occ_nurbs_conic(geometry,caller)))
     elseif occ===:copied_curve
         curve=geometry.curve

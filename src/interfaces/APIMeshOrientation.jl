@@ -131,7 +131,7 @@ end
 # already turned them, unless a face without STL made it skip the Region.
 function _orientation_applied_flags!(model,region,plan)
     surfaces,_=Model._model_orientation_entities(model,[region])
-    all(tag->haskey(plan.stl,tag),surfaces) || return nothing
+    region in plan.completed || return nothing
     applied=model.meshing.applied_surface_reverse
     for tag in surfaces
         Model._model_orientation_surface_mode(model,tag)===:cad || continue

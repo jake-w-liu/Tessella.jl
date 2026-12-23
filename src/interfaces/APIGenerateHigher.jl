@@ -338,7 +338,7 @@ function _higher_transfinite_surface_frame(m,surface,caller)
     length(loops)==1 || return nothing
     curves=copy(m.loops[only(loops)])
     length(curves)==4 || return nothing
-    specification=m.meshing.transfinite_surfaces[surface]
+    specification=Model._transfinite_surface_spec(m,surface)
     corners=if isempty(specification.corners)
         geometry=get(m.surface_geometry,surface,nothing)
         # Materialized OCC Box planes retain their trimmed-plane pcurves and
@@ -361,7 +361,7 @@ function _higher_transfinite_surface_frame(m,surface,caller)
         endpoint==a || throw(ArgumentError("$caller: native transfinite face is not a closed edge loop"))
         frame
     else
-        collect(specification.corners)
+        specification.corners
     end
     length(corners)==4 || return nothing
     return (corners=Tuple(corners),curves=curves)

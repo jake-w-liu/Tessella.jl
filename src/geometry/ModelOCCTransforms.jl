@@ -207,14 +207,15 @@ end
 # transformed records so the rebound solid's re-import restores the same
 # analytic contract. Boxes travel as the raw encoding: whether the new shell
 # still forms an axis-aligned box is a post-materialization check.
-function _occ_bound_geo_encodings(m::GeoModel,tag::Int,t,caller)
+function _occ_bound_geo_encodings(m::GeoModel,tag::Int,t,caller;converted::Bool)
     enc=NamedTuple()
-    haskey(m.cylinders,tag) && (enc=merge(enc,(cylinder=
-        _model_occ_transform_primitive(m.cylinders[tag],t,caller,"Cylinder[$tag]"),)))
-    haskey(m.spheres,tag) && (enc=merge(enc,(sphere=
-        _model_occ_transform_primitive(m.spheres[tag],t,caller,"Sphere[$tag]"),)))
-    haskey(m.cones,tag) && (enc=merge(enc,(cone=
-        _model_occ_transform_primitive(m.cones[tag],t,caller,"Cone[$tag]"),)))
+    # Only its shell describes a solid that was converted for an affine map.
+    quadrics=converted ? () : ((:cylinder,m.cylinders,"Cylinder"),
+        (:sphere,m.spheres,"Sphere"),(:cone,m.cones,"Cone"))
+    for (name,store,label) in quadrics
+        haskey(store,tag) && (enc=merge(enc,NamedTuple{(name,)}((
+            _model_occ_transform_primitive(store[tag],t,caller,"$label[$tag]"),))))
+    end
     haskey(m.box_extents,tag) && (enc=merge(enc,(box=m.box_extents[tag],)))
     haskey(m.booleans,tag) && (enc=merge(enc,(booleans=m.booleans[tag],)))
     return isempty(fieldnames(typeof(enc))) ? nothing : enc
@@ -224,7 +225,7 @@ end
 # children are remapped separately by the caller; face `pcurves` stay keyed
 # by the pre-transform curve tags until the realized tag map exists.
 function _model_occ_transform_geometry(m::GeoModel,shape,t,caller,what;
-                                       oldtag::Int=0)
+                                       oldtag::Int=0,converted::Bool=false)
     d=shape.dimension; g=shape.geometry
     d==0 && return merge(g,(point=_finite_result(
         _occ_trsf_apply(t,g.point),caller),))
@@ -255,7 +256,7 @@ function _model_occ_transform_geometry(m::GeoModel,shape,t,caller,what;
             (sector=_model_occ_transform_sector(sector,t,caller,what),))
         primitive=get(g,:primitive,nothing)
         if primitive===nothing && oldtag>0
-            enc=_occ_bound_geo_encodings(m,oldtag,t,caller)
+            enc=_occ_bound_geo_encodings(m,oldtag,t,caller;converted)
             enc===nothing && return g
             return merge(g,(geo_encodings=enc,))
         end
@@ -265,15 +266,6 @@ function _model_occ_transform_geometry(m::GeoModel,shape,t,caller,what;
                 primitive.record,t,caller,what)),))
     end
     return g
-end
-
-# Does a reflection turn this face's natural normal against the mapped one?
-# The quadrics' frames are mapped vector by vector and become left-handed; a
-# plane carries its normal along and keeps its sense.
-function _model_occ_reflection_flips(face::_ModelOCCShape)
-    rec=face.geometry.geometry
-    return rec isa NamedTuple && 
-        get(rec,:occ,nothing) in (:sphere,:cylinder,:cone,:torus)
 end
 
 # Remap `(child_id, reverse)` use lists and plain child references to the new
@@ -369,9 +361,10 @@ end
 # after a dilation by 2 along x) is no orthonormal frame any more, and what
 # meshes a plane assumes one (the cap of a dilated cone had half of Gmsh's
 # triangles, with edges 4.6 sizes long). Nothing happens for a similarity.
+# Returns whether the closure was converted.
 function _model_occ_affine_prepare!(m::GeoModel,kernel,union,dim_tags,
                                     t::_AffineTransform,caller)
-    _linear_isotropy(t.linear)===nothing || return nothing
+    _linear_isotropy(t.linear)===nothing || return false
     curved=false
     for id in union
         shape=kernel.shapes[id]
@@ -380,7 +373,7 @@ function _model_occ_affine_prepare!(m::GeoModel,kernel,union,dim_tags,
             rec=g.geometry
             # an imported face on its surface's natural bounds keeps the
             # refusal: its domain bookkeeping does not survive the conversion
-            rec isa NamedTuple && haskey(rec,:natural_bounds) && return nothing
+            rec isa NamedTuple && haskey(rec,:natural_bounds) && return false
             rec isa NamedTuple && !haskey(rec,:patch) &&
                 get(rec,:occ,nothing) in (:sphere,:cylinder,:cone,:torus) &&
                 (curved=true)
@@ -407,7 +400,7 @@ function _model_occ_affine_prepare!(m::GeoModel,kernel,union,dim_tags,
             else
                 true
             end
-        end,union) || return nothing
+        end,union) || return false
     _model_occ_convert_to_nurbs!(m,dim_tags,caller)
     # The conversion keeps each quadric's analytic record beside its patch
     # (the shadow a similarity carries along); here the patch is all that
@@ -456,7 +449,7 @@ function _model_occ_affine_prepare!(m::GeoModel,kernel,union,dim_tags,
         kernel.shapes[id]=_ModelOCCShape(1,merge(shape.geometry,
             (geometry=merge(rec,(face=replaced[k][2],)),)),shape.children)
     end
-    return nothing
+    return true
 end
 
 # Move the bound vertex `id` from tag `from` to the free tag `to`, in the
@@ -517,7 +510,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         push!(entries,(d,tg,id))
     end
     union=_model_occ_closure(kernel,[id for (_,_,id) in entries])
-    _model_occ_affine_prepare!(m,kernel,union,
+    converted=_model_occ_affine_prepare!(m,kernel,union,
         Tuple{Int,Int}[(d,tg) for (d,tg,_) in entries],t,caller)
     remap=Dict{UInt64,UInt64}(zip(
         union,_model_occ_reserve_shapes(kernel,length(union),caller)))
@@ -544,19 +537,13 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         what="OCC $label[$(get(oldtags,id,0))]"
         geometry=_model_occ_remap_uses(
             _model_occ_transform_geometry(m,shape,t,caller,what;
-                oldtag=get(oldtags,id,0)),remap)
+                oldtag=get(oldtags,id,0),converted),remap)
         if shape.dimension==-2 && _linear_det(t.linear)<0
-            # A reflection maps a quadric's frame vector by vector, which
-            # leaves it left-handed: the face's natural normal ∂u×∂v then
-            # points against the image of the old one, so the shell has to
-            # use the face the other way round (OpenCASCADE reverses the
-            # faces of a mirrored shape for the same reason). Without it a
-            # mirrored Boolean result measured its curved faces with the
-            # wrong sign: box minus cylinder went from 1.7173 to 2.0942.
+            # The natural normal ∂u×∂v of every face points against the image
+            # of the old one, so the shell uses the face the other way round,
+            # as OpenCASCADE does.
             geometry=merge(geometry,(uses=Tuple{UInt64,Bool}[
-                (new,_model_occ_reflection_flips(kernel.shapes[old]) ? !rev : rev)
-                for ((new,rev),(old,_)) in
-                    zip(geometry.uses,shape.geometry.uses)],))
+                (id,!rev) for (id,rev) in geometry.uses],))
         end
         if gtransform && shape.dimension in (1,2) && hasproperty(geometry,:geometry) &&
                 geometry.geometry isa NamedTuple &&

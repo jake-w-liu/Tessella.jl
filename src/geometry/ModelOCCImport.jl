@@ -1963,8 +1963,11 @@ include("ModelOCCBREP.jl")
 #
 # `OCC_Internals::healShapes`: weld coincident-but-distinct vertices and
 # edges in the target entities' topology within `tolerance`
-# (`Precision::Confusion` default), then — when `sewFaces` — regroup
-# healed faces into shells and bind solids. Healing works on the stored
+# (`Precision::Confusion` default), then — with `sewFaces` and `makeSolids` —
+# bind a solid for every closed shell the loose faces form. Returns the healed
+# entities, highest dimension first. Entities keep their tags, where Gmsh
+# numbers the whole model again, and solids that are already there stay, where
+# Gmsh 4.15.2 leaves two boxes as twelve faces. Healing works on the stored
 # graph: vertex entities cluster by position, edge children rewire to
 # the cluster's canonical vertex, and line edges sharing both endpoints
 # collapse to one curve entity. Faces/curves are not re-fit — tolerance
@@ -2140,5 +2143,43 @@ function _model_occ_heal_shapes(m::GeoModel,dim_tags;tolerance=-1.0,
         delete!(kernel.bindings,entry);delete!(kernel.shape_tags,id)
         push!(kernel.removed,entry);kernel.changed=true
     end
-    return nothing
+    sewFaces && makeSolids && append!(roots,_model_occ_loose_solids!(m,
+        UInt64[id for id in seen if kernel.shapes[id].dimension==2]))
+    healed=Set{Tuple{Int,Int}}()
+    for root in roots
+        haskey(kernel.bindings,root) || continue
+        for id in _model_occ_closure(kernel,UInt64[kernel.bindings[root]])
+            entry=get(kernel.shape_tags,id,nothing)
+            entry===nothing || entry[1]<0 || push!(healed,entry)
+        end
+    end
+    return sort!(collect(healed);by=entry->(-entry[1],entry[2]))
+end
+
+# A solid for every closed shell among `faces` that no solid uses yet: faces
+# joined by common edges, where each edge bounds exactly two of them.
+function _model_occ_loose_solids!(m::GeoModel,faces::Vector{UInt64})
+    kernel=m.occ_kernel
+    used=Set{UInt64}(face for shape in values(kernel.shapes) if shape.dimension==-2
+        for (face,_) in shape.geometry.uses)
+    loose=sort!([kernel.shape_tags[id][2]=>id for id in faces
+        if !(id in used) && haskey(kernel.shape_tags,id)])
+    edges=Dict{UInt64,Vector{Int}}()
+    senses=[first.(_model_occ_face_edge_senses(kernel,id)) for (_,id) in loose]
+    for (index,list) in enumerate(senses),edge in list
+        push!(get!(()->Int[],edges,edge),index)
+    end
+    solids=Tuple{Int,Int}[];placed=falses(length(loose))
+    for start in eachindex(loose)
+        placed[start] && continue
+        shell=[start];placed[start]=true
+        for index in shell,edge in senses[index],other in edges[edge]
+            placed[other] || (placed[other]=true;push!(shell,other))
+        end
+        # a face without a free edge (a sphere) is closed by itself
+        all(index->all(edge->length(edges[edge])==2,senses[index]),shell) || continue
+        loop=_model_occ_add_surface_loop!(m,[loose[index][1] for index in sort!(shell)])
+        push!(solids,(3,_model_occ_add_volume!(m,[loop])))
+    end
+    return solids
 end
