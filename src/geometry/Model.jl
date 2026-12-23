@@ -3514,81 +3514,6 @@ function _surface_curve_parameters(m::GeoModel,forced,curve::Int,signed::Int,
                       [emit(u) for u in Iterators.reverse(@view(parameters[2:end]))]
 end
 
-# Per-vertex target sizes for a surface's initial triangulation, mirroring
-# `buildMeshGenerationDataStructures` (meshGFaceOptimize.cpp): every vertex
-# takes the shortest incident triangulation edge (`setLcs`), each boundary
-# segment then floors its endpoints at half the segment length (upstream's
-# "small edges do not pollute" rule over `gf->edges()`), and embedded point
-# vertices cap at their prescribed Point size. `markers` carries the PSLG
-# marker values (prescribed lc or 0); `floor_segs` is the boundary-segment
-# list the floor applies to. Vertices with no incident edge fall back to the
-# surface bounding scale. Returns one size per triangulation vertex.
-# Sizes live on triangulation vertices; `constrained_delaunay` merges
-# coincident PSLG points, so PSLG indices map to vertex ids by coordinate.
-function _pslg_vertex_map(T,xs::Vector{Float64},ys::Vector{Float64})
-    vid_of=Dict{NTuple{2,Float64},Int32}()
-    sizehint!(vid_of,T.nreal)
-    @inbounds for vid in 1:T.nreal
-        vid_of[_surface_size_key(T.x[vid],T.y[vid])]=Int32(vid)
-    end
-    return vid_of
-end
-
-function _surface_vertex_sizes(T,xs::Vector{Float64},ys::Vector{Float64},
-                               floor_segs,markers::Vector{Float64},
-                               embedded_vertices;interior=nothing)
-    interior===nothing || (interior isa AbstractVector{Bool} &&
-        length(interior)==length(T.alive)) || throw(ArgumentError(
-        "surface vertex sizes: interior flags must align with triangle storage"))
-    vid_of=_pslg_vertex_map(T,xs,ys)
-    vid(i::Int)=vid_of[_surface_size_key(xs[i],ys[i])]
-    n=T.nreal
-    sizes=fill(Inf,n)
-    @inbounds for t in eachindex(T.alive)
-        (T.alive[t] && !_is_ghost_tri(T,t)) || continue
-        interior===nothing || interior[t] || continue
-        for (i,j) in ((1,2),(2,3),(3,1))
-            a=_vert(T,t,i); b=_vert(T,t,j)
-            (_is_ghost_v(a) || _is_ghost_v(b)) && continue
-            len=hypot(T.x[b]-T.x[a],T.y[b]-T.y[a])
-            len>0 || continue
-            len<sizes[a] && (sizes[a]=len)
-            len<sizes[b] && (sizes[b]=len)
-        end
-    end
-    @inbounds for (a,b) in floor_segs
-        va=vid(a);vb=vid(b)
-        half=0.5*hypot(xs[b]-xs[a],ys[b]-ys[a])
-        sizes[va]<half && (sizes[va]=half)
-        sizes[vb]<half && (sizes[vb]=half)
-    end
-    @inbounds for vertex in embedded_vertices
-        v=vid(vertex)
-        prescribed=markers[vertex]
-        (isfinite(prescribed) && prescribed>0 && prescribed<sizes[v]) &&
-            (sizes[v]=prescribed)
-    end
-    if any(isinf,sizes)
-        scale=hypot(maximum(xs)-minimum(xs),maximum(ys)-minimum(ys))
-        fallback=(isfinite(scale) && scale>0) ? scale : 1.0
-        @inbounds for vertex in eachindex(sizes)
-            isinf(sizes[vertex]) && (sizes[vertex]=fallback)
-        end
-    end
-    return sizes
-end
-
-# Vertex indices of the dim-0 entities embedded in a surface — the
-# `embeddedVertices` set upstream sizes through the background field.
-function _surface_embedded_vertex_ids(embedded,index::Dict{Int,Int})
-    ids=Int[]
-    for (edim,etag) in embedded
-        edim==0 || continue
-        haskey(index,etag) && push!(ids,index[etag])
-    end
-    return ids
-end
-
 function _surface_boundary_topology(mesh::Mesh,caller::AbstractString)
     edge_counts=Dict{Tuple{Int32,Int32},Int}()
     @inbounds for cell in axes(mesh.tris,2),slots in ((1,2),(2,3),(3,1))
@@ -5941,14 +5866,6 @@ _on_plane(plane,point;atol=0.0)=abs(_plane_offset(plane,point))<=
             n[3]*(point[3]-a[3]))/plane.norm
 end
 
-# The dropped-axis coordinate of the on-plane point whose kept coordinates are
-# `(u, v)` — the exact plane-equation solve. For axis planes the normal's kept
-# components vanish and this returns `anchor[k]` bitwise.
-@inline function _plane_dropped_coordinate(plane,u::Float64,v::Float64)
-    n=plane.normal;a=plane.anchor;ax=plane.axes
-    return a[plane.k]-(n[ax[1]]*(u-a[ax[1]])+n[ax[2]]*(v-a[ax[2]]))/n[plane.k]
-end
-
 # `admit_warped`: return `nothing` for points off a common plane, not an error.
 function _model_surface_projection(
     coordinates::Vector{NTuple{3,Float64}},point_tags::Vector{Int},
@@ -8022,19 +7939,6 @@ function _resolved_extend_from_boundary(m::GeoModel,dim::Int,t::Int)
     stored=get(m.meshing.size_from_boundary,(dim,t),nothing)
     return stored===nothing || stored<0 ?
         m.meshing.lc_extend_from_boundary : stored
-end
-
-# Uniform fallback size for the extension-disabled surface path: the
-# surface's PSLG characteristic length, matching the model-scale default
-# Gmsh falls back to.
-function _pslg_default_size(xs,ys,caller::AbstractString,t::Int)
-    isempty(xs) && throw(ArgumentError(
-        "$caller: Surface[$t] has no boundary points"))
-    dx=maximum(xs)-minimum(xs);dy=maximum(ys)-minimum(ys)
-    lc=hypot(dx,dy)
-    (isfinite(lc) && lc>0) || throw(ArgumentError(
-        "$caller: Surface[$t] has a degenerate bounding box"))
-    return lc
 end
 
 # BGM_MeshSizeWithoutScaling assigns the callback's returned scalar directly.

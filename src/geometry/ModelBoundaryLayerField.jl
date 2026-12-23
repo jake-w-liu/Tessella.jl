@@ -1848,9 +1848,7 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
             throw(ArgumentError(crossing))
         end
         # The cells turn as those of the layer, counterclockwise in the plane.
-        frame=_surface_metric_frame(plane)
-        place(c)=_surface_metric_point(frame,c[ax[1]],c[ax[2]])
-        corner(slot)=place(ntuple(axis->core.coords[axis,core.tris[slot,1]],3))
+        corner(slot)=(core.coords[ax[1],core.tris[slot,1]],core.coords[ax[2],core.tris[slot,1]])
         ntris(core)>0 && orient2(corner(1),corner(2),corner(3))<0 &&
             (core=_reversed_surface_mesh(core,caller,t))
         core,map(1:nnodes(core)) do node
