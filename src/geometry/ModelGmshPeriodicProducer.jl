@@ -492,13 +492,17 @@ function _gmsh_periodic_sheet(m::GeoModel,tag::Int,geometry,options,authority,li
         q==0 || (counterpart[p]=Int32(q);counterpart[q]=Int32(p))
         last_point[node_of[p]]=p
     end
-    # DocRecord points, perturbed in loop order, and the box.
+    # DocRecord points, perturbed in loop order, and the box. Gmsh scales the
+    # perturbation, which is there to decide ties, by the diagonal alone: on a
+    # face of 2π by 1e9 it then moves a point by up to a radian. It stays small
+    # against the extent along each axis here.
     random=Mesh2D._GmshCrtRand(options.random_state[])
     factor=options.random_factor
+    noise=map(extent->min(factor*LC2D,max(factor,1e-6)*extent),(du,dv))
     doc_h=Float64[];doc_v=Float64[];doc_data=Int[]
     for loop in loops,p in loop
-        XX=factor*LC2D*Float64(Mesh2D._gmsh_crt_rand!(random))/Mesh2D._GMSH_RAND_MAX
-        YY=factor*LC2D*Float64(Mesh2D._gmsh_crt_rand!(random))/Mesh2D._GMSH_RAND_MAX
+        XX=noise[1]*Float64(Mesh2D._gmsh_crt_rand!(random))/Mesh2D._GMSH_RAND_MAX
+        YY=noise[2]*Float64(Mesh2D._gmsh_crt_rand!(random))/Mesh2D._GMSH_RAND_MAX
         push!(doc_h,u[p]+XX);push!(doc_v,v[p]+YY);push!(doc_data,Int(p))
     end
     options.random_state[]=random.state
@@ -607,12 +611,13 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     end
     initial_mesh=Mesh2D._gmsh_cells_triangulation(u,v,cells,boundaries)
     inside=[!Mesh2D._is_ghost_tri(initial_mesh,t) for t in eachindex(initial_mesh.alive)]
-    # setLcs: shortest incident edge, skipping a node's own copy; then the
+    # setLcs: shortest incident edge, skipping one between two copies of a node
+    # (Gmsh only skips the first copy, and fails on a face that passes a pole
+    # twice); then the
     # half-length floor of the 1-D mesh on each node's first copy.
     sizes=fill(-1.0,n)
     for (a,b,c) in faces,(i,j) in ((a,b),(a,c),(b,c))
-        (real_row[j]==i && j!=i) && continue
-        (real_row[i]==j && i!=j) && continue
+        real_row[i]==real_row[j] && continue
         d=Mesh2D._gmsh_norm3(Mesh2D._gmsh_sub3(world[i],world[j]))
         (sizes[i]<0 || sizes[i]>d) && (sizes[i]=d)
         (sizes[j]<0 || sizes[j]>d) && (sizes[j]=d)

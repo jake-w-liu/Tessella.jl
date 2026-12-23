@@ -24,8 +24,54 @@ on a rejection should select their intended algorithm explicitly.
 Use signed volumes, surface coverage and element quality to compare
 outputs. Neither selector promises an external mesher's exact connectivity.
 
+## Meshing
+
+- Each kind of face has one mesher, a Julia version of Gmsh's own. Plane,
+  ruled, discrete and OpenCASCADE faces take `Mesh.Algorithm` 1 (MeshAdapt),
+  2, 3, 5, 6, 7 (BAMG) and 8 (frontal for quadrangles).
+- A volume is always filled from the meshes of its surfaces, also by
+  `mesh_model_volume` on a `GeoModel`. Primitives and Boolean results used
+  to have ready-made tetrahedra that ignored the mesh sizes.
+- Boundary recovery follows TetGen and can add points inside the volume.
+  Volumes with pyramids and touching solids of an assembly use it too.
+- `Mesh.RefineSteps`, `Mesh.SmoothRatio`, `Mesh.RandomFactor`,
+  `Mesh.CheckSurfaceNormalValidity` and
+  `Mesh.MeshSizeFromCurvatureIsotropic` take effect.
+- Extruded and revolved OpenCASCADE faces report the parameters, boxes and
+  types of OpenCASCADE. Skew lines and tilted circles can be revolved.
+- Boolean operations return tags and image maps in Gmsh's order.
+- Ruled faces can be recombined to quadrangles only.
+- Edges and faces keep their mesh when only attributes such as sizes or
+  groups change.
+- Hexahedra, prisms, pyramids and trihedra can be partitioned.
+
+## Removed
+
+| Removed | Use instead |
+| --- | --- |
+| `recover_boundary`, `recover_segment3`, `recover_triangle3`, `BoundaryRecovery` | `tetrahedralize`, which recovers the surface itself, or `recover_boundary_cdt` for exact arithmetic |
+| `tetrahedralize_conforming_exact` | `tetrahedralize_conforming` |
+| `delaunay3d` options `perturb` and `preserve_input_rows` | No replacement needed: ties are decided exactly and rows are kept |
+| `tetrahedralize` options `rng_seed` and `optimize`; `rng_seed` of `tetrahedralize_multi`, `tetrahedralize_conforming` and `mesh_volume` | The result does not depend on a seed. Call an optimizer on the mesh |
+| `max_predicate_tests` of the exact recovery functions | `max_recovery_tests` |
+| `SizeField.metric_aniso_cap` | `Mesh.AnisoMax` |
+| `snapshots` keyword of `boolean_volumes_multi!` | None |
+
+## Limits
+
+- Surfaces of a `Compound Surface` must lie in one plane.
+- Faces with a period or a seam refuse embedded points and curves and
+  full-quad recombination.
+- `Mesh.Algorithm` 9 (packing of parallelograms) is refused.
+- Volume algorithms 4 and 7 are not Netgen and MMG3D. Compare sizes and
+  quality with Gmsh's meshes, not counts.
+- Options without an effect are listed with a warning when they are set.
+
 ## Existing meshes and scripts
 
+- A `MathEvalAniso` field whose matrix is not positive definite is an
+  error that names the point and the formula. Entries that are not set
+  have Gmsh's default `F2 + Sin(z)`, so set all six.
 - `API.mesh.get_duplicate_nodes` and `remove_duplicate_nodes` compare
   boxes expanded in each coordinate by `Geometry.Tolerance` times the
   model diagonal. Removal keeps the first representative of each group

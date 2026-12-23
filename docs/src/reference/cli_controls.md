@@ -194,9 +194,8 @@ algorithm 7, an integration precision of 1e-4 and no point sizes. The
 loop stops after `iterations` passes, or after more than three passes once
 the element count changes by less than one percent. The previous options
 are then restored and tags are numbered afresh. Unlike Gmsh, which deletes
-every `Field` after `AdaptMesh`, Tessella keeps them. Gmsh's BAMG and MMG
-produce different elements, so compare sizes and counts, not
-connectivity. Discrete entities have no CAD to regenerate from, so use
+every `Field` after `AdaptMesh`, Tessella keeps them. Gmsh meshes such a volume
+with MMG, so compare sizes and counts of tetrahedra, not connectivity. Discrete entities have no CAD to regenerate from, so use
 `meshAll = 0` for them. If a pass fails, the previous mesh, its tags and
 the options are restored.
 

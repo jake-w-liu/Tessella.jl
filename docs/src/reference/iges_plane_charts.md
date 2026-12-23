@@ -37,7 +37,5 @@ composition. Tessella follows IGES section4.21's declared parent/child rule;
 this chain support establishes standard transport rather than native chain
 import parity. No volume meshing occurs in the chain tests.
 
-[Rigid prismatic filling](prismatic_fill.md) also handles rotated planar
-through-hole solids when the caps have identical triangle supports. Different
-cap triangulations use the general fallback. Chained placement matrices must
-each remain rigid, and their composed transform must also remain rigid.
+Chained placement matrices must each remain rigid, and their composed
+transform must also remain rigid.

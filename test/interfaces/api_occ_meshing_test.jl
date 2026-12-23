@@ -19,7 +19,8 @@ end
 # the number of elements of a type (2 triangle, 4 tetrahedron, 7 pyramid)
 number(d, type, t=-1) = ((types, tags, _) = A.mesh.get_elements(d, t); sum(Int[length(x) for (k, x) in zip(types, tags) if k == type]))
 numbers() = (length(A.mesh.get_nodes()[1]), number(2, 2), number(3, 4))
-unit_box() = occ.add_box(0, 0, 0, 1, 1, 1)
+unit_scaled(s) = occ.add_box(0, 0, 0, s, s, s)
+unit_box() = unit_scaled(1)
 
 # Straight edges are divided and plane faces filled by the port of Gmsh's own
 # algorithms: the arrays are Gmsh's to the last bit; a sample is kept.
@@ -267,4 +268,16 @@ end
         @test number(3, 7) == 268 && number(3, 4) == tetrahedra
         @test Tessella.validate(A.mesh.get()).ok
     end
+end
+
+# A sphere on the corner of a box keeps seven octants outside: that face passes
+# its pole with two separate edges, where Gmsh 4.15.2 finds no closed loop. On a
+# face of 2π by 1e9 the noise that decides ties moved points by a radian.
+@testset "curved faces at size $s" for s in (2.0^-19, 1.0, 2.0^30)
+    filled() = sum(A.mesh.get_element_qualities(reduce(vcat, A.mesh.get_elements(3)[2]), "volume")) / s^3
+    mesh(() -> occ.fragment([(3, occ.add_box(0, 0, 0, s, s, s))], [(3, occ.add_sphere(s, s, s, s / 2))]), 0.2s, 3)
+    @test length(A.model.get_entities(3)) == 3
+    @test filled() ≈ 1 + 7π / 48 rtol = 0.02
+    mesh(() -> occ.fillet([unit_scaled(s)], [1], [0.2s]), 0.3s, 3)
+    @test filled() ≈ 1 - (1 - π / 4) * 0.04 rtol = 0.005
 end

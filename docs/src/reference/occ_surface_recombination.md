@@ -23,13 +23,11 @@ all nodes at their original positions, set both
 `Mesh.RecombineNodeRepositioning` and `Mesh.RecombineOptimizeTopology` to
 zero. The quality check can still split a quadrangle into two triangles.
 
-The nonperiodic chart supports `Mesh.Algorithm` 1 (MeshAdapt), 2 (automatic,
-which selects MeshAdapt here), 3 (initial mesh), 5 (Delaunay), 6
-(Frontal-Delaunay) and 7 (metric refinement). Algorithm 7 needs an
-[anisotropic background field](metric_model_surfaces.md). It evaluates edge
-lengths in the world-space metric and checks that refinement preserves the
-area in the face's parameter domain. The edge bound applies before
-recombination.
+Every curved face takes `Mesh.Algorithm` 1 (MeshAdapt), 2 (automatic, which
+selects MeshAdapt or Delaunay), 3 (initial mesh), 5 (Delaunay), 6
+(Frontal-Delaunay), 7 (BAMG) and 8 (frontal for quadrangles). Algorithm 7
+follows an [anisotropic background field](metric_model_surfaces.md) where
+there is one and the ordinary mesh sizes otherwise. Algorithm 9 is refused.
 
 ## A saddle with an embedded line
 
