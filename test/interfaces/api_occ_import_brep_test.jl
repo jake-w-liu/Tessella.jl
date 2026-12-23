@@ -376,6 +376,8 @@ end
 # Faces without wires, on their surface's whole parameter range: one surface,
 # no curves or points. All nodes belong to the surface.
 closed() = M._occ_natural_surface_closed(model().surface_geometry[1])
+# As Gmsh does, a face divides an edge above 1.4 (MeshAdapt) or 1.5 (BAMG) sizes.
+const LONGEST = 1.5
 own_nodes() = length(A.mesh.get_nodes(2, 1)[1]) == length(A.mesh.get_nodes()[1])
 @testset "natural face: $name, Mesh.Algorithm $algorithm" for (name, algorithm, h, area, euler, change, limits, image) in (
         ("sphere", 1, 1, 4π, 2, nothing, [-1, -1, -1, 1, 1, 1], nothing),
@@ -397,7 +399,7 @@ own_nodes() = length(A.mesh.get_nodes(2, 1)[1]) == length(A.mesh.get_nodes()[1])
     @test isempty(mesh.rim) == closed()
     # the rim is one loop, or several
     @test all(n -> count(e -> n in e, mesh.rim) == 2, Iterators.flatten(mesh.rim))
-    algorithm == 6 || @test mesh.longest <= 1 + 1e-12
+    algorithm == 6 || @test mesh.longest <= LONGEST
     name == "torus_shifted" && @test mesh.longest > 0.7        # not refined by the shift
 end
 
@@ -445,7 +447,7 @@ end
     @test (M._brep_uperiod(geometry), M._brep_vperiod(geometry)) == (1, 0) && closed()
     sized(1, 1); A.mesh.generate(2)
     mesh = surface_mesh()
-    @test mesh.euler == 2 && isempty(mesh.rim) && mesh.longest <= 1 + 1e-12 && own_nodes()
+    @test mesh.euler == 2 && isempty(mesh.rim) && mesh.longest <= LONGEST && own_nodes()
 end
 
 @testset "faces that only seem closed" begin

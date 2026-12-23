@@ -47,6 +47,11 @@ const CASES = (
     # sections beyond the tube's own seam
     (name="torus across both seams", op=:fragment, a=CUBE, b=(:torus, 1, 0, 0, 0.5, 0.2), out=V(1, 2, 3), counts=[11, 18, 11, 3],
      masses=[8 - HALF_RING, HALF_RING, HALF_RING]),
+    # the tool's end lies in the apex of the cone beyond the frustum
+    (name="drilled frustum", op=:cut, a=(:cone, 0, 0, 0, 0, 0, 1, 0.6, 0.2), b=(:cylinder, 0, 0, -0.5, 0, 0, 2, 0.3), out=V(1),
+     masses=[0.75π * (0.6^2 + 0.6 * 0.3 + 0.3^2) / 3 - 0.75π * 0.3^2]),
+    # a cone on its tip touches the box in a point
+    (name="cone on its tip", op=:fragment, a=(:cone, 0, 0, 1, 0, 0, 1, 0, 0.5), b=(:box, -1, -1, 0, 2, 2, 1), out=V(1, 2), counts=[10, 15, 8, 2], masses=[π / 12, 4]),
     # A ball or cylinder that touches its box in points and lines
     (name="inscribed ball", op=:cut, a=CUBE, b=(:sphere, 0, 0, 0, 1), out=V(1), masses=[8 - 4π / 3]),
     (name="inscribed ball", op=:fragment, a=CUBE, b=(:sphere, 0, 0, 0, 1), out=V(3, 2), masses=[8 - 4π / 3, 4π / 3]),

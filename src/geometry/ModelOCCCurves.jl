@@ -99,7 +99,7 @@ end
 
 function _model_occ_curve_geometry(family,controls;degree=3,weights=Float64[],
                                    knots=Float64[],multiplicities=Int[],
-                                   caller="OCC Curve")
+                                   caller="OCC Curve",periodic=false)
     family in (:bezier,:bspline) || throw(ArgumentError("$caller: unknown curve family"))
     count=length(controls)
     count>=2 || throw(ArgumentError("$caller: at least two controls are required"))
@@ -107,13 +107,42 @@ function _model_occ_curve_geometry(family,controls;degree=3,weights=Float64[],
         "$caller: degree must be an integer"))
     actual_degree=family===:bezier ? count-1 : min(degree<=0 ? 3 : degree,count-1)
     actual_degree<=25 || throw(ArgumentError("$caller: curve degree exceeds 25"))
-    expanded=family===:bezier ? vcat(zeros(count),ones(count)) :
+    expanded=family===:bezier ? vcat(zeros(count),ones(count)) : periodic ?
+        _model_occ_periodic_knots(count,actual_degree,knots,multiplicities,caller) :
         _model_nurbs_knots(count,actual_degree,knots,multiplicities,caller,"Curve")
     coefficients=isempty(weights) ? ones(Float64,count) :
         Float64[_finite_scalar(weight,caller,"weight") for weight in weights]
     length(coefficients)==count || throw(ArgumentError("$caller: weight count mismatch"))
+    if periodic
+        index=mod1.(1:length(expanded)-actual_degree-1,count-1)
+        controls,coefficients=controls[index],coefficients[index]
+    end
     curve=NURBS.NURBSCurve(actual_degree,expanded,controls,coefficients)
     return _ModelOCCNURBSCurve(family,curve)
+end
+
+# The knots of a closed B-spline whose last of `count` controls repeats its
+# first: one period, continued on both sides as far as the degree reaches.
+function _model_occ_periodic_knots(count,degree,knots,multiplicities,caller)
+    values=isempty(knots) ? Float64.(0:count-1) :
+        Float64[_finite_scalar(k,caller,"Curve knot") for k in knots]
+    mult=Int.(multiplicities)
+    isempty(knots) && append!(resize!(mult,min(length(mult),count)),
+        ones(Int,max(0,count-length(mult))))
+    length(values)==length(mult)>=2 && issorted(values) && allunique(values) ||
+        throw(ArgumentError("$caller: Curve knots must be strictly increasing, " *
+            "with one multiplicity each"))
+    first(mult)==last(mult) || throw(ArgumentError("$caller: the end knots of a " *
+        "periodic B-spline must have the same multiplicity"))
+    all(m->1<=m<=degree,mult) || throw(ArgumentError(
+        "$caller: a periodic knot multiplicity must be between 1 and the degree"))
+    sum(mult)-last(mult)==count-1 || throw(ArgumentError(
+        "$caller: the multiplicities of a periodic B-spline without its last " *
+        "knot must sum to $(count-1)"))
+    period=last(values)-first(values)
+    flat=reduce(vcat,(fill(k,m) for (k,m) in zip(values[1:end-1],mult)))
+    at(i)=flat[mod1(i,count-1)]+fld(i-1,count-1)*period
+    return Float64[at(i) for i in mult[1]-degree:count+degree]
 end
 
 # Geom_{Bezier,BSpline}Curve::Resolution / BSplCLib::Resolution.
