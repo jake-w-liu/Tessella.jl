@@ -467,11 +467,24 @@ end
     @test add_plane_surface!(duplicate_shell,[1])==7
     @test_throws ArgumentError add_volume!(duplicate_shell,[1,20];tag=2)
 
-    disconnected=GeoModel()
-    _add_explicit_cube_shell!(disconnected,0,0.0,1.0)
-    _add_explicit_cube_shell!(disconnected,100,2.0,3.0)
-    @test_throws ArgumentError add_surface_loop!(
-        disconnected,vcat(collect(1:6),collect(101:106));tag=200)
+    # A loop may hold several shells, and the exterior is the largest one
+    # wherever it is listed (Gmsh: 64-1-1 and 64-1). Two separate bodies are
+    # not one Volume.
+    several=GeoModel()
+    for (offset,lo,hi) in ((0,0.0,4.0),(100,0.5,1.5),(200,2.0,3.0),(300,6.0,7.0))
+        _add_explicit_cube_shell!(several,offset,lo,hi)
+    end
+    tetrahedra(mesh)=sum(tet_volume((mesh.coords[:,mesh.tets[k,c]] for k in 1:4)...)
+        for c in axes(mesh.tets,2))
+    for (tag,surfaces,shells,volume) in ((1,[1:6;101:106;201:206],[401],62.0),
+            (2,[101:106;201:206],[1,402],62.0),(3,1:6,[101,1],63.0))
+        shells==[101,1] || add_surface_loop!(several,collect(surfaces);tag=400+tag)
+        add_volume!(several,shells;tag)
+        @test tetrahedra(mesh_model_volume(several,tag))≈volume
+    end
+    add_surface_loop!(several,[1:6;301:306];tag=410)
+    add_volume!(several,[410];tag=4)
+    @test_throws "do not form disjoint cavity shells" mesh_model_volume(several,4)
 
     outside_cavity=GeoModel()
     _add_explicit_cube_shell!(outside_cavity,0,0.0,2.0)

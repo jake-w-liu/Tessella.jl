@@ -1958,7 +1958,7 @@ function add_plane_surface!(m::GeoModel, loops; tag::Integer=0,
     return t
 end
 
-# What keeps `surfaces` from being one connected closed shell, or `nothing`.
+# What keeps `surfaces` from being closed shells, one or several, or `nothing`.
 function _surface_loop_fault(m::GeoModel,surfaces)
     unsigned=abs.(surfaces)
     length(unique(unsigned))==length(unsigned) || return "a surface loop cannot repeat a Surface tag"
@@ -2022,21 +2022,6 @@ function _surface_loop_fault(m::GeoModel,surfaces)
             "Curve[$curve] must occur once on each of two distinct " *
             "surfaces (found $count occurrences on $(length(owners)) surfaces)")
     end
-    adjacency=Dict(surface=>Set{Int}() for surface in unsigned)
-    for owners in values(curve_owners)
-        length(owners)==2 || continue
-        first_surface,second_surface=Tuple(owners)
-        push!(adjacency[first_surface],second_surface)
-        push!(adjacency[second_surface],first_surface)
-    end
-    visited=Set{Int}();stack=Int[first(unsigned)]
-    while !isempty(stack)
-        surface=pop!(stack)
-        surface in visited && continue
-        push!(visited,surface)
-        append!(stack,adjacency[surface])
-    end
-    length(visited)==length(unsigned) || return "surfaces must form one connected closed shell"
     return nothing
 end
 
@@ -2049,9 +2034,10 @@ end
 """
     add_surface_loop!(model, surfaces; tag=0) -> tag
 
-Add one connected closed shell of existing planar surfaces. Signed surface tags
+Add closed shells of existing surfaces: one, or several that share no Curve
+(as in Gmsh, two cavities may come in one loop). Signed surface tags
 are retained for entity-boundary metadata. Every shell curve must be shared by
-exactly two distinct surfaces; open, branched, disconnected, or repeated shells
+exactly two distinct surfaces; open, branched or repeated shells
 are rejected before the model is changed. Two OCC-style exceptions are allowed:
 a periodic (non-plane) face may carry a seam curve twice in opposite
 directions, and a degenerate pole/apex edge may occur once — both patterns only
@@ -2078,8 +2064,9 @@ end
 """
     add_volume!(model, surface_loops; tag=0) -> tag
 
-Add an explicitly modeled volume. The first surface loop is the exterior shell;
-later loops are cavities. Shells must exist, be distinct, and have disjoint
+Add an explicitly modeled volume. The shell that encloses the largest volume is
+its exterior, every other shell a cavity; by convention the exterior comes in the
+first surface loop. Surface loops must exist, be distinct, and have disjoint
 surface entities. Meshing and classified projection also certify that the cavity
 shells are disjoint and lie inside the exterior. Native primitive and Boolean
 volumes use the same volume tag namespace.
@@ -10152,7 +10139,9 @@ end
     return updated,(updated-total)-adjusted
 end
 
-function _model_oriented_shell_volume(
+# Appends to `volumes` what each connected shell of a Surface Loop encloses.
+# Returns the size of the terms added up, the scale of their rounding error.
+function _model_shell_volumes!(volumes::Vector{Float64},
     coordinates::Vector{NTuple{3,Float64}},
     faces::Vector{NTuple{3,Int32}},shell::Int,caller::AbstractString)
     isempty(faces) && throw(ArgumentError(
@@ -10202,45 +10191,49 @@ function _model_oriented_shell_volume(
         position=stop+1
     end
     adjacency(cell)=view(neighbors,3(cell-1)+1:3(cell-1)+Int(filled[cell]))
-    seen=falses(length(faces));flipped=falses(length(faces))
-    seen[1]=true;stack=Int32[1];visited=0
-    while !isempty(stack)
-        cell=pop!(stack);visited+=1
-        for (neighbor,same_direction) in adjacency(cell)
-            required_flip=xor(flipped[cell],same_direction)
-            if seen[neighbor]
-                flipped[neighbor]==required_flip || throw(ArgumentError(
-                    "$caller: Surface Loop[$shell] triangle winding is " *
-                    "non-orientable"))
-            else
-                seen[neighbor]=true
-                flipped[neighbor]=required_flip
-                push!(stack,neighbor)
+    piece=zeros(Int32,length(faces));flipped=falses(length(faces))
+    pieces=Int32(0);stack=Int32[]
+    for seed in eachindex(faces)
+        piece[seed]==0 || continue
+        pieces+=Int32(1);piece[seed]=pieces;push!(stack,Int32(seed))
+        while !isempty(stack)
+            cell=pop!(stack)
+            for (neighbor,same_direction) in adjacency(cell)
+                required_flip=xor(flipped[cell],same_direction)
+                if piece[neighbor]!=0
+                    flipped[neighbor]==required_flip || throw(ArgumentError(
+                        "$caller: Surface Loop[$shell] triangle winding is " *
+                        "non-orientable"))
+                else
+                    piece[neighbor]=pieces
+                    flipped[neighbor]=required_flip
+                    push!(stack,neighbor)
+                end
             end
         end
     end
-    visited==length(faces) || throw(ArgumentError(
-        "$caller: Surface Loop[$shell] triangle mesh is disconnected"))
 
-    anchor=coordinates[faces[1][1]]
-    signed_total=0.0;signed_correction=0.0
+    anchors=zeros(Int32,pieces)
+    signed_total=zeros(pieces);signed_correction=zeros(pieces)
     magnitude_total=0.0;magnitude_correction=0.0
     for (cell,(first_node,second_node,third_node)) in pairs(faces)
         flipped[cell] && ((second_node,third_node)=(third_node,second_node))
+        k=piece[cell]
+        anchors[k]==0 && (anchors[k]=first_node)
         value=tet_signed_volume(
-            anchor,coordinates[first_node],coordinates[second_node],
+            coordinates[anchors[k]],coordinates[first_node],coordinates[second_node],
             coordinates[third_node])
         isfinite(value) || throw(ArgumentError(
             "$caller: Surface Loop[$shell] volume is not finite"))
-        signed_total,signed_correction=_model_compensated_add(
-            signed_total,signed_correction,value)
+        signed_total[k],signed_correction[k]=_model_compensated_add(
+            signed_total[k],signed_correction[k],value)
         magnitude_total,magnitude_correction=_model_compensated_add(
             magnitude_total,magnitude_correction,abs(value))
     end
-    volume=abs(signed_total)
-    volume>0 || throw(ArgumentError(
+    all(!iszero,signed_total) || throw(ArgumentError(
         "$caller: Surface Loop[$shell] encloses zero represented volume"))
-    return volume,magnitude_total
+    append!(volumes,abs.(signed_total))
+    return magnitude_total
 end
 
 function _model_mesh_volume(mesh::Mesh,caller::AbstractString)
@@ -10798,22 +10791,23 @@ function _model_explicit_volume_geometry(
     shell_volumes=Float64[]
     comparison_scale=0.0
     for (index,faces) in pairs(shell_faces)
-        shell=m.volumes[t][index]
-        volume,scale=_model_oriented_shell_volume(
-            coordinates,faces,shell,caller)
-        push!(shell_volumes,volume)
-        comparison_scale+=scale
+        comparison_scale+=_model_shell_volumes!(shell_volumes,
+            coordinates,faces,m.volumes[t][index],caller)
     end
     isfinite(comparison_scale) || throw(ArgumentError(
         "$caller: Volume[$t] shell-volume scale is not finite"))
+    # The exterior contains every cavity, so it is the largest shell wherever
+    # the loops list it.
+    exterior_volume,exterior=findmax(shell_volumes)
     cavity_volume=0.0;cavity_correction=0.0
-    for volume in Iterators.drop(shell_volumes,1)
+    for (index,volume) in pairs(shell_volumes)
+        index==exterior && continue
         cavity_volume,cavity_correction=_model_compensated_add(
             cavity_volume,cavity_correction,volume)
     end
-    expected_volume=first(shell_volumes)-cavity_volume
+    expected_volume=exterior_volume-cavity_volume
     expected_volume>0 || throw(ArgumentError(
-        "$caller: Volume[$t] exterior volume $(first(shell_volumes)) is not " *
+        "$caller: Volume[$t] exterior volume $exterior_volume is not " *
         "larger than its total cavity volume " *
         "$cavity_volume"))
     return (surface=output,expected_volume=expected_volume,
