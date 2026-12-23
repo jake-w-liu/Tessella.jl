@@ -1148,6 +1148,11 @@ function _dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
                               reuse_curve_params::Bool=false,surface_forward=nothing)
     endpoint_counts=_dim01_curve_endpoint_counts(m)
     pending=Set{Int}(tag for (dim,tag) in entities if dim==1)
+    # Gmsh meshes the Curves of a compound as one and leaves out the Points between them.
+    for (dim,members) in m.meshing.compounds
+        joined=dim==1 ? filter(in(pending),members) : Int[]
+        length(joined)>1 && @warn "Curves $(join(joined,", ")) of a compound are meshed one by one: joining them is not supported"
+    end
     # Generator::Mesh1D resets every Curve to PENDING before its skip gates.
     done===nothing || filter!(owner->owner[1]!=1,done)
     removed=Set{Tuple{Int,Int32}}()

@@ -1118,6 +1118,34 @@ end
     end
 end
 
+# Gmsh lists what it made, also when that is one solid.
+@testset "occ.addThickSolid returns (dimension, tag) pairs" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.occ.addBox(0,0,0,1,1,1)
+        @test gmsh.model.occ.addThickSolid(1,[1],-0.1) == [(3,2)]
+        @test gmsh.model.occ.getMass(3,2) ≈ 1-0.9*0.8^2
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Curves of a compound are not joined yet, which a mesh must not hide.
+@testset "a compound of curves is reported" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        geo = gmsh.model.geo;mesh = gmsh.model.mesh
+        p = [geo.addPoint(x,0,0,0.3) for x in 0:2];geo.addLine(p[1],p[2]);geo.addLine(p[2],p[3]);geo.synchronize()
+        warned() = (gmsh.logger.start();mesh.generate(1);l = gmsh.logger.get();gmsh.logger.stop();any(contains("compound"),l))
+        mesh.setCompound(1,[1]);@test !warned()
+        mesh.setCompound(1,[1,2]);@test warned()
+    finally
+        gmsh.finalize()
+    end
+end
+
 # The view that a plugin made, or else changed: values of Gmsh 4.15.2.
 @testset "plugin.run returns the tag of its view" begin
     gmsh.initialize()

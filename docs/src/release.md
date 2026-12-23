@@ -72,7 +72,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 
 ## Limits
 
-- Surfaces of a `Compound Surface` must lie in one plane.
+- Surfaces of a `Compound Surface` must lie in one plane. The curves of a
+  `Compound Curve` are meshed one by one, with a warning.
 - Faces with a period or a seam refuse embedded points and curves and
   full-quad recombination.
 - `Mesh.Algorithm` 9 (packing of parallelograms) is refused.

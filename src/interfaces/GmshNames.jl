@@ -593,7 +593,7 @@ module gmsh
             const add_torus = addTorus
             addThruSections(args...; kwargs...) = _forward(API.model.occ.add_thru_sections, 1, (:tag,:makeSolid,:makeRuled,:maxDegree,:continuity,:parametrization,:smoothing,), args, kwargs)
             const add_thru_sections = addThruSections
-            addThickSolid(args...; kwargs...) = _forward(API.model.occ.add_thick_solid, 3, (:tag,), args, kwargs)
+            addThickSolid(args...; kwargs...) = [(3,_forward(API.model.occ.add_thick_solid, 3, (:tag,), args, kwargs))]
             const add_thick_solid = addThickSolid
             extrude(args...; kwargs...) = _forward(API.model.occ.extrude, 4, (:numElements,:heights,:recombine,), args, kwargs)
             revolve(args...; kwargs...) = _forward(API.model.occ.revolve, 8, (:numElements,:heights,:recombine,), args, kwargs)
