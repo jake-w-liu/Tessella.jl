@@ -147,13 +147,72 @@ volume(s, x, y, z, a...) = s == :sphere ? 4π / 3 * a[1]^3 : s == :torus ? 2π^2
         ("a rim pierces a curved wall", (:cone, -0.87, 1, -0.51, 1.33, -1.19, 1.25, 0.69, 0.49), (:cylinder, 0.68, -1.15, -1.39, -0.47, 2.02, 2.34, 0.79), [9, 15, 11, 3]),
         ("a section near a pole", (:sphere, -0.1, 0.2, 0.03, 0.54), (:sphere, 0.03, 0.28, 0.12, 0.61), [5, 8, 4, 3]),
         ("a cap across a torus's seam", (:cylinder, 1.03, -0.31, -0.39, -2.11, 1.04, -0.17, 0.7), (:torus, 0.35, -0.41, -0.45, 0.67, 0.4), [10, 19, 11, 3]),
-        ("a section smaller than a grid cell", (:sphere, -0.329, 0.473, 0.306, 0.324), (:cylinder, 0.303, -0.043, 1.223, 0, 0, -2.284, 0.493), [5, 7, 6, 3]),
+        ("a section smaller than a grid cell", (:cylinder, 0, 0, -1, 0, 0, 2.1, 1), (:sphere, 0.80001 * cos(0.33), 0.80001 * sin(0.33), 0.137, 0.2), [5, 7, 6, 3]),
         ("a seam cut twice by rounding", (:sphere, 0.2838230369643223, -0.45480940761106536, -0.12086629227448342, 0.7710030688039149), (:sphere, 0.044190083181478435, 0.07720273576472347, 0.05920665406285319, 0.48388721292689507), [5, 8, 4, 3]),
         ("a torus touches a cap from outside", (:cone, -2.09, -0.45, -0.5, 3.49, 0, 0, 0.38, 0.71), (:torus, 0.39, 0.36, -0.42, 0.69, 0.32), [5, 9, 8, 3]),
         ("a small region in a torus's corner", (:torus, -0.14, 0.48, -0.31, 0.89, 0.24), (:torus, -0.38, 0.15, -0.08, 0.93, 0.21), [10, 20, 10, 3]))
     out, images = pair(:fragment, a, b)
     @test counts() == n && all(closed, out)
     @test [sum(masses(i)) for i in images] ≈ [volume(a...), volume(b...)] rtol = 3e-7
+end
+
+# A single face divides a solid like the body it bounds. The closed sections of
+# a sheet were read over 2π instead of their own length, and dropped. A circle
+# swept along its normal starts its sections where a cylinder does.
+face_of(shape) = (s = make(shape); occ.synchronize(); f = only(faces(shape[1] == :torus ? "Torus" : "Sphere")); occ.remove([(3, s)]); f)
+pipe(c, axis, r) = only(t for (d, t) in occ.extrude([(1, occ.add_circle(c..., r; zAxis=collect(axis) ./ hypot(axis...)))], axis...) if d == 2)
+@testset "a sheet in a solid: $name" for (name, sheet, solid, n) in (
+        ("sphere in a torus", () -> face_of((:sphere, -0.35, 0.36, 0.2, 0.57)), (:torus, -0.13, 0.37, 0.4, 0.71, 0.21), [4, 6, 4, 2]),
+        ("torus in a cone", () -> face_of((:torus, 0.296, 0.135, 0.37, 0.624, 0.348)), (:cone, 0.309, 1.742, -0.179, 0, -3.152, 0, 0.631, 0.532), [9, 17, 12, 2]),
+        ("pipe in a cylinder", () -> pipe((0.72, -1.45, -0.42), (-2.11, 2.02, 0.78), 0.59), (:cylinder, 0.4, 0.2, -1.19, -1.64, -1.16, 3.13, 0.73), [6, 10, 7, 2]),
+        ("pipe in a cone", () -> pipe((0.31, 1.1, 1.06), (-1.233, -2.26, -1.277), 0.673), (:cone, -0.359, -0.146, 1.793, 0, 0, -2.622, 0.704, 0.647), [9, 15, 8, 2]))
+    fresh()
+    f = sheet(); s = make(solid)
+    area, total = mass(2, f), mass(3, s)
+    out, images = boolean(:fragment, [(2, f)], [(3, s)])
+    @test counts() == n && total ≈ volume(solid...)
+    @test sum(masses(out)) ≈ total rtol = 1e-6
+    @test sum(mass(e...) for e in images[1]) ≈ area rtol = 1e-6
+end
+
+# The box's face runs along the inner edge of the L and on through it. The whole
+# section counted as that edge: the flat L stayed in one piece, and the thick
+# one gave an open shell.
+@testset "an L cut along its inner edge" for (box, parts) in (((1, -1, -1, 3, 4, 2), [2, 1]), ((-1, -1, -1, 2, 4, 2), [1, 2]))
+    function ell()
+        p = [occ.add_point(x, y, 0) for (x, y) in ((0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2))]
+        return occ.add_plane_surface([occ.add_curve_loop([occ.add_line(p[i], p[mod1(i + 1, 6)]) for i in 1:6])])
+    end
+    thick(f) = only(e for e in occ.extrude([(2, f)], 0, 0, 0.5) if e[1] == 3)
+    fresh(); f = ell()
+    _, images = boolean(:fragment, [(2, f)], [(3, occ.add_box(box...))])
+    @test counts() == [15, 20, 8, 1] && sort([mass(e...) for e in images[1]]) ≈ [1, 2]
+    fresh(); l = thick(ell())
+    out, _ = boolean(:fragment, [l], [(3, occ.add_box(box...))])
+    @test counts() == [22, 35, 18, 3] && all(closed, out)
+    for (op, v) in ((:difference, parts[1] / 2), (:intersection, parts[2] / 2), (:union, prod(box[4:6]) + parts[1] / 2))
+        fresh(); l = thick(ell()); b = occ.add_box(box...); occ.synchronize()
+        @test mass(3, A._with_model(m -> M.boolean_volumes!(m, op, l[2], b))) ≈ v
+    end
+end
+
+ellipse(e) = occ.add_plane_surface([occ.add_curve_loop([occ.add_ellipse(e...)])])
+swept(out) = only(t for (d, t) in out if d == 3)
+prism(e, h) = swept(occ.extrude([(2, ellipse(e))], 0, 0, h))
+ring() = swept(occ.revolve([(2, ellipse((0.98, 0, 0, 0.51, 0.37)))], 0, 0, 0, 0, 1, 0, 4.23))
+# Solids swept from an ellipse. A section with an extruded or revolved wall was
+# followed beyond the wall's edge, and a wall closed only round its profile
+# lost the sections that crossed its seam.
+@testset "a swept ellipse: $name" for (name, a, b, n) in (
+        ("two prisms", () -> prism((-0.17, 0.15, -0.03, 0.35, 0.31), 1.97), () -> prism((0.17, 0.19, -0.29, 0.47, 0.31), 1.38), [9, 16, 11, 3]),
+        ("a ring at a box's face", ring, () -> occ.add_box(0.9, -0.2, -0.5, 0.6, 0.9, 1.3), [16, 27, 15, 3]),
+        ("a ring through a box", ring, () -> occ.add_box(-0.2, 0.1, -2, 1.5, 0.5, 2.4), [16, 27, 15, 3]))
+    fresh()
+    operands = [(3, a())], [(3, b())]
+    volumes = [mass(only(x)...) for x in operands]
+    out, images = boolean(:fragment, operands...)
+    @test counts() == n && all(closed, out)
+    @test [sum(masses(i)) for i in images] ≈ volumes rtol = 1e-7
 end
 
 # The section circle passes d from both poles; its start was welded to the seam

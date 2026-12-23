@@ -2210,8 +2210,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                                           scrv=s.curve)
                 spansJ=_brep_trim_section(reps[j],fJ,s.pcB,s.closed,tol;
                                           scrv=s.curve)
-                merged=_brep_intersect_spans(spansI,spansJ,s.closed,tol,
-                                             caller)
+                merged=_brep_intersect_spans(spansI,spansJ,s.closed,s.pcA,tol,caller)
                 isempty(merged) && continue
                 # a traced section running along an operand's own edge is
                 # that edge: the trim cuts it wherever the trace meets the
@@ -2222,9 +2221,13 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                     (merged=_brep_join_spans(merged,tol))
                 s.closed && (merged=_brep_relift_spans(
                     merged,reps[i],fI,s.pcA,reps[j],fJ,s.pcB,tol))
-                push!(sections,(curve=s.curve,closed=s.closed,pcA=s.pcA,
-                                pcB=s.pcB,oi=i,fa=fi,oj=j,fb=fj,
-                                spans=merged))
+                # one record per span: each may run along an operand's edge or not
+                for span in _brep_cut_at_edge_ends(merged,s.curve,reps[i],fI,
+                                                   reps[j],fJ,tol)
+                    push!(sections,(curve=s.curve,closed=s.closed,pcA=s.pcA,
+                                    pcB=s.pcB,oi=i,fa=fi,oj=j,fb=fj,
+                                    spans=[span]))
+                end
             end
         end
     end
@@ -2264,7 +2267,8 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
             efound=0
             for wire in S.faces[k==sec.oi ? sec.fa : sec.fb].wires,
                 (eidx,_,_) in wire
-                if _brep_same_curve3d(sec.curve,S.edges[eidx].curve,tol) ||
+                if (_brep_same_curve3d(sec.curve,S.edges[eidx].curve,tol) &&
+                        _brep_span_on_edge(sec,S.edges[eidx],tol)) ||
                         (sec.curve.kind===:bspline &&
                          _brep_sec_on_edge(sec.curve,sec.spans,
                                            S.edges[eidx],tol))
