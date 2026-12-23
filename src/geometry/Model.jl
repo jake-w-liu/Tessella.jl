@@ -6724,10 +6724,11 @@ function _model_projection_boundary_surface_faces!(
     claimed_faces,mesh_boundary_faces,
     m::GeoModel,mesh,surface::Int,caller::AbstractString;
     face_orders::Union{Nothing,AbstractDict}=nothing)
-    # A surface whose boundary cannot certify a plane — a ruled patch or a
-    # three-sided fill interpolating curved wires — cannot be recovered
-    # through the planar PSLG below; classify it against its generated mesh.
-    _model_surface_plane_admission(m,surface,caller)===nothing &&
+    # A curved surface, or a ruled patch or three-sided fill whose boundary
+    # cannot certify a plane, cannot be recovered through the planar PSLG
+    # below; classify it against its generated mesh.
+    (_surface_type(m,surface) in (:plane,:ruled,:tric) &&
+     _model_surface_plane_admission(m,surface,caller)!==nothing) ||
         return _model_curved_boundary_surface_faces!(
             claimed_faces,mesh_boundary_faces,m,mesh,surface,caller)
     chains=Vector{NTuple{3,Float64}}[]
@@ -9937,7 +9938,10 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         return _recombine3d_fold_surface_part(m,t,
             _model_surface_boundary_writeback!(m,t,output,caller))
     end
-    if _return_surface_production && _mesh_input isa _ModelMeshAuthority
+    # Faces without Curves, such as a whole sphere of a BREP file, are meshed
+    # below. Gmsh leaves them empty as well.
+    if _return_surface_production && _mesh_input isa _ModelMeshAuthority &&
+            !isempty(_gmsh_native_surface_curves(m,t))
         count=_gmsh_native_surface_boundary_count(m,t,_mesh_input)
         # A seam counts twice, so a periodic face needs no three nodes.
         wrapped=_model_occ_curved_surface(m,t) && _gmsh_periodic_face(m,t)
@@ -9953,7 +9957,6 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
     # sides do not match is meshed here as well.
     if _model_occ_curved_surface(m,t) && !(haskey(m.meshing.transfinite_surfaces,t) &&
             _model_transfinite_source_admitted(m,t,_mesh_input,caller))
-        embeds=get(m.embeds,(2,t),NTuple{2,Int}[])
         recombine=_model_surface_recombined(m,t)
         fullquad=recombine && m.meshing.recombine_algo in (2,3)
         recombine && !(m.meshing.recombine_algo in (0,1,2,3)) && throw(ArgumentError(
@@ -9965,11 +9968,11 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         production=if !_gmsh_periodic_face(m,t)
             produce(algorithm,_gmsh_native_occ_surface)
         else
-            # `meshGeneratorPeriodic` takes neither.
-            (fullquad || !isempty(embeds)) && throw(ArgumentError(
-                "$caller: " * (fullquad ? "Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo)" :
-                "embedded entities") * " on curved Surface[$t] require a nonperiodic " *
-                "B-spline or Bezier patch with a boundary wire"))
+            # `meshGeneratorPeriodic` does not take it.
+            fullquad && throw(ArgumentError(
+                "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
+                "on curved Surface[$t] requires a nonperiodic B-spline or Bezier patch " *
+                "with a boundary wire"))
             made=produce(algorithm,_gmsh_native_periodic_surface)
             # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
             # whose Delaunay-family mesh fails isMeshValid is remeshed with
@@ -10784,7 +10787,7 @@ function _model_explicit_volume_geometry(
         triangle_matrix[:,cell].=face
     end
     output=Mesh(coordinate_matrix;tris=triangle_matrix)
-    diagnostic=validate(output)
+    diagnostic=validate(output;touching=true)
     diagnostic.ok || throw(ArgumentError(
         "$caller: explicit Volume[$t] boundary mesh is invalid — " *
         join(diagnostic.messages,"; ")))
@@ -11252,6 +11255,8 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
     has_embedded && !(mesh.coords[:,embedded_rows]==embedded_coordinates &&
         _model_fill_has_embedded(mesh,embedded.points,cover)) && throw(ErrorException(
         "$caller: Volume[$t] lost a cell of an embedded entity"))
+    # The cells of each boundary Surface in the finished Region, certified below.
+    boundary_cells=nothing
     if native_constraints!==nothing
         # The final boundary commits its subdivision write-back: fresh labels
         # through the births high-water, node ownership/parameters, and the
@@ -11261,6 +11266,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             native_constraints,initial_geometry,_mesh_input,
             _native_initial_births,caller;persist=true,cover=has_embedded ? cover : nothing)
         _model_certify_native_volume_constraints(mesh,writeback_constraints,t,caller)
+        boundary_cells=writeback_constraints.outer_faces
         _native_initial_births===nothing || (_native_initial_births.boundary_certified=true)
     end
     for constraint in periodic_surfaces
@@ -11284,9 +11290,11 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         nested_curves=surface_embedded_curves[surface_tag]
         isempty(nested_points) && isempty(nested_curves) && continue
         tet_edges===nothing && (tet_edges=_tet_edge_set(mesh))
-        final_boundary_faces===nothing &&
-            (final_boundary_faces=Set(first(boundary_faces(mesh.tets))))
-        faces=if surface_tag in boundary_surface_set
+        faces=if surface_tag in boundary_surface_set && boundary_cells!==nothing
+            NTuple{3,Int32}[face for (surface,_,face) in boundary_cells if surface==surface_tag]
+        elseif surface_tag in boundary_surface_set
+            final_boundary_faces===nothing &&
+                (final_boundary_faces=Set(first(boundary_faces(mesh.tets))))
             _model_projection_boundary_surface_faces!(
                 Set{NTuple{3,Int32}}(),final_boundary_faces,
                 m,mesh,surface_tag,caller)
@@ -11336,7 +11344,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
     # the vertex-link topology certificate is not proved a second time for a
     # complex that carries it from its fill (a tenth of generate(3) on a box).
     diag=topology_certified && mesh isa Mesh ? validate(mesh;require_tet_topology=false) :
-        validate(mesh)
+        mesh isa Mesh ? validate(mesh;touching=true) : validate(mesh)
     diag.ok || throw(ErrorException("$caller: invalid mesh — "*join(diag.messages,"; ")))
     # Either way the face topology of these tetrahedra is now proved (carried
     # from the fill, or by the full check just above); reversing below keeps it.

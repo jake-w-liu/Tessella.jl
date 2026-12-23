@@ -138,7 +138,8 @@ function _gmsh_native_surface_curves(m::GeoModel,tag::Int)
         for index in eachindex(cycle)
             signed=cycle[index]
             curve=abs(signed)
-            curve in seen && continue
+            # A curve that is a point on the Surface has no Lines.
+            (curve in seen || _curve_type(m,curve)===:degenerate) && continue
             push!(curves,curve);push!(seen,curve)
         end
     end

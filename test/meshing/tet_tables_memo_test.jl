@@ -76,7 +76,7 @@ end
         @test MT.validate(MT.Mesh(coords; tets=tets)).ok
         @test !MT.validate(MT.Mesh(coords; tets=broken)).ok
         # A pinch table changes the question, so the memo is not consulted.
-        @test MT._tet_topology(tets; pinch_link_chi=Dict{Int32,Int}(Int32(1) => 0))[1] isa Bool
+        @test MT._tet_topology(tets; touching=true)[1] isa Bool
     finally
         MT._tet_tables_end!(began)
     end

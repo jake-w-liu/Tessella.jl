@@ -47,7 +47,7 @@ const _CURVE_TYPE_NAMES = Dict{Symbol,String}(
     :line=>"Line", :polyline=>"Line", :circle=>"Circle", :ellipse=>"Ellipse",
     :spline=>"Nurb", :bspline=>"Nurb", :bezier=>"Nurb", :nurbs=>"Nurb",
     :tensor_bezier=>"Bezier", :tensor_bspline=>"BSpline",
-    :boundary_layer=>"BoundaryLayerCurve", :degenerate=>"Unknown")
+    :boundary_layer=>"Boundary layer curve", :degenerate=>"Unknown")
 const _SURFACE_TYPE_NAMES = Dict{Symbol,String}(
     :plane=>"Plane", :ruled=>"Surface", :tric=>"Surface",
     :cylinder=>"Cylinder", :sphere=>"Sphere", :cone=>"Cone",
@@ -1370,11 +1370,11 @@ end
 # vertex. `face` binds the surface record OCC's `setTrimmed` attaches (the
 # first face adopting the edge); the edge's pcurve is looked up in
 # `face.pcurves` at evaluation time.
-function _add_occ_degenerate!(m::GeoModel, p::Int)
+function _add_occ_degenerate!(m::GeoModel, p::Int, t0::Float64=0.0, t1::Float64=_OCC_TWO_PI)
     t=_alloc_tag!(m,1,0,"_add_occ_degenerate!")
     m.curves[t]=(p,p)
     m.curve_types[t]=:degenerate
-    m.curve_geometry[t]=(occ=:degenerate,t0=0.0,t1=_OCC_TWO_PI)
+    m.curve_geometry[t]=(occ=:degenerate,t0=t0,t1=t1)
     return t
 end
 
@@ -5210,7 +5210,20 @@ function _occ_curve_closest(m::GeoModel,g,tag::Int,q::NTuple{3,Float64},
         topt==tmax ?
         _occ_curve_golden(m,g,tag,q,topt-dt,topt-dt/2.0,topt,caller) :
         _occ_curve_golden(m,g,tag,q,topt-dt,topt,topt+dt,caller)
-    return t,_model_curve_point(m,tag,t,caller)
+    # The search compares distances, which leaves the parameter wrong by the
+    # root of the rounding; Newton's method on their derivative removes that.
+    point=_model_curve_point(m,tag,t,caller)
+    for _ in 1:8
+        r=_arc_sub(point,q)
+        d1=_occ_curve_first_der(m,g,tag,t,caller)
+        slope=_dot3(d1,d1)+_dot3(r,_occ_curve_second_der(m,g,tag,t,caller))
+        slope>0.0 || break
+        next=clamp(t-_dot3(r,d1)/slope,tmin,tmax)
+        candidate=_model_curve_point(m,tag,next,caller)
+        next!=t && _occ_modulus(_arc_sub(candidate,q))<_occ_modulus(r) || break
+        t=next;point=candidate
+    end
+    return t,point
 end
 
 # The Moore–Penrose inverse of the 3×3 `[du; dv; 0]` Jacobian that

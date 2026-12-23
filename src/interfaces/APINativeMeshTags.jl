@@ -39,36 +39,49 @@ end
 
 function _native_record_renumber_plan(records,old_tags,new_tags,node::Bool,caller;
         model=nothing)
-    old_values,new_values=_tagged_renumber_lists(old_tags,new_tags,caller,node ? "node" : "element")
-    positions=collect(eachindex(records))
-    if !node && isempty(old_values) && model!==nothing
-        physical=_native_empty_element_physical_owners(model)
-        if !isempty(physical)
-            owners=IdDict{DiscreteEntity,Tuple{Int,Int32}}()
-            for (owner,record) in Model._discrete_mesh_records_model(model)
-                owners[record]=(owner[1],Int32(owner[2]))
-            end
-            # The input records already follow CAD entity order; a stable
-            # physical-first partition keeps each entity's stored objects.
-            sort!(positions;by=i->!(get(owners,records[i],(-1,Int32(-1))) in physical),
-                alg=Base.Sort.MergeSort)
+    label=node ? "node" : "element"
+    old_values,new_values=_tagged_renumber_lists(old_tags,new_tags,caller,label)
+    # Without a list Gmsh numbers first what a file with a part of the mesh has.
+    saved_first=isempty(old_values) && model!==nothing ?
+        _saved_first(model,!iszero(OPTIONS["Mesh.SaveAll"])) : nothing
+    saved=trues(length(records))
+    if saved_first!==nothing
+        owners=IdDict{DiscreteEntity,Tuple{Int,Int32}}()
+        for (owner,record) in Model._discrete_mesh_records_model(model)
+            owners[record]=(owner[1],Int32(owner[2]))
         end
+        map!(record->saved_first(get(owners,record,(-1,Int32(-1)))),saved,records)
     end
     order=UInt64[]
-    for position in positions
-        record=records[position]
-        if node
+    if node
+        for record in records
             append!(order,record.node_tags)
-        else
-            positions=sortperm(record.element_types;by=_native_mesh_element_bucket,
-                alg=Base.Sort.MergeSort)
-            append!(order,record.element_tags[positions])
+        end
+        if !all(saved)
+            # the nodes of the elements of saved entities before the others
+            used=Set{UInt64}()
+            for (record,keep) in zip(records,saved)
+                keep && foreach(cell->union!(used,cell),record.element_nodes)
+            end
+            order=[filter(in(used),order);filter(!in(used),order)]
+        end
+    else
+        # The records follow the order of the CAD entities, and each one keeps
+        # its elements by type.
+        for keep in (true,false), (record,own) in zip(records,saved)
+            own==keep || continue
+            append!(order,record.element_tags[sortperm(record.element_types;
+                by=_native_mesh_element_bucket,alg=Base.Sort.MergeSort)])
         end
     end
-    label=node ? "node" : "element"
-    mapping=_tagged_renumber_mapping(order,old_values,new_values,caller,label)
-    events=_tagged_renumber_mapping_events(order,old_values,new_values,label)
-    return (;mapping,events)
+    first_tag=model===nothing ? 1 :
+        node ? model.meshing.first_node_tag : model.meshing.first_element_tag
+    mapping=_tagged_renumber_mapping(order,old_values,new_values,caller,label,first_tag)
+    events=_tagged_renumber_mapping_events(order,old_values,new_values,label,first_tag)
+    # GModel::renumberMeshVertices first parks every node on the tag after the
+    # last when only a part may be saved, and its counter keeps that tag.
+    parked=node && saved_first!==nothing ? UInt64(first_tag+length(order)) : UInt64(0)
+    return (;mapping,events,parked)
 end
 
 
@@ -82,7 +95,7 @@ function _native_record_renumber_labels_locked!(model,records,old_tags,new_tags,
     views=_native_recombine_views_plan(plan;renumber=true,kind=node ? :node : :element)
     _record_renumber!(records,mapping,node ? "node" : "element")
     node && Model._model_periodic_uid_remap!(model,mapping)
-    maximum_tag=maximum(values(mapping);init=UInt64(0))
+    maximum_tag=max(numbering.parked,maximum(values(mapping);init=UInt64(0)))
     counter=node ? NODE_TAG_MAX : ELEMENT_TAG_MAX
     counter[]=max(counter[],maximum_tag)
     for (kind,message) in numbering.events

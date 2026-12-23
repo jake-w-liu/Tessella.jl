@@ -237,6 +237,6 @@ function _refine_frontal3(mesh::Mesh,background_size::F;
         seg_tag=copy(mesh.seg_tag),tri_tag=copy(mesh.tri_tag),
         tet_tag=isempty(mesh.tet_tag) ? Int32[] : tags[T.alive])
     _single_tet_faces(output.tets)==exterior || error("$caller: exterior boundary changed")
-    audit && !validate(output).ok && error("$caller: invalid replacement mesh")
+    audit && !validate(output;touching=true).ok && error("$caller: invalid replacement mesh")
     return return_numbers ? _GmshDelaunay3Product(output,numbers[T.alive],number,vertices,vertex) : output
 end

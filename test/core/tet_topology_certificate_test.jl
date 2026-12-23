@@ -8,9 +8,9 @@ import Tessella.MeshTypes as MT
 # accept exactly the complexes the audit accepts: valid meshes, their damaged
 # variants and small random complexes are run through both.
 
-function ttc_agree(tets::Matrix{Int32}; pinch=Dict{Int32,Int}())
-    fast = MT._tet_topology_accepts(tets, pinch)
-    slow = first(MT._tet_topology_audit(tets; pinch_link_chi=pinch))
+function ttc_agree(tets::Matrix{Int32})
+    fast = MT._tet_topology_accepts(tets)
+    slow = first(MT._tet_topology_audit(tets))
     return fast == slow, slow
 end
 
@@ -79,14 +79,14 @@ end
     @testset "valid complexes are certified without the audit" begin
         for n in 1:3
             grid = ttc_grid(n)
-            @test MT._tet_topology_accepts(grid, Dict{Int32,Int}())
+            @test MT._tet_topology_accepts(grid)
             @test MT._tet_topology(grid) == (true, "ok")
         end
         for n in 3:9
-            @test MT._tet_topology_accepts(ttc_ring(n), Dict{Int32,Int}())
-            @test MT._tet_topology_accepts(ttc_ring(n)[:, 1:n-1], Dict{Int32,Int}())
+            @test MT._tet_topology_accepts(ttc_ring(n))
+            @test MT._tet_topology_accepts(ttc_ring(n)[:, 1:n-1])
         end
-        @test MT._tet_topology_accepts(reshape(Int32[1, 2, 3, 4], 4, 1), Dict{Int32,Int}())
+        @test MT._tet_topology_accepts(reshape(Int32[1, 2, 3, 4], 4, 1))
     end
 
     @testset "defects are left to the audit, which names them" begin
@@ -96,14 +96,14 @@ end
                 (hcat(single, Int32[1, 2, 3, 5], Int32[1, 2, 3, 6]), "non-manifold link edge"),
                 (hcat(single, Int32[1, 5, 6, 7]), "disconnected link"),
                 (reshape(Int32[1, 2, 3, 3], 4, 1), "repeats a vertex"))
-            @test !MT._tet_topology_accepts(tets, Dict{Int32,Int}())
+            @test !MT._tet_topology_accepts(tets)
             ok, message = MT._tet_topology(tets)
             @test !ok
             @test occursin(reason, message)
         end
         # Labels the tables cannot index are not a verdict.
-        @test !MT._tet_topology_accepts(reshape(Int32[0, 1, 2, 3], 4, 1), Dict{Int32,Int}())
-        @test !MT._tet_topology_accepts(reshape(Int32[1, 2, 3, 10^6], 4, 1), Dict{Int32,Int}())
+        @test !MT._tet_topology_accepts(reshape(Int32[0, 1, 2, 3], 4, 1))
+        @test !MT._tet_topology_accepts(reshape(Int32[1, 2, 3, 10^6], 4, 1))
         @test MT._tet_topology(reshape(Int32[1, 2, 3, 10^6], 4, 1)) == (true, "ok")
     end
 
@@ -138,12 +138,18 @@ end
         @test valid > 0
     end
 
-    @testset "pinched boundary vertices use the caller's expected link" begin
-        grid = ttc_grid(2)
-        for _ in 1:20
-            vertex = Int32(rand(rng, 1:Int(maximum(grid))))
-            same, _ = ttc_agree(grid; pinch=Dict{Int32,Int}(vertex => rand(rng, (-1, 0, 1, 2))))
-            @test same
+    @testset "a boundary that touches itself" begin
+        # a grid without two cubes that meet in a point, or along an edge
+        cube(i, j, k) = 6 * (i + 3 * (j + 3 * k)) .+ (1:6)
+        grid = ttc_grid(3)
+        for (second, touches) in ((cube(1, 1, 1), 1), (cube(1, 1, 0), 2))
+            holed = grid[:, setdiff(axes(grid, 2), cube(0, 0, 0), second)]
+            @test !first(MT._tet_topology(holed))
+            @test MT._tet_topology(holed; touching=true) == (true, "ok")
+            faces = reinterpret(reshape, Int32, first(MT.boundary_faces(holed)))
+            @test count(MT._touching_vertices(faces)) == touches
+            # a defect elsewhere is still one
+            @test !first(MT._tet_topology(hcat(holed, holed[:, end:end]); touching=true))
         end
     end
 

@@ -1,7 +1,21 @@
 const _MODEL_ENTITY_TYPES=("Point","Line","Plane","Volume")
 
+# Whether an entity came from a boundary-layer extrusion. Its place follows from
+# the mesh of the wall, so Gmsh has separate types for it.
+function _model_boundary_layer_entity(m::GeoModel,dimension::Int,tag::Int)
+    layer_point(point)=get(m.meshing.point_bl,point,(false,0))[1]
+    dimension==0 && return layer_point(tag)
+    dimension==1 && return _curve_type(m,tag)===:boundary_layer ||
+        get(m.meshing.extrude_sources,(1,tag),(-1,0))[1]==0 && layer_point(m.curves[tag][2])
+    dimension==2 || return false
+    spec=get(m.meshing.extrude_specs,(2,tag),nothing)
+    return spec isa NamedTuple && get(spec,:type,nothing) in (:boundary_layer,:bl_surface)
+end
+
 # Gmsh `getTypeString` names for the native curve/surface kinds.
 function _model_entity_type_name(m::GeoModel,dimension::Int,tag::Int)
+    _model_boundary_layer_entity(m,dimension,tag) &&
+        return ("Boundary layer point","Boundary layer curve","Boundary layer surface")[dimension+1]
     if dimension==1
         geometry=get(m.curve_geometry,tag,nothing)
         geometry isa NamedTuple && hasproperty(geometry,:native_type) &&

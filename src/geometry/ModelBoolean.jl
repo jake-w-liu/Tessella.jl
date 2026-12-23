@@ -195,10 +195,24 @@ _brep_vperiod(sg::NamedTuple) =
         0.0
     end
 
-# Chart singularity: a sphere pole is one 3-D point for every longitude, so
-# a 3-D vertex match there says nothing about which uv node a curve ends on.
+# Chart singularity: a pole of a sphere or the tip of a cone is one 3-D point
+# for every longitude, so a 3-D vertex match there says nothing about which uv
+# node a curve ends on.
 _brep_uv_singular(sg::NamedTuple,uv,tol) =
-    sg.occ===:sphere && abs(abs(uv[2])-π/2)<=tol
+    sg.occ===:sphere ? abs(abs(uv[2])-π/2)<=tol :
+    sg.occ===:cone && _brep_cone_radius(sg,uv[2])<=tol
+
+# The radius of a cone at the slant length v from its first rim.
+_brep_cone_radius(sg::NamedTuple,v)=(k=(sg.r2-sg.r1)/sg.height;sg.r1+v*k/sqrt(1+k*k))
+
+# The points of a surface where its chart is singular.
+function _brep_chart_poles(sg::NamedTuple)
+    sg.occ===:sphere &&
+        return [_b3add(sg.center,_b3mul(_b3unit(sg.axis),s*sg.radius)) for s in (1.0,-1.0)]
+    sg.occ===:cone && min(sg.r1,sg.r2)<=_BREP_TOL &&
+        return [_b3add(sg.center,_b3mul(sg.axis,sg.r1<sg.r2 ? 0.0 : Float64(sg.height)))]
+    return NTuple{3,Float64}[]
+end
 
 # ── pcurve evaluation ────────────────────────────────────────────────────────
 
@@ -2200,8 +2214,7 @@ function _brep_fit_section_pcs(sg,sgB,fld2,refine,grd,verts,closed,
             # singular partner chart (pole/apex): at a sphere pole the
             # Gram determinant is a rounding residue, and its 1e15 slope
             # held a section through the poles off its fit
-            if !(det>eps()*a*c) ||
-                    (sgB.occ===:sphere && abs(abs(ptb[i][2])-π/2)<=1e-7)
+            if !(det>eps()*a*c) || _brep_uv_singular(sgB,ptb[i],1e-7)
                 duvB[i]=(NaN,NaN);continue
             end
             r1=_b3dot(V,bu);r2=_b3dot(V,bv)
@@ -2479,15 +2492,14 @@ function _brep_msq_clip(ts,sgB,refine,comps,ftol,uper,vper)
 end
 
 # A section through a pole of a partner sphere (a ball centred on a
-# cylinder wall) has no pcurve on the sphere's chart across the pole:
-# the longitude jumps by π there. End the traced chains at the poles, as
-# OpenCASCADE does, so each piece keeps one longitude up to the pole.
+# cylinder wall) or through the tip of a partner cone has no pcurve on that
+# chart across the pole: the longitude jumps there. End the traced chains at
+# the poles, as OpenCASCADE does, so each piece keeps one longitude up to the pole.
 function _brep_msq_pole_split(ts,sgB,comps,ftol,uper)
-    sgB.occ===:sphere || return comps
+    poles=_brep_chart_poles(sgB)
+    isempty(poles) && return comps
     fldT,_=_brep_partner_field(ts)
-    ax=_b3unit(sgB.axis)
-    for sgn in (1.0,-1.0)
-        P=_b3add(sgB.center,_b3mul(ax,sgn*sgB.radius))
+    for P in poles
         abs(fldT(P))<=100ftol || continue
         uvP=_brep_surface_uv(ts,P)
         # the traced vertex nearest the pole, over every chain
@@ -2670,12 +2682,12 @@ function _brep_ring_from(verts,refine,h,uper,vper,span,jump)
     return NTuple{2,Float64}[q;[verts[mod1(i+drop+j,n)] for j in 1:n-1];q]
 end
 
-# A fitted chain that ends on a pole of a partner sphere takes the
+# A fitted chain that ends on a pole of a partner sphere or cone takes the
 # longitude of its approach there (the chart is singular at the pole).
 function _brep_pole_longitude!(ptb,sgB)
-    sgB.occ===:sphere && length(ptb)>=2 || return ptb
+    length(ptb)>=2 || return ptb
     for (i,j) in ((1,2),(length(ptb),length(ptb)-1))
-        abs(abs(ptb[i][2])-π/2)<=1e-7 || continue
+        _brep_uv_singular(sgB,ptb[i],1e-7) || continue
         ptb[i]=(ptb[j][1],ptb[i][2])
     end
     return ptb
@@ -3074,6 +3086,8 @@ function _brep_sec_plane_cone(pl,cn,plane_is_a,caller)
                  pcA=plane_is_a ? pc_pl : pc_cn,
                  pcB=plane_is_a ? pc_cn : pc_pl)]
     end
+    rulings=_brep_sec_cone_rulings(pl,cn,plane_is_a)
+    rulings===nothing || return rulings
     # non-axial section — a conic, parametrized in closed form on the cone
     # chart; the level-set tracer remains the fallback
     exact=_brep_sec_cone_conic(pl,cn,plane_is_a,caller)
@@ -3235,6 +3249,37 @@ function _brep_sec_spiric(pl,to,plane_is_a,caller)
             sec===nothing && return nothing
             push!(out,sec)
         end
+    end
+    return out
+end
+
+# A plane through the apex of a cone meets it in two of its rulings, in one
+# where it touches the cone, and otherwise in the apex alone. It crosses both
+# rims at the same angles, so the rim distances of the two centres from it are
+# in the ratio of the radii. `nothing` for any other plane.
+function _brep_sec_cone_rulings(pl,cn,plane_is_a)
+    top=_b3add(cn.center,_b3mul(cn.axis,cn.height))
+    d1=_b3dot(_b3(cn.center,pl.center),pl.axis)
+    d2=_b3dot(_b3(top,pl.center),pl.axis)
+    r=max(cn.r1,cn.r2)
+    abs(d1*cn.r2-d2*cn.r1)<=_BREP_TOL*r || return nothing
+    c,d=cn.r1>=cn.r2 ? (cn.center,d1) : (top,d2)   # the larger rim
+    m=_b3(pl.axis,_b3mul(cn.axis,_b3dot(pl.axis,cn.axis)))
+    amp=_b3norm(m);m=_b3mul(m,1/amp);dist=-d/amp
+    out=NamedTuple[]
+    abs(dist)>r+_BREP_TOL && return out
+    h2=_brep_tangent_disc(4*(r*r-dist*dist),1.0,r,
+        16*_brep_position_eps(max(maximum(abs,pl.center),maximum(abs,c),r)))/4
+    w=sqrt(max(0.0,h2));off=_b3cross(m,cn.axis)
+    for sgn in (w<=_BREP_TOL ? (1.0,) : (1.0,-1.0))
+        e=_b3mul(_b3add(_b3mul(m,dist),_b3mul(off,sgn*w)),1/r)
+        o=_b3add(cn.center,_b3mul(e,cn.r1))
+        dir=_b3unit(_b3(_b3add(top,_b3mul(e,cn.r2)),o))
+        u=_brep_surface_uv(cn,_b3add(c,_b3mul(e,r)))[1]
+        pc_pl=_brep_pc_line_on_plane(pl,o,dir)
+        pc_cn=(lin2d=((u,0.0),(0.0,1.0)),)
+        push!(out,(curve=(kind=:line,o=o,d=dir),closed=false,
+                   pcA=plane_is_a ? pc_pl : pc_cn,pcB=plane_is_a ? pc_cn : pc_pl))
     end
     return out
 end
@@ -4651,19 +4696,25 @@ function _brep_line_surface(sg,curve)
         dp=_b3(d,_b3mul(sg.axis,da));rp=_b3(rel,_b3mul(sg.axis,oa))
         if sg.occ===:cylinder
             A=_b3dot(dp,dp);B=2*_b3dot(dp,rp);C=_b3dot(rp,rp)-sg.radius^2
-        else
-            k=(sg.r2-sg.r1)/sg.height
-            A=_b3dot(dp,dp)-(k*da)^2
-            B=2*(_b3dot(dp,rp)-k*k*oa*da-k*sg.r1*da)
-            C=_b3dot(rp,rp)-(sg.r1+k*oa)^2
+            abs(A)<_BREP_TOL && return Float64[]
+            disc=_brep_tangent_disc(B*B-4A*C,A,sg.radius,
+                16*_brep_position_eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius)))
+            disc<0 && return Float64[]
+            sq=sqrt(max(0.0,disc))
+            return [(-B+sq)/(2A),(-B-sq)/(2A)]
         end
-        abs(A)<_BREP_TOL && return Float64[]
+        k=(sg.r2-sg.r1)/sg.height
+        A=_b3dot(dp,dp)-(k*da)^2
+        B=2*(_b3dot(dp,rp)-k*k*oa*da-k*sg.r1*da)
+        C=_b3dot(rp,rp)-(sg.r1+k*oa)^2
         disc=B*B-4A*C
-        sg.occ===:cylinder && (disc=_brep_tangent_disc(disc,A,sg.radius,
-            16*_brep_position_eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius))))
         disc<0 && return Float64[]
-        sq=sqrt(max(0.0,disc))
-        return [(-B+sq)/(2A),(-B-sq)/(2A)]
+        # Parallel to a ruling the square term vanishes and one crossing is
+        # left. Next to that the second one is far away, and the first is
+        # taken from C, where nothing cancels.
+        q=-(B+copysign(sqrt(disc),B))/2
+        abs(A)<_BREP_TOL && return abs(q)<_BREP_TOL ? Float64[] : [C/q]
+        return q==0 ? [0.0] : [C/q,q/A]
     elseif sg.occ===:sphere
         rel=_b3(o,sg.center)
         A=_b3dot(d,d);B=2*_b3dot(d,rel);C=_b3dot(rel,rel)-sg.radius^2
@@ -8740,6 +8791,32 @@ end
 
 # ── result materialization ──────────────────────────────────────────────────
 
+# Embed in the new Surface `st` the edges and vertices of other operands that
+# lie inside it, as OpenCASCADE keeps them as internal ones. `curve_of` gives
+# the Curve of an arc, `vertices` are the Points of the result; a vertex that is
+# none of them becomes a new Point.
+function _brep_embed_contacts!(m,st,spec,points,curve_of,vertices,tol3)
+    inner=NTuple{2,Int}[]
+    for ar in get(spec,:emb,())
+        c=curve_of(ar)
+        c==0 || (1,c) in inner || push!(inner,(1,c))
+    end
+    ends=[m.points[p] for (_,c) in inner for p in m.curves[c]]
+    for P in get(spec,:inner,())
+        any(q->_b3dist(P,q)<tol3,ends) && continue
+        k=findfirst(p->_b3dist(P,m.points[p])<tol3,vertices)
+        if k===nothing
+            p=_add_occ_point!(m,P);push!(points,p)
+            delete!(m.point_size,p);delete!(m.point_w,p)
+        else
+            p=vertices[k]
+        end
+        (0,p) in inner || push!(inner,(0,p))
+    end
+    isempty(inner) || append!(get!(Vector{NTuple{2,Int}},m.embeds,(2,st)),inner)
+    return nothing
+end
+
 function _brep_vertex_eval(crv,t)
     crv.kind===:degenerate && return crv.xyz
     return _brep_curve_eval(crv,t)
@@ -8773,42 +8850,83 @@ _brep_spec_rep(kept,fis) =
     _brep_vertex_eval(kept[fis[1]].wires[1][1].crv,
                       kept[fis[1]].wires[1][1].vt0)
 
-# OpenCASCADE's vertex/face interference: a vertex of one operand inside a
-# plane face of another (the pole of a sphere resting on a box) becomes an
-# internal vertex of that face, and the face's solid a modified shape, which
-# fuse and fragments rebind under fresh tags (Gmsh 4.15.2: the box of
-# `fuse(box, resting sphere)` comes back as volume 3 with faces 8 to 13). A
-# cut leaves the object as it is (`modify=false`). Faces of coincident
-# planes are imprinted by their own pass and need nothing from here.
-# Returns the contact points by (operand, face): a rebuilt face embeds them,
-# so that the two surface meshes share the node where they touch (a cavity
-# touching its box is no valid boundary for the volume mesh otherwise).
-function _brep_vertex_face_touch!(touched,solids,coinc,tol;modify=true)
-    inset=1.0e-6
-    N=length(solids)
+# OpenCASCADE's interferences of a vertex of one operand with an edge or a face
+# of another: the pole of a sphere resting on a box, the tip of a cone on a
+# wall, the corner of a rectangle on a cylinder. An edge is split there. A face
+# gets the vertex as an internal one, so that the meshes of both share the node.
+# Either way the operand is modified: the box of `fuse(box, resting sphere)`
+# comes back from Gmsh 4.15.2 as volume 3 with faces 8 to 13. Coincident faces
+# imprint their own vertices on each other. Returns the points inside faces by
+# (operand, face).
+function _brep_vertex_contacts!(touched,esplits,solids,coinc,tol)
     contacts=Dict{Tuple{Int,Int},Vector{NTuple{3,Float64}}}()
-    for i in 1:N, j in 1:N
-        i==j && continue
-        for e in solids[i].edges, t in (e.t0,e.t1)
-            P=_brep_vertex_eval(e.curve,t)
-            for (fj,f) in enumerate(solids[j].faces)
-                f.sg.occ===:plane || continue
-                abs(_b3dot(_b3(P,f.sg.center),f.sg.axis))<=tol || continue
-                any(c->(c[1]==i && c[3]==j && c[4]==fj) ||
-                       (c[1]==j && c[2]==fj && c[3]==i),coinc) && continue
-                uv=_brep_surface_uv(f.sg,P)
-                all(d->_brep_uv_in_face(solids[j].edges,f,
-                        (uv[1]+d[1],uv[2]+d[2]),tol),
-                    ((0.0,0.0),(inset,0.0),(-inset,0.0),(0.0,inset),
-                     (0.0,-inset))) || continue
-                modify && (touched[j]=true)
-                known=get!(Vector{NTuple{3,Float64}},contacts,(j,fj))
-                any(q->_b3dist(q,P)<=_occ_confusion(),known) || push!(known,P)
-                break
-            end
+    corners(S,f)=(_brep_vertex_eval(S.edges[e].curve,t) for w in f.wires
+        for (e,_,_) in w for t in (S.edges[e].t0,S.edges[e].t1))
+    for i in eachindex(solids), P in solids[i].pts, (j,S) in enumerate(solids)
+        (i==j || any(q->_b3dist(P,q)<=tol,S.pts)) && continue
+        on_edge=false
+        for (eidx,e) in enumerate(S.edges)
+            t=_brep_edge_param_at(e,P,tol)
+            t===nothing && continue
+            on_edge=touched[j]=true
+            push!(get!(Vector{Float64},esplits[j],eidx),t)
+        end
+        on_edge && continue
+        for (fj,f) in enumerate(S.faces)
+            _brep_point_inside_face(S,f,P,tol) || continue
+            any(coinc) do (a,fa,b,fb)
+                fi=(a,b,fb)==(i,j,fj) ? fa : (b,a,fa)==(i,j,fj) ? fb : 0
+                fi!=0 && any(q->_b3dist(P,q)<=tol,corners(solids[i],solids[i].faces[fi]))
+            end && continue
+            touched[j]=true
+            push!(get!(Vector{NTuple{3,Float64}},contacts,(j,fj)),P)
         end
     end
     return contacts
+end
+
+# How far from a tangent contact the rounding of positions lets it be found.
+const _BREP_TANGENT_REACH=1e-7
+
+_brep_on_surface(sg,P,tol)=_b3dist(_brep_surface_eval(sg,_brep_surface_uv(sg,P)...),P)<=tol
+
+# The parameter of the point P inside the edge `e`, or `nothing`.
+function _brep_edge_param_at(e,P,tol)
+    e.curve.kind===:degenerate && return nothing
+    lo,hi=minmax(e.t0,e.t1)
+    if e.curve.kind===:bspline
+        box=_brep_curve_box(e.curve,lo,hi)
+        box===nothing || all(k->box[1][k]-10tol<=P[k]<=box[2][k]+10tol,1:3) || return nothing
+    end
+    t=_brep_curve_param(e.curve,P,(lo+hi)/2)
+    ptol=tol*max(1.0,abs(lo),abs(hi))
+    (t===nothing || !(lo+ptol<t<hi-ptol)) && return nothing
+    return _b3dist(_brep_curve_eval(e.curve,t),P)<=(e.curve.kind===:bspline ? 10tol : tol) ? t : nothing
+end
+
+# Is P a point of the face `f` of S, clear of its edges?
+function _brep_point_inside_face(S,f,P,tol)
+    sg=f.sg
+    if _model_nurbs_surface(sg) && all(>(0.0),sg.patch.surface.weights)
+        # the patch lies in the box of its poles; the projection is dear
+        poles=sg.patch.surface.controls
+        all(k->minimum(p[k] for p in poles)-10tol<=P[k]<=maximum(p[k] for p in poles)+10tol,1:3) ||
+            return false
+    end
+    _brep_on_surface(sg,P,tol) || return false
+    uv=_brep_surface_uv(sg,P)
+    _brep_uv_singular(sg,uv,1e-9) && return false
+    uv=_brep_wrap_uv(uv,S.edges,f);inset=1.0e-6
+    return all(((0.0,0.0),(inset,0.0),(-inset,0.0),(0.0,inset),(0.0,-inset))) do d
+        _brep_uv_in_face(S.edges,f,(uv[1]+d[1],uv[2]+d[2]),tol)
+    end
+end
+
+# Is the chart point `uv` inside the face piece `spec`, clear of its wires?
+function _brep_spec_holds(spec,uv,tol)
+    _occ_spec_in_uv(spec,uv[1],uv[2],tol) || return false
+    return !any(ar->ar.crv.kind!==:degenerate && _brep_pc_near(ar.pc,ar.t0,ar.t1,uv,20tol),
+                Iterators.flatten(spec.wires))
 end
 
 # Whether the 3-D point P lies on the boundary of the solid view `solid`:
@@ -9141,11 +9259,7 @@ function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
             crv=e.curve
             local c
             if crv.kind===:degenerate
-                c=_add_occ_degenerate!(m,ptag[va])
-                # a pole edge cut by sections keeps its own longitude span
-                (e.t0==0.0 && e.t1==_OCC_TWO_PI) ||
-                    (m.curve_geometry[c]=merge(m.curve_geometry[c],
-                                               (t0=e.t0,t1=e.t1)))
+                c=_add_occ_degenerate!(m,ptag[va],e.t0,e.t1)
             elseif crv.kind===:line
                 c=_alloc_tag!(m,1,0,caller)
                 m.curves[c]=(ptag[va],ptag[vb])
@@ -9531,6 +9645,23 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             _brep_record_piece_vertices!(vfix,ei,spec,ar,res_edges[ei].curve)
         end
     end
+    # the operands that stay: new edges end in their vertices, and new faces
+    # hold their edges
+    stays=[_brep_extract(m,tags[p.pseudo],caller) for p in pieces if p.pseudo!=0]
+    kept_curves=Set{Int}(c for rep in stays for c in rep.ctags)
+    # the edges of other operands that lie inside the emitted faces
+    for (fi,spec) in enumerate(kept)
+        emit[fi] || continue
+        for ar in get(spec,:emb,())
+            (haskey(reuse_ctag,ar.key) || haskey(emap,ar.key)) && continue
+            if ar.key[1]===:e && ar.key[2] in kept_curves
+                reuse_ctag[ar.key]=ar.key[2]
+                continue
+            end
+            push!(res_edges,(curve=ar.crv,t0=ar.vt0,t1=ar.vt1))
+            emap[ar.key]=length(res_edges)
+        end
+    end
     edge_verts=Vector{Tuple{Int,Int}}(undef,length(res_edges))
     for (ei,e) in enumerate(res_edges)
         fx=get(vfix,ei,nothing)
@@ -9562,7 +9693,9 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     pieces_out=Vector{NamedTuple}(undef,length(pieces))
     try
         # a new curve that ends at a vertex of a preserved operand ends in its Point
-        kept_points=sort!(unique!(Int[p for c in values(reuse_ctag) for p in m.curves[c]]))
+        kept_points=sort!(unique!(vcat(
+            Int[p for c in values(reuse_ctag) for p in m.curves[c]],
+            Int[p for rep in stays for p in rep.ptags])))
         ptag=Vector{Int}(undef,length(res_verts))
         for (i,p) in enumerate(res_verts)
             own=findfirst(q->_b3dist(m.points[q],p)<tol3,kept_points)
@@ -9585,11 +9718,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             crv=e.curve
             local c
             if crv.kind===:degenerate
-                c=_add_occ_degenerate!(m,ptag[va])
-                # a pole edge cut by sections keeps its own longitude span
-                (e.t0==0.0 && e.t1==_OCC_TWO_PI) ||
-                    (m.curve_geometry[c]=merge(m.curve_geometry[c],
-                                               (t0=e.t0,t1=e.t1)))
+                c=_add_occ_degenerate!(m,ptag[va],e.t0,e.t1)
             elseif crv.kind===:line
                 c=_alloc_tag!(m,1,0,caller)
                 m.curves[c]=(ptag[va],ptag[vb])
@@ -9673,31 +9802,9 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                 ar.crv.kind===:degenerate &&
                     _occ_bind_degenerate!(m,c,face)
             end
-            # Contact points of another operand's vertices: the result
-            # vertex there when the result has one, else the point of the
-            # operand that stays as it is. Only a contact inside one
-            # result solid is embedded (a cavity touching the outer shell:
-            # its boundary is no valid triangulation unless both surface
-            # meshes have the node). Two solids touching in a point mesh
-            # apart, each with its own node there; sharing it, as Gmsh
-            # does, is refused by the merged-mesh manifold check.
-            for P in get(spec,:inner,())
-                at(ar)=_b3dist(P,_brep_vertex_eval(ar.crv,ar.vt0))<tol3 ||
-                       _b3dist(P,_brep_vertex_eval(ar.crv,ar.vt1))<tol3
-                any(p->p.pseudo==0 && any(cf->fi in cf,p.comps) &&
-                       any(cf->any(fk->fk!=fi && any(w->any(at,w),
-                           kept[fk].wires),cf),p.comps),pieces) || continue
-                vi=findfirst(q->_b3dist(P,q)<tol3,res_verts)
-                pt=vi===nothing ? 0 : ptag[vi]
-                if pt==0
-                    for (tag,q) in m.points
-                        _b3dist(P,q)<tol3 && (pt==0 || tag<pt) && (pt=tag)
-                    end
-                end
-                pt==0 && continue
-                inner=get!(Vector{NTuple{2,Int}},m.embeds,(2,st))
-                (0,pt) in inner || push!(inner,(0,pt))
-            end
+            _brep_embed_contacts!(m,st,spec,points,
+                ar->haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] : ctag[emap[ar.key]],
+                [ptag;kept_points],tol3)
         end
         # shells per piece component — the shell entry sign is the spec's use
         # sign for this piece's cell

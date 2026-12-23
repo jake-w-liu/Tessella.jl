@@ -303,16 +303,55 @@ end
                     by=i->result.node_parameters[i][1])
         @test all(i->get(count,minmax(nodes[i],nodes[i+1]),0)==2,1:length(nodes)-1)
     end
-    # Full-quad modes and embedded entities need a face without period or seam.
+    # Full-quad modes need a face without period or seam.
     m=cylinder(;angle=1.);t=face(m,:cylinder)
     M.set_recombine!(m,2,t)
     for mode in (2,3,4)
         m.meshing.recombine_algo=mode
         @test_throws r"Mesh.RecombinationAlgorithm" M.mesh_model_surface(m,t)
     end
-    m=cylinder(;angle=1.)
-    m.embeds[(2,t)]=[(0,1)]
-    @test_throws r"embedded" M.mesh_model_surface(m,t)
+end
+
+# `meshGeneratorPeriodic` keeps the points and curves embedded in a closed face.
+# Nodes and triangles of the face are those of Gmsh 4.15.2.
+@testset "embedded points and curves on closed faces" begin
+    G=Tessella.gmsh
+    cone(a,z)=((1-0.3z)*cos(a),(1-0.3z)*sin(a),z)
+    ring=1.5+0.5cos(1)
+    solids=(cylinder=o->o.addCylinder(0,0,0,0,0,2,1,1),sphere=o->o.addSphere(0,0,0,1,1),
+        cone=o->o.addCone(0,0,0,0,0,2,1,0.4,1),torus=o->o.addTorus(0,0,0,1.5,0.5,1))
+    point(p)=o->(0,o.addPoint(p...))
+    line(p,q)=o->(1,o.addLine(o.addPoint(p...),o.addPoint(q...)))
+    arc(z,r)=o->(1,o.addCircle(0,0,z,r,-1,0.8,2.1))
+    for (kind,embedded,counts) in (
+            (:cylinder,point((cos(1.3),sin(1.3),0.9)),((150,356),(160,376),(148,352))),
+            (:cylinder,arc(1.1,1),((145,356),(160,386),(149,364))),
+            (:sphere,arc(0.6,0.8),((182,394),(208,446),(195,420))),
+            (:cone,line(cone(2.,0.5),cone(2.,1.5)),((112,276),(120,292),(116,284))),
+            (:torus,point((ring*cos(2),ring*sin(2),0.5sin(1))),((381,868),(375,856),(348,802)))),
+        (algorithm,count) in zip((1,5,6),counts)
+        G.initialize()
+        try
+            G.option.setNumber("General.Terminal",0)
+            occ=G.model.occ
+            solids[kind](occ)
+            d,t=embedded(occ)
+            occ.synchronize()
+            G.option.setNumber("Mesh.MeshSizeMax",0.3)
+            G.option.setNumber("Mesh.Algorithm",algorithm)
+            G.model.mesh.embed(d,[t],2,1)
+            G.model.mesh.generate(3)
+            _,cells,rows=G.model.mesh.getElements(2,1)
+            @test (length(G.model.mesh.getNodes(2,1)[1]),length(only(cells)))==count
+            triangles=reshape(only(rows),3,:)
+            sides=Set(minmax(c[i],c[mod1(i+1,3)]) for c in eachcol(triangles) for i in 1:3)
+            @test d==0 ? only(G.model.mesh.getNodes(0,t)[1]) in triangles :
+                all(c->minmax(c...) in sides,eachcol(reshape(only(G.model.mesh.getElements(1,t)[3]),2,:)))
+            @test sum(G.model.mesh.getElementQualities(only(G.model.mesh.getElements(3,1)[2]),"volume"))>0
+        finally
+            G.finalize()
+        end
+    end
 end
 
 # recombineIntoQuads runs RelocateVertices, the two-quad and diamond passes and

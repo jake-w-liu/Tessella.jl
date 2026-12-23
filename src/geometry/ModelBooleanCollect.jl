@@ -51,12 +51,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
             end
         end
     end
-    # The faces beside a sheet are written without inner vertices
-    # (`_occ_mixed_materialize!`): only solids alone record their contacts.
-    contacts=mixed ? Dict{Tuple{Int,Int},Vector{NTuple{3,Float64}}}() :
-        _brep_vertex_face_touch!(touched,solids,coinc,tol;
-            modify=!(op===:difference || op===:intersection))
-    !mixed && op===:fragments && _brep_vertex_vertex_touch!(touched,solids,tol)
+    !mixed && op in (:fragments,:union) && _brep_vertex_vertex_touch!(touched,solids,tol)
     # operand edges piercing other operands' faces split those edges
     esplits=[Dict{Int,Vector{Float64}}() for _ in 1:N]
     for i in 1:N
@@ -64,27 +59,26 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
         for (eidx,e) in enumerate(Si.edges)
             e.curve.kind===:degenerate && continue
             ps=Float64[]
-            for j in 1:N
+            ends=(_brep_curve_eval(e.curve,e.t0),_brep_curve_eval(e.curve,e.t1))
+            for j in 1:N, of in solids[j].faces
                 j==i && continue
-                for of in solids[j].faces
-                    append!(ps,_brep_edge_face_params(solids[j],e,of,tol))
+                for t in _brep_edge_face_params(solids[j],e,of,tol)
+                    q=_brep_curve_eval(e.curve,t)
+                    near=argmin(_b3dist(q,p) for p in ends);gap=_b3dist(q,ends[near])
+                    # An edge that only ends on the other operand (the seam of
+                    # a sphere resting on a box by its pole) is not split, and
+                    # its solid not modified by that.
+                    gap>_occ_confusion() && (touched[i]=true)
+                    # A tangent contact at an end is found the root of the
+                    # rounding away from it: that is the vertex.
+                    push!(ps,gap<=_BREP_TANGENT_REACH && _brep_on_surface(of.sg,ends[near],tol) ?
+                        Float64(near==1 ? e.t0 : e.t1) : t)
                 end
             end
-            if !isempty(ps)
-                es[eidx]=sort!(ps)
-                # An edge that only ends on the other operand (the seam of
-                # a sphere resting on a box by its pole) is not split, and
-                # its solid not modified by that.
-                ends=(_brep_curve_eval(e.curve,e.t0),
-                      _brep_curve_eval(e.curve,e.t1))
-                any(t->begin
-                        q=_brep_curve_eval(e.curve,t)
-                        _b3dist(q,ends[1])>_occ_confusion() &&
-                            _b3dist(q,ends[2])>_occ_confusion()
-                    end,ps) && (touched[i]=true)
-            end
+            isempty(ps) || (es[eidx]=sort!(ps))
         end
     end
+    contacts=_brep_vertex_contacts!(touched,esplits,solids,coinc,tol)
     _brep_snap_touch_pierces!(esplits,solids,sections)
     # coincident face pairs imprint each partner's boundary onto the other
     sec_cuts=Dict{Int,Vector{Float64}}()
@@ -415,9 +409,7 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
             !mixed && !isempty(extras[fidx]) && (touched[i]=true)
             regions,arcs,cycles=_brep_face_regions(
                 S,f,i,es,secs_pf[i][fidx],extras[fidx],tol,caller)
-            sheet_arcs=isvol[i] && mixed ?
-                _occ_sheet_cut_arcs(secs_pf[i][fidx],extras[fidx],sec_ops,
-                    solids,isvol,regions,arcs,cycles) : NamedTuple[]
+            inner_arcs=_brep_inner_arcs(secs_pf[i][fidx],extras[fidx],regions,arcs,cycles)
             # the order of the pieces, and where the face builder's path walk
             # starts each of them
             pfirsts=nothing
@@ -548,8 +540,15 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                 isempty(sec_edges) ||
                     (spec=merge(spec,(sev=sec_edges,)))
                 pfirsts===nothing || (spec=merge(spec,(pfirst=pfirsts[ri],)))
-                length(regions)==1 && haskey(contacts,(i,fidx)) &&
-                    (spec=merge(spec,(inner=contacts[(i,fidx)],)))
+                # the vertices and curves of other operands that end inside it
+                holds(uv)=_brep_spec_holds(spec,uv,tol)
+                inner=filter(get(contacts,(i,fidx),NTuple{3,Float64}[])) do Q
+                    holds(_brep_wrap_uv(_brep_surface_uv(f.sg,Q),S.edges,f))
+                end
+                isempty(inner) || (spec=merge(spec,(inner=inner,)))
+                emb=filter(ar->holds(_brep_pc_eval(ar.pc,(ar.t0+ar.t1)/2)),inner_arcs)
+                isempty(emb) || (spec=merge(spec,(emb=emb,)))
+                isempty(inner) && isempty(emb) || (touched[i]=rebuilt[i]=true)
                 # A piece of a sheet that a fuse or a common keeps is a face
                 # of the result, and bounds no solid.
                 if !isvol[i] && (op===:intersection ||
@@ -558,12 +557,6 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                         (uses=Tuple{UInt64,Int}[],sgn=1)))
                     continue
                 end
-                # the curves in which sheets end inside this wall
-                emb=filter(sheet_arcs) do ar
-                    q=_brep_pc_eval(ar.pc,(ar.t0+ar.t1)/2)
-                    _occ_spec_in_uv(spec,q[1],q[2],tol)
-                end
-                isempty(emb) || (spec=merge(spec,(emb=emb,)))
                 push!(kept,spec)
             end
         end

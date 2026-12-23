@@ -1640,7 +1640,8 @@ import ....Model
 using ...API: _with_model,_remove_physical_groups
 using ...API: OPTIONS,_synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
     _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
-    _native_geo_extrude_boundary_layer,_native_geo_copy,_native_geo_remove,_native_geo_edit
+    _native_geo_extrude_boundary_layer,_native_geo_copy,_native_geo_remove,_native_geo_edit,
+    _native_geo_transform,_native_geo_split_curve,_native_geo_compound_curve
 # Gmsh's `addPoint(x, y, z, meshSize=0., tag=-1)` order also works positionally.
 add_point(x,y,z,size=0.0,id=-1;meshSize=size,tag=id)=
     _add_native_geo_point(x,y,z;meshSize,tag)
@@ -1670,6 +1671,17 @@ add_bezier(points,id=-1;tag=id)=_with_model(m->Model._native_geo_kernel_add_cont
 """Declare one Curve of straight segments through the given GEO points."""
 add_polyline(points,id=-1;tag=id)=_with_model(m->Model._native_geo_kernel_add_control_curve!(
     m,points,:line,tag,"API.model.geo.add_polyline"))
+"""
+    add_compound_spline(curveTags, numIntervals=5, tag=-1)
+
+Declare a Catmull-Rom spline through points of the given curves: their end
+points and `numIntervals-1` new points inside each.
+"""
+add_compound_spline(curves,intervals=5,id=-1;numIntervals=intervals,tag=id)=
+    _native_geo_compound_curve(curves,numIntervals,:spline,tag,"API.model.geo.add_compound_spline")
+"""Declare a B-spline with the control points that `add_compound_spline` takes from the curves."""
+add_compound_bspline(curves,intervals=20,id=-1;numIntervals=intervals,tag=id)=
+    _native_geo_compound_curve(curves,numIntervals,:bspline,tag,"API.model.geo.add_compound_bspline")
 """Order signed curves into a closed loop, reversing curves when `reorient` is true."""
 add_curve_loop(curves,id=-1,orient=false;tag=id,reorient=orient)=
     _add_native_geo_curve_loop(curves;tag,reorient)
@@ -1699,9 +1711,25 @@ set_max_tag(dim,value::Integer)=_with_model(m->Model._native_geo_counter(m,dim,v
 copy(dim_tags)=_native_geo_copy(dim_tags)
 """Remove built-in entities that bound nothing else, with `recursive` also their boundary."""
 remove(dim_tags,recursive=false)=_native_geo_remove(dim_tags,recursive)
+"""Move built-in entities and what bounds them by `(dx,dy,dz)`, then merge what coincides."""
+translate(dim_tags,dx,dy,dz)=_native_geo_transform(dim_tags,
+    Model._affine_translation((dx,dy,dz),"API.model.geo.translate"),"API.model.geo.translate")
+"""Rotate built-in entities by `angle` about the axis `(ax,ay,az)` through `(x,y,z)`."""
+rotate(dim_tags,x,y,z,ax,ay,az,angle)=_native_geo_transform(dim_tags,
+    Model._affine_rotation((ax,ay,az),(x,y,z),angle,"API.model.geo.rotate"),"API.model.geo.rotate")
+"""Scale built-in entities by `a`, `b` and `c` along the axes, about `(x,y,z)`."""
+dilate(dim_tags,x,y,z,a,b,c)=_native_geo_transform(dim_tags,
+    Model._affine_dilation((x,y,z),(a,b,c),"API.model.geo.dilate"),"API.model.geo.dilate")
+"""Mirror built-in entities at the plane `a*x+b*y+c*z+d=0`."""
+mirror(dim_tags,a,b,c,d)=_native_geo_transform(dim_tags,
+    Model._affine_symmetry(a,b,c,d,"API.model.geo.mirror"),"API.model.geo.mirror")
+"""The former name of `mirror`."""
+symmetrize(dim_tags,a,b,c,d)=mirror(dim_tags,a,b,c,d)
+"""Break a line, spline or B-spline at some of its control points. Returns the new curves."""
+split_curve(curve,points)=_native_geo_split_curve(curve,points)
 """Merge coincident built-in points, curves and surfaces."""
-remove_all_duplicates()=_native_geo_edit(m->Model.coherence!(m;
-    remove_degenerated=OPTIONS["Geometry.AutoCoherence"]>1))
+remove_all_duplicates()=(_native_geo_edit(m->Model.coherence!(m;
+    remove_degenerated=OPTIONS["Geometry.AutoCoherence"]>1));nothing)
 synchronize()=_synchronize_native_context()
 """
     extrude(dimTags, dx, dy, dz; numElements=[], heights=[], recombine=false)
@@ -2536,7 +2564,8 @@ function _merge_entity_meshes(parts,caller::AbstractString;
     volume_parts=count(part->ntets(part[2])>0,parts)
     # Flat tetrahedra stay: Gmsh emits them for a sweep in its source's plane.
     diag=validate(merged;require_positive_tets=require_positive_tets,allow_flat_tets=true,
-                  tri_owners=tri_owners,require_tet_topology=volume_parts<=1 && !tet_topology_certified)
+                  tri_owners=tri_owners,require_tet_topology=volume_parts<=1 && !tet_topology_certified,
+                  touching=true)
     if !diag.ok && volume_parts==0 && surface_model!==nothing && node_entities!==nothing
         # Resolve CAD point contacts in each surface's own vertex numbering
         # before checking the merged, entity-local links.
@@ -2553,7 +2582,8 @@ function _merge_entity_meshes(parts,caller::AbstractString;
         first_column=0
         for (_,mesh) in parts
             ntets(mesh)==0 && continue
-            ok,reason=MeshTypes._tet_topology(tets[:,first_column+1:first_column+ntets(mesh)])
+            ok,reason=MeshTypes._tet_topology(
+                tets[:,first_column+1:first_column+ntets(mesh)];touching=true)
             ok || throw(ErrorException("$caller: merged mesh is invalid — non-manifold tet complex: $reason"))
             first_column+=ntets(mesh)
         end

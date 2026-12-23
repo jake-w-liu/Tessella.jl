@@ -2099,40 +2099,25 @@ end
 # Sign convention follows the volume path: cell on the −sign·record-normal
 # side of the face — for a solid face orev=+1 the inside cell takes +1.
 
-# The cut lines a sheet leaves on a solid's face without splitting it: the
-# face's section pieces with a sheet operand, and the sheet edges lying on
-# the face, that no region's wire uses (they end inside the face). Gmsh
-# 4.15.2 keeps them as internal edges of the face, so its mesh conforms to
-# the sheet (baffles.geo: Surface 26 embeds Curve 43). Returned as wire arcs
-# running forward.
-function _occ_sheet_cut_arcs(secs,extras,sec_ops,reps,isvol,regions,arcs,
-                             cycles)
+# The curves of other operands that end inside a face without dividing it: its
+# section pieces, and the edges lying on it, that no region's wire uses. Gmsh
+# 4.15.2 keeps them as internal edges of the face, so that its mesh conforms to
+# the other body (baffles.geo: Surface 26 embeds Curve 43; a box resting on
+# another one by an edge). Returned as wire arcs running forward.
+function _brep_inner_arcs(secs,extras,regions,arcs,cycles)
     out=NamedTuple[]
-    used=Set{Any}()
-    for region in regions, c in region, (k,_) in cycles[c]
-        push!(used,arcs[k].key)
-    end
+    used=Set{Any}(arcs[k].key for region in regions for c in region for (k,_) in cycles[c])
     for sf in secs
         key=(:s,sf.se)
         key in used && continue
-        oi,oj=sec_ops[sf.se]
-        (isvol[oi] && isvol[oj]) && continue
         push!(out,(key=key,fwd=true,pc=sf.pc,t0=sf.span[1],t1=sf.span[2],
                    crv=sf.crv,vt0=sf.span[1],vt1=sf.span[2],neg=false))
     end
     for ex in extras
-        get(ex,:esec,false) || continue
-        key=ex.key
-        key in used && continue
-        sheet=false
-        for (j,r) in enumerate(reps)
-            isvol[j] && continue
-            key[2] in r.ctags && (sheet=true;break)
-        end
-        sheet || continue
+        (get(ex,:esec,false) && !(ex.key in used)) || continue
         neg=get(ex,:neg,false)
         va,vb=neg ? (-ex.t1,-ex.t0) : (ex.t0,ex.t1)
-        push!(out,(key=key,fwd=true,pc=ex.pc,t0=ex.t0,t1=ex.t1,crv=ex.crv,
+        push!(out,(key=ex.key,fwd=true,pc=ex.pc,t0=ex.t0,t1=ex.t1,crv=ex.crv,
                    vt0=va,vt1=vb,neg=neg))
     end
     return out
@@ -2255,6 +2240,7 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
     end
     canon=Dict{Int,Any}();canon_par=Dict{Int,Int}()
     canon_arc=Dict{Int,Any}()
+    rekeyed=Dict{Any,Any}()
     out=NamedTuple[]
     for (si,spec) in enumerate(specs)
         wires=map(enumerate(spec.wires)) do (wi,w)
@@ -2269,6 +2255,7 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
                     return ar
                 end
                 ck==ar.key && return ar
+                rekeyed[ar.key]=ck
                 # The emitted edge materializes the canonical arc's curve
                 # record, so the relabeled arc's pcurve must be re-expressed
                 # in that record's parameter: the partner edge generally has
@@ -2287,7 +2274,12 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         end
         push!(out,merge(spec,(wires=wires,)))
     end
-    return out
+    isempty(rekeyed) && return out
+    # an edge inside a face follows its key
+    return map(out) do spec
+        haskey(spec,:emb) || return spec
+        merge(spec,(emb=[merge(ar,(key=get(rekeyed,ar.key,ar.key),)) for ar in spec.emb],))
+    end
 end
 
 # Re-express a rim arc on the canonical arc's curve record `ca.crv` — the
@@ -2878,6 +2870,16 @@ function _occ_mixed_attach_voids!(pieces,kept,member,touched,scale,tol,caller)
             if !(haskey(voids,k) && isnan(voids[k][1]))]
 end
 
+# The result edges that lie on whole edges of the kept sheet `spec` are its own.
+function _occ_reuse_own_edges!(reuse_ctag,spec,reps)
+    own=reps[spec.oi].ctags
+    for wire in spec.wires, ar in wire
+        key=ar.key
+        key isa Tuple && key[1]===:e && key[2] in own && (reuse_ctag[key]=key[2])
+    end
+    return nothing
+end
+
 # Materialize the mixed Boolean into the scratch model. Returns
 # (pieces, vol_image, faces, face_image):
 #   pieces     — ordered (vtag, srcs, pseudo, cell) — vtag is the sm volume
@@ -3122,6 +3124,20 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         oi=get(spec,:oi,0)
         oi>0 && !isvol[oi] && !touched[oi] && spec.stag==tags[oi]
     end
+    # A sheet that stays as it is keeps its edges and vertices, and the walls
+    # on which it ends use them (Gmsh 4.15.2: a rectangle over half of a box's
+    # section has Curve 14 on the wall x = 4, whose two pieces share it).
+    for fi in free
+        verbatim(fi) && _occ_reuse_own_edges!(reuse_ctag,kept[fi],reps)
+    end
+    for spec in sheet_out
+        verbatim(spec) && _occ_reuse_own_edges!(reuse_ctag,spec,reps)
+    end
+    # the operands that stay: new edges end in their vertices, and new faces
+    # hold their edges
+    stays=Int[i for i in 1:nops if isvol[i] ? any(p->p.pseudo==i,pieces) : !touched[i]]
+    kept_points=sort!(unique!(Int[p for i in stays for p in reps[i].ptags]))
+    kept_curves=Set{Int}(c for i in stays for c in reps[i].ctags)
     # result edge table + 3-D vertex dedupe over everything emitted
     res_edges=NamedTuple[]
     res_verts=NTuple{3,Float64}[]
@@ -3161,6 +3177,17 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                     ar.key[1]===:s && 1<=ar.key[2]<=length(sev)
                 emap_sev[ei]=sev[ar.key[2]]
             end
+        end
+        for ar in get(spec,:emb,())
+            (haskey(reuse_ctag,ar.key) || haskey(emap,ar.key)) && continue
+            if ar.key[1]===:e && ar.key[2] in kept_curves
+                reuse_ctag[ar.key]=ar.key[2]
+                continue
+            end
+            push!(res_edges,(curve=ar.crv,t0=ar.vt0,t1=ar.vt1))
+            emap[ar.key]=length(res_edges)
+            sev!==nothing && ar.key[1]===:s && ar.key[2]<=length(sev) &&
+                (emap_sev[length(res_edges)]=sev[ar.key[2]])
         end
         return nothing
     end
@@ -3308,8 +3335,15 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         for (i,p) in enumerate(res_verts)
             # anchored groups reuse the operand's own endpoint tag so the
             # emitted chain meets the verbatim curve exactly
-            ptag[i]=get(ganch,i,_add_occ_point!(m,p))
-            push!(points,ptag[i])
+            ptag[i]=get(ganch,i,0)
+            ptag[i]==0 || continue
+            own=findfirst(q->_b3dist(m.points[q],p)<tol3,kept_points)
+            if own===nothing
+                ptag[i]=_add_occ_point!(m,p)
+                push!(points,ptag[i])
+            else
+                ptag[i]=kept_points[own]
+            end
         end
         for p in points
             delete!(m.point_size,p)
@@ -3321,7 +3355,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             crv=e.curve
             local c
             if crv.kind===:degenerate
-                c=_add_occ_degenerate!(m,ptag[va])
+                c=_add_occ_degenerate!(m,ptag[va],e.t0,e.t1)
             elseif crv.kind===:line
                 c=_alloc_tag!(m,1,0,caller)
                 m.curves[c]=(ptag[va],ptag[vb])
@@ -3444,23 +3478,9 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             haskey(spec,:store) && (sg=merge(sg,(wstore=wstore,)))
             st=_add_occ_surface!(m,spec.sg.occ,loop_tags,sg)
             push!(surfaces,st)
-            # a sheet's cut line inside the face is an internal edge of it
-            for ar in get(spec,:emb,())
-                c=haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] :
-                    (haskey(emap,ar.key) ? ctag[emap[ar.key]] : 0)
-                # the whole edge of a sheet kept as it was (baffles.geo's
-                # Surface 17 lying on the box's y = 1 face) is its own curve
-                if c==0 && ar.key[1]===:e && haskey(m.curves,ar.key[2])
-                    _,e0,e1=_brep_edge_curve(m,ar.key[2])
-                    lo,hi=minmax(e0,e1)
-                    ptol=tol*max(1.0,abs(lo),abs(hi))
-                    abs(ar.key[3]-lo)<=ptol && abs(ar.key[4]-hi)<=ptol &&
-                        (c=ar.key[2])
-                end
-                c==0 && continue
-                inner=get!(Vector{NTuple{2,Int}},m.embeds,(2,st))
-                (1,c) in inner || push!(inner,(1,c))
-            end
+            _brep_embed_contacts!(m,st,spec,points,
+                ar->haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] : ctag[emap[ar.key]],
+                [ptag;kept_points],tol3)
             face=m.surface_geometry[st]
             for wire in spec.wires, ar in wire
                 c=haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] :

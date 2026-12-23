@@ -626,11 +626,20 @@ function _model_mesh_product(authority::_ModelMeshAuthority,dim::Int,tag::Int;
         # Product rows also list owned vertices with no cell incidence (an
         # AddNodes orphan or a retained predecessor row). They have no
         # connectivity to reorder and drop out through rows=produced below;
-        # only a used row missing its producer binding invalidates the source.
-        for block in blocks,node in block.nodes
-            get(inverse,rows[node],Int32(0))>0 || throw(ArgumentError(
-                "$caller: actual entity $(product.owner) changed without a complete producer row binding"))
+        # only a used corner missing its producer binding invalidates the
+        # source. The middle nodes of a raised order follow the corners.
+        middle=Int32[]
+        for block in blocks
+            corners=_msh_primary_nodes(msh_family(block.msh))
+            for column in axes(block.nodes,2),slot in axes(block.nodes,1)
+                row=rows[block.nodes[slot,column]]
+                get(inverse,row,Int32(0))>0 && continue
+                slot>corners || throw(ArgumentError(
+                    "$caller: actual entity $(product.owner) changed without a complete producer row binding"))
+                push!(middle,row);inverse[row]=Int32(length(produced)+length(middle))
+            end
         end
+        isempty(middle) || (produced=[produced;middle])
         mapping=Int32[get(inverse,row,Int32(0)) for row in rows]
         blocks=ElementBlock[ElementBlock(block.msh,mapping[block.nodes],block.tags)
                             for block in blocks]
