@@ -184,7 +184,7 @@ function _model_import_stage_cad_file(path,options;model=nothing,seed=nothing,
     context.file_name=String(path)
     context.native_context_lc=NATIVE_CONTEXT_LC[]
     context.native_context_forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[]
-    context.option_numbers[("Geometry",0,"Tolerance")]=options["Geometry.Tolerance"]
+    IO._geo_set_options!(context,options)
     # Use the same native CAD import/synchronization as GEO Merge. Keep the
     # CAD kernel outside inference of the ordinary file dispatcher, and load
     # the filename directly without constructing an executable GEO wrapper.
@@ -229,10 +229,7 @@ function _model_import_prepare(path,dimension;legacy=false,abort_on_error=false)
     view_receipt=Ref{Any}(nothing)
     result=if extension==".msh" || extension in IO._HDF_MESH_EXTENSIONS
         GeoExec._geo_stage_mesh_file(path;
-            context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],
-            med_node_groups=!iszero(get(options,"Mesh.MedImportGroupsOfNodes",0.0)),
-            switch_tags=!iszero(get(options,"Mesh.SwitchElementTags",0.0)),
-            ignore_periodicity=!iszero(get(options,"Mesh.IgnorePeriodicity",1.0)))
+            context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],options)
     elseif extension in (".unv",".mesh",".meshb",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
         IO._stage_foreign_mesh_file(path;
             read_unv_groups=!iszero(get(options,"Mesh.ReadGroupsOfElements",1.0)),

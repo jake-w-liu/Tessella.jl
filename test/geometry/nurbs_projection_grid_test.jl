@@ -25,6 +25,17 @@ function _random_surface(next, pu, pv, nu, nv, mode)
     return N.NURBSSurface(pu, pv, knots(nu, pu), knots(nv, pv), controls, weights)
 end
 
+# Horner's scheme for the value and the derivatives, with lists.
+function _reference_polynomial(coefficients, parameter, derivatives)
+    out = [i == 1 ? copy(coefficients[end]) : zeros(length(coefficients[1])) for i in 1:derivatives+1]
+    for coefficient in reverse(coefficients[1:end-1])
+        derivatives >= 2 && (out[3] = out[3] .* parameter .+ out[2] .* 2.0)
+        derivatives >= 1 && (out[2] = out[2] .* parameter .+ out[1])
+        out[1] = out[1] .* parameter .+ coefficient
+    end
+    return out
+end
+
 # The evaluator as it was written first: lists and dictionaries per call.
 function _reference_evaluate(cache, u, v, order)
     M._model_nurbs_cache_prepare!(cache, u, v)
@@ -34,12 +45,12 @@ function _reference_evaluate(cache, u, v, order)
         ((u - cache.centers[1]) * inverse[1], (v - cache.centers[2]) * inverse[2])
     min_parameter, max_parameter = cache.swapped ? reverse(parameter) : parameter
     width = cache.global_rational ? 4 : 3
-    max_values = M._model_nurbs_cache_polynomial(cache.coefficients, max_parameter, order)
+    max_values = _reference_polynomial(cache.coefficients, max_parameter, order)
     min_degree = cache.swapped ? cache.patch.surface.degree_v : cache.patch.surface.degree_u
     homogeneous = Dict{NTuple{2,Int},Vector{Float64}}()
     for b in 0:order
         pieces = Vector{Float64}[max_values[b+1][a*width+1:(a+1)*width] for a in 0:min_degree]
-        min_values = M._model_nurbs_cache_polynomial(pieces, min_parameter, order - b)
+        min_values = _reference_polynomial(pieces, min_parameter, order - b)
         for a in 0:order-b
             homogeneous[a, b] = min_values[a+1]
         end
@@ -123,12 +134,15 @@ const _CASES = ((3, 3, 7, 6, :plain), (2, 3, 6, 7, :plain), (3, 2, 7, 5, :plain)
         M._ModelNURBSProjectionEvaluator(M._ModelNURBSSurface(:bspline, _random_surface(next, 2, 2, 4, 4, :plain))), 0.5, 0.5, 3)
 end
 
+# The tables belong to the control net: a copy of the net has none yet.
+_without_tables(s) = M._ModelNURBSSurface(:bspline, N.NURBSSurface(
+    s.degree_u, s.degree_v, s.knots_u, s.knots_v, copy(s.controls), copy(s.weights)))
+
 @testset "A patch's sample grid is built once and read for every point" begin
     next = _lcg(0x9e3779b97f4a7c15)
     surface = _random_surface(next, 3, 3, 7, 6, :rational)
     patch = M._ModelNURBSSurface(:bspline, surface)
     target(k) = (2.0 + 0.5k, 3.0 - 0.3k, 0.4 + 0.1k)
-    M._model_nurbs_projection_forget!(patch)
     first_results = [M._model_nurbs_projection_cached(patch, target(k)) for k in 0:4]
     grid = only(M._model_nurbs_projection_tables(patch).grids)
     @test size(grid.points) == (length(grid.us), length(grid.vs))
@@ -139,8 +153,8 @@ end
     again = [M._model_nurbs_projection_cached(patch, target(k)) for k in 0:4]
     @test only(M._model_nurbs_projection_tables(patch).grids) === grid
     @test again == first_results
-    M._model_nurbs_projection_forget!(patch)
-    @test [M._model_nurbs_projection_cached(patch, target(k)) for k in 0:4] == first_results
+    rebuilt = _without_tables(surface)
+    @test [M._model_nurbs_projection_cached(rebuilt, target(k)) for k in 0:4] == first_results
     # The projection is a foot: the residual is normal to the patch there.
     for (k, result) in enumerate(first_results)
         point, du, dv = M._model_nurbs_cache_evaluate(M._ModelNURBSProjectionEvaluator(patch), result.uv[1], result.uv[2], 1)
@@ -155,8 +169,7 @@ end
                            copy(surface.controls), copy(surface.weights))
     other_patch = M._ModelNURBSSurface(:bspline, other)
     mixed = M._model_nurbs_projection_cached(other_patch, target(1))
-    M._model_nurbs_projection_forget!(other_patch)
-    @test M._model_nurbs_projection_cached(other_patch, target(1)) == mixed
+    @test M._model_nurbs_projection_cached(_without_tables(other), target(1)) == mixed
     @test mixed != first_results[2]
     # Candidates are kept in one work space per task: a smaller grid after a
     # larger one, and the larger one again, read only their own.
@@ -220,7 +233,6 @@ end
     surface = _random_surface(next, 3, 3, 11, 11, :rational)
     patch = M._ModelNURBSSurface(:bspline, surface)
     targets = [(12 * next() - 1, 12 * next() - 1, 2 * next() - 1) for _ in 1:20]
-    M._model_nurbs_projection_forget!(patch)
     first_results = [M._model_nurbs_projection_cached(patch, t) for t in targets]
     tables = M._model_nurbs_projection_tables(patch)
     @test M._model_nurbs_projection_tables(patch) === tables
@@ -238,10 +250,10 @@ end
     @test same
     @test [M._model_nurbs_projection_cached(patch, t) for t in targets] == first_results
     # Tasks projecting at once onto a patch without tables build them once.
-    M._model_nurbs_projection_forget!(patch)
-    tasks = [Threads.@spawn [M._model_nurbs_projection_cached(patch, t) for t in targets] for _ in 1:4]
+    shared = _without_tables(surface)
+    tasks = [Threads.@spawn [M._model_nurbs_projection_cached(shared, t) for t in targets] for _ in 1:4]
     @test all(fetch(task) == first_results for task in tasks)
-    @test length(M._model_nurbs_projection_tables(patch).grids) == 1
+    @test length(M._model_nurbs_projection_tables(shared).grids) == 1
     probe(p, t) = @allocated M._model_nurbs_projection_cached(p, t)
     probe(patch, targets[1])
     @test maximum(probe(patch, t) for t in targets) <= 4096

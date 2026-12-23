@@ -180,12 +180,7 @@ function _model_merge_prepare(path,extension=_model_import_kind(path);abort_on_e
     view_receipt=Ref{Any}(nothing)
     result=if extension==".msh" || extension in IO._HDF_MESH_EXTENSIONS
         GeoExec._geo_stage_mesh_merge(path,model,seed;
-            context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],
-            med_node_groups=!iszero(get(options,"Mesh.MedImportGroupsOfNodes",0.0)),
-            switch_tags=!iszero(get(options,"Mesh.SwitchElementTags",0.0)),
-            ignore_periodicity=!iszero(get(options,"Mesh.IgnorePeriodicity",1.0)),
-            match_options=Dict(name=>get(options,"Geometry."*name,0.0) for name in
-                ("MatchGeomAndMesh","MatchMeshScaleFactor","MatchMeshTolerance")))
+            context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],options)
     elseif extension in (".unv",".mesh",".meshb",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
         IO._stage_foreign_mesh_merge(path,model,seed;
             read_unv_groups=!iszero(get(options,"Mesh.ReadGroupsOfElements",1.0)),

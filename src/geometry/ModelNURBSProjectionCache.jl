@@ -121,19 +121,6 @@ function _model_nurbs_projection_tables(patch::_ModelNURBSSurface)
     end
 end
 
-# Drop the tables of a patch (tests rebuild them from scratch).
-function _model_nurbs_projection_forget!(patch::_ModelNURBSSurface)
-    net=patch.surface.controls
-    lock(_MODEL_NURBS_PROJECTION_TABLES_LOCK)
-    try
-        bucket=get(_MODEL_NURBS_PROJECTION_TABLES,objectid(net),nothing)
-        bucket===nothing || filter!(tables->tables.net.value!==net,bucket)
-    finally
-        unlock(_MODEL_NURBS_PROJECTION_TABLES_LOCK)
-    end
-    return nothing
-end
-
 # The span evaluator of a projection: the current span's polynomial and the
 # work space of one evaluation (the value and derivative rows in the
 # longer-degree parameter, the homogeneous derivatives `(a,b)` and the
@@ -223,27 +210,6 @@ function _model_nurbs_cache_bohm(poles::Vector{Vector{Float64}},degree::Int,
         end
         remaining-=1
         coefficient*=remaining
-    end
-    return out
-end
-
-function _model_nurbs_cache_polynomial(coefficients,parameter::Float64,derivatives::Int)
-    width=length(coefficients[1])
-    out=Vector{Float64}[copy(coefficients[end])]
-    for _ in 1:derivatives
-        push!(out,zeros(width))
-    end
-    for row in length(coefficients)-1:-1:1
-        coefficient=coefficients[row]
-        # PLib's order-two specialization evaluates the second derivative
-        # before the first derivative and value; it does not rescale afterward.
-        for component in 1:width
-            derivatives>=2 && (out[3][component]=
-                out[3][component]*parameter+out[2][component]*2.0)
-            derivatives>=1 && (out[2][component]=
-                out[2][component]*parameter+out[1][component])
-            out[1][component]=out[1][component]*parameter+coefficient[component]
-        end
     end
     return out
 end
@@ -354,10 +320,8 @@ function _model_nurbs_cache_prepare!(cache::_ModelNURBSProjectionEvaluator,u::Fl
 end
 
 # Value and derivatives up to `order` at `(u,v)`, from the polynomial of the
-# current span. The arithmetic is `_model_nurbs_cache_polynomial`'s, operation
-# for operation (PLib's Horner scheme, which updates the second derivative
-# before the first and the value), in fixed work space instead of new lists:
-# the results are the same to the last bit.
+# current span: PLib's Horner scheme, which updates the second derivative
+# before the first and the value, in fixed work space.
 function _model_nurbs_cache_evaluate(cache::_ModelNURBSProjectionEvaluator,
                                       u::Float64,v::Float64,order::Int)
     0<=order<=2 || throw(ArgumentError("NURBS projection cache: derivative order must be 0, 1 or 2"))

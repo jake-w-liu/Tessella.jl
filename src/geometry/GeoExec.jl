@@ -63,7 +63,7 @@ using ..Model: _affine_rotation, _affine_symmetry, _entity_label
 using ..Model: add_physical_group!, set_periodic!, set_transfinite_tri!, _has_entity,
     _max_entity_physical_number, _model_periodic_curve_orientation,
     _model_periodic_surface_edge_map
-using ..Model: _model_boundary, _model_points_of, _model_direct_boundary,
+using ..Model: _model_points_of, _model_direct_boundary,
                _automatic_context_field
 using ..Model: _model_entity_dictionary, _model_entity_known, remove_embedded!
 using ..Model: model_entity, model_entities, model_entities_in_bounding_box
@@ -104,7 +104,7 @@ using ..IO: _geo_allocator_observe_statement!,_geo_allocator_resync_model!,
 using ..IO: _geo_allocator_delete_entities!, _geo_allocator_reset_model!
 using ..IO: _GEO_SHAPE_DEFINITION_DIMS, _geo_statement_marks_internals, _geo_plain_assignment
 using ..IO: _geo_allocator_set_factory!, _geo_first_entity_base
-using ..IO: _geo_context_forget!
+using ..IO: _geo_context_forget!, _geo_set_options!
 using ..IO: _geo_physical_declaration, _geo_physical_kind_dim
 using ..IO: _geo_exec_assignment!, _geo_eval_string, _geo_symbol_name
 using ..IO: _geo_split_args, _geo_yyerror!, _geo_yywarn!, _geo_yyinfo!,
@@ -1135,12 +1135,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
         context.option_numbers[("Mesh",0,name)]=hasproperty(_initial_mesh_algorithms,field) ?
             Float64(getproperty(_initial_mesh_algorithms,field)) : default
     end
-    if _initial_numeric_options!==nothing
-        for (name,value) in _initial_numeric_options
-            family,member=split(String(name),'.';limit=2)
-            context.option_numbers[(family,0,member)]=Float64(value)
-        end
-    end
+    _initial_numeric_options===nothing || _geo_set_options!(context,_initial_numeric_options)
     # CLI options are the initial values of the run, as in Gmsh 4.15.2 (the
     # command line is parsed before the file is opened): a later script
     # assignment overrides them (`gmsh -2 f.geo -clmax 0.2` meshes with the
@@ -11923,150 +11918,6 @@ function _geo_forget_mesh_products!(m,context;reset_tags=false)
         context.mesh_node_max=UInt64(0);context.mesh_element_max=UInt64(0)
     end
     return nothing
-end
-
-# Entity→element map for `compute_homology!`, in one node-index space keyed by
-# entity ownership and exact coordinates: the generated mesh's nodes first, then any
-# extra nodes the curve/discrete records need (homology indices only identify
-# cells — they need not exist in `mesh`).
-function _geo_homology_cells(m::GeoModel,mesh,
-                             parts::Vector{Tuple{Int,Int,Union{Mesh,MixedMesh}}},
-                             caller::AbstractString;node_owner=nothing,part_node_entities=nothing,
-                             homology_coordinates=nothing)
-    lookup=Dict{Tuple{Int,Int,NTuple{3,Int}},Int32}()
-    legacy_lookup=Dict{NTuple{3,Int},Int32}()
-    mcoords=mesh.coords
-    for n in 1:nnodes(mesh)
-        entity=node_owner===nothing ? (-1,0) : get(node_owner,n,(3,0))
-        x,y,z=mcoords[1,n],mcoords[2,n],mcoords[3,n]
-        homology_coordinates===nothing || (homology_coordinates[Int32(n)]=(x,y,z))
-        coordinate=_geo_mesh_coordinate_key(x,y,z)
-        lookup[(entity...,coordinate)]=Int32(n)
-        legacy_lookup[coordinate]=Int32(n)
-    end
-    # One-element counter — mutating `next[1]` inside `index_for` leaves the
-    # captured binding itself assigned once, keeping it unboxed.
-    next=Int32[nnodes(mesh)+1]
-    function index_for(x,y,z,entity)
-        coordinate=_geo_mesh_coordinate_key(x,y,z)
-        key=(entity...,coordinate)
-        i=entity==(-1,0) ? get(legacy_lookup,coordinate,Int32(0)) : get(lookup,key,Int32(0))
-        i!=0 && return i
-        i=next[1];lookup[key]=i;legacy_lookup[coordinate]=i;next[1]=i+Int32(1)
-        homology_coordinates===nothing || (homology_coordinates[i]=(Float64(x),Float64(y),Float64(z)))
-        return i
-    end
-    cells=Dict{Tuple{Int,Int},Vector{Tuple{Int32,Vector{Int32}}}}()
-    part_nodes=Dict{Tuple{Int,Int},Dict{NTuple{3,Int},Int32}}()
-    emitted=Set{Tuple{Int,Int}}()
-    point_sources=Set{Tuple{Int,Int}}()
-    function entry(key)
-        get!(cells,key,Tuple{Int32,Vector{Int32}}[])
-    end
-    # Meshed entities own their top-dimension elements; boundary elements
-    # belong to the boundary entities (curves below, discrete records after).
-    for (part_index,(dim,tag,part)) in enumerate(parts)
-        pcoords=part.coords
-        remap=Int32[index_for(pcoords[1,n],pcoords[2,n],pcoords[3,n],
-                    part_node_entities===nothing ? (-1,0) : part_node_entities[part_index][n])
-                  for n in 1:nnodes(part)]
-        elements=entry((dim,tag))
-        part_nodes[(dim,tag)]=Dict(_geo_mesh_coordinate_key(
-            pcoords[1,n],pcoords[2,n],pcoords[3,n])=>remap[n]
-            for n in 1:nnodes(part))
-        if part isa Mesh
-            if dim==0
-                isempty(remap) || push!(point_sources,(0,tag))
-                record=get(m.discrete,(0,tag),get(m.meshing.attached,(0,tag),nothing))
-                # Mesh0D keeps explicitly stored MPoint elements. When none
-                # exist it creates one on the last stored vertex; the other
-                # classified vertices remain mesh nodes without point cells.
-                if !isempty(remap) &&
-                   (record===nothing || !(Int32(15) in record.element_types))
-                    push!(elements,(Int32(15),Int32[remap[end]]))
-                end
-            elseif dim==1
-                for t in 1:nsegs(part)
-                    push!(elements,(Int32(1),
-                        Int32[remap[part.segs[k,t]] for k in 1:2]))
-                end
-            elseif dim==2
-                for t in 1:ntris(part)
-                    push!(elements,(Int32(2),
-                        Int32[remap[part.tris[k,t]] for k in 1:3]))
-                end
-            elseif dim==3
-                for t in 1:ntets(part)
-                    push!(elements,(Int32(4),
-                        Int32[remap[part.tets[k,t]] for k in 1:4]))
-                end
-            end
-        else
-            for block in part.blocks
-                block isa ElementBlock || continue
-                msh_dimension(block.msh)==dim || continue
-                width=size(block.nodes,1)
-                for cell in axes(block.nodes,2)
-                    push!(elements,(Int32(block.msh),
-                        Int32[remap[block.nodes[k,cell]] for k in 1:width]))
-                end
-            end
-        end
-        isempty(elements) || push!(emitted,(dim,tag))
-    end
-    # Native curve chains above use the emitted segment parts, preserving
-    # topological identities at coincident points and the actual 1-D mesh.
-    for (tag,point) in m.points
-        ((0,tag) in emitted || (0,tag) in point_sources) && continue
-        record=get(m.discrete,(0,tag),get(m.meshing.attached,(0,tag),nothing))
-        record!==nothing && Int32(15) in record.element_types && continue
-        index=index_for(point...,node_owner===nothing ? (-1,0) : (0,tag))
-        push!(entry((0,tag)),(Int32(15),Int32[index]))
-    end
-    # Discrete entities (merged meshes, classified topology, meshing
-    # attachments) already store their elements against record node tags.
-    # Connectivity addresses the records' shared tag space — a node may live
-    # on a different entity's record (shared boundary vertices, and the
-    # child-entity migration `create_topology!` performs) — so tags resolve
-    # against a model-wide map, not the owning record.
-    global_nodes=Dict{Int32,Int32}()
-    records=sort!(_discrete_mesh_records_model(m);by=first)
-    for (key,record) in records
-        rcoords=record.node_coords
-        actual=get(part_nodes,key,nothing)
-        for (i,t) in enumerate(record.node_tags)
-            get!(global_nodes,t) do
-                x,y,z=rcoords[1,i],rcoords[2,i],rcoords[3,i]
-                coordinate=_geo_mesh_coordinate_key(x,y,z)
-                # Resolve through the current part, including its boundary
-                # owners. Distinct coincident record tags keep their entity
-                # identity; shared tags use this model-wide map.
-                mapped=actual===nothing ? Int32(0) :
-                    get(actual,coordinate,Int32(0))
-                mapped==0 ? index_for(x,y,z,key) : mapped
-            end
-        end
-    end
-    for (key,record) in records
-        # Generated parts replace stored mesh connectivity, which may have
-        # changed during remeshing. Re-adding records would duplicate cells
-        # or attach a stale chain to another coincident entity.
-        key in emitted && continue
-        elements=entry(key)
-        for (msh_type,nodes) in zip(record.element_types,
-                                    record.element_nodes)
-            mapped=Vector{Int32}(undef,length(nodes))
-            for (k,t) in enumerate(nodes)
-                i=get(global_nodes,t,Int32(0))
-                i==0 && throw(ArgumentError(
-                    "$caller: discrete entity $key references unknown " *
-                    "node tag $t"))
-                mapped[k]=i
-            end
-            push!(elements,(Int32(msh_type),mapped))
-        end
-    end
-    return cells
 end
 
 @inline _geo_mesh_coordinate_key(x,y,z)=(

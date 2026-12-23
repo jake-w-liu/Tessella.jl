@@ -195,7 +195,6 @@ function _gw_open(f,path::AbstractString,caller)
     return nothing
 end
 
-const _GW_G16=Format("%.16g")
 const _GW_GN=Format("%g")
 
 # Bytes `from:to` of the scratch text, padded with blanks to `width` columns.

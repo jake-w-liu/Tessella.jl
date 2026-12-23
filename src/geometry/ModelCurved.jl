@@ -2540,7 +2540,6 @@ const _OCC_PCONFUSION=1e-9          # Precision::PConfusion()
 const _OCC_PINTERSECTION=1e-11      # Precision::PIntersection()
 const _OCC_SQPARTOL=1e-18           # Precision::PConfusion()²
 const _OCC_TOLANG=1e-8              # TOLERANCE_ANGULAIRE
-const _OCC_GAPCHECK=0.1             # BRepClass_FaceExplorer::myMaxTolerance
 const _OCC_PROBING=(0.123,0.7,0.2111)  # Probing_Start/End/Step
 const _OCC_INFINITE=2e100           # Precision::Infinite()
 

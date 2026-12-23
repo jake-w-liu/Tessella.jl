@@ -263,11 +263,6 @@ function _win_log(x::Float64)
     return Float64(_x87e(l2 * _X87_LN2[]))
 end
 
-# MinGW's pow.def.h admits the complete signed Int32 range, inclusively.
-# Larger integral exponents use log2l/exp2l, whose rounding is observably
-# different from repeated Float64 squaring near one.
-const _WIN_X87_NATIVE = Sys.iswindows() && Sys.ARCH === :x86_64
-
 # `Base.llvmcall` bodies cannot run under the interpreter (`--compile=min`,
 # the suite's minimal-JIT gate): every attempted native call would raise
 # "'llvmcall' requires the compiler". Probe the FPU control-word read once
@@ -603,6 +598,9 @@ function _win_pow_native(x::Float64,y::Float64)
         magnitude=y>0.0 ? Inf : 0.0
         return signbit(x) && _win_pow_odd(y) ? -magnitude : magnitude
     end
+    # MinGW's pow.def.h admits the complete signed Int32 range, inclusively.
+    # Larger integral exponents use log2l/exp2l, whose rounding is observably
+    # different from repeated Float64 squaring near one.
     isinteger(y) && typemin(Int32)<=y<=typemax(Int32) &&
         return _win_powi(x,Int32(y))
     x<0.0 && !isinteger(y) && return -NaN

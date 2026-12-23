@@ -53,6 +53,10 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - Edges and faces keep their mesh when only attributes such as sizes or
   groups change.
 - Hexahedra, prisms, pyramids and trihedra can be partitioned.
+- MSH files keep the attributes of a model (`model.set_attribute`). `open`
+  and `merge` read unknown sections of a file as attributes, unless
+  `Mesh.IgnoreUnknownSections` is set.
+- `open` and `merge` read files under all options of the session.
 
 ## Removed
 

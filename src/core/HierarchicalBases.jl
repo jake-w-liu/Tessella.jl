@@ -789,8 +789,6 @@ end
 # then the Gmsh orientation loop (edge flags from Solin edge vertex order,
 # face flags from the MFace algorithm).
 # ---------------------------------------------------------------------------
-const _H1_FAMILIES=(:pnt,:lin,:tri,:qua,:tet,:hex,:pri)
-
 @inline function _h1_tables(family::Symbol,p::Int,u,v,w)
     family===:pnt && return _h1_tables(Val(:pnt),p,u,v,w)
     family===:lin && return _h1_tables(Val(:lin),p,u,v,w)
@@ -2775,8 +2773,6 @@ function _curl_pri_orient_quad_face(p::Int,face::Int,u::Float64,
 end
 
 # --- Hcurl drivers -----------------------------------------------------------
-const _HCURL_FAMILIES=(:lin,:tri,:qua,:tet,:hex,:pri)
-
 # Tri-face flag pairs in next_permutation order over sorted vertices.
 function _hcurl_orient_one_face(family::Symbol,p::Int,u::Float64,v::Float64,
                                 w::Float64,face::Int,isquad::Bool,

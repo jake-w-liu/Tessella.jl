@@ -2393,7 +2393,6 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     end
     return out
 end
-const _brep_sec_tensor_analytic=_brep_sec_msq
 
 # A section through a pole of a partner sphere (a ball centred on a
 # cylinder wall) has no pcurve on the sphere's chart across the pole:

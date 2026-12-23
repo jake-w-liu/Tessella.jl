@@ -522,7 +522,7 @@ end
         within = NTuple{9,Float64}[
             (0.099,0.1,0.1, 10.,0.,0., 10.,1.,0.),
             (0.101,0.1,0.1, 0.,10.,0., 1.,10.,0.)]
-        mw = Tessella.IO._weld_triangles(within,0.0071) # abs tol ≈0.100; gap=0.002
+        mw = first(Tessella.IO._weld_stl_facets(within,0.0071)) # abs tol ≈0.100; gap=0.002
         @test nnodes(mw)==5 && ntris(mw)==2
 
         # Sharing a hash neighbourhood is insufficient: Euclidean distance is the
@@ -530,7 +530,7 @@ end
         apart = NTuple{9,Float64}[
             (0.10,0.10,0.10, 10.,0.,0., 10.,1.,0.),
             (0.18,0.18,0.18, 0.,10.,0., 1.,10.,0.)]
-        ma = Tessella.IO._weld_triangles(apart,0.0071) # distance≈0.139 > tol≈0.100
+        ma = first(Tessella.IO._weld_stl_facets(apart,0.0071)) # distance≈0.139 > tol≈0.100
         @test nnodes(ma)==6 && ntris(ma)==2
 
         # Rounded subtraction followed by reciprocal multiplication formerly
@@ -545,7 +545,7 @@ end
         rounded_buckets=NTuple{9,Float64}[
             (origin,0.,0.,left,0.,0.,origin,0.1,0.),
             (right,0.,0.,left,0.2,0.,origin,0.1,0.)]
-        rounded_mesh=Tessella.IO._weld_triangles(rounded_buckets,relative_tol)
+        rounded_mesh=first(Tessella.IO._weld_stl_facets(rounded_buckets,relative_tol))
         @test nnodes(rounded_mesh)==4 && ntris(rounded_mesh)==2
         @test rounded_mesh.tris==Int32[1 2;2 4;3 3]
         @test validate(rounded_mesh).ok
@@ -619,7 +619,7 @@ end
         tiny_x=1e-310;tiny_y=2e-310;tiny_right=nextfloat(tiny_x)
         tiny_tol=2nextfloat(0.)
         tiny_relative=tiny_tol/hypot(tiny_right,tiny_y)
-        tiny_patch=Tessella.IO._weld_triangles(NTuple{9,Float64}[
+        tiny_patch,_=Tessella.IO._weld_stl_facets(NTuple{9,Float64}[
             (0.,0.,0.,tiny_x,0.,0.,0.,tiny_x,0.),
             (tiny_right,0.,0.,tiny_x,tiny_y,0.,0.,tiny_x,0.)],tiny_relative)
         @test nnodes(tiny_patch)==4 && ntris(tiny_patch)==2

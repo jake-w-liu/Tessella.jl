@@ -206,9 +206,7 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
         points_before=Set(keys(m.points));curves_before=Set(keys(m.curves))
         context=GeoExec._GeoNumericContext()
         context.native_context_lc=NATIVE_CONTEXT_LC[]
-        for member in ("AutoCoherence","ExtrudeReturnLateralEntities")
-            context.option_numbers[("Geometry",0,member)]=OPTIONS["Geometry."*member]
-        end
+        IO._geo_set_options!(context,OPTIONS)
         blmeta=(boundary_layer_index=second ? 1 : 0,view_index=Int(viewIndex))
         dims=Int[]
         tags=GeoExec._geo_boundary_layer_extrude!(m,entities,params,blmeta,context,caller;

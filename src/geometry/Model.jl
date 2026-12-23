@@ -306,14 +306,6 @@ const _GeoExtrudeParams=NamedTuple{
     (:layers,:heights,:scale_last,:recombine,:quad_to_tri,:recomb_laterals),
     Tuple{Vector{Int},Vector{Float64},Bool,Bool,Symbol,Bool}}
 
-# Longest tet edge that can still satisfy Gmsh's 3-D criterion `R <= lc`
-# (`MTet4::setup`): every edge is a chord of the circumsphere, so a tet with
-# an edge longer than 2·lc has circumradius > lc unconditionally and upstream
-# would attempt its insertion. `refine_to_size`'s edge bound therefore uses
-# 2·lc — the `lc`->edge-bound conversion that flags exactly the tets Gmsh's
-# normalized-radius criterion always rejects.
-const _GMSH_TET_EDGE_OVER_RADIUS=2.0
-
 include("ModelMeshAuthority.jl")
 include("ModelMshFactory.jl")
 

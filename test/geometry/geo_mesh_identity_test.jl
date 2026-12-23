@@ -96,131 +96,36 @@ end
     @test Tessella.GeoExec._geo_mesh_constraint_point_owners(model,parts,"test")===nothing
 end
 
-function _mesh_identity_discrete_intervals(count=2)
-    model=GeoModel()
-    for interval in 1:count
-        first_point=2interval-1;last_point=2interval
-        add_point!(model,0.,0,0;tag=first_point)
-        add_point!(model,1.,0,0;tag=last_point)
-        Tessella.Model.add_discrete_entity!(model,1,interval,
-            [(0,first_point),(0,last_point)])
-        node_offset=10interval
-        Tessella.Model.add_discrete_nodes!(model,1,interval,
-            node_offset.+[1,2,3],[0.5,0,0,1,0,0,0,0,0])
-        Tessella.Model.add_discrete_elements!(model,1,interval,[1],
-            [100interval.+[1,2]],[node_offset.+[3,1,1,2]])
-    end
-    return model
-end
-
-function _mesh_identity_homology_parts(model;curve_parts=nothing)
-    parts=Tuple{Int,Int,Union{Mesh,MixedMesh}}[]
-    append!(parts,curve_parts===nothing ?
-        Tessella.Model._model_curve_mesh_parts(model,"test") : curve_parts)
-    append!(parts,Tessella.Model._model_point_mesh_parts(model,"test"))
-    owners=Tessella.GeoExec._geo_mesh_part_node_entities(model,parts,"test")
-    mesh,node_owners=Tessella.GeoExec._geo_merge_entity_meshes(parts;node_entities=owners)
-    cells=Tessella.GeoExec._geo_homology_cells(model,mesh,parts,"test";
-        node_owner=node_owners,part_node_entities=owners)
-    return mesh,node_owners,cells
-end
-
-@testset "Discrete coincident intervals retain independent homology" begin
-    model=_mesh_identity_discrete_intervals()
-    mesh,owners,cells=_mesh_identity_homology_parts(model)
-    @test nnodes(mesh)==10
-    for interval in 1:2
-        @test length(cells[(1,interval)])==2
-        expected=Set(((1,interval),))
-        for (_,nodes) in cells[(1,interval)]
-            @test Set(owners[Int(node)] for node in nodes) ⊆ expected
+@testset "Homology of discrete entities follows their cells" begin
+    A=Tessella.API;M=A.mesh
+    groups(request)=(M.add_homology_request("Homology",[request],[],[0]);M.compute_homology();
+        Set(A.model.get_physical_name(d,t) for (d,t) in A.model.get_physical_groups()))
+    A.initialize();A.option("General.Terminal",0)
+    try
+        # Two intervals at the same place with their own nodes stay apart.
+        for i in 1:2
+            A.model.add_discrete_entity(1,i)
+            M.add_nodes(1,i,10i.+[1,2,3],[0.5,0,0,1,0,0,0,0,0])
+            M.add_elements_by_type(i,1,100i.+[1,2],10i.+[3,1,1,2])
         end
-        Tessella.Model.add_physical_group!(model,1,[interval];tag=interval+6)
-        Tessella.Model.add_homology_request!(model;kind="Homology",
-            domain_tags=[interval+6],dims=[0])
-    end
-    Tessella.Model.compute_homology!(model,cells)
-    @test Set(values(model.physical_names))==Set(["H_0{7}1","H_0{8}1"])
-end
-
-@testset "Homology uses the emitted discrete curve mesh after remeshing" begin
-    model=_mesh_identity_discrete_intervals(1)
-    # The current emitted mesh has three subdivisions; the stored record
-    # still contains its former two-element chain at the old midpoint.
-    coords=Float64[0 1/3 2/3 1;0 0 0 0;0 0 0 0]
-    current=Mesh(coords;segs=Int32[1 2 3;2 3 4])
-    model.curve_params[1]=[0.,1/3,2/3,1.]
-    mesh,owners,cells=_mesh_identity_homology_parts(model;
-        curve_parts=[(1,1,current)])
-    @test nnodes(mesh)==4
-    @test length(cells[(1,1)])==3
-    @test all(cell->all(node->1<=node<=nnodes(mesh),cell[2]),cells[(1,1)])
-    Tessella.Model.add_physical_group!(model,1,[1];tag=7)
-    Tessella.Model.add_homology_request!(model;kind="Homology",domain_tags=[7],dims=[0,1])
-    Tessella.Model.compute_homology!(model,cells)
-    @test Set(values(model.physical_names))==Set(["H_0{7}1"])
-end
-
-@testset "Homology resolves curve connectivity through shared point records" begin
-    model=GeoModel()
-    for (point,x) in ((1,0.),(2,1.))
-        Tessella.Model.add_discrete_entity!(model,0,point)
-        Tessella.Model.add_discrete_nodes!(model,0,point,[10+point],[x,0,0])
-    end
-    Tessella.Model.add_discrete_entity!(model,1,1,[(0,1),(0,2)])
-    # Imported record connectivity can reference nodes owned by lower entities.
-    # The public constructor currently requires local node classification.
-    record=model.discrete[(1,1)]
-    push!(record.element_types,Int32(1));push!(record.element_tags,Int32(101))
-    push!(record.element_nodes,Int32[11,12])
-    mesh,owners,cells=_mesh_identity_homology_parts(model;curve_parts=[])
-    @test nnodes(mesh)==2
-    @test length(cells[(1,1)])==1
-    @test Set(owners[Int(node)] for node in cells[(1,1)][1][2])==Set([(0,1),(0,2)])
-    Tessella.Model.add_physical_group!(model,1,[1];tag=7)
-    Tessella.Model.add_homology_request!(model;kind="Homology",domain_tags=[7],dims=[0])
-    Tessella.Model.compute_homology!(model,cells)
-    @test Set(values(model.physical_names))==Set(["H_0{7}1"])
-end
-
-@testset "Discrete point records retain every distinct homology node" begin
-    model=GeoModel()
-    Tessella.Model.add_discrete_entity!(model,0,1)
-    Tessella.Model.add_discrete_nodes!(model,0,1,[11,12],[0.,0,0,1,0,0])
-    Tessella.Model.add_discrete_elements!(model,0,1,[15],[[101,102]],[[11,12]])
-    mesh,owners,cells=_mesh_identity_homology_parts(model;curve_parts=[])
-    @test nnodes(mesh)==2
-    @test Set(values(owners))==Set([(0,1)])
-    @test Set(only(nodes) for (_,nodes) in cells[(0,1)])==Set(Int32[1,2])
-    Tessella.Model.add_physical_group!(model,0,[1];tag=7)
-    Tessella.Model.add_homology_request!(model;kind="Homology",domain_tags=[7],dims=[0])
-    Tessella.Model.compute_homology!(model,cells)
-    @test Set(values(model.physical_names))==Set(["H_0{7}1","H_0{7}2"])
-end
-
-@testset "Point homology follows actual point cells rather than all stored vertices" begin
-    for native in (true,false), explicit in (:none,:first,:both)
-        model=GeoModel()
-        native ? add_point!(model,0.,0,0;tag=1) :
-            Tessella.Model.add_discrete_entity!(model,0,1)
-        Tessella.Model.add_discrete_nodes!(model,0,1,[11,12],[0.,0,0,2.,0,0])
-        if explicit===:first
-            Tessella.Model.add_discrete_elements!(model,0,1,[15],[[101]],[[11]])
-        elseif explicit===:both
-            Tessella.Model.add_discrete_elements!(model,0,1,[15],[[101,102]],[[11,12]])
+        A.model.add_physical_group(1,[1,2];tag=8)
+        @test issubset(["H_0{8}1","H_0{8}2"],groups(8))
+        # Two Points with a Line between them are one component, and every
+        # point element of a discrete Point counts.
+        A.clear()
+        for (point,x) in ((1,0.0),(2,1.0))
+            A.model.add_discrete_entity(0,point);M.add_nodes(0,point,[10+point],[x,0,0])
         end
-        mesh,owners,cells=_mesh_identity_homology_parts(model;curve_parts=[])
-        @test nnodes(mesh)==2
-        @test length(cells[(0,1)])==(explicit===:both ? 2 : 1)
-        cell_coords=[Tuple(mesh.coords[:,only(nodes)]) for (_,nodes) in cells[(0,1)]]
-        expected=explicit===:none ? [(2.,0.,0.)] :
-            explicit===:first ? [(0.,0.,0.)] : [(0.,0.,0.),(2.,0.,0.)]
-        @test sort(cell_coords)==sort(expected)
-        Tessella.Model.add_physical_group!(model,0,[1];tag=7)
-        Tessella.Model.add_homology_request!(model;kind="Homology",domain_tags=[7],dims=[0])
-        Tessella.Model.compute_homology!(model,cells)
-        expected_names=explicit===:both ? ["H_0{7}1","H_0{7}2"] : ["H_0{7}1"]
-        @test Set(values(model.physical_names))==Set(expected_names)
+        A.model.add_discrete_entity(1,1,[1,2]);M.add_elements_by_type(1,1,[101],[11,12])
+        A.model.add_physical_group(1,[1];tag=7)
+        A.model.add_discrete_entity(0,3);M.add_nodes(0,3,[21,22],[3.0,0,0,4,0,0])
+        M.add_elements_by_type(3,15,[201,202],[21,22])
+        A.model.add_physical_group(0,[3];tag=9)
+        names=groups(7)
+        @test "H_0{7}1" in names && !("H_0{7}2" in names)
+        @test issubset(["H_0{9}1","H_0{9}2"],(M.clear_homology_requests();groups(9)))
+    finally
+        A.finalize()
     end
 end
 

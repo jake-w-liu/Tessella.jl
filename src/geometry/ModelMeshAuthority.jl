@@ -1506,21 +1506,6 @@ function _model_completed_dimension(m,entities,have,done,only_visible)
     return -1
 end
 
-function _model_mesh_status(m,authority::_ModelMeshAuthority;only_visible=false)
-    authority.mesh===nothing && return -1
-    have=zeros(Int,4)
-    for (owner,product) in authority.products
-        entity=(owner[1],Int(owner[2]))
-        haskey(m.discrete,entity) && continue
-        have[owner[1]+1]+=sum(size(block.nodes,2) for block in product.blocks;init=0)
-    end
-    status=_model_completed_dimension(m,model_entities(m),have,authority.done,only_visible)
-    status>0 && return status
-    any(owner->owner[1]==0 && haskey(m.points,Int(owner[2])),
-        authority.mesh.entity_data.node_entities) && return 0
-    return -1
-end
-
 @inline function _model_mesh_generation_phases(dimension::Int,status::Int)
     dimension in (2,3) || throw(ArgumentError("higher generation requires dimension two or three"))
     status in -1:3 || throw(ArgumentError("invalid actual mesh status"))

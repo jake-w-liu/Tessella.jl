@@ -430,21 +430,14 @@ end
 
 # A real file frontend can stage this same importer without generating a GEO
 # wrapper or installing a temporary model in the live API session.
-function _geo_stage_mesh_file(file;context_lc=1.0,forced_bbox=false,
-                              switch_tags=false,med_node_groups=false,ignore_periodicity=true)
+# `options` has the numeric options of the session by name.
+function _geo_stage_mesh_file(file;context_lc=1.0,forced_bbox=false,options=())
     model=GeoModel();context=_GeoNumericContext()
     model.name=splitext(basename(file))[1]
     context.file_name=String(file)
     context.native_context_lc=context_lc
     context.native_context_forced_bbox=forced_bbox
-    # `Mesh.SwitchElementTags` is a stored option like any other — the API
-    # session's option table seeds it into the staged context.
-    med_node_groups &&
-        (context.option_numbers[("Mesh",0,"MedImportGroupsOfNodes")]=1.0)
-    switch_tags &&
-        (context.option_numbers[("Mesh",0,"SwitchElementTags")]=1.0)
-    ignore_periodicity ||
-        (context.option_numbers[("Mesh",0,"IgnorePeriodicity")]=0.0)
+    _geo_set_options!(context,options)
     _geo_import_mesh_file!(model,context,file,"API.open")
     # MergeFile ends with SetBoundingBox: CTX::lc is the size of the model
     # with the mesh just read.
@@ -466,25 +459,12 @@ function _geo_seed_mesh_context!(context,seed)
     return nothing
 end
 
-function _geo_stage_mesh_merge(file,model,seed;context_lc=1.0,forced_bbox=false,
-                               switch_tags=false,med_node_groups=false,ignore_periodicity=true,match_options=nothing)
+function _geo_stage_mesh_merge(file,model,seed;context_lc=1.0,forced_bbox=false,options=())
     context=_GeoNumericContext();_geo_seed_mesh_context!(context,seed)
     context.file_name=String(file)
     context.native_context_lc=context_lc
     context.native_context_forced_bbox=forced_bbox
-    med_node_groups &&
-        (context.option_numbers[("Mesh",0,"MedImportGroupsOfNodes")]=1.0)
-    switch_tags &&
-        (context.option_numbers[("Mesh",0,"SwitchElementTags")]=1.0)
-    ignore_periodicity ||
-        (context.option_numbers[("Mesh",0,"IgnorePeriodicity")]=0.0)
-    # `Geometry.MatchGeomAndMesh` is a stored session option — the staged
-    # context reads it through `_geo_match_active` like a `.geo` assignment.
-    if match_options!==nothing
-        for (name,value) in match_options
-            context.option_numbers[("Geometry",0,name)]=value
-        end
-    end
+    _geo_set_options!(context,options)
     _geo_import_mesh_file!(model,context,file,"API.merge")
     _geo_sync_native_context!(model,context;imported=true)
     return (model=model,mesh=context.mesh,params=nothing,transfinite_tri=nothing,
@@ -732,7 +712,13 @@ function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
     ghost_dimension=max(file_dimension,maximum(first,Model.model_entities(m);init=-1))
     # The geometry of discrete entities belongs to the model from here on.
     parametrizations=filter(Elements._is_parametrizations,mixed.ancillary_sections)
-    filter!(!Elements._is_parametrizations,mixed.ancillary_sections)
+    attributes=Pair{String,Vector{String}}[]
+    filter!(mixed.ancillary_sections) do section
+        Elements._is_parametrizations(section) && return false
+        lines=Elements._attribute_lines(section)
+        lines===nothing || push!(attributes,section.name=>lines)
+        return lines===nothing
+    end
     incoming=_geo_import_actual_mesh(mixed,identities,caller;ghost_dimension)
     previous=m.meshing.mesh_authority
     if context.mesh!==nothing && (previous===nothing || previous.mesh===nothing ||
@@ -818,6 +804,11 @@ function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
     if iszero(something(_geo_option_number(context,"Mesh",0,"IgnoreParametrization"),0.0))
         for section in parametrizations
             Model._model_import_parametrizations!(m,Elements._decode_parametrizations(section))
+        end
+    end
+    if iszero(something(_geo_option_number(context,"Mesh",0,"IgnoreUnknownSections"),0.0))
+        for (name,lines) in attributes
+            Model.set_model_attribute!(m,name,lines)
         end
     end
     # Later imports can raise the model dimension; previous Ghost entities

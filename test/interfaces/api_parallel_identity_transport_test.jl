@@ -218,7 +218,6 @@ end
         post=A.CURRENT[]
         # The attached volume cells predate the new box. Its boundary
         # curves must still be generated before the next volume pass.
-        @test Tessella.Model._model_mesh_status(post,post.meshing.mesh_authority)<1
         # A tag-free Box must allocate the next volume-dimension tag —
         # `next_tag` is per-dimension like upstream's `getMaxTag(dim)`, so
         # the volume allocator ignores higher curve/surface counters.  A

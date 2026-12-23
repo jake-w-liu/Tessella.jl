@@ -23,8 +23,6 @@
 # Element-dual graph construction
 # ---------------------------------------------------------------------------
 
-const _GP_FAMILIES=(:lin,:tri,:qua,:tet,:hex,:pri,:pyr,:trih)
-
 # Upstream `MElement::numCommonNodesInDualGraph` table: minimum shared node
 # count for two elements of families `fi`/`fj` to be dual-graph adjacent.
 # Symmetric for every catalogued pair; the generic fallback matches

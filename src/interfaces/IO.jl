@@ -1541,10 +1541,6 @@ function _stl_bucket_index(value::Float64,origin::Float64,
     end
 end
 
-_weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
-                node_limit::Int=Int(typemax(Int32)))=
-    first(_weld_stl_facets(tris_xyz,reltol,node_limit))
-
 # All coordinates are finite, but an opposite-sign span can exceed Float64:
 # these compute only that exceptional scale in high precision.
 _stl_big_diagonal(lo::NTuple{3,Float64},hi::NTuple{3,Float64})=
@@ -2568,32 +2564,6 @@ const _GEO_STRING_FUNCTIONS=Set((
 const _GEO_ALL_FUNCTIONS=union(_GEO_NUMERIC_FUNCTIONS,
     _GEO_NONCONSTANT_FUNCTIONS,_GEO_STATEFUL_FUNCTIONS,
     _GEO_RAW_ARG_FUNCTIONS,_GEO_STRING_FUNCTIONS)
-# Reserved tokens in FExpr position — selector/transform/statement keywords
-# head their own productions upstream, so a bare occurrence is a syntax
-# error at the *following* token, never `Unknown variable` (`j = List` →
-# `(;`, `x = List{..}` → `({`, `x = List + 1` → `(+`).
-const _GEO_EXPR_RESERVED_NAMES=Set((
-    "List","LinSpace","LogSpace","Catenary","Unique","ListFromFile",
-    "Point","Curve","Line","Surface","Volume","GeoEntity","Physical",
-    "Parent","BoundingBox","Mass","CenterOfMass","MatrixOfInertia","Normal",
-    "Parametric","Color","Translate","Rotate","Symmetry","Dilate","Affine",
-    "Closest","Duplicata","Boundary","PointsOf","CombinedBoundary",
-    "Intersect","Split","Extrude","Boolean","BooleanUnion",
-    "BooleanDifference","BooleanIntersection","BooleanFragments","Disk",
-    "Sphere","Box","Cylinder","Torus","Cone","Wedge","Prism","Plane",
-    "Bezier","BSpline","Spline","Nurbs","Circle","Ellipse","Wire",
-    "ThruSections","Ruled","Using","Layers","Recombine","QuadTri",
-    "Compound","Transform","Periodic","Delete","Recursive","Show","Hide",
-    "Merge","Print","Printf","Error","Warning","Save","Exit","Abort",
-    "Call","Return","Function","If","ElseIf","Else","EndIf","For","EndFor",
-    "While","EndWhile","Include","SetFactory","NewModel","SyncModel",
-    "Model","Optimize","Reclassify","ClassifySurfaces","CreateGeometry",
-    "CreateTopology","Homology","Cohomology","Betti","RelocateMesh",
-    "Import","Export","Project","Smoother","DefineConstant","DefineNumber",
-    "UndefineConstant","Mesh","General","Geometry","Field","Kernel",
-    "Factory","Onelab","Macro","Info","Debug","SetOrder","Coherence",
-    "Transfinite","Reverse","Adapt","Homogeneous","Generalized","In",
-    "Abs","GetNumber","SetNumber","GetString","SetString","Exists"))
 # Gmsh 4.15.2 lexer keywords (Gmsh.l) — verbatim. `String__Index` positions
 # (struct/namespace names, `x.y` families, `ns::` parts) reject these; member
 # names (`tSTRING_Reserved`) reject all but Min/Max/Step/Box/Cylinder.
@@ -8182,6 +8152,16 @@ function _geo_store_option_number!(context::_GeoNumericContext,
     context.native_numeric_option_callback===nothing ||
         context.native_numeric_option_callback(family,member,v)
     return nothing
+end
+
+# Give a context the options of a session, a dictionary by names such as
+# "Mesh.Algorithm".
+function _geo_set_options!(context::_GeoNumericContext,options)
+    for (name,value) in options
+        family,member=split(String(name),'.';limit=2)
+        context.option_numbers[(String(family),0,String(member))]=Float64(value)
+    end
+    return context
 end
 
 function _geo_option_number_increment!(context::_GeoNumericContext,
