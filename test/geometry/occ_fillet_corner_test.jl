@@ -261,4 +261,18 @@ end
     end
 end
 
+# The new faces, edges and points take the tags that the box leaves free. Points
+# and Curves that the kernel does not hold yet keep theirs: Point 1 and 2 used to
+# become corners of the fillet. Tags of Gmsh 4.15.2.
+@testset "$name beside a free Line" for (name, arguments) in (("Fillet", "{0.1}"), ("Chamfer", "{1}{0.1}"))
+    path = joinpath(mktempdir(), "blend.geo")
+    write(path, "SetFactory(\"OpenCASCADE\");\nPoint(1)={0,0,5};\nPoint(2)={1,0,5};\nLine(50)={1,2};\n" *
+        "Box(2)={0,0,0,1,1,1};\n$name{2}{51}$arguments\n")
+    ex = execute_geo(path)
+    @test isempty(ex.errors)
+    @test ex.model.points[1] == (0, 0, 5) && ex.model.points[2] == (1, 0, 5)
+    @test sort!(collect(keys(ex.model.curves))) == 50:65
+    @test sort!(collect(keys(ex.model.points))) == 1:12
+end
+
 end

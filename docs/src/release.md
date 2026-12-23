@@ -72,7 +72,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 
 ## Limits
 
-- Surfaces of a `Compound Surface` must lie in one plane.
+- A `Compound Surface` and other parametrized discrete surfaces refuse
+  full-quad recombination (`Mesh.RecombinationAlgorithm` 2 and 3).
 - Faces with a period or a seam refuse embedded points and curves and
   full-quad recombination.
 - `Mesh.Algorithm` 9 (packing of parallelograms) is refused.

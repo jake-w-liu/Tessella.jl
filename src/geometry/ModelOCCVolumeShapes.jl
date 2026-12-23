@@ -146,25 +146,23 @@ function _model_occ_reversed_holes(kernel,shape)
 end
 
 # The edges a face's boundary runs, each with its sense (`true`: against
-# the edge) in the face's natural orientation: the outer wire as stored, a
-# hole the other way round when it is stored wound like the outer wire
-# (OpenCASCADE holds every hole clockwise about the face normal; producers
-# store holes either way, so their uv winding against the outer wire
-# decides, and a wire without pcurves counts as stored like the outer one).
+# the edge) in the face's natural orientation: OpenCASCADE holds the outer
+# wire counterclockwise about the face normal and every hole clockwise, and
+# producers store them either way, so the uv winding of the wire decides. An
+# outer wire without pcurves counts as counterclockwise, a hole without them
+# as stored like the outer wire.
 # Seam edges (twice in the face) and degenerate edges bound no neighbour.
 function _model_occ_face_edge_senses(kernel,fid)
     shape=kernel.shapes[fid]; rec=shape.geometry.geometry
     senses=Pair{UInt64,Bool}[]; count=Dict{UInt64,Int}()
-    outer=nothing
+    clockwise=false
     for (k,wid) in enumerate(shape.children)
         uses=kernel.shapes[wid].geometry.uses
-        flip=false
-        if k==1
-            outer=_model_occ_wire_uv_area(kernel,rec,uses)
+        area=_model_occ_wire_uv_area(kernel,rec,uses)
+        flip=if k==1
+            clockwise=area!==nothing && area<0.0
         else
-            area=_model_occ_wire_uv_area(kernel,rec,uses)
-            flip=(outer===nothing || area===nothing) ? true :
-                (area>=0.0)==(outer>=0.0)
+            area===nothing ? !clockwise : area>=0.0
         end
         for (eid,rev) in uses
             get(kernel.shapes[eid].geometry,:kind,nothing)===:degenerate && continue
@@ -243,6 +241,17 @@ function _model_occ_fix_shell_orientation(kernel,face_ids)
         end
     end
     return uses
+end
+
+# Whether every edge between two faces of a shell runs once each way.
+function _model_occ_shell_oriented(kernel,uses)
+    first_sense=Dict{UInt64,Bool}()
+    for (face,reversed) in uses,(edge,sense) in _model_occ_face_edge_senses(kernel,face)
+        sense=xor(sense,reversed)
+        haskey(first_sense,edge) && first_sense[edge]==sense && return false
+        first_sense[edge]=sense
+    end
+    return true
 end
 
 # Point on a stored edge record — used to probe the traversal direction of
@@ -829,7 +838,8 @@ function _model_occ_add_box!(m::GeoModel,x,y,z,dx,dy,dz;tag=-1)
     for (dimension,tag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
     end
-    _occ_explorer_primitive!(kernel,solid_id;wedge=true)
+    foreach(id->_occ_explorer_wedge!(kernel,id),edge_ids)
+    foreach(id->_occ_explorer_wedge!(kernel,id),face_ids)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end
@@ -942,7 +952,8 @@ function _model_occ_add_wedge_layout!(kernel,allocated,world,ex,ey,ez,lt,
     for (dimension,tag,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
     end
-    _occ_explorer_primitive!(kernel,solid_id;wedge=true)
+    foreach(id->_occ_explorer_wedge!(kernel,id),edge_ids)
+    foreach(id->_occ_explorer_wedge!(kernel,id),face_ids)
     kernel.next_shape=solid_id+UInt64(1)
     return allocated
 end

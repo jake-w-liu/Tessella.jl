@@ -1579,9 +1579,8 @@ end
 # dim-1 input: the line sweeps a meridian lateral or an annulus/disk
 # plane face; laterals are the rim curves swept by its vertices. The
 # reported top edge is the source at 2·Pi, its rotated copy otherwise.
-# Explorer orders go to `xp`, which the caller publishes with the shapes.
 function _model_occ_revol_line!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
-                                kind,xp,caller)
+                                kind,caller)
     a_id,b_id=kernel.shapes[src_id].children
     pa=kernel.shapes[a_id].geometry.point
     pb=kernel.shapes[b_id].geometry.point
@@ -1614,7 +1613,6 @@ function _model_occ_revol_line!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
                                    caller)
     top_tag=_model_occ_sweep_tag_of(sw,kernel,top_eid,caller)
     face_tag=_model_occ_sweep_tag_of(sw,kernel,face_id,caller)
-    full && _model_occ_revol_explorer!(xp,sw,kernel,face_id,src_id)
     laterals=Int[]
     for vid in (a_id,b_id)
         eid=_model_occ_revol_rim!(sw,kernel,vid,p,n,a,Ma,loca,spec,caller)
@@ -1629,22 +1627,25 @@ function _model_occ_revol_line!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
     return top_tag,face_tag,laterals
 end
 
-# `TopExp_Explorer` order of a full-turn face of revolution (what a later
-# sewing or blend renumbers from): the parallel swept by the profile's start
-# vertex, the one swept by its end vertex, then the profile as the seam — the
-# order its edges take their tags in. Staged in `xp` (face id => edges) and
-# published with the shapes: a sweep refused after this input left the entry
-# in `kernel.explorer` under a shape id the next new shape then took.
-function _model_occ_revol_explorer!(xp,sw,kernel,face_id,src_id)
-    face=_model_occ_sweep_shape_of(sw,kernel,face_id)
-    a_id,b_id=kernel.shapes[src_id].children
-    edges=UInt64[u for w in face.children
-                 for (u,_) in _model_occ_sweep_shape_of(sw,kernel,w).geometry.uses]
-    rim(v)=findfirst(e->e!=src_id &&
-        v in _model_occ_sweep_shape_of(sw,kernel,e).children,edges)
-    ia=rim(a_id); ib=rim(b_id)
-    (ia===nothing || ib===nothing || ia==ib) && return nothing
-    xp[face_id]=UInt64[edges[ia],edges[ib],src_id]
+# `TopExp_Explorer` order of the faces of revolution, by which copies, moves,
+# sewing and blends number them, as that of a prism's laterals: the edges swept
+# by the vertices of the profile edge, in its own explorer order, the profile
+# edge, its turned copy, as far as the face has them. The turned copy keeps the
+# profile edge's order. Staged in `xp`, which the caller publishes with the shapes.
+function _model_occ_revol_explorer!(xp,sw,kernel)
+    for (edge,face) in sw.fmap
+        own=UInt64[e for wire in sw.shapes[face].children for e in sw.shapes[wire].children]
+        turned=get(sw.emap,edge,edge)
+        vertices=_occ_xp_vertices(kernel,edge)
+        order=UInt64[]
+        for vertex in vertices
+            swept=findfirst(e->e!=edge && e!=turned && first(sw.shapes[e].children)==vertex,own)
+            swept===nothing || push!(order,own[swept])
+        end
+        xp[face]=unique!(append!(order,filter(in(own),(edge,turned))))
+        turned==edge && continue
+        xp[turned]=UInt64[get(sw.vmap,vertex,vertex) for vertex in vertices]
+    end
     return nothing
 end
 
@@ -1798,7 +1799,7 @@ end
 # the outward convention measured by `σ·axis`/`_occ_surface_normal`,
 # and profiles that land exactly on a primitive layout carry the
 # compact encoding for the measure/sync consumers.
-function _model_occ_revol_planar!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
+function _model_occ_revol_planar!(xp,sw,kernel,src_id,p,n,a,Ma,loca,spec,
                                   caller)
     source=kernel.shapes[src_id]
     g=source.geometry.geometry
@@ -1949,6 +1950,7 @@ function _model_occ_revol_planar!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
         _model_occ_sweep_bind!(sw,2,rot_face_tag,rot_face_id,
             _ModelOCCShape(2,(kind=:plane,geometry=rot_geometry),
                 UInt64[rot_wire_id]))
+        xp[rot_face_id]=UInt64[sw.emap[e] for e in _occ_xp_edges(kernel,src_id)]
         push!(shell_uses,(src_id,_dot3(face_axis,M)>0.0))
         push!(shell_uses,(rot_face_id,rot_rev))
         push!(sw.links,(2,rot_face_tag,(2,src_tag)))
@@ -2343,7 +2345,7 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
                 push!(out,(0,top));push!(out,(1,body))
             elseif dim==1
                 top,body,laterals=_model_occ_revol_line!(
-                    sw,kernel,id,p,n,a,Ma,loca,spec,kind,xp,caller)
+                    sw,kernel,id,p,n,a,Ma,loca,spec,kind,caller)
                 push!(out,(1,top));push!(out,(2,body))
                 for tag in laterals
                     push!(out,(1,tag))
@@ -2352,7 +2354,7 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
                 top,body,laterals=kind===:disk ?
                     _model_occ_revol_disk!(m,kernel,sw,id,p,n,a,Ma,loca,
                         spec,caller) :
-                    _model_occ_revol_planar!(sw,kernel,id,p,n,a,Ma,loca,
+                    _model_occ_revol_planar!(xp,sw,kernel,id,p,n,a,Ma,loca,
                         spec,caller)
                 push!(out,(2,top));push!(out,(3,body))
                 for tag in laterals
@@ -2361,6 +2363,7 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
             end
             swept[id]=first_out:length(out)
         end
+        _model_occ_revol_explorer!(xp,sw,kernel)
         dim<2 && _model_occ_sweep_next_dim!(sw,kernel)
     end
     for (dimension,tag,id,_) in sw.pending
@@ -2411,8 +2414,7 @@ function _model_occ_retag_shape!(kernel,dimension,from,to,caller)
     kernel.bindings[(dimension,to)]=id
     _model_occ_entity_map_bind!(kernel.entity_maps[dimension+3],to)
     kernel.shape_tags[id]=(dimension,to)
-    kernel.maxima[dimension+3]=maximum(
-        (t for (d,t) in keys(kernel.bindings) if d==dimension);init=0)
+    kernel.maxima[dimension+3]=_model_occ_highest_tag(kernel,dimension)
     kernel.changed=true
     return nothing
 end

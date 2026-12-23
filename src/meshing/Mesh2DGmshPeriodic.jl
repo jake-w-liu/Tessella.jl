@@ -76,10 +76,9 @@ The BDS mesh of `meshGeneratorPeriodic` after edge recovery and exterior
 removal. Points `1:length(u)` are the boundary BDS points (`ids` their BDS
 numbers, `deg`/`tag` their model entity), `box` the four box corners; the
 DocRecord points `(doc_h, doc_v)` carry the BDS point `doc_data` each. The
-segments `embedded` lie inside the face and are kept as edges. When a boundary
-edge cannot be recovered, the boundary edges that the triangulation lacked are
-returned instead of the mesh: Gmsh halves those and tries again. An embedded
-edge that cannot be recovered gives `nothing`.
+segments `embedded` lie inside the face and are kept as edges. When an
+edge cannot be recovered, the segments that the triangulation lacked are
+returned instead of the mesh: Gmsh halves those and tries again.
 """
 function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
         ids::Vector{Int},deg::Vector{Int8},tag::Vector{Int},
@@ -101,26 +100,19 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
     for (a,b,c) in triangles
         _gmsh_bds_add_triangle!(m,Int32(a),Int32(b),Int32(c))
     end
-    inner=map(embedded) do (a,b)
-        e=_gmsh_bds_recover_edge!(m,a,b)
-        e==0 || (m.edge_deg[e]=1)
-        e
-    end
-    any(iszero,inner) && return nothing
-    recovered=true
-    for loop in loops
-        k=length(loop)
-        for j in 1:k
-            a=loop[j];b=loop[mod1(j+1,k)]
-            e=_gmsh_bds_find_edge(m,a,b)
-            if e==0
-                push!(lost,(a,b))
-                e=_gmsh_bds_recover_edge!(m,a,b)
-            end
-            e==0 ? (recovered=false) : (m.edge_deg[e]=1)
+    # The edge of a segment, 0 if swaps cannot make it.
+    function edge!(a,b)
+        e=_gmsh_bds_find_edge(m,a,b)
+        if e==0
+            push!(lost,(a,b))
+            e=_gmsh_bds_recover_edge!(m,a,b)
         end
+        e==0 || (m.edge_deg[e]=1)
+        return e
     end
-    recovered || return lost
+    inner=[edge!(a,b) for (a,b) in embedded]
+    around=[edge!(loop[j],loop[mod1(j+1,length(loop))]) for loop in loops for j in eachindex(loop)]
+    (any(iszero,inner) || any(iszero,around)) && return lost
     # both sides of an embedded edge belong to the face
     for e in inner;m.edge_deg[e]=-1;end
     classes=zeros(Int8,length(m.face_edges))

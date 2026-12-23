@@ -77,20 +77,21 @@ _gmsh_refine_mode(algorithm)=algorithm in (5,7) ? :delaunay : algorithm==8 ? :fr
 
 # The cross field of Mesh.Algorithm 8 (`propagateCrossFieldByDistance`): the angle
 # of each boundary line `(node, uv, point), (node, uv, point)` on the surface
-# from the direction of u at its middle, `du(u,v)`. As in Gmsh 4.15.2 the angle
-# has no sign, so lines at 30 and at -30 degrees count alike.
+# from the direction of u at its middle, `du(u,v)`, towards that of v. Gmsh leaves
+# out the sign: lines at 30 and at -30 degrees count alike there, and the cells do
+# not follow half of the sides of a turned rectangle.
 function _gmsh_surface_cross_field(m::GeoModel,lines,du,caller)
     m.meshing.cross_field_closest_point || throw(ArgumentError(
         "$caller: Mesh.Algorithm=8 requires Mesh.CrossFieldClosestPoint=1"))
     return Mesh2D._gmsh_cross_field(map(lines) do ((a,uva,xa),(b,uvb,xb))
         along=Mesh2D._gmsh_normalize3(Mesh2D._gmsh_sub3(xb,xa))
         first=Mesh2D._gmsh_normalize3(du((uva[1]+uvb[1])*0.5,(uva[2]+uvb[2])*0.5))
-        ((a,uva),(b,uvb),atan(Mesh2D._gmsh_norm3(Mesh2D._gmsh_cross3(first,along)),
-            Mesh2D._gmsh_dot3(first,along)))
+        ((a,uva),(b,uvb),_gm87_atan2(copysign(Mesh2D._gmsh_norm3(Mesh2D._gmsh_cross3(first,along)),
+            uvb[2]-uva[2]),Mesh2D._gmsh_dot3(first,along)))
     end)
 end
 _gmsh_source_cross_field(m,algorithm,source,du,caller)=algorithm!=8 ? nothing :
-    _gmsh_surface_cross_field(m,[map(row->(Int(row),(source.x[row],source.y[row]),
+    _gmsh_surface_cross_field(m,[map(row->(source.tags[row],(source.x[row],source.y[row]),
         source.world[row]),line) for line in source.boundaries],du,caller)
 
 function _gmsh_ruled_chart(m::GeoModel,tag::Int,caller)
@@ -132,16 +133,13 @@ end
 # built-in face lists its Curve Loop as declared, an OpenCASCADE face its
 # wire (a Box face's wire is OpenCASCADE's own: -1,4,3,-2 for face 1).
 function _gmsh_native_surface_curves(m::GeoModel,tag::Int)
+    haskey(m.surfaces,tag) || return _discrete_face_curves(m,tag)
     curves=Int[];seen=Set{Int}()
-    for loop in m.surfaces[tag]
-        cycle=m.loops[loop]
-        for index in eachindex(cycle)
-            signed=cycle[index]
-            curve=abs(signed)
-            # A curve that is a point on the Surface has no Lines.
-            (curve in seen || _curve_type(m,curve)===:degenerate) && continue
-            push!(curves,curve);push!(seen,curve)
-        end
+    for signed in _model_surface_boundary_curves(m,tag,"mesh_model_surface";orient_holes=true)
+        curve=abs(signed)
+        # A curve that is a point on the Surface has no Lines.
+        (curve in seen || _curve_type(m,curve)===:degenerate) && continue
+        push!(curves,curve);push!(seen,curve)
     end
     return curves
 end
@@ -1080,7 +1078,8 @@ function (background::_GmshNativeSurfaceBackground)(u,v)
     return background.background(_surface_metric_lift(background.frame,u,v)...)
 end
 
-function _gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
+function _gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points;
+                                           floors=source.boundaries)
     sizes=fill(-1.0,T.nreal)
     for triangle in eachindex(T.alive)
         inside[triangle] || continue
@@ -1099,7 +1098,7 @@ function _gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
         row=source.point_positions[point]
         sizes[row]=min(sizes[row],_model_vertex_lc(m,point))
     end
-    for (a,b) in source.boundaries
+    for (a,b) in floors
         half=0.5*Mesh2D._gmsh_norm3(Mesh2D._gmsh_sub3(source.world[a],source.world[b]))
         sizes[a]<half && (sizes[a]=half)
         sizes[b]<half && (sizes[b]=half)

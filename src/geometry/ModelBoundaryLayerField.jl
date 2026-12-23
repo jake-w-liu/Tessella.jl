@@ -103,10 +103,10 @@ function _bl_field_offsets(bl::_ModelBoundaryLayerField,hwall::Float64,
         nl=bl.nb_layers
         nl>=1 || throw(ArgumentError(
             "$caller: BoundaryLayer Field[$(bl.tag)].NbLayers must be positive"))
-        zlog=_gm_log((1+beta)/(beta-1))
+        zlog=_gm87_log((1+beta)/(beta-1))
         t=Vector{Float64}(undef,nl)
         for i in 1:nl
-            p=_gm_exp(zlog*(1-i/nl));t[i]=1+beta*(1-p)/(1+p)
+            p=_gm87_exp(zlog*(1-i/nl));t[i]=1+beta*((1-p)/(1+p))
         end
         return Float64[hwall*t[i]/t[1] for i in 1:nl]
     end
@@ -123,7 +123,7 @@ function _bl_field_offsets(bl::_ModelBoundaryLayerField,hwall::Float64,
         push!(offsets,L)
         k+=1
         # `pow(ratio, ith)` — C `pow` semantics, not Julia `^`.
-        L+=hw*_gm_pow(bl.ratio,Float64(k))
+        L+=hw*_gm87_pow(bl.ratio,Float64(k))
         length(offsets)>100_000 && throw(ArgumentError(
             "$caller: BoundaryLayer Field[$(bl.tag)] schedule does not " *
             "reach Thickness=$(bl.thickness)"))
@@ -270,12 +270,10 @@ end
 # `createPoints`: points at distance `L` along the chord through the end
 # vertex — the geometric law emits `L` while `L ≤ min(Thickness, 0.4·chord)`
 # with `L += hWall·ratio^ith`; the beta law emits all `NbLayers` rows
-# uncapped. For a `Line` the `parFromPoint` projection is linear in the
-# chord fraction.
-function _model_curve_bl_point_params(spec,hwall::Float64,chord::Float64,
-                                      from_begin::Bool,t0::Float64,
-                                      t1::Float64,caller::AbstractString)
-    dists=if spec.beta_law
+# uncapped.
+function _model_curve_bl_heights(spec,hwall::Float64,chord::Float64,
+                                 caller::AbstractString)
+    return if spec.beta_law
         _bl_field_offsets(spec,hwall,caller)
     else
         out=Float64[]
@@ -283,15 +281,13 @@ function _model_curve_bl_point_params(spec,hwall::Float64,chord::Float64,
         while L<=spec.thickness && L<=0.4*chord
             push!(out,L)
             k+=1
-            L+=hwall*_gm_pow(spec.ratio,Float64(k))
+            L+=hwall*_gm87_pow(spec.ratio,Float64(k))
             length(out)>100_000 && throw(ArgumentError(
                 "$caller: BoundaryLayer Field[$(spec.tag)] end-point " *
                 "schedule does not converge"))
         end
         out
     end
-    return Float64[from_begin ? t0+d/chord*(t1-t0) :
-                              t1-d/chord*(t1-t0) for d in dists]
 end
 
 function _model_curve_bl_grade_params(m::GeoModel,curve::Integer,
@@ -302,19 +298,21 @@ function _model_curve_bl_grade_params(m::GeoModel,curve::Integer,
                                       transfinite=nothing,
                                       _native_producer::Bool=false)
     a,b=m.curves[curve]
-    begin_params=Float64[];end_params=Float64[]
-    if spec_begin!==nothing
-        hmap=_bl_hwall_map(spec_begin,caller)
-        begin_params=_model_curve_bl_point_params(
-            spec_begin,get(hmap,a,spec_begin.hwall),chord,true,t0,t1,caller)
+    heights(spec,point)=spec===nothing ? Float64[] : _model_curve_bl_heights(
+        spec,get(_bl_hwall_map(spec,caller),point,spec.hwall),chord,caller)
+    below=heights(spec_begin,a);above=heights(spec_end,b)
+    begin_params=Float64[t0+d/chord*(t1-t0) for d in below]
+    end_params=Float64[t1-d/chord*(t1-t0) for d in above]
+    # Gmsh grades the middle from the parameter that its iteration finds for the
+    # last of these nodes (`parFromPoint`), some 1e-14 beside the exact one.
+    direction=Mesh2D._gmsh_normalize3(m.points[b].-m.points[a])
+    function inverse(point,distance)
+        place=collect(point.+distance.*direction)
+        native=_model_native_curve_parametrization(m,1,curve,place)
+        return only(native===nothing ? model_parametrization(m,1,curve,place) : native)
     end
-    if spec_end!==nothing
-        hmap=_bl_hwall_map(spec_end,caller)
-        end_params=_model_curve_bl_point_params(
-            spec_end,get(hmap,b,spec_end.hwall),chord,false,t0,t1,caller)
-    end
-    tb=isempty(begin_params) ? t0 : begin_params[end]
-    te=isempty(end_params) ? t1 : end_params[end]
+    tb=isempty(below) ? t0 : inverse(m.points[a],below[end])
+    te=isempty(above) ? t1 : inverse(m.points[b],-above[end])
     tb<te || throw(ArgumentError(
         "$caller: boundary layers overlap on Curve[$curve] — upstream " *
         "requires separated layers"))
@@ -325,7 +323,9 @@ function _model_curve_bl_grade_params(m::GeoModel,curve::Integer,
     # A transfinite edge keeps `N = nbPointsTransfinite` over the reduced
     # window (the BL chains then prepend/append like upstream's
     # `mesh_vertices` splice).
-    middle=if transfinite===nothing
+    middle=if transfinite===nothing && isempty(below) && isempty(above)
+        _model_curve_grade_params(m,curve,t0,t1,options,caller;_native_producer)
+    elseif transfinite===nothing
         _model_curve_grade_params(m,curve,tb,te,options,caller;
             _native_producer=_native_producer,_l1_bounds=(t0,t1),
             _skip_filter=true)
@@ -742,6 +742,152 @@ function _bl_mark_end_covered!(positions::Vector{Int},emit::Int,
     return nothing
 end
 
+# The numbers Gmsh gives the nodes of a face with a layer: those on Points and
+# Curves have theirs, the layer's follow after `limit`, wall node by wall node and
+# column by column. `births` holds the lengths of the columns that Gmsh makes at a
+# wall node, also where the layer is lower. `known` returns the number of a node or
+# 0; without them the order of the owners stands in. Returns the numbers, a function
+# for the number of a node of the layer by its birth, and the last number.
+function _bl_node_numbers(owners,parameters,layer_order,births,known,limit)
+    given=[i for i in eachindex(owners) if !haskey(layer_order,i)]
+    numbers=zeros(UInt64,length(owners))
+    for i in given
+        numbers[i]=known(i)
+    end
+    if any(i->iszero(numbers[i]),given)
+        for (rank,i) in enumerate(sort!(given;by=i->(owners[i],get(parameters,i,0.0),i)))
+            numbers[i]=rank
+        end
+        limit=UInt64(length(given))
+    end
+    start=Dict{NTuple{2,Int},UInt64}();next=UInt64(limit)
+    for key in sort!(collect(keys(births));by=((field,wall),)->(field,numbers[wall]))
+        start[key]=next
+        next+=UInt64(sum(births[key]))
+    end
+    born((field,wall,column,level))=
+        start[(field,wall)]+UInt64(sum(@view births[(field,wall)][1:column])+level)
+    for (i,birth) in layer_order
+        numbers[i]=born(birth)
+    end
+    return numbers,born,next
+end
+
+# The nodes of a lower-dimensional mesh by owner and place.
+function _bl_source_numbers(input)
+    lookup=Dict{Tuple{Int,Int32,NTuple{3,Float64}},UInt64}()
+    source=input===nothing ? nothing : input.mesh
+    source===nothing && return lookup
+    data=source.entity_data
+    data===nothing && return lookup
+    for row in 1:nnodes(source)
+        dim,tag=data.node_entities[row]
+        get!(lookup,(dim,tag,(source.coords[1,row],source.coords[2,row],source.coords[3,row])),
+            data.external_node_tags[row])
+    end
+    return lookup
+end
+
+# `meshGenerator(gf, 0, false, 99, false, &hop)` on the polygon `segments` that the
+# layer leaves free, and the insertion and smoothing of the Surface's own
+# algorithm. The nodes `grown` in the layer, at `places` in the plane, count as
+# nodes on the face there.
+# `floors` are the lines on the face's Curves: they, not the polygon, bound the
+# sizes from below. Gmsh does not refine the core under MeshAdapt and
+# fails under BAMG; both take Frontal-Delaunay here. New nodes are numbered after
+# `limit`. Returns the mesh, for each of its nodes the given node, 0 for a new one,
+# the numbers and the last of them.
+function _bl_native_core(m::GeoModel,t::Int,world,places,numbers,limit,grown,segments,floors,
+                         internal,points,algorithm::Int,options,size_field,caller)
+    algorithm=algorithm==2 ? 5 : algorithm in (5,6,8) ? algorithm : 6
+    frame=_gmsh_native_surface_frame(m,t,options,caller)
+    source=_ModelSurfaceSource();rows=Dict{Int,Int}()
+    used=Set{Int}()
+    for list in (segments,internal),(a,b) in list
+        push!(used,a);push!(used,b)
+    end
+    # `getNodeCopies` takes the ends of the lines first, then the embedded Points.
+    alone=[points[point] for point in sort!(collect(keys(points))) if !(points[point] in used)]
+    for i in append!(sort!(collect(used);by=i->numbers[i]),alone)
+        u,v=i in grown ? places[i] : _gmsh_native_surface_parameters(frame,world[i])
+        push!(source.x,u);push!(source.y,v);push!(source.tags,numbers[i])
+        # Nodes of the layer keep their place, like those on Curves.
+        push!(source.owners,(1,Int32(0)));push!(source.world,world[i])
+        push!(source.parameters,nothing);push!(source.occurrence,numbers[i])
+        rows[i]=length(source.tags);source.positions[numbers[i]]=rows[i]
+    end
+    # One discrete Curve holds all lines, sorted by the numbers of their ends.
+    for (a,b) in sort!([segments;internal];by=((a,b),)->minmax(numbers[a],numbers[b]))
+        push!(source.segments,(rows[a],rows[b],444444))
+    end
+    for (list,target) in ((segments,source.boundaries),(internal,source.internals)),(a,b) in list
+        push!(target,(rows[a],rows[b]))
+    end
+    for (point,i) in points
+        source.point_positions[point]=rows[i]
+    end
+    given=Dict{UInt64,Int}(numbers[i]=>i for i in keys(rows))
+    geometry=frame.occ ? m.surface_geometry[t] : nothing
+    metric=(Mesh2D._gmsh_dot3(frame.first,frame.first),
+        Mesh2D._gmsh_dot3(frame.first,frame.second),
+        Mesh2D._gmsh_dot3(frame.second,frame.second))
+    T,inside,initial=if length(source.tags)==3
+        triangulation=_gmsh_native_surface_initial(source,t)
+        triangulation,classify_interior(triangulation),nothing
+    else
+        _gmsh_native_ruled_initial(source,t,
+            frame.occ ? _GmshOCCFirstForm(geometry) : (u,v)->metric)
+    end
+    vertex_numbers=source.tags;trace=nothing
+    if length(source.tags)!=3
+        embedded=collect(keys(points))
+        sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded;floors=())
+        for (a,b) in floors
+            half=0.5*Mesh2D._gmsh_norm3(Mesh2D._gmsh_sub3(world[a],world[b]))
+            for i in (a,b)
+                row=get(rows,i,0)
+                row==0 || sizes[row]>=half || (sizes[row]=half)
+            end
+        end
+        background=_GmshNativeSurfaceBackground(frame,
+            _ModelAlgorithmBackgroundSize(m,2,t,options,size_field,caller))
+        background_sizes=copy(sizes);model_vertices=Int32[]
+        for point in embedded
+            row=source.point_positions[point]
+            background_sizes[row]=background(source.x[row],source.y[row])
+            push!(model_vertices,Int32(row))
+        end
+        cross=nothing
+        if algorithm==8
+            line(i)=(numbers[i],_gmsh_native_surface_parameters(frame,world[i]),world[i])
+            cross=_gmsh_surface_cross_field(m,[(line(a),line(b)) for (a,b) in floors],
+                Returns(frame.first),caller)
+        end
+        extend=_resolved_extend_from_boundary(m,2,t)
+        extends=extend>0 || extend==-2
+        lift=frame.occ ? _GmshOCCLift(geometry) : _GmshNativeSurfaceLift(frame)
+        frame.occ && (metric=Mesh2D._GmshFirstFundamental(_GmshOCCFirstForm(geometry)))
+        trace=Mesh2D._gmsh_surface_trace(T,inside,source.world,lift,UInt64(0),sizes,
+            background_sizes,extends;temporary_cells=count(inside),metric,initial,cross)
+        insertion=refine!(T;min_angle_deg=0,gmsh_insertion=true,
+            gmsh_algorithm=_gmsh_refine_mode(algorithm),gmsh_extend_boundary=extends,
+            vertex_sizes=sizes,vertex_bgm=background_sizes,bgm_size=background,
+            model_vertices,_gmsh_face_vertices=Int[rows[i] for i in grown if haskey(rows,i)],
+            gmsh_vertex_numbers=source.tags,gmsh_vertex_high_water=limit,
+            return_vertex_numbers=true,_gmsh_surface_trace=trace)
+        inside=insertion.interior;vertex_numbers=insertion.vertex_numbers
+        limit=insertion.vertex_high_water
+    end
+    product=_gmsh_native_surface_export(T,inside,vertex_numbers,source,frame,t,limit;
+        projected=true,trace)
+    physical=_gmsh_native_surface_world_rows(product,source,frame)
+    if trace!==nothing && !(algorithm==8 && _model_surface_recombined(m,t))
+        product,physical=_gmsh_native_surface_smooth(m,t,product,physical,frame,caller)
+    end
+    return Mesh(physical;tris=product.mesh.tris),
+        Int[get(given,number,0) for number in product.node_tags],product.node_tags,limit
+end
+
 # Strip + fill construction for one face. Returns Mesh (all triangles) or
 # MixedMesh (triangles + kept quadrangles when the field's `Quads` or the
 # face's recombine flag retains them, like upstream's
@@ -752,6 +898,9 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                                 param_sizes::Dict{Tuple{Int,Float64},Float64},
                                 plane,caller::AbstractString;
                                 _periodic_positions=nothing,
+                                # The nodes on Points and Curves with their
+                                # numbers, and the highest number in use.
+                                _source=(nothing,UInt64(0)),
                                 uv::Bool=false,
                                 dropped_curves::Vector{Set{Int}}=Set{Int}[],
                                 size_field=nothing,options=nothing,
@@ -822,10 +971,12 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     # faces — `GFace::computeMeanPlane`'s edge-sample fast path plus
     # `fillMeanPlane` — so the strip kernel's working coordinates, emitted
     # nodes and stored surface params all live in upstream's frame rather
-    # than a locally orthonormalized one. `nothing` when the fast path
-    # cannot run (upstream falls back to its SVD mean plane, which the
-    # kernel's own orthonormal basis approximates).
-    pframe=uv ? nothing : _model_surface_meanplane_frame(m,t,caller)
+    # than a locally orthonormalized one. An OpenCASCADE plane has its own
+    # frame. `nothing` when the fast path cannot run (the kernel's own
+    # orthonormal basis then approximates the plane).
+    native=uv || options===nothing ? nothing : _gmsh_native_surface_frame(m,t,options,caller)
+    pframe=uv ? nothing : native===nothing ? _model_surface_meanplane_frame(m,t,caller) :
+        (native.origin,native.first,native.second)
     # Mean-plane `(u,v)` of a physical point — upstream `parFromPoint`
     # (`prosca` component order) — for `(2,t)`-owned vertices' params.
     _mp_param=pframe===nothing ? nothing : function (c)
@@ -873,7 +1024,9 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
             length(new_coords)
         end
     end
-    function new_vertex!(x::Float64,y::Float64,coordinate)
+    # `place` is the node's own `(u,v)`: read back from `coordinate` it can
+    # differ in the last digit, which decides ties in the core's mesh.
+    function new_vertex!(x::Float64,y::Float64,coordinate,place=nothing)
         key=(x==0 ? 0.0 : x,y==0 ? 0.0 : y)
         return get!(vertex_index,key) do
             push!(new_xs,x);push!(new_ys,y);push!(new_coords,coordinate)
@@ -883,8 +1036,8 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                 push!(new_params,nothing)
             else
                 push!(new_owners,(2,Int32(t)))
-                push!(new_params,_mp_param===nothing ?
-                    [x,y] : collect(_mp_param(coordinate)))
+                push!(new_params,_mp_param===nothing ? [x,y] :
+                    collect(place===nothing ? _mp_param(coordinate) : place))
             end
             length(new_coords)
         end
@@ -900,12 +1053,22 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     # evaluation — the same strip-node ids as `strip_quads`, permuted to
     # each quad's `MQuadrangle`-stored order.
     strip_quads_eval=NTuple{4,Int}[]
+    strip_tris_eval=NTuple{3,Int}[]
     reduced_wires=Vector{Int}[]
+    # For each node of the layer on the inner boundary the number of its field, its
+    # wall node, its column there and its level, and for each wall node the lengths
+    # of its columns: Gmsh makes the nodes in this order.
+    layer_order=Dict{Int,NTuple{4,Int}}()
+    births=Dict{NTuple{2,Int},Vector{Int}}()
+    # The same for every node of the strips, zeros where it is no node of the layer.
+    strip_births=NTuple{4,Int}[]
     # Map each wire's segment index to its field (0 = ordinary boundary
     # segment). Segments carry the tag of the curve that emitted their first
     # vertex — `_bl_surface_pslg`'s per-run bookkeeping. `hwall_maps` caches
     # each spec's `SizesList` pair-map across its runs.
     hwall_maps=Dict{Int,Dict{Int,Float64}}()
+    curve_rank=Dict{Int,Int}(curve=>rank for (rank,curve) in enumerate(
+        _gmsh_native_surface_curves(m,t)))
     for (w,loop) in enumerate(wires)
         loop_curve=wire_curves[w]
         loop_sign=wire_signs[w]
@@ -1247,10 +1410,11 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
             # 1); run-end vertices keep the covered-span direction
             # upstream's `addColumnAtTheEndOfTheBL` assigns; fans sweep
             # their own rays. `N1` is the normal of `_connections[0]` —
-            # `getEdgesData` iterates the face's edges in tag order and
-            # equal multimap keys keep insertion order, so the biased side
-            # is the *lower-tagged* adjacent curve; interior to one curve
-            # it is the earlier line index (the smaller-parameter side).
+            # `getEdgesData` iterates the face's edges in the order in which
+            # the face holds them (`curve_rank`) and equal multimap keys keep
+            # insertion order, so the biased side is the adjacent curve that
+            # comes first; interior to one curve it is the earlier line index
+            # (the smaller-parameter side).
             fan_pos=Set(fans)
             nseg3=closed_run ? nchain : nchain-1
             segleft=Vector{NTuple{3,Float64}}(undef,max(nseg3,1))
@@ -1285,23 +1449,7 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                 kernel_param_positive=(outsign_raw[sidx]>0) != chain_rev
                 seg_param_rev[i]=!kernel_param_positive
             end
-            # Curve parameter of a chain vertex on a specific curve —
-            # subdivision vertices carry it directly; model endpoints
-            # resolve through the curve's point tags and param bounds.
-            _p_on_curve=function (v::Int,c::Int)
-                if get(vert_curve,v,0)==c && haskey(vert_param,v)
-                    return vert_param[v]
-                end
-                pid=get(point_of,v,0)
-                if pid!=0 && haskey(m.curves,c)
-                    pa,pb=m.curves[c]
-                    (pid==pa || pid==pb) || return NaN
-                    t0,t1=_model_curve_param_bounds(m,c,caller)
-                    return pid==pa ? t0 : t1
-                end
-                return NaN
-            end
-            vscale=nothing
+            vscale=nothing;vbias=nothing
             for i in 1:nchain
                 interior=closed_run || (i>1 && i<nchain)
                 interior || continue
@@ -1309,12 +1457,14 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                 iin=closed_run ? mod1(i-1,nchain) : i-1
                 nin=segleft[iin];nout=segleft[i]
                 c_in=seg_curve[iin];c_out=seg_curve[i]
-                if c_in==c_out
-                    p_in=_p_on_curve(chain[iin],c_in)
-                    p_out=_p_on_curve(chain[mod1(i+1,nchain)],c_out)
-                    bias_in=(isnan(p_in)||isnan(p_out)) || p_in<p_out
-                else
-                    bias_in=c_in<c_out
+                # On one curve the Line with the smaller parameters comes first;
+                # at the Point where a closed curve starts that is the one leaving.
+                bias_in=c_in==c_out ? seg_param_rev[iin]!=iszero(get(point_of,chain[i],0)) :
+                    curve_rank[c_in]<curve_rank[c_out]
+                if pframe!==nothing
+                    vbias===nothing && (vbias=Dict{Int,Bool}())
+                    vbias[i]=bias_in
+                    continue
                 end
                 n1=bias_in ? nin : nout
                 n2=bias_in ? nout : nin
@@ -1366,6 +1516,7 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                 vertex_offsets=voff,
                 vertex_positions=vpositions,
                 vertex_scale_last=vscale,
+                vertex_bias=vbias,
                 vertex_fans=vfans,
                 fan_skips=fskips,
                 fan_types=ftypes,
@@ -1384,10 +1535,24 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                     top_of[v]=vid
                 else
                     top=strip.tops[coordsw[v]]
-                    top_of[v]=new_vertex!(top[axw[1]],top[axw[2]],lift(top))
+                    top_of[v]=new_vertex!(top[axw[1]],top[axw[2]],lift(top),
+                        strip.work_points[strip.id_of[(strip.verts[i],strip.emitted[i],0)]])
                 end
+                get!(layer_order,top_of[v],(si,vertex_id!(v),0,strip.emitted[i]))
+                # The ends of an open run have the nodes of a Curve instead.
+                closed_run || 1<i<nchain || continue
+                births[(si,vertex_id!(v))]=strip.columns[i]
             end
-            if variable || !closed_run
+            births_of=NTuple{4,Int}[(0,0,0,0) for _ in axes(mesh.coords,2)]
+            slot_of=Dict(node=>i for (i,node) in enumerate(strip.verts))
+            for ((node,level,ray),id) in strip.id_of
+                i=slot_of[node]
+                level>0 && (closed_run || 1<i<nchain) || continue
+                births_of[id]=(si,vertex_id!(chain[i]),strip.fan_sweeps[i]>=0 ? ray :
+                    strip.fan_wedges[i]-ray,level)
+            end
+            append!(strip_births,births_of)
+            if variable || !closed_run || !isempty(fans)
                 # The strip's exposed boundary through each wall vertex:
                 # the top free edge enters at the deepest level the
                 # preceding segment used; the uncancelled column rungs walk
@@ -1467,7 +1632,9 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                     for nid in ids
                         c=(mesh.coords[1,nid],mesh.coords[2,nid],
                            mesh.coords[3,nid])
-                        push!(nodes,new_vertex!(c[axw[1]],c[axw[2]],lift(c)))
+                        push!(nodes,new_vertex!(c[axw[1]],c[axw[2]],lift(c),
+                            strip.work_points[nid]))
+                        births_of[nid][1]==0 || (layer_order[nodes[end]]=births_of[nid])
                     end
                     wire_nodes[v]=nodes
                 end
@@ -1489,6 +1656,9 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                         push!(strip_tris,(base+Int(block.nodes[1,c]),
                             base+Int(block.nodes[2,c]),
                             base+Int(block.nodes[3,c])))
+                        push!(strip_tris_eval,(base+Int(strip.tris_eval[1,c]),
+                            base+Int(strip.tris_eval[2,c]),
+                            base+Int(strip.tris_eval[3,c])))
                     end
                 elseif block.msh==3
                     for c in axes(block.nodes,2)
@@ -1576,6 +1746,21 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
         end
         push!(reduced_wires,new_loop)
     end
+    snap_tol=1e-9*max(maximum(xs)-minimum(xs),
+                      maximum(ys)-minimum(ys))
+    for (i,coordinate) in enumerate(strip_coords)
+        k=findfirst(s->maximum(abs,coordinate.-s)<=snap_tol,snapped_coords)
+        k===nothing || (strip_coords[i]=snapped_coords[k])
+    end
+    # `filterColumns` turns the cells of the layer that run counterclockwise in x
+    # and y. What reads their stored order below sees them turned.
+    counterclockwise(cell)=orient2(ntuple(k->strip_coords[cell[k]][1:2],3)...)>0
+    for (i,(a,b,c,d)) in enumerate(strip_quads_eval)
+        counterclockwise((a,b,c)) && (strip_quads_eval[i]=(a,d,c,b))
+    end
+    for (i,(a,b,c)) in enumerate(strip_tris_eval)
+        counterclockwise((a,b,c)) && (strip_tris_eval[i]=(a,c,b))
+    end
     segs2=Tuple{Int,Int}[]
     for wire in reduced_wires
         nloop=length(wire)
@@ -1593,12 +1778,13 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     # `meshGenerator` received: vertices on the layer's top polyline keep the
     # shortest incident edge of the initial fill. Every wire vertex is
     # already a fill vertex (seeded above), so these are the original lines.
+    # They run in the direction of their Curves.
     floor_segs=Tuple{Int,Int}[]
-    for loop in wires
+    for (loop,signs) in zip(wires,wire_signs)
         nloop=length(loop)
         for k in 1:nloop
             i,j=vertex_id!(loop[k]),vertex_id!(loop[mod1(k+1,nloop)])
-            i==j || push!(floor_segs,(i,j))
+            i==j || push!(floor_segs,signs[k]>0 ? (i,j) : (j,i))
         end
     end
     # Embedded entities ride the same constraints the ordinary fill carries —
@@ -1623,74 +1809,76 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
         # `index` so it lands in the fill's vertex set.
         vertex_id!(index[etag])
     end
-    # Upstream `meshGenerator` keeps inserting vertices after
-    # `modifyInitialMeshForBoundaryLayers`: the shrunken domain is refined by
-    # the surface's own Delaunay/Frontal algorithm under the background size.
-    # Plane faces refine in the isometric metric frame of the ordinary
-    # planar path; the ruled `(u,v)` frame and `Algorithm 3` keep the bare
-    # constrained triangulation.
-    refine_fill=options!==nothing && !uv && algorithm!=3
-    frame=refine_fill ? _surface_metric_frame(plane) : nothing
-    fill_xs,fill_ys=if refine_fill
-        mx=similar(new_xs);my=similar(new_ys)
-        for i in eachindex(new_xs)
-            mx[i],my[i]=_surface_metric_point(frame,new_xs[i],new_ys[i])
+    # Gmsh meshes what the layer leaves of a plane face as a face of its own,
+    # with the algorithm of the Surface (`_bl_native_core`). The ruled `(u,v)`
+    # frame and `Algorithm 3` keep the bare constrained triangulation.
+    crossing="$caller: Surface[$t] boundary-layer strip free boundary " *
+        "self-intersects — upstream fails this configuration " *
+        "identically (edge not recovered)"
+    # The numbers that Gmsh gives the nodes, 0 where they are not known.
+    new_numbers=UInt64[];strip_numbers=zeros(UInt64,length(strip_coords));last_number=UInt64(0)
+    fill,fill_vid=if native!==nothing && algorithm!=3
+        points=Dict{Int,Int}(Int(owner[2])=>pid for (pid,owner) in enumerate(new_owners)
+            if owner[1]==0 && (0,Int(owner[2])) in embedded)
+        # A line on the inner boundary runs in the direction in which the cell of the
+        # layer at it does, or in that of its Curve.
+        along=Set{NTuple{2,NTuple{3,Float64}}}()
+        for cells in (strip_quads_eval,strip_tris_eval),cell in cells,k in eachindex(cell)
+            push!(along,(strip_coords[cell[k]],strip_coords[cell[mod1(k+1,length(cell))]]))
         end
-        mx,my
+        lines=Set(floor_segs)
+        source_numbers=_bl_source_numbers(_source[1]);source_limit=_source[2]
+        polygon=map(segs2) do (i,j)
+            a,b=new_coords[i],new_coords[j]
+            (a,b) in along || !((b,a) in along) && (i,j) in lines ? (i,j) : (j,i)
+        end
+        parameters=Dict{Int,Float64}(
+            vertex_id!(i)=>parameter for (i,parameter) in vert_param)
+        # At its ends the layer meets a Curve, in nodes of that Curve.
+        filter!(node->new_owners[first(node)][1]==2,layer_order)
+        new_numbers,born,limit=_bl_node_numbers(new_owners,parameters,layer_order,births,
+            i->get(source_numbers,(Int(new_owners[i][1]),new_owners[i][2],new_coords[i]),
+                UInt64(0)),source_limit)
+        strip_numbers=UInt64[iszero(birth[2]) ? UInt64(0) : born(birth) for birth in strip_births]
+        core,rows,core_numbers,last_number=try
+            _bl_native_core(m,t,new_coords,new_params,new_numbers,limit,keys(layer_order),
+                polygon,floor_segs,internal2,points,algorithm,options,size_field,caller)
+        catch err
+            err isa _CrossedCurves || rethrow()
+            throw(ArgumentError(crossing))
+        end
+        # The cells turn as those of the layer, counterclockwise in the plane.
+        corner(slot)=(core.coords[ax[1],core.tris[slot,1]],core.coords[ax[2],core.tris[slot,1]])
+        ntris(core)>0 && orient2(corner(1),corner(2),corner(3))<0 &&
+            (core=_reversed_surface_mesh(core,caller,t))
+        core,map(1:nnodes(core)) do node
+            rows[node]>0 && return rows[node]
+            c=ntuple(axis->core.coords[axis,node],3)
+            vertex=new_vertex!(c[ax[1]],c[ax[2]],c)
+            append!(new_numbers,zeros(UInt64,vertex-length(new_numbers)))
+            new_numbers[vertex]=core_numbers[node]
+            return vertex
+        end
     else
-        new_xs,new_ys
-    end
-    triangulation=try
-        constrained_delaunay(
-            fill_xs,fill_ys,segs2;internal_segments=internal2)
-    catch err
-        # A strip whose free boundary self-intersects — a convex-corner fan
-        # reaching onto the neighbour wall, or an over-thick layer whose
-        # opposing strips meet — cannot be triangulated; upstream's
-        # `modifyInitialMeshForBoundaryLayers` fails the same configuration
-        # with "edge not recovered", so surface the cause plainly.
-        if err isa ArgumentError &&
-           occursin("crosses existing constraint",sprint(showerror,err))
-            throw(ArgumentError(
-                "$caller: Surface[$t] boundary-layer strip free boundary " *
-                "self-intersects — upstream fails this configuration " *
-                "identically (edge not recovered)"))
+        triangulation=try
+            constrained_delaunay(new_xs,new_ys,segs2;internal_segments=internal2)
+        catch err
+            # A strip whose free boundary self-intersects — a convex-corner fan
+            # reaching onto the neighbour wall, or an over-thick layer whose
+            # opposing strips meet — cannot be triangulated.
+            err isa ArgumentError &&
+                occursin("crosses existing constraint",sprint(showerror,err)) &&
+                throw(ArgumentError(crossing))
+            rethrow()
         end
-        rethrow()
-    end
-    fill_interior=if refine_fill
-        embedded_points=Int[pid for pid in eachindex(fill_xs)
-                            if new_owners[pid][1]==0 &&
-                               (0,Int(new_owners[pid][2])) in embedded]
-        bgm_size=_ModelSurfaceBackgroundSize(frame,
-            _ModelAlgorithmBackgroundSize(m,2,t,options,size_field,caller))
-        _surface_algorithm_refine!(m,triangulation,fill_xs,fill_ys,floor_segs,
-            Base.fill(NaN,length(fill_xs)),Tuple{Int,Int}[(0,p) for p in embedded_points],
-            Dict{Int,Int}((p,p) for p in embedded_points),bgm_size,algorithm,t,caller)
-    else
-        classify_interior(triangulation)
-    end
-    fill=to_mesh(triangulation;interior=fill_interior)
-    # Fill nodes resolve to their PSLG vertex, or are refinement vertices
-    # lifted from the metric frame and owned by the surface.
-    fill_vid=Vector{Int}(undef,nnodes(fill))
-    metric_index=refine_fill ?
-        Dict{NTuple{2,Float64},Int}((_surface_size_key(fill_xs[i],fill_ys[i]),i)
-                                    for i in eachindex(fill_xs)) : nothing
-    for node in 1:nnodes(fill)
-        fx=fill.coords[1,node];fy=fill.coords[2,node]
-        vid=if refine_fill
-            get(metric_index,_surface_size_key(fx,fy),0)
-        else
-            get(vertex_index,(fx==0 ? 0.0 : fx,fy==0 ? 0.0 : fy),0)
-        end
-        if vid==0
-            refine_fill || throw(ErrorException(
+        core=to_mesh(triangulation;interior=classify_interior(triangulation))
+        core,map(1:nnodes(core)) do node
+            x=core.coords[1,node];y=core.coords[2,node]
+            vid=get(vertex_index,(x==0 ? 0.0 : x,y==0 ? 0.0 : y),0)
+            vid==0 && throw(ErrorException(
                 "$caller: Surface[$t] fill introduced an unmapped coordinate"))
-            u,v=_surface_metric_unproject(frame,fx,fy)
-            vid=new_vertex!(u,v,_surface_metric_lift(frame,fx,fy))
+            return vid
         end
-        fill_vid[node]=vid
     end
     # Merge every vertex class into one coordinate pool: boundary and top
     # vertices first (stable order), then strip interiors.
@@ -1698,36 +1886,34 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     out_coords=NTuple{3,Float64}[]
     out_owners=Tuple{Int,Int32}[]
     out_params=Union{Nothing,NodeParameter}[]
-    function pool_id!(coordinate,owner,param)
+    # The place of every node in the parameter plane, also of those on Curves.
+    out_places=NTuple{2,Float64}[]
+    out_numbers=UInt64[]
+    function pool_id!(coordinate,owner,param,x,y,number)
         return get!(pool,coordinate) do
+            push!(out_numbers,number)
             push!(out_coords,coordinate)
             push!(out_owners,owner);push!(out_params,param)
+            push!(out_places,param!==nothing ? (param[1],param[2]) : native===nothing ? (x,y) :
+                _gmsh_native_surface_parameters(native,coordinate))
             Int32(length(out_coords))
         end
     end
     new_to_pool=Vector{Int32}(undef,length(new_coords))
     for i in eachindex(new_coords)
-        new_to_pool[i]=pool_id!(new_coords[i],new_owners[i],new_params[i])
+        new_to_pool[i]=pool_id!(new_coords[i],new_owners[i],new_params[i],new_xs[i],new_ys[i],
+            get(new_numbers,i,UInt64(0)))
     end
     fill_to_pool=Vector{Int32}(undef,nnodes(fill))
     for node in 1:nnodes(fill)
         fill_to_pool[node]=new_to_pool[fill_vid[node]]
     end
-    snap_tol=1e-9*max(maximum(xs)-minimum(xs),
-                      maximum(ys)-minimum(ys))
     strip_to_pool=Vector{Int32}(undef,length(strip_coords))
-    for i in eachindex(strip_coords)
-        coordinate=strip_coords[i]
-        for s in snapped_coords
-            (abs(coordinate[1]-s[1])<=snap_tol &&
-             abs(coordinate[2]-s[2])<=snap_tol &&
-             abs(coordinate[3]-s[3])<=snap_tol) &&
-                (coordinate=s;break)
-        end
+    for (i,coordinate) in enumerate(strip_coords)
         ctag=get(covered_owner,coordinate,Int32(0))
         strip_to_pool[i]=ctag==0 ?
-            pool_id!(coordinate,(2,Int32(t)),strip_params[i]) :
-            pool_id!(coordinate,(1,ctag),nothing)
+            pool_id!(coordinate,(2,Int32(t)),strip_params[i],strip_params[i]...,strip_numbers[i]) :
+            pool_id!(coordinate,(1,ctag),nothing,strip_params[i]...,UInt64(0))
     end
     out_tris=NTuple{3,Int32}[]
     out_quads=NTuple{4,Int32}[]
@@ -1832,15 +2018,83 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     end
     m.meshing.layer_nodes[t]=Set(out_coords[row] for row in strip_to_pool
                                  if out_owners[row]==(2,Int32(t)))
-    return result,out_owners,out_params
+    return result,out_owners,out_params,(;places=out_places,numbers=out_numbers,last_number)
 end
 
-# A periodic Curve's actual mesh vertices are evaluated in its own CAD
-# frame. Applying the affine map to its partner again can move them by
-# roundoff and mint a second set of nodes in the surface producer.
-function _bl_periodic_source_positions!(positions,m,constraints,input,caller)
-    for constraint in constraints,
-            curve in (Int(constraint.master_entity),Int(constraint.slave_entity))
+# `recombineIntoQuads` on a face with a layer: its triangles are paired, the
+# quadrangles of the layer stay and its nodes are not moved. `places` holds the
+# nodes' parameters, `protected` the lines that keep both triangles.
+function _bl_recombined(m::GeoModel,t::Int,product,places,protected,uv::Bool,
+                        options,caller)
+    algorithm=m.meshing.recombine_algo
+    algorithm in (0,1) || throw(ArgumentError(
+        "$caller: Mesh.RecombinationAlgorithm=$algorithm on Surface[$t] with a boundary " *
+        "layer is not implemented; supported: 0 (simple) and 1 (blossom)"))
+    mesh=product.mesh
+    # Gmsh pairs cells that run clockwise in the parameter plane.
+    a,b,c=first(nodes for (code,nodes) in _surface_dim2_blocks(mesh) if !isempty(nodes))[1:3,1]
+    turned=orient2(places[a],places[b],places[c])>0
+    turned && (mesh=_reversed_surface_mesh(mesh,caller,t))
+    frame=uv ? _gmsh_ruled_chart(m,t,caller) : _gmsh_native_surface_frame(m,t,options,caller)
+    cells(msh,width)=NTuple{width,Int32}[NTuple{width,Int32}(cell) for (code,nodes) in
+        _surface_dim2_blocks(mesh) if code==msh for cell in eachcol(nodes)]
+    triangles=cells(2,3);quads=cells(3,4)
+    state=_NativeSurfaceRecombine(copy(mesh.coords),
+        Float64[places[row][axis] for axis in 1:2,row in eachindex(places)],
+        copy(product.node_owners),copy(product.node_tags),triangles,UInt64[],
+        quads,UInt64[],trues(nnodes(mesh)),product.element_high_water,
+        _native_frame_lift(frame),String(caller))
+    state.quad_tags=UInt64[_native_recombine_birth!(state) for _ in quads]
+    layer=get(m.meshing.layer_nodes,t,Set{NTuple{3,Float64}}())
+    fixed=BitVector(Tuple(point) in layer for point in eachcol(mesh.coords))
+    _native_recombine_process!(state,m,t,protected;fixed)
+    rows=findall(state.alive)
+    parameters=copy(product.node_parameters[rows])
+    for (i,row) in enumerate(rows)
+        state.owners[row][1]==2 && (parameters[i]=collect(state.uv[:,row]))
+    end
+    result=_native_recombine_export(product,state,t,caller)
+    mesh=MixedMesh(state.world[:,rows],result.mesh.blocks)
+    turned && (mesh=_reversed_surface_mesh(mesh,caller,t))
+    return _ModelSurfaceProduction(mesh,result.node_tags,result.node_owners,parameters,result.retained_nodes,
+        product.node_high_water)
+end
+
+# The Lines of the Curves embedded in a face with a layer, as rows of its mesh.
+function _bl_embedded_edges(m::GeoModel,t::Int,mesh,forced,positions,caller)
+    edges=Set{NTuple{2,Int32}}()
+    curves=Int[tag for (dim,tag) in get(m.embeds,(2,t),NTuple{2,Int}[]) if dim==1]
+    isempty(curves) && return edges
+    row_of=Dict{NTuple{3,Float64},Int32}(
+        Tuple(point)=>Int32(row) for (row,point) in enumerate(eachcol(mesh.coords)))
+    for curve in curves
+        t0,t1=_model_curve_param_bounds(m,curve,caller)
+        parameters=curve in m.meshing.degenerated ? nothing : get(forced,curve,nothing)
+        rows=map(something(parameters,[t0,t1])) do parameter
+            point=parameter==t0 ? m.points[m.curves[curve][1]] :
+                parameter==t1 ? m.points[m.curves[curve][2]] :
+                _periodic_forced_curve_point(m,curve,parameter,positions,caller)
+            get(row_of,Float64.(point),Int32(0))
+        end
+        all(>(0),rows) || throw(ErrorException(
+            "$caller: Surface[$t] lost a node of its embedded Curve[$curve]"))
+        for k in 2:length(rows)
+            push!(edges,minmax(rows[k-1],rows[k]))
+        end
+    end
+    return edges
+end
+
+# The nodes that the Curves of the face have already. Evaluating an arc at a
+# node's parameter, or applying the affine map to the node of a periodic partner,
+# can move it by roundoff and mint a second node in the surface producer.
+function _bl_source_positions!(positions,m,t,constraints,input,caller)
+    curves=union(_gmsh_native_surface_curves(m,t),
+        Int[tag for (dim,tag) in get(m.embeds,(2,t),NTuple{2,Int}[]) if dim==1])
+    for constraint in constraints
+        push!(curves,Int(constraint.master_entity),Int(constraint.slave_entity))
+    end
+    for curve in curves
         haskey(positions,curve) && continue
         mesh,rows,_=_gmsh_native_surface_curve_rows(input,curve,caller)
         data=mesh.entity_data
@@ -1882,28 +2136,20 @@ end
 # labels from the authority's high water.
 function _bl_surface_production(m::GeoModel,t::Int,mesh,
                                 owners::Vector{Tuple{Int,Int32}},
-                                params,input,limit,caller::AbstractString)
+                                params,input,limit,caller::AbstractString;
+                                numbers=zeros(UInt64,nnodes(mesh)),last_number=UInt64(0))
     tags=Vector{UInt64}(undef,nnodes(mesh))
     retained=falses(nnodes(mesh))
-    lookup=Dict{Tuple{Int,Int32,NTuple{3,Float64}},UInt64}()
-    source=input===nothing ? nothing : input.mesh
-    if source!==nothing && source.entity_data!==nothing
-        data=source.entity_data
-        for row in 1:nnodes(source)
-            entity=data.node_entities[row]
-            key=(entity[1],entity[2],
-                 (source.coords[1,row],source.coords[2,row],
-                  source.coords[3,row]))
-            haskey(lookup,key) || (lookup[key]=data.external_node_tags[row])
-        end
-    end
-    next=UInt64(limit)
+    lookup=_bl_source_numbers(input)
+    next=max(UInt64(limit),last_number)
     for k in 1:nnodes(mesh)
         owner=owners[k]
         point=(mesh.coords[1,k],mesh.coords[2,k],mesh.coords[3,k])
         tag=get(lookup,(owner[1],owner[2],point),UInt64(0))
         if tag!=0
             tags[k]=tag;retained[k]=true
+        elseif numbers[k]>limit
+            tags[k]=numbers[k]
         else
             next+=UInt64(1)
             iszero(next) && throw(ArgumentError(

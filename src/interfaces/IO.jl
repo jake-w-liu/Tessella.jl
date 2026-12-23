@@ -3263,6 +3263,13 @@ function _geo_allocator_record_primitive!(state::_GeoTagAllocatorState,
     points=_geo_allocator_record_hidden!(state,:point,point_count,caller)
     curves=_geo_allocator_record_hidden!(state,:curve,curve_count,caller)
     surfaces=_geo_allocator_record_hidden!(state,:surface,surface_count,caller)
+    # OpenCASCADE binds the wire of each face and the shell as well.
+    if state.factory==:opencascade
+        for _ in 1:surface_count
+            _geo_allocator_record_explicit!(state,:curveloop,_geo_allocator_next_tag(state,:curveloop))
+        end
+        _geo_allocator_record_explicit!(state,:surfaceloop,_geo_allocator_next_tag(state,:surfaceloop))
+    end
     _geo_allocator_record_explicit!(state,:volume,tag)
     state.volume_boundaries[tag]=
         (collect(points),collect(curves),collect(surfaces))
@@ -3532,16 +3539,20 @@ function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
     live_o=(state.live_occ_points,state.live_occ_curves,
             state.live_occ_surfaces)
     occ=state.factory==:opencascade
-    for k in 1:3
-        intersect!(live_b[k],mtags[k]);intersect!(live_o[k],mtags[k])
-        union!(occ ? live_o[k] : live_b[k],
-               setdiff(mtags[k],live_b[k],live_o[k]))
+    # An untracked entity of an earlier script or of the API says itself
+    # whether it belongs to the OpenCASCADE kernel.
+    kernel=m.occ_kernel
+    join!(built,opencascade,tags,dim)=begin
+        intersect!(built,tags);intersect!(opencascade,tags)
+        for tag in setdiff(tags,built,opencascade)
+            push!(occ || haskey(kernel.bindings,(dim,tag)) || (dim,tag) in kernel.unbound ?
+                opencascade : built,tag)
+        end
     end
-    vtags=Set{Int}(keys(m.volumes))
-    intersect!(state.live_builtin_volumes,vtags)
-    intersect!(state.live_occ_volumes,vtags)
-    union!(occ ? state.live_occ_volumes : state.live_builtin_volumes,
-           setdiff(vtags,state.live_builtin_volumes,state.live_occ_volumes))
+    for k in 1:3
+        join!(live_b[k],live_o[k],mtags[k],k-1)
+    end
+    join!(state.live_builtin_volumes,state.live_occ_volumes,Set{Int}(keys(m.volumes)),3)
     empty!(state.volume_boundaries)
     for (t,shells) in m.volumes
         isempty(shells) && continue
@@ -3592,6 +3603,26 @@ function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
     state.surface_entity_max=max(
         _geo_live_max(state.live_builtin_surfaces),
         _geo_live_max(state.live_occ_surfaces),discrete_max[3])
+    if state.occ_active
+        # The wires and shells that the kernel has bound or a script has drawn.
+        # Those of a face or solid that is not bound yet were counted when it
+        # was drawn.
+        for (dim,drawn,derived,field) in ((-1,m.loops,m.derived_loops,:occ_curveloop_max),
+                                          (-2,m.surface_loops,m.derived_surface_loops,:occ_surfaceloop_max))
+            top=0
+            for (bound,tag) in keys(kernel.bindings)
+                bound==dim && (top=max(top,tag))
+            end
+            for tag in keys(drawn)
+                tag in derived || (top=max(top,tag))
+            end
+            owner=dim==-1 ? 2 : 3
+            all(tag->haskey(kernel.bindings,(owner,tag)),
+                owner==2 ? state.live_occ_surfaces : state.live_occ_volumes) ||
+                (top=max(top,getfield(state,field)))
+            setfield!(state,field,top)
+        end
+    end
     # the resynced sets are exact — allocator reads are live again even if a
     # statement the tracker cannot model (multi-operand Boolean groups)
     # invalidated them
@@ -8830,10 +8861,10 @@ function _geo_allocator_observe_statement!(state::_GeoTagAllocatorState,
 
     declarations=(
         (r"^Point\s*\(\s*(.*?)\s*\)\s*=",:point,"Point"),
-        (r"^Line\s*\(\s*(.*?)\s*\)\s*=",:curve,"Line"),
+        (r"^(?:Line|Curve)\s*\(\s*(.*?)\s*\)\s*=",:curve,"Line"),
         (r"^Circle\s*\(\s*(.*?)\s*\)\s*=",:curve,"Circle"),
         (r"^Ellipse\s*\(\s*(.*?)\s*\)\s*=",:curve,"Ellipse"),
-        (r"^(?:Spline|BSpline|Bezier)\s*\(\s*(.*?)\s*\)\s*=",:curve,"Spline"),
+        (r"^(?:Spline|BSpline|Bezier|Nurbs)\s*\(\s*(.*?)\s*\)\s*=",:curve,"Spline"),
         (r"^(?:Line\s+Loop|Curve\s+Loop)\s*\(\s*(.*?)\s*\)\s*=",:curveloop,"Curve Loop"),
         (r"^Plane\s+Surface\s*\(\s*(.*?)\s*\)\s*=",:surface,"Plane Surface"),
         (r"^(?:Ruled\s+)?Surface\s*\(\s*(.*?)\s*\)\s*=",:surface,"Surface"),
@@ -9515,9 +9546,9 @@ function _geo_brace_terminated_statement(text::AbstractString)
                                            ncodeunits(rm.match)):end]))
             name="ThruSections"
         elseif name=="Intersect"
-            cm=match(r"^Curve\b",rest0)
+            cm=match(r"^(?:Curve|Line)\b",rest0)
             cm===nothing && return false
-            rest0=String(strip(rest0[nextind(rest0,firstindex(rest0),5):end]))
+            rest0=String(strip(rest0[ncodeunits(cm.match)+1:end]))
         end
         groups=if name in ("Show","Hide","ThruSections","ColorWord")
             1
@@ -9830,13 +9861,23 @@ function _geo_strip_line_comment(line::AbstractString)
     return String(line)
 end
 
+# Gmsh's lexer has further words for some keywords and `...` for the `:` of a
+# range. The statement keeps its length, so that places in it stay valid.
+function _geo_canonical_statement(statement::AbstractString)
+    occursin(r"\b(?:Block|CatmullRom|Ellipsis)\b|\.\.\.",statement) || return statement
+    return replace(statement,r"\"[^\"]*\"|'[^']*'|\b(?:Block|CatmullRom|Ellipsis)\b|\.\.\."=>
+        word->word=="Block" ? "Box  " : word=="CatmullRom" ? "Spline    " :
+            word=="Ellipsis" ? "Ellipse " : word=="..." ? " : " : word)
+end
+
 function _scan_geo_statements(consume,path::AbstractString)
     open(path,"r") do stream
         _scan_geo_statements(consume,stream)
     end
 end
 
-function _scan_geo_statements(consume,stream::Base.IO)
+function _scan_geo_statements(take,stream::Base.IO)
+    consume(statement)=take(_geo_canonical_statement(statement))
     buffer=IOBuffer();quote_char='\0';block_comment=false
     buf_has_content=false
     # `;` inside `{...}` groups (Boolean operand lists, `Delete` suffixes) is

@@ -260,6 +260,8 @@ function _model_import_prepare_result(result,path,options,diagnostics;legacy=fal
                 ("Mesh.RefineSteps",:refine_steps),("Mesh.AllowSwapAngle",:allow_swap_angle),
                 ("Mesh.CheckSurfaceNormalValidity",:check_surface_normal_validity),
                 ("Mesh.CrossFieldClosestPoint",:cross_field_closest_point),
+                ("Mesh.CompoundMeshSizeFactor",:compound_lc_factor),
+                ("Mesh.CompoundClassify",:compound_classify),
                 ("Mesh.Recombine3DAll",:recombine_3d_all),
                 ("Mesh.Recombine3DLevel",:recombine_3d_level),
                 ("Mesh.Recombine3DConformity",:recombine_3d_conformity),

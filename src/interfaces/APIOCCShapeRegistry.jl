@@ -9,6 +9,8 @@ using ...API: OPTIONS, _native_diagnostic_emit_locked,LAST_MESH,LAST_MESH_CLASS,
 _with_model(f;options...)=API._with_model(;options...) do m
     base=Int(OPTIONS["Geometry.FirstEntityTag"])-1
     base>0 && replace!(m.occ_kernel.maxima,0=>base)
+    # A script leaves shapes to bind that none of its own operations needed.
+    isempty(m.occ_kernel.unbound) || GeoExec._geo_occ_bind_unbound!(m,"API.model.occ")
     f(m)
 end
 

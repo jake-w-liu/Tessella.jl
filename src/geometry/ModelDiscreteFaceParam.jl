@@ -479,8 +479,7 @@ end
 # `discreteFace::createGeometry` for one record; `nothing` when upstream
 # leaves `_param` empty.
 function _discrete_face_create_geometry(record::DiscreteEntity,
-        coords::Dict{UInt64,NTuple{3,Float64}};tolerance=1e-6,
-        curvatures=Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}())
+        coords::Dict{UInt64,NTuple{3,Float64}};arguments...)
     triangles=NTuple{3,UInt64}[]
     for (index,msh) in enumerate(record.element_types)
         msh==2 || continue
@@ -491,6 +490,12 @@ function _discrete_face_create_geometry(record::DiscreteEntity,
     for tri in triangles,node in tri
         haskey(coords,node) || return nothing
     end
+    return _discrete_face_create_geometry(triangles,coords;arguments...)
+end
+
+function _discrete_face_create_geometry(triangles::Vector{NTuple{3,UInt64}},
+        coords::Dict{UInt64,NTuple{3,Float64}};tolerance=1e-6,
+        curvatures=Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}())
     result,_=_discrete_face_compute_parametrization(triangles,coords)
     result===nothing && return nothing
     nodes,stl_uv,stl_triangles=result
@@ -976,29 +981,20 @@ function _discrete_face_curves(m::GeoModel,tag::Int)
     return curves
 end
 
-function _discrete_face_source(m::GeoModel,tag::Int,input,chart,caller)
-    source=_ModelSurfaceSource()
-    for curve in _discrete_face_curves(m,tag)
-        _gmsh_native_surface_curve!(source,m,input,curve,chart,false,caller;
-            surface_tag=tag,ctx_lc=0.0)
-    end
-    return source
-end
-
 # `orientMeshGFace` for a parametrized discrete face: the first cell with a
 # vertex the face owns compares its normal with `discreteFace::normal` there.
 function _discrete_face_orientation(P::_DiscreteFaceParam,mesh,owners,parameters,tag)
     owner=(2,Int32(tag))
-    for column in axes(mesh.tris,2)
-        for slot in 1:3
-            row=mesh.tris[slot,column]
+    for (_,cells) in _surface_dim2_blocks(mesh),column in axes(cells,2)
+        for slot in axes(cells,1)
+            row=cells[slot,column]
             owners[row]==owner || continue
             uv=parameters[row]
             (uv===nothing || length(uv)<2) && continue
             nf=_discrete_face_normal(P,uv[1],uv[2])
-            a=ntuple(k->mesh.coords[k,mesh.tris[1,column]],3)
-            b=ntuple(k->mesh.coords[k,mesh.tris[2,column]],3)
-            c=ntuple(k->mesh.coords[k,mesh.tris[3,column]],3)
+            a=ntuple(k->mesh.coords[k,cells[1,column]],3)
+            b=ntuple(k->mesh.coords[k,cells[2,column]],3)
+            c=ntuple(k->mesh.coords[k,cells[3,column]],3)
             ne=Mesh2D._gmsh_cross3(Mesh2D._gmsh_sub3(b,a),Mesh2D._gmsh_sub3(c,a))
             return Mesh2D._gmsh_dot3(ne,nf)>0 ? 1 : -1
         end
@@ -1011,14 +1007,18 @@ end
 function _discrete_face_mesh_valid(P::_DiscreteFaceParam,mesh)
     points=[(mesh.coords[1,row],mesh.coords[2,row],mesh.coords[3,row]) for row in 1:nnodes(mesh)]
     normals=[_discrete_face_normal(P,_discrete_face_par_from_point(P,p)...) for p in points]
-    invalid=0
-    for (a,b,c) in eachcol(mesh.tris)
-        n=Mesh2D._gmsh_normalize3(normals[a].+normals[b].+normals[c])
-        p1=points[a];p2=points[b];p3=points[c]
-        Mesh2D._gmsh_dot3(n,Mesh2D._gmsh_cross3(Mesh2D._gmsh_sub3(p2,p1),
-            Mesh2D._gmsh_sub3(p3,p1)))<0 && (invalid+=1)
+    invalid=0;count=0
+    for (msh,cells) in _surface_dim2_blocks(mesh)
+        msh==2 || continue
+        for (a,b,c) in eachcol(cells)
+            count+=1
+            n=Mesh2D._gmsh_normalize3(normals[a].+normals[b].+normals[c])
+            p1=points[a];p2=points[b];p3=points[c]
+            Mesh2D._gmsh_dot3(n,Mesh2D._gmsh_cross3(Mesh2D._gmsh_sub3(p2,p1),
+                Mesh2D._gmsh_sub3(p3,p1)))<0 && (invalid+=1)
+        end
     end
-    return invalid==0 || invalid==ntris(mesh)
+    return invalid==0 || invalid==count
 end
 
 # `discreteFace::closestPoint(p, guess)`: (u, v, x, y, z).
@@ -1034,12 +1034,23 @@ end
 
 function _discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;
                                   size_field,element_high_water)
-    product,physical=_gmsh_meshadapt_production(m,tag,source,limit,options,caller;
+    return _gmsh_meshadapt_production(m,tag,source,limit,options,caller;
         lift=chart.lift,form=chart.form,plane=false,discrete=true,
         normal=_GmshSurfaceNormal((u,v)->_discrete_face_first_derivatives(P,u,v)),
         background=_GmshMeshAdaptBackground(
             _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)),
         projection=_DiscreteFaceProjection(P),size_field,element_high_water)
+end
+
+# `recombineIntoQuads`, and the nodes at their places in space.
+function _discrete_face_place(m,tag,source,chart,product,physical,recombine,caller)
+    if recombine
+        product,physical=_gmsh_native_surface_recombine(m,tag,product,physical,
+            _embedded_protected_edges(product.mesh,source.x,source.y,source.internals),chart,caller;
+            parametric=false)
+    end
+    nnodes(product.mesh)==length(product.node_tags) || throw(ArgumentError(
+        "$caller: Surface[$tag] postprocessing changed the actual producer node set"))
     copyto!(product.mesh.coords,physical)
     return product
 end
@@ -1056,14 +1067,20 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
         "$caller: mesh algorithm $algorithm on parametrized discrete Surface[$tag] " *
         "is not implemented; supported: 1 (MeshAdapt), 3 (initial mesh only), " *
         "5 (Delaunay), 6 (Frontal-Delaunay), 7 (BAMG), 8 (Frontal-Delaunay for Quads)"))
+    recombine=_model_surface_recombined(m,tag)
+    recombine && !(m.meshing.recombine_algo in (0,1)) && throw(ArgumentError(
+        "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) on parametrized " *
+        "discrete Surface[$tag] is not implemented; supported: 0 (simple) and 1 (blossom)"))
     authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
     chart=_discrete_face_chart(m,tag,P)
-    source=_discrete_face_source(m,tag,authority,chart,caller)
+    source=_gmsh_native_surface_source(m,tag,authority,chart,caller)
+    embedded_points,_=_model_surface_embedding_tags(m,tag,caller)
     isempty(source.tags) && throw(ArgumentError(
         "$caller: discrete Surface[$tag] has no boundary mesh"))
     if algorithm==1
-        product=_discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;
+        product,physical=_discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;
             size_field,element_high_water)
+        product=_discrete_face_place(m,tag,source,chart,product,physical,recombine,caller)
         return _discrete_face_finish(m,tag,P,product,
             _gmsh_native_surface_curve_chains(source),caller)
     end
@@ -1073,11 +1090,18 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
     numbers=source.tags
     trace=nothing
     if length(source.tags)!=3 && algorithm!=3
-        sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,Int[])
+        sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
         background=algorithm==7 ? Returns(GMSH_MAX_SIZE) : _GmshRuledSurfaceBackground(chart,
             _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller),
             options.from_curvature>0 ? P : nothing)
         background_sizes=copy(sizes)
+        model_vertices=Int32[]
+        for point in embedded_points
+            row=source.point_positions[point]
+            background_sizes[row]=algorithm==7 ? background(source.x[row],source.y[row]) :
+                background.background(source.world[row]...)
+            push!(model_vertices,Int32(row))
+        end
         extend=algorithm==7 ? 1 : _resolved_extend_from_boundary(m,2,tag)
         trace=Mesh2D._gmsh_surface_trace(T,inside,source.world,chart.lift,
             element_high_water,sizes,background_sizes,extend>0 || extend==-2;
@@ -1089,7 +1113,7 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
             gmsh_algorithm=_gmsh_refine_mode(algorithm),
             gmsh_extend_boundary=extend>0 || extend==-2,
             vertex_sizes=sizes,vertex_bgm=background_sizes,bgm_size=background,
-            model_vertices=Int32[],
+            model_vertices=model_vertices,
             gmsh_vertex_numbers=source.tags,gmsh_vertex_high_water=limit,
             return_vertex_numbers=true,_gmsh_surface_trace=trace)
         algorithm==7 && ((T,insertion)=_gmsh_bamg_remesh!(m,tag,T,trace,source.tags,
@@ -1114,23 +1138,18 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
         physical[:,row].=original>0 ? source.world[original] :
             _surface_metric_lift(chart,mesh.coords[1,row],mesh.coords[2,row])
     end
-    if trace!==nothing
+    if trace!==nothing && !(algorithm==8 && recombine)
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,chart,caller)
-        mesh=product.mesh
     end
-    nnodes(mesh)==length(product.node_tags) || throw(ArgumentError(
-        "$caller: Surface[$tag] postprocessing changed the actual producer node set"))
-    for row in axes(mesh.coords,2)
-        mesh.coords[1,row]=physical[1,row];mesh.coords[2,row]=physical[2,row]
-        mesh.coords[3,row]=physical[3,row]
-    end
+    product=_discrete_face_place(m,tag,source,chart,product,physical,recombine,caller)
     # meshGFace::operator() re-meshes a face whose Delaunay mesh fails
     # `isMeshValid` with MeshAdapt.
     if algorithm!=3 && m.meshing.algorithm_switch_on_failure &&
-            !_discrete_face_mesh_valid(P,mesh)
-        product=_discrete_face_meshadapt(m,tag,P,source,chart,product.node_high_water,
+            !_discrete_face_mesh_valid(P,product.mesh)
+        product,physical=_discrete_face_meshadapt(m,tag,P,source,chart,product.node_high_water,
             options,caller;size_field,element_high_water=product.element_high_water)
         curve_chains=product.curve_chains
+        product=_discrete_face_place(m,tag,source,chart,product,physical,recombine,caller)
     end
     return _discrete_face_finish(m,tag,P,product,curve_chains,caller)
 end

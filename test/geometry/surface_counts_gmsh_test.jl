@@ -2,7 +2,8 @@ module SurfaceCountsGmshTests
 # Mesh.Algorithm 1 is Gmsh's MeshAdapt (`refineMeshBDS`): split, swap, collapse
 # and smooth passes on the mesh of the parameter plane until the edges are
 # between 0.7 and 1.4 sizes long. Mesh.Algorithm 8 places its points for right
-# triangles along the cross field. The counts are Gmsh 4.15.2's. Its sine and
+# triangles along the cross field. The counts are Gmsh 4.15.2's, except where the
+# comment gives those of Gmsh's mirrored cross field. Its sine and
 # cosine are the system's, so that one cylinder differs between Windows and Linux.
 using Test, Tessella, LinearAlgebra
 const A = Tessella.API
@@ -34,7 +35,10 @@ spline(points...) = occ.add_spline([occ.add_point(p...) for p in points])
 revolve(curve, angle) = occ.revolve([(1, curve)], 0, 0, 0, 0, 0, 1, angle)
 arc(x, z, r, a, b) = occ.add_circle(x, 0, z, r; angle1 = a, angle2 = b, zAxis = [0, -1, 0], xAxis = [1, 0, 0])
 
-holed() = occ.cut([(2, occ.add_rectangle(0, 0, 0, 2, 1))], [(2, occ.add_disk(1, .5, 0, .2, .2))])
+holed() = geo("""SetFactory("OpenCASCADE");
+Point(1)={0,0,0};Point(2)={2,0,0};Point(3)={2,1,0};Point(4)={0,1,0};
+Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Circle(5)={1,.5,0,.2};
+Curve Loop(1)={1,2,3,4};Curve Loop(2)={5};Plane Surface(1)={1,2};""")
 
 # Numbers of nodes and triangles; checks what holds on every face.
 function surface_mesh(build, closed)
@@ -70,6 +74,10 @@ end
         ("plane", .1, (;), false, (165, 288), () -> square(0)),
         ("ruled", .1, (;), false, (169, 294), () -> square(.4)),
         ("ellipse", .2, (;), false, (118, 201), () -> occ.add_disk(0, 0, 0, 1.3, .7)),
+        ("finer at a Point inside", .3, (;), false, (42, 66), () -> geo("""
+            Point(1)={0,0,0,.3};Point(2)={1,0,0,.3};Point(3)={1,1,0,.3};Point(4)={0,1,0,.3};
+            Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1,2,3,4};
+            Plane Surface(1)={1};Point(7)={.4,.5,0,.05};Point{7} In Surface{1};""")),
         ("cylinder", .25, (;), true, Sys.iswindows() ? (215, 426) : (213, 422), () -> occ.add_cylinder(0, 0, 0, 0, 0, 1, .5)),
         ("cone", .25, (;), true, (155, 306), () -> occ.add_cone(0, 0, 0, 0, 0, 1, .6, .2)),
         ("cone with apex", .3, (;), true, (131, 258), () -> occ.add_cone(0, 0, 0, 0, 0, .8, .6, 0)),
@@ -94,8 +102,9 @@ end
             () -> (occ.add_sphere(0, 0, 0, 1); occ.add_box(.2, .3, -2, 4, 4, 4);
                    occ.cut([(3, 1)], [(3, 2)]))),
         ("rectangle, algorithm 8", .1, (; Algorithm = 8), false, (231, 400), () -> occ.add_rectangle(0, 0, 0, 2, 1)),
-        ("hole, algorithm 8", .1, (; Algorithm = 8), false, (235, 397), holed),
-        ("cylinder, algorithm 8", .1, (; Algorithm = 8), true, (793, 1582), () -> occ.add_cylinder(0, 0, 0, 0, 0, 2, .5)),
+        ("hole, algorithm 8", .1, (; Algorithm = 8), false, (234, 395), holed),   # (236, 399)
+        ("cylinder, algorithm 8", .1, (; Algorithm = 8), true, (795, 1586),   # (793, 1582)
+            () -> occ.add_cylinder(0, 0, 0, 0, 0, 2, .5)),
         ("cone, algorithm 8", .3, (; Algorithm = 8), true, (119, 234), () -> occ.add_cone(0, 0, 0, 0, 0, 1, 1, .4)),
         ("torus, algorithm 8", .3, (; Algorithm = 8), true, (189, 378), () -> occ.add_torus(0, 0, 0, 1, .3)),
     ]
@@ -107,14 +116,20 @@ end
     end
 end
 
-# Its right triangles pair into quadrangles without a triangle left.
+# Its right triangles pair into quadrangles without a triangle left, in any
+# position: Gmsh gives the turned rectangle 213 quadrangles and 2 triangles.
 @testset "algorithm 8 recombines $name" for (name, counts, build) in [
         ("a rectangle", (231, 200), () -> occ.add_rectangle(0, 0, 0, 2, 1)),
+        ("a turned rectangle", (231, 200), () -> geo("""c=Cos(Pi/6);s=Sin(Pi/6);
+            Point(1)={0,0,0};Point(2)={2*c,2*s,0};Point(3)={2*c-s,2*s+c,0};Point(4)={-s,c,0};
+            Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+            Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};""")),
         ("a box", (602, 600), () -> occ.add_box(0, 0, 0, 1, 1, 1))]
     session(.1; Algorithm = 8, RecombineAll = 1) do
         build(); occ.synchronize(); A.mesh.generate(2)
         @test (length(A.mesh.get_nodes()[1]), length(A.mesh.get_elements_by_type(3)[1])) == counts
         @test isempty(A.mesh.get_elements_by_type(2)[1])
+        @test minimum(A.mesh.get_element_qualities(A.mesh.get_elements_by_type(3)[1], "minSICN")) > .99
     end
 end
 

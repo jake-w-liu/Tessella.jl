@@ -1346,23 +1346,27 @@ end
 function _add_occ_circle!(m::GeoModel, p1::Int, p2::Int,
                          center::NTuple{3,Float64}, n::NTuple{3,Float64},
                          X::NTuple{3,Float64}, Y::NTuple{3,Float64},
-                         r::Float64, t0::Float64, t1::Float64)
+                         r::Float64, t0::Float64, t1::Float64;
+                         meridian::Bool=false)
     t=_alloc_tag!(m,1,0,"_add_occ_circle!")
     m.curves[t]=(p1,p2)
     m.curve_types[t]=:circle
     m.curve_geometry[t]=(occ=:circle,center=center,n=n,X=X,Y=Y,r=r,
                          t0=t0,t1=t1)
+    meridian && (m.curve_geometry[t]=merge(m.curve_geometry[t],(primitive=:meridian,)))
     return t
 end
 
 # A seam line: `origin`/`dir` are the stored `gp_Lin` parametrization (with
 # the R(2π) transform residues OCC bakes in); the range is [0,length].
+# `primitive=:meridian` tells the kernel that OpenCASCADE lists its end first.
 function _add_occ_line!(m::GeoModel, p1::Int, p2::Int,
                         origin::NTuple{3,Float64}, dir::NTuple{3,Float64},
                         t1::Float64)
     t=_alloc_tag!(m,1,0,"_add_occ_line!")
     m.curves[t]=(p1,p2)
-    m.curve_geometry[t]=(occ=:line,origin=origin,dir=dir,t0=0.0,t1=t1)
+    m.curve_geometry[t]=(occ=:line,origin=origin,dir=dir,t0=0.0,t1=t1,
+                         primitive=:meridian)
     return t
 end
 
@@ -1703,7 +1707,7 @@ function _materialize_sphere!(m::GeoModel, center::NTuple{3,Float64},
         p_n,p_s=points
         push!(curves,_add_occ_degenerate!(m,p_n))
         push!(curves,_add_occ_circle!(m,p_s,p_n,mer.loc,mer.axis,mer.X,mer.Y,
-                                      r,1.5π,2.5π))
+                                      r,1.5π,2.5π;meridian=true))
         push!(curves,_add_occ_degenerate!(m,p_s))
         c_n,c_mer,c_s=curves
         push!(loops,add_curve_loop!(m,[-c_n,-c_mer,c_s,c_mer]))
@@ -1899,7 +1903,7 @@ function _materialize_torus!(m::GeoModel, center::NTuple{3,Float64},
                 ((1.0,0.0,0.0),(0.0,1.0,0.0),(0.0,0.0,1.0)),(0.0,0.0,0.0),
                 (loc=locm,axis=Dm,X=Xm,Y=Ym))
             push!(curves,_add_occ_circle!(m,p_start,p_end,ce,ne,Xe,Ye,mpE[1],
-                  0.0,angle))
+                  0.0,angle;meridian=true))
             push!(curves,_add_occ_circle!(m,p_end,p_end,mer_e.loc,mer_e.axis,
                   mer_e.X,mer_e.Y,r2,0.0,_OCC_TWO_PI))
             push!(curves,_add_occ_circle!(m,p_start,p_start,mer_s.loc,

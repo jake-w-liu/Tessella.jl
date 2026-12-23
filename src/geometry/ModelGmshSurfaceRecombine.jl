@@ -701,12 +701,15 @@ end
 # `seam` marks the rows of a periodic face's seam Curve: `relocateVertex`
 # leaves a vertex alone when a cell around it has one ("do not take any
 # chance"), since such a row has a parameter on each side of the seam.
-# With `unfolded`, a test of a cell, no step may leave a cell that fails it.
-function _native_recombine_relocate!(s,iterations;seam=nothing,unfolded=nothing)
+# `fixed` marks the nodes of a boundary layer, which it leaves alone too, as
+# `removeDiamonds` does. With `unfolded`, a test of a cell, no step may leave a
+# cell that fails it.
+function _native_recombine_relocate!(s,iterations;seam=nothing,fixed=nothing,unfolded=nothing)
     adjacency=_native_recombine_adjacency(s)
     order=_native_recombine_node_order(s)
     for _ in 1:iterations,node in order
         s.alive[node] && s.owners[node][1]==2 || continue
+        fixed!==nothing && fixed[node] && continue
         incident=adjacency[node];isempty(incident) && continue
         seam===nothing || !any(ref->any(row->seam[row],
             _native_recombine_cell(s,ref)),incident) || continue
@@ -793,7 +796,7 @@ function _native_recombine_collapse!(s,adjacency,quad,first,second;unfolded=noth
     end
     return false
 end
-function _native_recombine_diamonds!(s,owner;unfolded=nothing)
+function _native_recombine_diamonds!(s,owner;fixed=nothing,unfolded=nothing)
     total=0
     while true
         adjacency=_native_recombine_adjacency(s;triangles=false)
@@ -801,6 +804,7 @@ function _native_recombine_diamonds!(s,owner;unfolded=nothing)
         for t in s.triangles,node in t
             touched[node]=true
         end
+        fixed===nothing || (touched.|=fixed)
         for cell in eachindex(s.quads)
             q=s.quads[cell]
             any(node->touched[node],q) && continue
@@ -883,27 +887,29 @@ function _native_recombine_split_if!(reject,s;winding=0,admissible=nothing)
 end
 # Returns whether every cell is unfolded in the sense of `admissible`. With
 # `careful`, no step may fold one; Gmsh's steps look at the shape in space only,
-# and one of them can turn a poor quadrangle over.
+# and one of them can turn a poor quadrangle over. As in Gmsh, the nodes of a
+# discrete Surface (`parametric=false`) are not moved and its diamonds stay, and a
+# member of a compound keeps its triangles but has its nodes moved.
 function _native_recombine_process!(state,m,tag,protected;
                                     minimum_quality=m.meshing.recombine_minimum_quality,
-                                    seam=nothing,admissible=nothing,careful::Bool=false)
+                                    seam=nothing,admissible=nothing,careful::Bool=false,
+                                    parametric::Bool=true,fixed=nothing)
     unfolded=careful ? (cell->_native_recombine_unfolded(admissible,cell)) : nothing
     isempty(state.triangle_tags) && (state.triangle_tags=
         UInt64[_native_recombine_birth!(state) for _ in state.triangles])
     settings=m.meshing
-    _native_recombine_initial!(state,state.node_tags,protected,
+    _in_compound(m,2,Int(tag)) || _native_recombine_initial!(state,state.node_tags,protected,
         settings.recombine_algo in (1,3),get(settings.recombine,(2,tag),45.0))
-    !iszero(settings.recombine_node_repositioning) &&
-        _native_recombine_relocate!(state,settings.native_smoothing;seam,unfolded)
+    relocate=parametric && !iszero(settings.recombine_node_repositioning)
+    relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded)
     owner=(2,Int32(tag))
     if settings.recombine_topology_passes>0 &&
        all(entity->entity[1]!=2 || entity==owner,state.owners)
         iteration=0
         while true
             two=_native_recombine_two_quads!(state,owner;unfolded)
-            diamonds=_native_recombine_diamonds!(state,owner;unfolded)
-            !iszero(settings.recombine_node_repositioning) &&
-                _native_recombine_relocate!(state,settings.native_smoothing;seam,unfolded)
+            diamonds=parametric ? _native_recombine_diamonds!(state,owner;fixed,unfolded) : 0
+            relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded)
             iteration+=1
             (iteration>settings.recombine_topology_passes || two+diamonds==0) && break
         end
@@ -916,8 +922,7 @@ function _native_recombine_process!(state,m,tag,protected;
             _native_recombine_eta(state,q)<minimum_quality+1e-12
         end
     end
-    !iszero(settings.recombine_node_repositioning) &&
-        _native_recombine_relocate!(state,settings.native_smoothing;seam,unfolded)
+    relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded)
     return whole()
 end
 
@@ -956,9 +961,10 @@ end
 # the first one's parameter (meshGFaceOptimize.cpp), so with no relocation pass
 # after it (Mesh.Smoothing=0 or Mesh.RecombineNodeRepositioning=0) Gmsh 4.15.2
 # keeps the node where it was and only its parameter moves.
-function _gmsh_native_surface_recombine(m,tag,product,world,protected,frame,caller)
+function _gmsh_native_surface_recombine(m,tag,product,world,protected,frame,caller;
+                                        parametric::Bool=true)
     state=_native_recombine_state(product,world,frame,caller)
-    _native_recombine_process!(state,m,tag,protected)
+    _native_recombine_process!(state,m,tag,protected;parametric)
     return _native_recombine_export(product,state,tag,caller),
         state.world[:,findall(state.alive)]
 end

@@ -86,7 +86,7 @@ using ..MeshTypes: Mesh
 using ..IO: read_geo_params, _GeoNumericContext, _GeoGeometryParts, _geo_eval_numeric,
     _gmsh_random_seed, _gmsh_int_option, @_geo_rx
 using ..IO: _geo_exchange_onelab_number!, _geo_exchange_onelab_string!
-using ..IO: _geo_onelab_changed!
+using ..IO: _geo_onelab_changed!, _geo_canonical_statement
 using ..IO: _geo_split_list, _geo_split_range, _geo_range_count
 using ..IO: _geo_numeric_list_terms, _geo_numeric_list_values
 using ..IO: _geo_signed_gmsh_int_value
@@ -670,7 +670,7 @@ function _geo_exec_statements(path::AbstractString;eof_errors=nothing)
 end
 
 function _geo_emit_statement!(statements,locs,buf,buf_nl,buf_line0,cur_line,line_lfs)
-    raw_stmt=String(take!(buf))
+    raw_stmt=String(_geo_canonical_statement(String(take!(buf))))
     statement=strip(raw_stmt)
     lead=0;rn=ncodeunits(raw_stmt)
     while lead<rn && isspace(raw_stmt[lead+1])
@@ -1796,7 +1796,7 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
             # (`NEWREG` under `OldNewReg`) and rewires loops/physicals — the
             # observer invalidates on it, so resync to keep `newX` reads
             # live. The unanchored match also covers `s() = Split Curve…`.
-            occursin(r"\bSplit\s+Curve\b",line) &&
+            occursin(r"\bSplit\s+(?:Curve|Line)\b",line) &&
                 _geo_allocator_resync_model!(allocator_state,m)
             # Built-in `Extrude`/`Duplicata`/transforms/`Coherence` allocate
             # through the model counters the observer cannot replay (it
@@ -2954,7 +2954,7 @@ function _geo_exec_transform_term(m::GeoModel,raw::AbstractString,
             out=Base.inferencebarrier(_geo_occ_thru_sections_run)(m,wires,context,caller,ruled)
             return Float64[Float64(tag) for (_,tag) in out]
         end
-        out=Base.inferencebarrier(_geo_occ_corner_run)(m,name,groups,context,caller)
+        out=Base.inferencebarrier(_geo_occ_corner_run)(m,name,groups,context,caller,allocator_state)
         out===nothing && return Float64[]
         return Float64[Float64(tag) for (_,tag) in out]
     end
@@ -4374,7 +4374,7 @@ function _geo_multiple_shape_element!(m::GeoModel, s0::AbstractString,
                 "{"*groups[1]*"}",context,"$caller wires";abs_refs=true)
             Base.inferencebarrier(_geo_occ_thru_sections_run)(m,wires,context,nested,ruled)
         else
-            Base.inferencebarrier(_geo_occ_corner_run)(m,name,groups,context,nested)
+            Base.inferencebarrier(_geo_occ_corner_run)(m,name,groups,context,nested,allocator_state)
         end
         out===nothing && return (NTuple{2,Int}[],s,true)
         return (NTuple{2,Int}[e for e in out],s,true)
@@ -4385,7 +4385,7 @@ function _geo_multiple_shape_element!(m::GeoModel, s0::AbstractString,
         # head is a syntax error (the keyword expects `Curve`). `Split`
         # yields the new curve records; `Intersect` is a built-in kernel
         # blocker.
-        match(r"^Curve\b",s)===nothing && _geo_selector_abort(s)
+        match(r"^(?:Curve|Line)\b",s)===nothing && _geo_selector_abort(s)
         name=="Intersect" && throw(ArgumentError(
             "$caller: Intersect requires built-in kernel curve splitting, " *
             "which Tessella does not implement"))
@@ -5904,6 +5904,7 @@ function _geo_occ_pipe_edge!(m::GeoModel,tag::Int,kernel,caller)
     eid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
     Model._model_occ_bind_shape!(kernel,1,tag,eid,
         Model._ModelOCCShape(1,(kind=kind,geometry=g),vertex_ids))
+    haskey(g,:primitive) && Model._occ_explorer_wedge!(kernel,eid)
     kernel.next_shape=eid+UInt64(1)
     return eid
 end
@@ -6012,6 +6013,10 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
         Model._ModelOCCShape(2,length(wire_ids)>1 ?
             (kind=kind,geometry=g,holes_reversed=true) :
             (kind=kind,geometry=g),wire_ids))
+    # a Boolean may have cut a box's face or its edges
+    whole(id)=get(kernel.shapes[id].geometry.geometry,:primitive,nothing)===:box
+    length(wire_ids)==1 && whole(fid) && length(kernel.shapes[wire_ids[1]].children)==4 &&
+        all(whole,kernel.shapes[wire_ids[1]].children) && Model._occ_explorer_wedge!(kernel,fid)
     kernel.next_shape=fid+UInt64(1)
     return fid
 end
@@ -6143,6 +6148,36 @@ function _geo_occ_bind_shell!(m::GeoModel,tag::Int,kernel,caller)
     return sid
 end
 
+# ShapeFix_Shell and ShapeFix_Solid (`Geometry.OCCAutoFix`): the faces that a
+# script lists in a `Surface Loop` look in any direction. They are turned alike,
+# and outwards when a `Volume` is made of the loop.
+function _geo_occ_fix_shape!(m::GeoModel,dim::Int,tag::Int,context::_GeoNumericContext,caller)
+    iszero(something(_geo_option_number(context,"Geometry",0,"OCCAutoFix"),1.0)) && return nothing
+    kernel=m.occ_kernel
+    id=kernel.bindings[(dim,tag)]
+    turned=if dim==3
+        Model._model_occ_fix_solid_orientation!(kernel,kernel.shapes[id].children)
+    elseif Model._model_occ_shell_oriented(kernel,kernel.shapes[id].geometry.uses)
+        UInt64[]
+    else
+        uses=Model._model_occ_fix_shell_orientation(kernel,kernel.shapes[id].children)
+        kernel.shapes[id]=Model._ModelOCCShape(-2,(uses=uses,),UInt64[face for (face,_) in uses])
+        UInt64[id]
+    end
+    for shell in turned
+        loop=get(kernel.shell_loops,shell,nothing)
+        loop===nothing || _geo_occ_shell_loop!(m,loop,kernel.shapes[shell].geometry.uses,kernel,caller)
+    end
+    return nothing
+end
+
+# The `Surface Loop` of a shell: its faces with the signs that they have there.
+function _geo_occ_shell_loop!(m::GeoModel,tag::Int,uses,kernel,caller)
+    m.surface_loops[tag]=Int[(r ? -1 : 1)*Model._model_occ_shape_tag(kernel,f,caller)
+                             for (f,r) in uses]
+    return nothing
+end
+
 function _geo_occ_sewn_loop!(m::GeoModel,t::Int,surfaces,
                              context::_GeoNumericContext,caller)
     kernel=_geo_occ_prepare_kernel!(m)
@@ -6162,8 +6197,7 @@ function _geo_occ_sewn_loop!(m::GeoModel,t::Int,surfaces,
     # the GEO loop of this tag is the sewn shell (a later `Volume` binds it)
     old=get(kernel.shell_loops,sid,nothing)
     old===nothing || old==t || delete!(m.surface_loops,old)
-    m.surface_loops[t]=Int[(r ? -1 : 1)*Model._model_occ_shape_tag(kernel,f,caller)
-                           for (f,r) in kernel.shapes[sid].geometry.uses]
+    _geo_occ_shell_loop!(m,t,kernel.shapes[sid].geometry.uses,kernel,caller)
     kernel.shell_loops[sid]=t
     return nothing
 end
@@ -6186,9 +6220,6 @@ function _geo_occ_bind_volume!(m::GeoModel,tag::Int,kernel,caller)
     Model._model_occ_bind_shape!(kernel,3,tag,vid,
         Model._ModelOCCShape(3,(kind=:solid,),shell_ids))
     kernel.next_shape=vid+UInt64(1)
-    box=haskey(m.box_extents,tag)
-    (box || any(x->haskey(x,tag),(m.cylinders,m.spheres,m.cones))) &&
-        Model._occ_explorer_primitive!(kernel,vid;wedge=box)
     return vid
 end
 
@@ -6703,8 +6734,9 @@ end
 # output `(dim, tag)` entities, or `nothing` after a recoverable failure.
 function _geo_occ_corner_run(m::GeoModel,name::AbstractString,groups,
                              context::_GeoNumericContext,
-                             caller::AbstractString)
+                             caller::AbstractString,allocator_state)
     kernel=Base.inferencebarrier(_geo_occ_prepare_kernel!)(m)
+    _geo_mark_unbound_occ!(m,allocator_state)
     vols=_geo_exec_entity_rhs_tags(
         "{"*groups[1]*"}",context,"$caller volumes";abs_refs=true)
     cs=_geo_exec_entity_rhs_tags(
@@ -8124,8 +8156,9 @@ function _geo_split_curve_args(s::AbstractString,
                                context::_GeoNumericContext,
                                caller::AbstractString)
     s=String(strip(s))
-    match(r"^Curve\b",s)===nothing && _geo_selector_abort(s)
-    s=String(strip(s[nextind(s,firstindex(s),5):end]))
+    word=match(r"^(?:Curve|Line)\b",s)
+    word===nothing && _geo_selector_abort(s)
+    s=String(strip(s[ncodeunits(word.match)+1:end]))
     deprecated=startswith(s,"(")
     if deprecated
         _geo_yymsg_info!(context,
@@ -8254,14 +8287,16 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
             delete!(kernel.bindings,entry)
             delete!(kernel.shape_tags,id)
             push!(kernel.removed,entry)
-            kernel.maxima[first(entry)+3]=maximum(
-                (t for (d,t) in keys(kernel.bindings) if d==first(entry));
-                init=0)
             kernel.changed=true
         end
         isempty(bound) || Base.inferencebarrier(Model._model_occ_collect_shapes!)(kernel)
-        allocator_state===nothing ||
+        if allocator_state!==nothing
             _geo_allocator_delete_entities!(allocator_state,removed)
+            _geo_mark_unbound_occ!(m,allocator_state)
+        end
+        for d in unique(first.(bound))
+            kernel.maxima[d+3]=Model._model_occ_highest_tag(kernel,d)
+        end
         # `GEO_Internals::remove` marks the internals changed unconditionally,
         # so the grammar always resynchronizes here — stale raw members drop
         # from the view (and warn) now rather than at the next sync point.
@@ -8571,7 +8606,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         end
         return
     elseif (mm=match(
-            r"^Line\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",
+            r"^(?:Line|Curve)\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",
             line)) !== nothing
         caller="execute_geo: Line"
         (tag,zero_literal)=_geo_exec_def_tag(
@@ -9049,17 +9084,17 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         surfaces=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller surfaces";
             signed=true,allow_empty=true)
-        # `addSurfaceLoop` validates nothing: the raw list is stored
+        # The built-in `addSurfaceLoop` validates nothing: the raw list is stored
         # unconditionally (closure surfaces at `Volume` creation or later).
+        # OpenCASCADE's makes a shell of existing faces at once.
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
         _geo_dup_entity!(context,haskey(m.surface_loops,trunc(Int,tag)) &&
                          !(trunc(Int,tag) in m.derived_surface_loops),
                          :surface_loop,"surface loop",tag,zero_literal,
                          allocator_state) && return
         t=Base.inferencebarrier(_alloc_surface_loop_tag)(m,Base.inferencebarrier(_tag)(tag,caller,2),caller;
                                   literal_zero=zero_literal)
-        if occursin(r"\bUsing\s+Sewing\s*;$",line) &&
-                allocator_state!==nothing &&
-                allocator_state.factory===:opencascade
+        if occ && occursin(r"\bUsing\s+Sewing\s*;$",line)
             # `addSurfaceLoop(tag, surfaces, sewing=true)`: the faces are
             # sewn into a new shell of new faces (BRepBuilderAPI_Sewing);
             # the loop is that shell.
@@ -9067,7 +9102,18 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                 context,caller)
             return
         end
+        missing_face=occ ? findfirst(s->!haskey(m.surfaces,Int(s)),surfaces) : nothing
+        if missing_face!==nothing
+            _geo_msg_error!(context,
+                "Unknown OpenCASCADE surface with tag $(Int(surfaces[missing_face]))")
+            _geo_yyerror!(context,"Could not add surface loop")
+            return
+        end
         m.surface_loops[t]=copy(surfaces)
+        if occ && !isempty(surfaces)
+            Base.inferencebarrier(_geo_occ_bind_shell!)(m,t,_geo_occ_prepare_kernel!(m),caller)
+            Base.inferencebarrier(_geo_occ_fix_shape!)(m,-2,t,context,caller)
+        end
         return
     elseif (mm=match(
             r"^Volume\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",
@@ -9089,6 +9135,10 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         ok=Base.inferencebarrier(_geo_check_volume_shells!)(m,context,shells,t)
         m.volumes[t]=ok ? Model._geo_oriented_shells(m,shells) : abs.(shells)
         ok || _geo_yyerror!(context,"Could not add volume")
+        if ok && occ && !isempty(shells)
+            Base.inferencebarrier(_geo_occ_bind_volume!)(m,t,_geo_occ_prepare_kernel!(m),caller)
+            Base.inferencebarrier(_geo_occ_fix_shape!)(m,3,t,context,caller)
+        end
         return
     elseif (mm=match(
             r"^Box\s*\(\s*(.*?)\s*\)\s*=\s*\{\s*(.*?)\s*\}\s*;$",
@@ -9313,34 +9363,6 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         Base.inferencebarrier(_geo_occ_finish!)(m,context)
         return
     elseif (mm=match(
-            r"^Curve\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",
-            line)) !== nothing
-        # `Curve(n) = {p1,p2};` is a `Line` alias in the .geo grammar.
-        caller="execute_geo: Curve"
-        (tag,zero_literal)=_geo_exec_def_tag(
-            mm.captures[1],context,"$caller tag")
-        points=_geo_exec_entity_rhs_tags(
-            mm.captures[2],context,"$caller endpoints";
-            abs_refs=true,allow_empty=true)
-        _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
-                         :curve,"line",tag,zero_literal,allocator_state) &&
-            return
-        if length(points)<2
-            _geo_msg_error!(context,"Line requires 2 points")
-            _geo_yyerror!(context,"Could not add line")
-            return
-        end
-        t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
-        Base.inferencebarrier(_geo_line_tolerance_warn!)(m,context,found,t)
-        # The same `addLine` as `Line(n)`: under OpenCASCADE the edge carries
-        # its arc-length line parametrization.
-        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
-        Base.inferencebarrier(_geo_store_curve!)(m,t,found;control_points=length(found)>2,
-            geometry=occ ? Base.inferencebarrier(_geo_occ_line_geometry)(m,found) : nothing,native_geo=!occ)
-        ok || _geo_yyerror!(context,"Could not add line")
-        return
-    elseif (mm=match(
             @_geo_rx("^(Rectangle|Disk|Wedge|ThickSolid|ThruSections|Wire)\\s*\\(|" *
                   "^(Ruled\\s+)ThruSections\\s*\\(|" *
                   "^(BSpline|Bezier)\\s+Surface\\s*\\("),
@@ -9415,7 +9437,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         end
         return
     elseif (mm=match(
-            r"^Intersect\s+Curve\s*\{\s*(.*?)\s*\}\s*Surface\s*\{\s*(.*?)\s*\}\s*;?\s*$",
+            r"^Intersect\s+(?:Curve|Line)\s*\{\s*(.*?)\s*\}\s*Surface\s*\{\s*(.*?)\s*\}\s*;?\s*$",
             line)) !== nothing
         if allocator_state!==nothing && allocator_state.factory==:opencascade
             _geo_yyerror!(context,
@@ -9426,7 +9448,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                 "implemented"))
         end
         return
-    elseif match(r"^Split\s+Curve\b",line)!==nothing
+    elseif match(r"^Split\s+(?:Curve|Line)\b",line)!==nothing
         splitcaller="execute_geo: Split"
         (new_tags,rest)=Base.inferencebarrier(_geo_exec_split_curve!)(
             m,String(strip(line[nextind(line,firstindex(line),5):end])),
@@ -10190,7 +10212,8 @@ function _geo_exec_set_factory!(raw::AbstractString,m::GeoModel,
     return nothing
 end
 
-# The entities that OpenCASCADE statements made and that have no shape yet.
+# The entities made under the OpenCASCADE factory that its kernel does not hold
+# yet: a script binds a shape when an operation needs it, not when it draws it.
 function _geo_mark_unbound_occ!(m::GeoModel,allocator_state)
     allocator_state===nothing && return nothing
     unbound=empty!(m.occ_kernel.unbound)
@@ -10198,6 +10221,15 @@ function _geo_mark_unbound_occ!(m::GeoModel,allocator_state)
                                  allocator_state.live_occ_surfaces,allocator_state.live_occ_volumes)),tag in live
         haskey(m.occ_kernel.bindings,(dim-1,tag)) || push!(unbound,(dim-1,tag))
     end
+    return nothing
+end
+
+# Bind them all: `gmsh.model.occ` works on the kernel alone.
+function _geo_occ_bind_unbound!(m::GeoModel,caller::AbstractString)
+    kernel=_geo_occ_prepare_kernel!(m)
+    _geo_occ_bind_entities!(m,sort!(collect(kernel.unbound);by=entity->(-entity[1],entity[2])),
+        kernel,caller)
+    empty!(kernel.unbound)
     return nothing
 end
 
@@ -10821,6 +10853,11 @@ function _geo_sync_mesh_algorithms!(m::GeoModel,context::_GeoNumericContext)
     m.meshing.cross_field_closest_point=!iszero(_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"CrossFieldClosestPoint"),1.0),
         "execute_geo: Mesh.CrossFieldClosestPoint"))
+    m.meshing.compound_lc_factor=something(
+        _geo_option_number(context,"Mesh",0,"CompoundMeshSizeFactor"),0.5)
+    m.meshing.compound_classify=_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"CompoundClassify"),1.0),
+        "execute_geo: Mesh.CompoundClassify")
     return nothing
 end
 
@@ -11184,8 +11221,8 @@ end
 
 function _geo_mesh_actual_higher(m,dim,context,caller)
     working=_geo_mesh_working_model(m,context)
-    order=_geo_signed_gmsh_int_value(something(
-        _geo_option_number(context,"Mesh",0,"ElementOrder"),1.0),caller)
+    order=max(1,_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"ElementOrder"),1.0),caller))
     settings=Model._model_generation_settings(working.meshing,order;
         optimize_pyramids=something(_geo_option_number(context,"Mesh",0,"OptimizePyramids"),0.0))
     only_empty=!iszero(something(_geo_option_number(context,"Mesh",0,"MeshOnlyEmpty"),0.0))

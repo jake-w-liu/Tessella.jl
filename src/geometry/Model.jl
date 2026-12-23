@@ -82,7 +82,8 @@ using ..Transform: _affine_coordinate, _transform_homogeneous,
 using ..Predicates: orient2, orient3
 using ..GmshLibm: _gm_sin, _gm_cos, _gm_tan, _gm_asin, _gm_acos, _gm_atan,
                   _gm_atan2, _gm_pow, _gm_sincos, _gm_exp, _gm_log,
-                  _gm87_sincos, _x87_fsincos_emulated
+                  _gm87_sincos, _gm87_atan2, _gm87_pow, _gm87_exp, _gm87_log,
+                  _x87_fsincos_emulated
 import LinearAlgebra
 using LinearAlgebra: Symmetric, eigen
 using Printf: @sprintf
@@ -494,6 +495,10 @@ mutable struct ModelMeshingAttributes
     check_surface_normal_validity::Bool
     # `Mesh.CrossFieldClosestPoint`: how algorithm 8 finds its directions.
     cross_field_closest_point::Bool
+    # `Mesh.CompoundMeshSizeFactor`, the size factor on the members of a
+    # compound, and `Mesh.CompoundClassify`: 1 gives the cells to the members.
+    compound_lc_factor::Float64
+    compound_classify::Int
     algorithm_2d::Int
     algorithm_3d::Int
     attached::Dict{Tuple{Int,Int},DiscreteEntity}
@@ -594,6 +599,8 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     10.0,
     true,
     true,
+    0.5,
+    1,
     6,
     1,
     Dict{Tuple{Int,Int},DiscreteEntity}(),
@@ -3516,81 +3523,6 @@ function _surface_curve_parameters(m::GeoModel,forced,curve::Int,signed::Int,
                       [emit(u) for u in Iterators.reverse(@view(parameters[2:end]))]
 end
 
-# Per-vertex target sizes for a surface's initial triangulation, mirroring
-# `buildMeshGenerationDataStructures` (meshGFaceOptimize.cpp): every vertex
-# takes the shortest incident triangulation edge (`setLcs`), each boundary
-# segment then floors its endpoints at half the segment length (upstream's
-# "small edges do not pollute" rule over `gf->edges()`), and embedded point
-# vertices cap at their prescribed Point size. `markers` carries the PSLG
-# marker values (prescribed lc or 0); `floor_segs` is the boundary-segment
-# list the floor applies to. Vertices with no incident edge fall back to the
-# surface bounding scale. Returns one size per triangulation vertex.
-# Sizes live on triangulation vertices; `constrained_delaunay` merges
-# coincident PSLG points, so PSLG indices map to vertex ids by coordinate.
-function _pslg_vertex_map(T,xs::Vector{Float64},ys::Vector{Float64})
-    vid_of=Dict{NTuple{2,Float64},Int32}()
-    sizehint!(vid_of,T.nreal)
-    @inbounds for vid in 1:T.nreal
-        vid_of[_surface_size_key(T.x[vid],T.y[vid])]=Int32(vid)
-    end
-    return vid_of
-end
-
-function _surface_vertex_sizes(T,xs::Vector{Float64},ys::Vector{Float64},
-                               floor_segs,markers::Vector{Float64},
-                               embedded_vertices;interior=nothing)
-    interior===nothing || (interior isa AbstractVector{Bool} &&
-        length(interior)==length(T.alive)) || throw(ArgumentError(
-        "surface vertex sizes: interior flags must align with triangle storage"))
-    vid_of=_pslg_vertex_map(T,xs,ys)
-    vid(i::Int)=vid_of[_surface_size_key(xs[i],ys[i])]
-    n=T.nreal
-    sizes=fill(Inf,n)
-    @inbounds for t in eachindex(T.alive)
-        (T.alive[t] && !_is_ghost_tri(T,t)) || continue
-        interior===nothing || interior[t] || continue
-        for (i,j) in ((1,2),(2,3),(3,1))
-            a=_vert(T,t,i); b=_vert(T,t,j)
-            (_is_ghost_v(a) || _is_ghost_v(b)) && continue
-            len=hypot(T.x[b]-T.x[a],T.y[b]-T.y[a])
-            len>0 || continue
-            len<sizes[a] && (sizes[a]=len)
-            len<sizes[b] && (sizes[b]=len)
-        end
-    end
-    @inbounds for (a,b) in floor_segs
-        va=vid(a);vb=vid(b)
-        half=0.5*hypot(xs[b]-xs[a],ys[b]-ys[a])
-        sizes[va]<half && (sizes[va]=half)
-        sizes[vb]<half && (sizes[vb]=half)
-    end
-    @inbounds for vertex in embedded_vertices
-        v=vid(vertex)
-        prescribed=markers[vertex]
-        (isfinite(prescribed) && prescribed>0 && prescribed<sizes[v]) &&
-            (sizes[v]=prescribed)
-    end
-    if any(isinf,sizes)
-        scale=hypot(maximum(xs)-minimum(xs),maximum(ys)-minimum(ys))
-        fallback=(isfinite(scale) && scale>0) ? scale : 1.0
-        @inbounds for vertex in eachindex(sizes)
-            isinf(sizes[vertex]) && (sizes[vertex]=fallback)
-        end
-    end
-    return sizes
-end
-
-# Vertex indices of the dim-0 entities embedded in a surface — the
-# `embeddedVertices` set upstream sizes through the background field.
-function _surface_embedded_vertex_ids(embedded,index::Dict{Int,Int})
-    ids=Int[]
-    for (edim,etag) in embedded
-        edim==0 || continue
-        haskey(index,etag) && push!(ids,index[etag])
-    end
-    return ids
-end
-
 function _surface_boundary_topology(mesh::Mesh,caller::AbstractString)
     edge_counts=Dict{Tuple{Int32,Int32},Int}()
     @inbounds for cell in axes(mesh.tris,2),slots in ((1,2),(2,3),(3,1))
@@ -4538,11 +4470,11 @@ function _model_surface_embedding_tags(
     for (embedded_dim,embedded_tag) in
             get(m.embeds,(2,surface),NTuple{2,Int}[])
         if embedded_dim==0
-            haskey(m.points,embedded_tag) || throw(ArgumentError(
+            _model_entity_known(m,0,embedded_tag) || throw(ArgumentError(
                 "$caller: unknown embedded Point[$embedded_tag]"))
             push!(point_tags,embedded_tag)
         elseif embedded_dim==1
-            haskey(m.curves,embedded_tag) || throw(ArgumentError(
+            _model_entity_known(m,1,embedded_tag) || throw(ArgumentError(
                 "$caller: unknown embedded Curve[$embedded_tag]"))
             push!(curve_tags,embedded_tag)
         else
@@ -5943,14 +5875,6 @@ _on_plane(plane,point;atol=0.0)=abs(_plane_offset(plane,point))<=
             n[3]*(point[3]-a[3]))/plane.norm
 end
 
-# The dropped-axis coordinate of the on-plane point whose kept coordinates are
-# `(u, v)` — the exact plane-equation solve. For axis planes the normal's kept
-# components vanish and this returns `anchor[k]` bitwise.
-@inline function _plane_dropped_coordinate(plane,u::Float64,v::Float64)
-    n=plane.normal;a=plane.anchor;ax=plane.axes
-    return a[plane.k]-(n[ax[1]]*(u-a[ax[1]])+n[ax[2]]*(v-a[ax[2]]))/n[plane.k]
-end
-
 # `admit_warped`: return `nothing` for points off a common plane, not an error.
 function _model_surface_projection(
     coordinates::Vector{NTuple{3,Float64}},point_tags::Vector{Int},
@@ -7108,6 +7032,10 @@ function _model_volume_embedding_inventory(
         # Discrete surfaces declare their boundary curves on the record.
         boundary_curves=native ? _model_projection_surface_curves(m,surface) :
             Int[abs(t) for (d,t) in m.discrete[(2,surface)].boundary if d==1]
+        # The cells of a compound end at the Curves of the whole.
+        whole=_model_compound_face(m,surface)
+        whole===nothing ||
+            (boundary_curves=Int[abs(t) for (d,t) in m.discrete[(2,whole)].boundary if d==1])
         overlap=sort!(collect(intersect(Set(boundary_curves),Set(nested_curves))))
         isempty(overlap) || throw(ArgumentError(
             "$caller: Surface[$surface] Curve tags $overlap cannot be both " *
@@ -7830,6 +7758,7 @@ include("ModelSurfaceAlgorithms.jl")
 include("ModelGmshSurfaceProducer.jl")
 include("ModelGmshSurfaceRecombine.jl")
 include("ModelDiscreteFaceParam.jl")
+include("ModelCompounds.jl")
 include("ModelGmshFullQuad.jl")
 include("ModelGmshBipartite.jl")
 include("ModelTransfiniteSurfaceProducer.jl")
@@ -8019,19 +7948,6 @@ function _resolved_extend_from_boundary(m::GeoModel,dim::Int,t::Int)
     stored=get(m.meshing.size_from_boundary,(dim,t),nothing)
     return stored===nothing || stored<0 ?
         m.meshing.lc_extend_from_boundary : stored
-end
-
-# Uniform fallback size for the extension-disabled surface path: the
-# surface's PSLG characteristic length, matching the model-scale default
-# Gmsh falls back to.
-function _pslg_default_size(xs,ys,caller::AbstractString,t::Int)
-    isempty(xs) && throw(ArgumentError(
-        "$caller: Surface[$t] has no boundary points"))
-    dx=maximum(xs)-minimum(xs);dy=maximum(ys)-minimum(ys)
-    lc=hypot(dx,dy)
-    (isfinite(lc) && lc>0) || throw(ArgumentError(
-        "$caller: Surface[$t] has a degenerate bounding box"))
-    return lc
 end
 
 # BGM_MeshSizeWithoutScaling assigns the callback's returned scalar directly.
@@ -10041,16 +9957,17 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         if use_source
             lower_input,lower_limit=_gmsh_native_surface_lower_input(
                 m,options,_mesh_input,_mesh_node_high_water,caller)
-            isempty(constraints) || _bl_periodic_source_positions!(
-                periodic_positions,m,constraints,lower_input,caller)
+            _bl_source_positions!(periodic_positions,m,t,constraints,lower_input,caller)
         end
-        local bl_owners,bl_params
+        local bl_owners,bl_params,bl_nodes
         for pass in 1:npasses
-            mesh,bl_owners,bl_params=((Base.inferencebarrier(_model_bl_surface_mesh)(
+            mesh,bl_owners,bl_params,bl_nodes=((Base.inferencebarrier(_model_bl_surface_mesh)(
                 m,t,bl_specs,forced,param_sizes,plane,caller;
+                _source=use_source ? (lower_input,lower_limit) : (nothing,UInt64(0)),
                 _periodic_positions=periodic_positions,uv=uv,
                 dropped_curves=bl_dropped,size_field,options,
-                algorithm=_surface_mesh_algorithm(m,t)))::Tuple{Union{Mesh, MixedMesh}, Vector{Tuple{Int, Int32}}, NodeParameterColumn})
+                algorithm=_surface_mesh_algorithm(m,t)))::Tuple{Union{Mesh, MixedMesh},
+                    Vector{Tuple{Int, Int32}}, NodeParameterColumn, NamedTuple})
             isempty(constraints) && break
             _synchronize_periodic_parameters!(
                 forced,m,mesh,constraints,t,periodic_positions) || break
@@ -10063,7 +9980,8 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         end
         get(m.meshing.reverse,(2,t),false) &&
             (mesh=_reversed_surface_mesh(mesh,caller,t))
-        mesh=_model_surface_boundary_writeback!(m,t,mesh,caller)
+        # With a source the nodes on the Curves are its nodes already.
+        use_source || (mesh=_model_surface_boundary_writeback!(m,t,mesh,caller))
         _validate_surface_embeddings(m,mesh,
             get(m.embeds,(2,t),NTuple{2,Int}[]),caller;surface=t)
         diagnostic=validate(mesh)
@@ -10075,9 +9993,18 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             # the planar native path — while strip/fill vertices mint fresh
             # labels off the authority's high water.
             product=_bl_surface_production(m,t,mesh,bl_owners,bl_params,
-                                            lower_input,lower_limit,caller)
+                                            lower_input,lower_limit,caller;
+                                            bl_nodes.numbers,bl_nodes.last_number)
+            _model_surface_recombined(m,t) && (product=_bl_recombined(m,t,product,bl_nodes.places,
+                _bl_embedded_edges(m,t,mesh,forced,periodic_positions,caller),uv,options,caller))
             isempty(constraints) || _bl_periodic_curve_chains!(product,m,constraints,caller)
             return _recombine3d_fold_surface_part(m,t,product)
+        end
+        if _model_surface_recombined(m,t) && options!==nothing
+            product=_bl_surface_production(m,t,mesh,bl_owners,bl_params,nothing,UInt64(0),caller;
+                                           bl_nodes.numbers,bl_nodes.last_number)
+            mesh=_bl_recombined(m,t,product,bl_nodes.places,
+                _bl_embedded_edges(m,t,mesh,forced,periodic_positions,caller),uv,options,caller).mesh
         end
         return _recombine3d_fold_surface_part(m,t,mesh)
     end
@@ -11373,228 +11300,6 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         "$caller: reversed mesh is structurally invalid — " *
         join(post.messages,"; ")))
     return mesh
-end
-
-# Mesh a dimension-2 compound as a single patch, Gmsh `setCompound` semantics:
-# curves shared by two member surfaces become internal constraints rather than
-# boundaries, the union is triangulated once, and each resulting triangle is
-# attributed back to its member surface by point-in-polygon on that member's
-# own boundary. Returns `(member_tag, Mesh)` pairs in member order.
-function _compound_surface_meshes(m::GeoModel,members::Vector{Int},
-                                  caller::AbstractString;
-                                  size_field::Union{Nothing,AbstractSizeField}=
-                                      nothing,
-                                  _mesh1d_options::Union{Nothing,_ModelMesh1DOptions}=nothing)
-    options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-    for tag in members
-        haskey(m.meshing.transfinite_surfaces,tag) && throw(ArgumentError(
-            "$caller: transfinite Surface[$tag] cannot join a compound"))
-    end
-    counts=Dict{Int,Int}()
-    for tag in members,loop_id in m.surfaces[tag],signed in m.loops[loop_id]
-        curve=abs(signed)
-        counts[curve]=get(counts,curve,0)+1
-    end
-    any(>(2),values(counts)) && throw(ArgumentError(
-        "$caller: compound surfaces $members share a curve more than twice"))
-    forced=Dict{Int,Vector{Float64}}()
-    param_sizes=Dict{Tuple{Int,Float64},Float64}()
-    for (key,specs) in m.meshing.size_at_params
-        key[1]==1 || continue
-        etag=key[2]
-        etag in keys(counts) || continue
-        # Normalized [0,1] entries map into each member curve's native frame,
-        # matching `_attribute_forced_parameters`.
-        s0,s1=_model_curve_param_bounds(m,etag,caller)
-        for (params,value) in specs
-            for parameter in params
-                param_sizes[(etag,s0+parameter*(s1-s0))]=value
-            end
-        end
-    end
-    # Same `Mesh1D`-before-`Mesh2D` contract as `_attribute_forced_parameters`:
-    # member boundary curves reuse their stored `GEdge::mesh_vertices`
-    # discretizations (shared member edges included — they are ordinary
-    # compound edges upstream), grading any curve still missing them.
-    _model_surface_mesh_curves!(m,keys(counts),caller;_mesh1d_options=options)
-    for curve in keys(counts)
-        params=get(m.curve_params,curve,nothing)
-        params===nothing && continue
-        forced[curve]=Float64.(params)
-    end
-    xs=Float64[];ys=Float64[];mesh_sizes=Float64[]
-    boundary_segs=Tuple{Int,Int}[]
-    internal_segs=Tuple{Int,Int}[]
-    index=Dict{Int,Int}()
-    canonical=Dict{Tuple{Float64,Float64},NTuple{3,Float64}}()
-    member_polygons=Dict{Int,Vector{Vector{Int}}}()
-    # Compound members must share one plane; the first member's plane is the
-    # reference every other point is checked against. Upstream remeshes any
-    # other compound on a parametrization of the members' union mesh.
-    _model_surface_plane_admission(m,first(members),caller)===nothing &&
-        throw(ArgumentError(
-            "$caller: Compound Surface $members: Surface[$(first(members))] " *
-            "is not planar; only coplanar members are meshed as a compound"))
-    plane=_model_surface_plane(m,first(members),caller;allow_ruled=true)
-    for tag in members
-        member_polygons[tag]=Vector{Int}[]
-        _surface_type(m,tag) in (:plane,:ruled,:tric) ||
-            _model_require_plane_surface(m,tag,caller,
-                                         "compound surface meshing")
-        for loop_id in m.surfaces[tag]
-            _verify_loop_closed(m,loop_id,caller,"Surface[$tag]")
-            loop_idx=Int[]
-            for signed in m.loops[loop_id]
-                curve=abs(signed);a,b=m.curves[curve]
-                t0,t1=_model_curve_param_bounds(m,curve,caller)
-                cspec=get(m.meshing.transfinite_curves,curve,nothing)
-                (cspec===nothing || curve in m.meshing.degenerated) ||
-                    (forced[curve]=_model_curve_transfinite_native_params(
-                        m,curve,t0,t1,cspec,caller))
-                loop_segment=Int[]
-                for parameter in _surface_curve_parameters(
-                        m,forced,curve,signed,caller)
-                    vertex=if parameter==t0
-                        _add_surface_point!(
-                            xs,ys,mesh_sizes,index,canonical,m,a,caller,plane)
-                    elseif parameter==t1
-                        _add_surface_point!(
-                            xs,ys,mesh_sizes,index,canonical,m,b,caller,plane)
-                    else
-                        point=_periodic_curve_point(
-                            m,curve,parameter,caller)
-                        _on_plane(plane,point) ||
-                            throw(ArgumentError(
-                                "$caller: compound Curve[$curve] subdivision " *
-                                "is not coplanar with Surface[" *
-                                "$(first(members))]"))
-                        _add_surface_curve_point!(
-                            xs,ys,mesh_sizes,index,canonical,m,point,
-                            get(param_sizes,(curve,parameter),
-                                _surface_curve_mesh_size(
-                                    m,curve,parameter,caller)),
-                            curve,caller,plane)
-                    end
-                    push!(loop_idx,vertex)
-                    push!(loop_segment,vertex)
-                end
-                # Ordinary loop assembly emits the final endpoint as the
-                # next curve's first vertex. These per-curve segment lists
-                # need that endpoint themselves to close the constraint.
-                if !(curve in m.meshing.degenerated)
-                    endpoint=signed>0 ? b : a
-                    push!(loop_segment,_add_surface_point!(
-                        xs,ys,mesh_sizes,index,canonical,m,endpoint,caller,plane))
-                end
-                for k in 1:(length(loop_segment)-1)
-                    pair=(loop_segment[k],loop_segment[k+1])
-                    pair[1]==pair[2] && throw(ArgumentError(
-                        "$caller: compound Loop[$loop_id] has coincident " *
-                        "consecutive vertices"))
-                    if get(counts,curve,0)>1
-                        push!(internal_segs,pair)
-                    else
-                        push!(boundary_segs,pair)
-                    end
-                end
-            end
-            push!(member_polygons[tag],loop_idx)
-        end
-    end
-    frame=_surface_metric_frame(plane)
-    metric_xs,metric_ys,metric_canonical=_surface_metric_pslg(
-        frame,xs,ys,canonical,caller,first(members))
-    T=constrained_delaunay(
-        metric_xs,metric_ys,boundary_segs;internal_segments=internal_segs)
-    # Shared member boundaries are compound edges upstream, so the seg/2
-    # floor covers both the outer boundary and the internal chains.
-    vSizes=_surface_vertex_sizes(
-        T,metric_xs,metric_ys,Iterators.flatten((boundary_segs,internal_segs)),
-        mesh_sizes,Int[])
-    bgm_size=_ModelSurfaceBackgroundSize(frame,
-        _ModelAlgorithmBackgroundSize(m,2,first(members),options,size_field,caller))
-    # Same propagated-vertex `vSizes`, R/lc < sqrt(2)/2 bound, and
-    # `insertVertexB` rules as `_mesh_model_surface_once` (upstream
-    # `meshGFace` insertion applies no angle bound). The compound entity
-    # carries no Tessella per-entity attribute, so the global
-    # `lc_extend_from_boundary` resolves the extension gate — as upstream's
-    # compoundSurface falls back to `lcExtendFromBoundary`.
-    extend=m.meshing.lc_extend_from_boundary
-    interior=if extend>0 || extend==-2
-        refine!(T;min_angle_deg=0,gmsh_insertion=true,
-                vertex_sizes=vSizes,bgm_size=bgm_size)
-    else
-        refine!(T;min_angle_deg=0,size_radius=bgm_size,gmsh_insertion=true)
-    end
-    mesh=to_mesh(T;interior=interior)
-    diag=validate(mesh)
-    diag.ok || throw(ErrorException(
-        "$caller: invalid compound mesh — "*join(diag.messages,"; ")))
-    ntris(mesh)>0 || throw(ErrorException(
-        "$caller: compound surfaces $members produced no triangles"))
-    # Attribute each triangle to the member surface whose boundary polygon
-    # contains its centroid.
-    member_tris=Dict{Int,Vector{Int}}(tag=>Int[] for tag in members)
-    for cell in axes(mesh.tris,2)
-        cx=(mesh.coords[1,mesh.tris[1,cell]]+mesh.coords[1,mesh.tris[2,cell]]+
-            mesh.coords[1,mesh.tris[3,cell]])/3
-        cy=(mesh.coords[2,mesh.tris[1,cell]]+mesh.coords[2,mesh.tris[2,cell]]+
-            mesh.coords[2,mesh.tris[3,cell]])/3
-        owner=0
-        for tag in members
-            inside=false
-            for polygon in member_polygons[tag]
-                _point_in_polygon(cx,cy,metric_xs,metric_ys,polygon) && (inside=!inside)
-            end
-            inside && (owner=tag;break)
-        end
-        owner==0 && throw(ErrorException(
-            "$caller: compound triangle $cell is outside every member " *
-            "surface polygon"))
-        push!(member_tris[owner],cell)
-    end
-    parts=Tuple{Int,Mesh}[]
-    world_coordinates=Matrix{Float64}(undef,3,nnodes(mesh))
-    for node in 1:nnodes(mesh)
-        x=mesh.coords[1,node];y=mesh.coords[2,node]
-        key=_surface_size_key(x,y)
-        point=get(metric_canonical,key,nothing)
-        point===nothing && (point=_surface_metric_lift(frame,x,y))
-        world_coordinates[1,node]=point[1]
-        world_coordinates[2,node]=point[2]
-        world_coordinates[3,node]=point[3]
-    end
-    for tag in members
-        cells=member_tris[tag]
-        isempty(cells) && throw(ErrorException(
-            "$caller: compound member Surface[$tag] received no triangles"))
-        tris=Matrix{Int32}(mesh.tris[:,cells])
-        referenced=falses(nnodes(mesh))
-        @inbounds for column in axes(tris,2),slot in 1:3
-            referenced[tris[slot,column]]=true
-        end
-        remap=zeros(Int32,nnodes(mesh))
-        next=Int32(0)
-        for node in 1:nnodes(mesh)
-            referenced[node] || continue
-            next+=Int32(1);remap[node]=next
-        end
-        @inbounds for column in axes(tris,2),slot in 1:3
-            tris[slot,column]=remap[tris[slot,column]]
-        end
-        coordinates=Matrix{Float64}(undef,3,Int(next))
-        for node in 1:nnodes(mesh)
-            referenced[node] || continue
-            coordinates[:,remap[node]].=@view world_coordinates[:,node]
-        end
-        # A pure triangle part, as every other Surface producer returns: the
-        # merge classifies it from the member's Curves, and segment cells
-        # made that classification fail ("no ownership metadata"). Each member
-        # winds by its own Curve Loops and Reverse, as it does alone.
-        push!(parts,(tag,_gmsh_native_builtin_plane_orientation(m,tag,
-            Mesh(coordinates;tris=tris),caller)))
-    end
-    return parts
 end
 
 # Ray-cast point-in-polygon over the PSLG vertex list `polygon` (indices into

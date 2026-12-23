@@ -121,7 +121,6 @@ using ..Refine: Refine, refine_uniform
 using ..Transform: affine_transform, _transform_gmsh_affine, _determinant_sign
 using ..Optimize: _laplacian_smooth_tri_cache
 using ..HighOrder: HighOrder, P2Mesh, P2TriMesh, p2_trimesh, p2_tetmesh
-using ..Model: _compound_surface_meshes
 import ..GeoExec
 using ..GeoExec: execute_geo
 using ..Post: Post
@@ -1609,6 +1608,14 @@ _gmsh_add_physical_group(dim,tags;tag=-1,name="")=_add_physical_group(dim,tags,t
 function _add_physical_group(dim,tags,tag,name,zero_literal)
     return _with_groups() do m
         automatic=tag isa Integer && !(tag isa Bool) && (tag<0 || (!zero_literal && tag==0))
+        if isempty(tags)
+            # Gmsh reserves the tag and lists no group without members.
+            Model._dimension(dim,"API.model.add_physical_group")
+            id=automatic ? m.physical_tag_max+1 :
+                Model._tag(tag,"API.model.add_physical_group",dim)
+            m.physical_tag_max=max(m.physical_tag_max,id)
+            return id
+        end
         !automatic && haskey(m.meshing.native_geo_kernel.pending_physicals,(dim,tag)) &&
             throw(ArgumentError("API.model.add_physical_group: Physical($dim,$tag) already exists"))
         if zero_literal && tag isa Integer && !(tag isa Bool) && tag==0
@@ -2523,12 +2530,20 @@ function _merge_entity_meshes(parts,caller::AbstractString;
     total_tris=sum(ntris(mesh) for (_,mesh) in parts)
     tri_owners=Vector{Int32}(undef,total_tris)
     tet_owners=Vector{Int32}(undef,size(tets,2))
-    for (part,(_,mesh)) in enumerate(parts)
+    # The cells of a compound were divided among its members afterwards: they are
+    # one Surface to the checks below.
+    whole=Dict{Int,Int32}()
+    if surface_model!==nothing && surface_model.meshing.compound_classify==1
+        for members in Model._model_compounds(surface_model,2),member in members
+            whole[member]=Int32(length(parts)+first(members))
+        end
+    end
+    for (part,(tag,mesh)) in enumerate(parts)
         remap=remaps[part]
         for cell in axes(mesh.tris,2),slot in 1:3
             tris[slot,tri_count+cell]=remap[mesh.tris[slot,cell]]
         end
-        fill!(@view(tri_owners[tri_count+1:tri_count+ntris(mesh)]),Int32(part))
+        fill!(@view(tri_owners[tri_count+1:tri_count+ntris(mesh)]),get(whole,Int(tag),Int32(part)))
         for cell in axes(mesh.tets,2),slot in 1:4
             tets[slot,tet_count+cell]=remap[mesh.tets[slot,cell]]
         end
@@ -2786,37 +2801,6 @@ function _apply_mesh_order(m::GeoModel,cached::Mesh,class,caller)
     return nothing
 end
 
-# Per-entity generate units: compounds of dimension `dim` mesh their member
-# entities as one patch, everything else meshes independently. Returns a list
-# of `(tags, mesh_parts)` work units in first-member-tag order, where
-# `mesh_parts` is the list of `(member_tag, Mesh)` pairs the unit produces.
-function _generate_units(m::GeoModel,dimension::Int,entities::Vector{Int})
-    live=Set(entities)
-    members_of=Dict{Int,Vector{Int}}()
-    for (compound_dimension,tags) in m.meshing.compounds
-        compound_dimension==dimension || continue
-        # Gmsh's synchronize resolves each compound member independently:
-        # members that don't resolve (including the negative `MeshAlgorithm`
-        # suffix marker) are skipped with a warning, and an entity listed by
-        # several specs ends up in the last one that claims it.
-        members=sort!(Int[tag for tag in tags
-                          if tag>0 && Int(tag) in live])
-        for tag in members
-            members_of[tag]=members
-        end
-    end
-    groups=Vector{Vector{Int}}()
-    seen=Set{Int}()
-    for tag in entities
-        tag in seen && continue
-        members=get(members_of,tag,[tag])
-        union!(seen,members)
-        push!(groups,members)
-    end
-    sort!(groups;by=first)
-    return groups
-end
-
 # Resolve selections before staging; the resulting records are published only
 # with a successful generation plan, just like the other meshing settings.
 function _generation_boundary_layer_fields()
@@ -2844,6 +2828,8 @@ function _generation_meshing_options(order::Int)
         allow_swap_angle=OPTIONS["Mesh.AllowSwapAngle"],
         check_surface_normal_validity=!iszero(OPTIONS["Mesh.CheckSurfaceNormalValidity"]),
         cross_field_closest_point=!iszero(OPTIONS["Mesh.CrossFieldClosestPoint"]),
+        compound_lc_factor=OPTIONS["Mesh.CompoundMeshSizeFactor"],
+        compound_classify=Int(OPTIONS["Mesh.CompoundClassify"]),
         flexible_transfinite=!iszero(OPTIONS["Mesh.FlexibleTransfinite"]),
         lc_factor=OPTIONS["Mesh.MeshSizeFactor"],
         recombine_all=!iszero(OPTIONS["Mesh.RecombineAll"]),
@@ -2873,6 +2859,8 @@ function _apply_generation_meshing_options!(m::GeoModel,settings)
     m.meshing.allow_swap_angle=settings.allow_swap_angle
     m.meshing.check_surface_normal_validity=settings.check_surface_normal_validity
     m.meshing.cross_field_closest_point=settings.cross_field_closest_point
+    m.meshing.compound_lc_factor=settings.compound_lc_factor
+    m.meshing.compound_classify=settings.compound_classify
     m.meshing.flexible_transfinite=settings.flexible_transfinite
     m.meshing.lc_factor=settings.lc_factor
     m.meshing.recombine_all=settings.recombine_all
@@ -2951,8 +2939,9 @@ function _generate_native_lookup_live(dim::Integer)
         source_model=_model_locked()
         caller="API.mesh.generate"
         dimension in 0:3 || throw(ArgumentError("$caller: dim must be in 0:3"))
-        order=Int(OPTIONS["Mesh.ElementOrder"])
-        1<=order<=10 ||
+        # Gmsh raises the order only above 1, so 0 and less mean 1 as well.
+        order=max(1,Int(OPTIONS["Mesh.ElementOrder"]))
+        order<=10 ||
             throw(ArgumentError("$caller: unsupported mesh order $order for dimension $dimension"))
         previous=LAST_MESH[]
         if dimension<=1
@@ -9305,10 +9294,11 @@ function _set_size(dim_tags,size)
             "$caller: entity dimensions must be integers"))
         dimension isa Bool && throw(ArgumentError(
             "$caller: entity dimensions must not be Bool"))
-        dimension==0 || throw(ArgumentError(
-            "$caller: only dimension-0 Point entities are supported"))
-        push!(point_tags,pair[2])
+        # Only Points hold a size. Gmsh skips other entities, so that
+        # `setSize(getEntities(), h)` works.
+        dimension==0 && push!(point_tags,pair[2])
     end
+    isempty(point_tags) && return nothing
     return _with_model() do current
         set_point_mesh_size!(current,point_tags,size)
     end
@@ -9563,6 +9553,7 @@ include("APITaggedMutations.jl")
 include("APIMeshAttributes.jl")
 include("APIGenerationLabels.jl")
 include("APIGenerateHigher.jl")
+include("APIGenerateCompounds.jl")
 include("APIParallelSurfaces.jl")
 include("APIParallelVolumes.jl")
 include("APIParallelCurves.jl")

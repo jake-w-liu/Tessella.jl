@@ -130,4 +130,45 @@ end
     end
 end
 
+# Copies, moves and sweeps number the parts of a shape in OpenCASCADE's walking
+# order: an edge of a primitive gives its end point first, a face its edges as it
+# stores them. The places by tag are Gmsh 4.15.2's. The disc that a line sweeps
+# could not be copied, the cut face of a sector not be extruded.
+@testset "geo OCC numbers of the parts of $script" for (script,places) in (
+    ("Wedge(1)={0,0,0,1,2,3,0.4}; copy{Volume{1}}",
+     ((0,9)=>(0,0,8),(0,16)=>(0.4,2,5),(1,13)=>(0,0,6.5),(2,7)=>(0,1,6.5))),
+    ("Cylinder(1)={0,0,0,0,0,2,1,Pi/2}; copy{Volume{1}}",
+     ((0,7)=>(0,1,7),(0,8)=>(1,0,7),(2,9)=>(0.5,0,6),(2,10)=>(0,0.5,6))),
+    ("Torus(1)={0,0,0,2,0.5,Pi/2}; copy{Volume{1}}",
+     ((0,3)=>(0,2.5,5),(0,4)=>(2.5,0,5),(2,5)=>(2,0,5))),
+    ("Box(1)={0,0,0,1,2,3}; copy{Curve{1}}",((0,9)=>(0,0,8),(0,10)=>(0,0,5))),
+    ("Sphere(1)={0,0,0,1}; copy{Curve{2}}",((0,3)=>(0,0,6),(0,4)=>(0,0,4))),
+    ("Box(1)={0,0,0,1,2,3}; Extrude{-1,0,0}{Surface{1};}",
+     ((0,9)=>(-1,0,3),(0,10)=>(-1,0,0),(2,7)=>(-0.5,0,1.5),(2,8)=>(-0.5,1,3),
+      (2,9)=>(-0.5,2,1.5),(2,10)=>(-0.5,1,0))),
+    ("Cylinder(1)={0,0,0,0,0,2,1,Pi/2}; Extrude{0,-1,0}{Surface{4};}",
+     ((0,7)=>(1,-1,0),(0,9)=>(0,-1,2),(2,6)=>(0.5,-0.5,0),(2,7)=>(0,-0.5,1),
+      (2,8)=>(0.5,-0.5,2),(2,9)=>(1,-0.5,1))),
+    ("Rectangle(1)={1,0,0,1,1}; Extrude{{0,1,0},{0,0,0},Pi/2}{Surface{1};} copy{Volume{1}}",
+     ((0,11)=>(2,0,5),(0,12)=>(0,0,3),(1,15)=>(1.5,0,5))),
+    ("Point(1)={1,0,0}; Point(2)={2,0,0}; Line(1)={1,2}; " *
+        "Extrude{{0,1,0},{0,0,0},2*Pi}{Curve{1};} copy{Surface{1}}",
+     ((0,3)=>(1,0,5),(0,4)=>(2,0,5),(2,2)=>(0,0,5))))
+    path=joinpath(mktempdir(),"parts.geo")
+    write(path,"SetFactory(\"OpenCASCADE\");\n"*replace(script,
+        r"copy\{(\w+\{\d\})\}"=>s"Translate{0,0,5}{Duplicata{\1;}}")*"\n")
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(path)
+        for ((d,t),place) in places
+            at=d==0 ? A.model.get_value(0,t,Float64[]) :
+                A.model.occ.get_center_of_mass(d,t)
+            @test collect(at) ≈ collect(place) atol=1e-9
+        end
+    finally
+        A.finalize()
+    end
+end
+
 end # module

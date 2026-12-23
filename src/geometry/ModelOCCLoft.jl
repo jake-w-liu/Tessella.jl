@@ -1830,8 +1830,7 @@ function _occ_pipe_number!(kernel,out,base,requested,caller)
         delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
     end
     for d in -2:2
-        kernel.maxima[d+3]=maximum((t for (dd,t) in keys(kernel.bindings)
-                                    if dd==d);init=base[d+3])
+        kernel.maxima[d+3]=max(base[d+3],_model_occ_highest_tag(kernel,d))
     end
     tagmap=Dict{Int,Int}(); tagmap0=Dict{Int,Int}()
     for id in order
@@ -2807,8 +2806,7 @@ function _occ_unbind_orphans!(kernel,dead::Set{UInt64})
     # Gmsh's `_unbind` recomputes the highest tag of each dimension, so a
     # later shape reuses released tags.
     for d in -2:3
-        kernel.maxima[d+3]=maximum((t for (dd,t) in keys(kernel.bindings)
-                                    if dd==d);init=0)
+        kernel.maxima[d+3]=_model_occ_highest_tag(kernel,d)
     end
     kernel.changed=true
     return nothing
@@ -2827,7 +2825,7 @@ function _occ_retag_result!(kernel,vid,caller;order=nothing)
     _model_occ_entity_map_unbind!(kernel.entity_maps[6],vt)
     delete!(kernel.bindings,(3,vt)); delete!(kernel.shape_tags,vid)
     push!(kernel.removed,(3,vt))
-    nvt=maximum((t for (d,t) in keys(kernel.bindings) if d==3);init=0)+1
+    nvt=_model_occ_highest_tag(kernel,3)+1
     kernel.maxima[6]=nvt-1
     _model_occ_bind_shape!(kernel,3,nvt,vid,kernel.shapes[vid])
     closure=_model_occ_closure(kernel,UInt64[vid])
@@ -2877,7 +2875,7 @@ function _occ_rebind_in_order!(kernel,d,shapes)
         push!(kernel.removed,(d,t))
         d==0 && delete!(kernel.mirrored_points,t)
     end
-    base=maximum((t for (dd,t) in keys(kernel.bindings) if dd==d);init=0)
+    base=_model_occ_highest_tag(kernel,d)
     kernel.maxima[d+3]=base
     for (i,(id,t)) in enumerate(zip(shapes,olds))
         _model_occ_bind_shape!(kernel,d,base+i,id,kernel.shapes[id])
@@ -3087,7 +3085,7 @@ function _occ_retag_results!(kernel,vids,orders,caller)
         for s in kernel.shapes[vid].children if keep(s)])
     _occ_rebind_in_order!(kernel,-1,_occ_face_wires(kernel,UInt64[id for seq in seqs
         for id in seq if kernel.shapes[id].dimension==2],keep))
-    nvt=maximum((t for (d,t) in keys(kernel.bindings) if d==3);init=0)
+    nvt=_model_occ_highest_tag(kernel,3)
     kernel.maxima[6]=nvt
     tags=Int[]
     for (k,vid) in enumerate(vids)

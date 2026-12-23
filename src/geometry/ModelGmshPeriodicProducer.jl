@@ -474,6 +474,10 @@ function _gmsh_periodic_natural_walk(m::GeoModel,tag::Int,geometry,nodes,options
     return u,v,collect(0:n-1),node_of,[Int32.(1:n)],lines,n
 end
 
+# The lines on Curves as `_CrossedCurves` names them.
+_gmsh_periodic_segments(nodes,lines)=Tuple{Int32,NTuple{2,UInt64}}[
+    (Int32(line.curve),map(k->nodes.tags[k],line.nodes)) for line in lines if line.curve>0]
+
 # The embedded entities of the face, added to the points of the plane: a node on
 # the boundary is there already, on a seam once per side. The new points are
 # classified on their entity with its tag negated, which keeps their size and
@@ -522,10 +526,6 @@ function _gmsh_periodic_embed!(u,v,ids,node_of,class,entity,nodes,m::GeoModel,ta
     return segments,vertices,chains
 end
 
-# The lines on Curves as `_CrossedCurves` names them.
-_gmsh_periodic_segments(nodes,lines)=Tuple{Int32,NTuple{2,UInt64}}[
-    (Int32(line.curve),map(k->nodes.tags[k],line.nodes)) for line in lines if line.curve>0]
-
 function _gmsh_periodic_sheet(m::GeoModel,tag::Int,geometry,options,authority,limit,caller)
     lc=Float64(options.ctx_lc)
     lo,hi=NTuple{2,Float64}.(_occ_face_uv_bounds(m,geometry))
@@ -573,12 +573,15 @@ function _gmsh_periodic_sheet(m::GeoModel,tag::Int,geometry,options,authority,li
     end
     bds=Mesh2D._gmsh_periodic_initial_bds(u,v,ids,class,entity,
         loops,counterpart,doc_h,doc_v,doc_data,box,embedded)
-    bds===nothing && throw(ArgumentError(
-        "$caller: an embedded Curve of Surface[$tag] crosses its boundary or another one"))
     if bds isa Vector
-        wanted=Set(minmax(node_of[a],node_of[b]) for (a,b) in bds)
-        throw(_CrossedCurves(tag,_gmsh_periodic_segments(nodes,filter(line->
-            minmax(line.nodes...) in wanted,lines)),false))
+        lost=Set(minmax(nodes.tags[node_of[a]],nodes.tags[node_of[b]]) for (a,b) in bds)
+        segments=filter(segment->minmax(segment[2]...) in lost,_gmsh_periodic_segments(nodes,lines))
+        for (curve,chain) in chains,k in 1:length(chain)-1
+            minmax(chain[k],chain[k+1]) in lost && push!(segments,(curve,(chain[k],chain[k+1])))
+        end
+        isempty(segments) && throw(ArgumentError("$caller: the boundary mesh of Surface[$tag] " *
+            "crosses itself in the parameter plane; use a smaller mesh size"))
+        throw(_CrossedCurves(tag,segments,false))
     end
     return _GmshPeriodicSheet(nodes,u,v,ids,node_of,loops,lines,embedded,vertices,chains,bds,lo,hi,
         natural ? limit+UInt64(length(nodes.tags)) : limit)
@@ -637,7 +640,8 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
         end
         node=[bds_node;zeros(Int,4)]
         cells,folded=_gmsh_meshadapt_cells!(m,tag,bds,node,q->nodes.owners[node[q]],
-            q->nodes.world[node[q]],Int[],options,caller;lift=chart.lift,form=ground,
+            q->nodes.world[node[q]],q->nodes.parameters[node[q]],Int[],options,caller;
+            lift=chart.lift,form=ground,
             background=_GmshMeshAdaptChartBackground(background),
             projection=_gmsh_meshadapt_projection(chart,m,tag,lc,caller),
             plane=false,normal=_gmsh_meshadapt_normal(chart),size_field,domain,

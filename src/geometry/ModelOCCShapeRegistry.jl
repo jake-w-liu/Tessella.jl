@@ -29,6 +29,7 @@ end
 function _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
     _model_occ_entity_map_bind!(kernel.entity_maps[dimension+3],tag)
     kernel.bindings[dimension,tag]=id
+    delete!(kernel.unbound,(dimension,tag))
     kernel.shape_tags[id]=(dimension,tag)
     kernel.maxima[dimension+3]=max(kernel.maxima[dimension+3],tag)
     kernel.changed=true
@@ -461,13 +462,22 @@ function _model_occ_shape_is_owned(kernel,id,parents=_model_occ_parents(kernel),
     end
 end
 
+# The highest tag of a dimension: of the bound shapes, and of those that a script
+# has drawn and the kernel does not hold yet.
+function _model_occ_highest_tag(kernel,dimension)
+    top=0
+    for entities in (keys(kernel.bindings),kernel.unbound),(d,tag) in entities
+        d==dimension && (top=max(top,tag))
+    end
+    return top
+end
+
 # The entries in `preserve` stay, and so does what lies below them.
 function _model_occ_unbind!(kernel,id,recursive;preserve=(),parents=_model_occ_parents(kernel))
     dimensions=Set{Int}()
     _model_occ_unbind!(kernel,id,recursive,parents,dimensions,preserve)
     for dimension in dimensions
-        kernel.maxima[dimension+3]=maximum((t for (d,t) in keys(kernel.bindings)
-                                          if d==dimension);init=0)
+        kernel.maxima[dimension+3]=_model_occ_highest_tag(kernel,dimension)
     end
     return nothing
 end

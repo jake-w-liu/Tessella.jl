@@ -218,16 +218,6 @@ function _model_algorithm_size(background::_ModelAlgorithmBackgroundSize,
     return value*options.lc_factor
 end
 
-struct _ModelSurfaceBackgroundSize
-    frame::_SurfaceMetricFrame
-    background::_ModelAlgorithmBackgroundSize
-end
-
-function (background::_ModelSurfaceBackgroundSize)(x,y)
-    point=_surface_metric_lift(background.frame,x,y)
-    return background.background(point...)
-end
-
 function _model_volume_embedded_sizes(m::GeoModel,tag::Int,mesh::Mesh,
                                       point_rows,edges,caller)
     result=Dict{Int32,Float64}()

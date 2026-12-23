@@ -24,7 +24,7 @@ using ..Elements: ElementBlock, MixedMesh, validate
 using ..Predicates: orient2, orient3
 using ..Mesh3D: _signed_vol6
 using ..Mesh3D: _keep_surface_fill
-using ..GmshLibm: _gm_atan2, _gm_cos, _gm_sin
+using ..GmshLibm: _gm87_sincos, _gm87_atan2, _gm87_cos, _gm87_acos
 
 export mesh_boundary_layer, mesh_boundary_layer_2d, mesh_boundary_layer_filled,
        mesh_boundary_layer_fan
@@ -493,6 +493,11 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
                       vertex_positions=nothing,
                       vertex_scale_last=nothing,
                       scale_hprev::Real=0.0,
+                      # Nodes between two segments that grow along
+                      # `1.01·N1 + N2`, longer by 1/cos of half the angle:
+                      # true where `N1` belongs to the incoming segment.
+                      # Computed in the plane of `plane_frame`.
+                      vertex_bias=nothing,
                       normalize_dirs::Bool=true,
                       vertex_fans=nothing,
                       fan_skips=nothing,
@@ -769,6 +774,23 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
             n_avg[i]=(sx/L,sy/L)
         end
     end
+    # `treat2Connections` without a fan.
+    biased=Dict{Int,NTuple{2,Float64}}()
+    if vertex_bias!==nothing
+        param_frame || throw(ArgumentError(
+            "$caller: vertex_bias requires plane_frame"))
+        for (i,v) in enumerate(verts)
+            haskey(vertex_bias,v) || continue
+            first,second=vertex_bias[v] ? (n_in[i],n_out[i]) : (n_out[i],n_in[i])
+            x=1.01*first[1]+second[1];y=1.01*first[2]+second[2]
+            x*x+y*y>0 || continue
+            x,y=_sv_norm2(x,y)
+            d=min(abs(first[1]*second[1]+first[2]*second[2]),1.0)
+            half=d==1 ? 1.0 : _gm87_cos(_gm87_acos(d)/2)
+            factor=half==0 ? 1.0 : abs(1.0/half)
+            biased[v]=(x*factor,y*factor)
+        end
+    end
     # Upstream `FanPointsSizesList` semantics (`treat2Connections` in
     # boundaryLayersData.cpp): `fanSize` is an integer wedge budget for the
     # corner sweep — `round(sweep/π·fanSize)+1` wedges where `sweep` is the
@@ -817,7 +839,7 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
             # from the two atan2 angles as upstream forms it: a right-angle
             # corner at the default size 5 puts frac·5 on the 2.5 rounding
             # tie, where |θ| from one atan(cross,dot) rounded the other way.
-            α1=_gm_atan2(nin[2],nin[1]); α2=_gm_atan2(nout[2],nout[1])
+            α1=_gm87_atan2(nin[2],nin[1]); α2=_gm87_atan2(nout[2],nout[1])
             amax=max(α1,α2); amin=min(α1,α2)
             amax-amin>=π && ((amin,amax)=(amax,amin+2π))
             fanw[i]=max(1, floor(Int, abs(amax-amin)/π*vfans[v]+0.5)+1)
@@ -841,8 +863,8 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
     if param_frame
         for v in fan_set
             i=pos[v]
-            α1=_gm_atan2(n_in[i][2],n_in[i][1])
-            α2=_gm_atan2(n_out[i][2],n_out[i][1])
+            α1=_gm87_atan2(n_in[i][2],n_in[i][1])
+            α2=_gm87_atan2(n_out[i][2],n_out[i][1])
             amax=max(α1,α2); amin=min(α1,α2)
             if amax-amin>=π
                 amin,amax=amax,amin+2π
@@ -973,7 +995,8 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
                     c=θ>0 ? ray : last-ray
                     t=c/last
                     α=t*famax[v]+(1.0-t)*famin[v]
-                    dx,dy=_sv_norm2(_gm_cos(α),_gm_sin(α))
+                    s,c=_gm87_sincos(α)
+                    dx,dy=_sv_norm2(c,s)
                     off=_offset_at(v,k)
                     x0,y0=plane_points[v]
                     px=x0+off*dx; py=y0+off*dy
@@ -1008,7 +1031,10 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
                     new_point,plane_origin,basis_u,basis_v)
             elseif param_frame
                 x0,y0=plane_points[v]
-                if dir===nothing
+                if haskey(biased,v)
+                    px=x0+off*biased[v][1]
+                    py=y0+off*biased[v][2]
+                elseif dir===nothing
                     px=x0+off*n_avg[idx][1]
                     py=y0+off*n_avg[idx][2]
                 else
@@ -1058,8 +1084,8 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
         if param_frame
             # `_dirs.front()`/`_dirs.back()` — the unit vectors at the
             # wrapped AMIN/AMAX boundary-normal angles.
-            n1=_sv_norm2(_gm_cos(famin[v]),_gm_sin(famin[v]))
-            n2=_sv_norm2(_gm_cos(famax[v]),_gm_sin(famax[v]))
+            n1=_sv_norm2(reverse(_gm87_sincos(famin[v]))...)
+            n2=_sv_norm2(reverse(_gm87_sincos(famax[v]))...)
         else
             n1=θ>0 ? n_in[idx] : n_out[idx]
             n2=θ>0 ? n_out[idx] : n_in[idx]
@@ -1118,8 +1144,8 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
                         if t<=tstar
                             (d,L*t)
                         else
-                            ang=(L*(t-tstar))/dL*π/4.0
-                            (rc+r2*cos(ang),rc+r2*sin(ang))
+                            s,c2=_gm87_sincos((L*(t-tstar))/dL*π/4.0)
+                            (rc+r2*c2,rc+r2*s)
                         end
                     elseif c>dc && k<dc
                         rc=_offset_at(v,dc); d=_offset_at(v,c); r2=d-rc
@@ -1127,8 +1153,8 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
                         if t<=tstar
                             (L*t,d)
                         else
-                            ang=(L*(t-tstar))/dL*π/4.0
-                            (rc+r2*sin(ang),rc+r2*cos(ang))
+                            s,c2=_gm87_sincos((L*(t-tstar))/dL*π/4.0)
+                            (rc+r2*s,rc+r2*c2)
                         end
                     else
                         (_offset_at(v,k),_offset_at(v,c))
@@ -1189,6 +1215,9 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
     # emission order.
     quads_eval=Matrix{Int32}(undef,4,nquads)
     tris=ntris_out==0 ? Matrix{Int32}(undef,3,0) : Matrix{Int32}(undef,3,ntris_out)
+    # The triangles as Gmsh stores them: `(v11,v12,v)` where a column ends and
+    # `(v,v22,v21)` in a fan.
+    tris_eval=similar(tris)
     qcursor=0; tcursor=0
     @inbounds for i in 1:nchain_segs
         a=verts[i]; b=verts[i==nchain ? 1 : i+1]
@@ -1246,6 +1275,8 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
                     "or reversed Jacobian"))
             tcursor+=1
             tris[:,tcursor].=(Int32(v11),Int32(v12),Int32(apex))
+            tris_eval[:,tcursor].=seg_param_rev!==nothing && seg_param_rev[i] ?
+                (Int32(v12),Int32(v11),Int32(apex)) : (Int32(v11),Int32(v12),Int32(apex))
         end
     end
     @inbounds for (idx,v) in enumerate(verts)
@@ -1363,6 +1394,8 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
             tcursor+=1
             tris[:,tcursor].=cw ? (Int32(origin),Int32(i2),Int32(i1)) :
                 (Int32(origin),Int32(i1),Int32(i2))
+            tris_eval[:,tcursor].=fansweep[idx]>0 ? (Int32(origin),Int32(i2),Int32(i1)) :
+                (Int32(origin),Int32(i1),Int32(i2))
         end
         for k in 2:nlens[idx], ray in 0:fanw[idx]-1
             b1=id_of[(v,k-1,ray)]; b2=id_of[(v,k-1,ray+1)]
@@ -1412,7 +1445,7 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
         pos=points[v]
         dir=dirs_over===nothing ? nothing : get(dirs_over,v,nothing)
         if dir===nothing
-            nx,ny=n_avg[idx]
+            nx,ny=haskey(biased,v) ? _sv_norm2(biased[v]...) : n_avg[idx]
             dir=(nx*basis_u[1]+ny*basis_v[1],
                  nx*basis_u[2]+ny*basis_v[2],
                  nx*basis_u[3]+ny*basis_v[3])
@@ -1459,9 +1492,14 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
     # `work_points`: each node's working-frame `(x,y)` — in `plane_frame`
     # mode these are upstream's `parFromPoint`/stored `pnew` parametric
     # coordinates, which the caller publishes as `(2,t)` surface params.
-    return (mesh=mesh,verts=verts,dirs=dirs,tops=tops,
-            id_of=id_of,nlevels=nlens,fan_wedges=fanw,fan_free=fan_free,
-            quads_eval=quads_eval,work_points=plane_points)
+    # The lengths of the columns that Gmsh makes at each node, in its order, also of
+    # those of which no cell uses all nodes.
+    columns=[let v=verts[i]
+        get(xmt,v,0)==3 ? copy(xmt_ray_levels[v]) : fill(nlens[i],(v in fan_set ? fanw[i] : 0)+1)
+    end for i in 1:nchain]
+    return (mesh=mesh,verts=verts,dirs=dirs,tops=tops,columns=columns,
+            id_of=id_of,nlevels=nlens,emitted=emit_len,fan_wedges=fanw,fan_sweeps=fansweep,fan_free=fan_free,
+            quads_eval=quads_eval,tris_eval=tris_eval,work_points=plane_points)
 end
 
 # Closed-manifold wall decomposition: union-find over triangles joined by shared

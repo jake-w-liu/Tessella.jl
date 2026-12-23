@@ -188,8 +188,12 @@ function _model_native_line_metric_undershoot!(m::GeoModel,curve::Int,
                               (1,curve),mass/nedge,false,caller)
 end
 
+# `window` is the interval that boundary-layer nodes at the ends leave free: such
+# an end is no Point and has the size of the Curve there, and `filterPoints` is
+# not applied.
 function _model_native_line_grade_params(m::GeoModel,curve::Int,
                                          options::_ModelMesh1DOptions,caller;
+                                         window::NTuple{2,Float64}=(0.0,1.0),
                                          _native_producer::Bool=false,_birth_rows::Bool=false)
     a,b=m.curves[curve]
     first,last=m.points[a],m.points[b]
@@ -215,8 +219,8 @@ function _model_native_line_grade_params(m::GeoModel,curve::Int,
             function(t,at_begin,at_end)
                 point=gamma(t)
                 speed=_model_native_line_sampling_speed(first,last,t,gamma,caller)
-                endpoint=at_begin ? _model_vertex_bgm(m,a,point,options,caller;_native_producer) :
-                         at_end ? _model_vertex_bgm(m,b,point,options,caller;_native_producer) : GMSH_MAX_SIZE
+                endpoint=at_begin && t==0.0 ? _model_vertex_bgm(m,a,point,options,caller;_native_producer) :
+                         at_end && t==1.0 ? _model_vertex_bgm(m,b,point,options,caller;_native_producer) : GMSH_MAX_SIZE
                 h=min(endpoint,_model_curve_bgm(size_context,m,curve,t,point,0.0,1.0,options,caller;_native_producer))
                 lc=speed/h
                 isfinite(lc) && lc>0 || throw(ArgumentError(
@@ -224,7 +228,7 @@ function _model_native_line_grade_params(m::GeoModel,curve::Int,
                 return _IntegrationPoint(t,lc,0.0,speed,h)
             end
         end
-        _gmsh_curve_integration(evaluate,0.0,1.0,options.integration_precision,caller)
+        _gmsh_curve_integration(evaluate,window...,options.integration_precision,caller)
     end
     try
     # Upstream applies `smoothPrimitive` only away from BAMG (`algo2d !=
@@ -250,7 +254,7 @@ function _model_native_line_grade_params(m::GeoModel,curve::Int,
         (Base.inferencebarrier(_model_native_line_metric_undershoot!)(
             m,curve,options,caller,gamma,params,coordinates,mass,nedge;
             _native_producer))::Nothing
-    else
+    elseif window==(0.0,1.0)
         _filter_close_points!(coordinates,params,gamma,field,(1,curve),
                               minimum,false,force_odd,size_function,caller;row_map=rows)
     end
@@ -271,8 +275,9 @@ end
 # bounds. The scalar `F_Lc` arm only; the directional one keeps the generic
 # kernel.
 function _model_occ_line_grade_params(m::GeoModel,curve::Int,occ,
-        options::_ModelMesh1DOptions,caller;_native_producer::Bool=false,
-        _birth_rows::Bool=false)
+        options::_ModelMesh1DOptions,caller;
+        window::NTuple{2,Float64}=(Float64(occ.t0),Float64(occ.t1)),
+        _native_producer::Bool=false,_birth_rows::Bool=false)
     a,b=m.curves[curve]
     t0=Float64(occ.t0);t1=Float64(occ.t1)
     gamma=t->_occ_line_point(occ,t)
@@ -290,8 +295,8 @@ function _model_occ_line_grade_params(m::GeoModel,curve::Int,occ,
     evaluate=begin
         function(t,at_begin,at_end)
             point=gamma(t)
-            endpoint=at_begin ? _model_vertex_bgm(m,a,point,options,caller;_native_producer) :
-                     at_end ? _model_vertex_bgm(m,b,point,options,caller;_native_producer) : GMSH_MAX_SIZE
+            endpoint=at_begin && t==t0 ? _model_vertex_bgm(m,a,point,options,caller;_native_producer) :
+                     at_end && t==t1 ? _model_vertex_bgm(m,b,point,options,caller;_native_producer) : GMSH_MAX_SIZE
             h=min(endpoint,_model_curve_bgm(size_context,m,curve,t,point,t0,t1,options,caller;_native_producer))
             lc=speed/h
             isfinite(lc) && lc>0 || throw(ArgumentError(
@@ -299,7 +304,7 @@ function _model_occ_line_grade_params(m::GeoModel,curve::Int,occ,
             return _IntegrationPoint(t,lc,0.0,speed,h)
         end
     end
-    points=_gmsh_curve_integration(evaluate,t0,t1,options.integration_precision,caller)
+    points=_gmsh_curve_integration(evaluate,window...,options.integration_precision,caller)
     try
         mass=_gmsh_curve_smooth_primitive!(points,options.smooth_ratio,caller)
         nedge=_gmsh_edge_count(mass,minimum,10_000_000,caller)
@@ -315,7 +320,7 @@ function _model_occ_line_grade_params(m::GeoModel,curve::Int,occ,
         end
         count=length(params)-2
         rows=_birth_rows ? collect(eachindex(params)) : nothing
-        _filter_close_points!(coordinates,params,gamma,field,(1,curve),
+        window==(t0,t1) && _filter_close_points!(coordinates,params,gamma,field,(1,curve),
                               minimum,false,force_odd,size_function,caller;row_map=rows)
     finally
         _gmsh_curve_close_points!(points)

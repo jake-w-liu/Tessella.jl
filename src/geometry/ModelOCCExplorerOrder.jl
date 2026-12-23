@@ -570,28 +570,59 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
     return frev_new
 end
 
-# The order in which `TopExp_Explorer` meets the edges of a primitive's faces
-# and the vertices of its edges, which every later renumbering starts from. An
-# edge lists its end vertex first, a face its wire's first edge and then the
-# rest backwards; the faces a solid of revolution (BRepPrim_OneAxis) uses
-# reversed, its bottom and the side its angle ends at, list their wire as it
-# runs from the second edge on (Gmsh 4.15.2, from copies of single faces).
-function _occ_explorer_primitive!(kernel,vid;wedge::Bool=false)
-    shells=kernel.shapes[vid].children
-    length(shells)==1 || return nothing
-    for (f,backwards) in kernel.shapes[only(shells)].geometry.uses
-        wires=kernel.shapes[f].children
-        length(wires)==1 || return nothing
-        wire=kernel.shapes[only(wires)]
-        edges=_occ_xp_use_ids(wire.geometry.uses)
-        against=backwards && !wedge
-        kernel.explorer[f]=unique(against ? circshift(edges,-1) :
-            vcat(edges[1:1],reverse(edges[2:end])))
-        against && (kernel.shapes[only(wires)]=_ModelOCCShape(-1,
-            merge(wire.geometry,(backwards=true,)),wire.children))
-        for e in edges
-            a,b=kernel.shapes[e].children
-            a==b || (kernel.explorer[e]=UInt64[b,a])
+# The explorer order of `BRepPrim_GWedge`, which makes boxes and wedges: an
+# edge lists its end vertex first; a face lists the first edge of its wire, then
+# the others against the wire.
+function _occ_explorer_wedge!(kernel,id)
+    shape=kernel.shapes[id]
+    if shape.dimension==1
+        kernel.explorer[id]=reverse(shape.children)
+    else
+        edges=kernel.shapes[only(shape.children)].children
+        kernel.explorer[id]=UInt64[edges[1];reverse(edges[2:end])]
+    end
+    return nothing
+end
+
+# The explorer order of `BRepPrim_OneAxis`, which makes cylinders, cones,
+# spheres and tori, for the shapes in `pending`. An edge lists its end vertex
+# first, but the lines from the axis of a sector to its top rim and to the turned
+# end of its bottom rim. A face lists its edges as they are numbered, but the two
+# plane cuts of a sector, its last faces. `caps` tells whether a sector has a top
+# and a bottom cap.
+function _occ_explorer_revolved!(kernel,pending,caps=nothing)
+    forward=Int[];cuts=Vector{Int}[]
+    if caps!==nothing
+        top,bottom=caps
+        # 1 top rim, 2 turned meridian, 3 bottom rim, 4 meridian, the radii of
+        # the top cap and of the bottom cap, the axis
+        top_start,top_end=top ? (5,6) : (0,0)
+        bottom_end,bottom_start=!bottom ? (0,0) : top ? (7,8) : (5,6)
+        axis=5+2*(top+bottom)
+        forward=[top_start,top_end,bottom_end]
+        cuts=[[bottom_start,axis,top_start,4],[top_end,axis,bottom_end,2]]
+    end
+    before=minimum(tag for (dimension,tag,_,_) in pending if dimension==1)-1
+    number(edge)=kernel.shape_tags[edge][2]-before
+    faces=UInt64[id for (dimension,_,id,_) in pending if dimension==2]
+    for (dimension,_,id,shape) in pending
+        if dimension==1
+            allunique(shape.children) && !(number(id) in forward) &&
+                (kernel.explorer[id]=reverse(shape.children))
+        elseif dimension==2
+            edges=sort!(unique(kernel.shapes[only(shape.children)].children);by=number)
+            cut=findfirst(==(id),faces)-length(faces)+length(cuts)
+            cut>0 && sort!(edges;by=edge->findfirst(==(number(edge)),cuts[cut]))
+            kernel.explorer[id]=edges
+        elseif dimension==-2
+            # a face used reversed, a bottom cap or the cut at the turned end,
+            # stores its wire backwards
+            for (face,reversed) in shape.geometry.uses
+                reversed || continue
+                wire=only(kernel.shapes[face].children)
+                old=kernel.shapes[wire]
+                kernel.shapes[wire]=_ModelOCCShape(-1,merge(old.geometry,(backwards=true,)),old.children)
+            end
         end
     end
     return nothing
