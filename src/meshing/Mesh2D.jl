@@ -30,7 +30,7 @@ module Mesh2D
 import ..Predicates
 using ..Predicates: orient2, orient2_sos, incircle_sos, diametral_sign
 using ..MeshTypes: Mesh, triangle_area
-using ..GmshLibm: _gm87_sin, _gm87_cos, _gm87_atan2
+using ..GmshLibm: _gm87_sin, _gm87_cos, _gm87_sincos, _gm87_atan2, _gm87_pow
 
 export Triangulation, triangulate, delaunay2d, dedup_points
 export check_consistency, is_delaunay, to_mesh, ntriangles_live, insert_point!
@@ -2165,11 +2165,9 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
             _gmsh_frontal_quad_point(T,t,active_edge,gsizes,extend_boundary) :
             _gmsh_surface_delaunay_point(T,a,b,c,trace)
         # insertAPoint's `metricb`: on a curved chart every cavity test of
-        # this candidate reads the seed cell's tensor, or that of the active
-        # edge's middle for a point of `:frontalquad`.
-        seed=algorithm===:frontalquad ?
-            _gmsh_edge_metric(trace,_pt.(Ref(T),_edge(T,t,active_edge))...) :
-            _gmsh_seed_metric(trace,T,a,b,c)
+        # this candidate reads the seed cell's tensor. For `:frontalquad`
+        # Gmsh passes none, and every cell reads its own.
+        seed=algorithm===:frontalquad ? nothing : _gmsh_seed_metric(trace,T,a,b,c)
         circle_test.metric[]=seed
         if candidate===nothing || (algorithm===:frontal &&
                                    !_gmsh_surface_candidate_inside(trace,candidate))
