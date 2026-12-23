@@ -5937,6 +5937,7 @@ function _geo_occ_pipe_edge!(m::GeoModel,tag::Int,kernel,caller)
     eid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
     Model._model_occ_bind_shape!(kernel,1,tag,eid,
         Model._ModelOCCShape(1,(kind=kind,geometry=g),vertex_ids))
+    haskey(g,:primitive) && Model._occ_explorer_wedge!(kernel,eid)
     kernel.next_shape=eid+UInt64(1)
     return eid
 end
@@ -6045,6 +6046,10 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
         Model._ModelOCCShape(2,length(wire_ids)>1 ?
             (kind=kind,geometry=g,holes_reversed=true) :
             (kind=kind,geometry=g),wire_ids))
+    # a Boolean may have cut a box's face or its edges
+    whole(id)=get(kernel.shapes[id].geometry.geometry,:primitive,nothing)===:box
+    length(wire_ids)==1 && whole(fid) && length(kernel.shapes[wire_ids[1]].children)==4 &&
+        all(whole,kernel.shapes[wire_ids[1]].children) && Model._occ_explorer_wedge!(kernel,fid)
     kernel.next_shape=fid+UInt64(1)
     return fid
 end
@@ -6248,7 +6253,6 @@ function _geo_occ_bind_volume!(m::GeoModel,tag::Int,kernel,caller)
     Model._model_occ_bind_shape!(kernel,3,tag,vid,
         Model._ModelOCCShape(3,(kind=:solid,),shell_ids))
     kernel.next_shape=vid+UInt64(1)
-    haskey(m.box_extents,tag) && Model._occ_explorer_box!(kernel,vid)
     return vid
 end
 

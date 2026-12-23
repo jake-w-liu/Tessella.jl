@@ -570,24 +570,50 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
     return frev_new
 end
 
-# A `.geo` Box bound into the kernel later (its faces' wires and edges are
-# `add_box!`'s, which are OpenCASCADE's): the explorer order of
-# `BRepPrim_GWedge`, as `_model_occ_add_box!` records it.
-function _occ_explorer_box!(kernel,vid)
-    shells=kernel.shapes[vid].children
-    length(shells)==1 || return nothing
-    faces=_occ_xp_faces(kernel,vid)
-    length(faces)==6 || return nothing
-    for f in faces
-        ws=kernel.shapes[f].children
-        (length(ws)==1 && length(kernel.shapes[ws[1]].children)==4) ||
-            return nothing
+# The explorer order of `BRepPrim_GWedge`, which makes boxes and wedges: an
+# edge lists its end vertex first; a face lists the first edge of its wire, then
+# the others against the wire.
+function _occ_explorer_wedge!(kernel,id)
+    shape=kernel.shapes[id]
+    if shape.dimension==1
+        kernel.explorer[id]=reverse(shape.children)
+    else
+        edges=kernel.shapes[only(shape.children)].children
+        kernel.explorer[id]=UInt64[edges[1];reverse(edges[2:end])]
     end
-    for f in faces
-        us=kernel.shapes[kernel.shapes[f].children[1]].geometry.uses
-        kernel.explorer[f]=UInt64[us[1][1],us[4][1],us[3][1],us[2][1]]
-        for (e,_) in us
-            kernel.explorer[e]=reverse(kernel.shapes[e].children)
+    return nothing
+end
+
+# The explorer order of `BRepPrim_OneAxis`, which makes cylinders, cones,
+# spheres and tori, for the shapes in `pending`. An edge lists its end vertex
+# first, but the lines from the axis of a sector to its top rim and to the turned
+# end of its bottom rim. A face lists its edges as they are numbered, but the two
+# plane cuts of a sector, its last faces. `caps` tells whether a sector has a top
+# and a bottom cap.
+function _occ_explorer_revolved!(kernel,pending,caps=nothing)
+    forward=Int[];cuts=Vector{Int}[]
+    if caps!==nothing
+        top,bottom=caps
+        # 1 top rim, 2 turned meridian, 3 bottom rim, 4 meridian, the radii of
+        # the top cap and of the bottom cap, the axis
+        top_start,top_end=top ? (5,6) : (0,0)
+        bottom_end,bottom_start=!bottom ? (0,0) : top ? (7,8) : (5,6)
+        axis=5+2*(top+bottom)
+        forward=[top_start,top_end,bottom_end]
+        cuts=[[bottom_start,axis,top_start,4],[top_end,axis,bottom_end,2]]
+    end
+    before=minimum(tag for (dimension,tag,_,_) in pending if dimension==1)-1
+    number(edge)=kernel.shape_tags[edge][2]-before
+    faces=UInt64[id for (dimension,_,id,_) in pending if dimension==2]
+    for (dimension,_,id,shape) in pending
+        if dimension==1
+            allunique(shape.children) && !(number(id) in forward) &&
+                (kernel.explorer[id]=reverse(shape.children))
+        elseif dimension==2
+            edges=sort!(unique(kernel.shapes[only(shape.children)].children);by=number)
+            cut=findfirst(==(id),faces)-length(faces)+length(cuts)
+            cut>0 && sort!(edges;by=edge->findfirst(==(number(edge)),cuts[cut]))
+            kernel.explorer[id]=edges
         end
     end
     return nothing

@@ -21,6 +21,16 @@
 # publish no compact `m.cylinders`/`m.spheres`/`m.cones` encoding, so volume
 # meshing flows through the explicit boundary like Boolean outputs.
 
+# Bind the shapes of a cylinder, cone, sphere or torus, the solid last.
+function _model_occ_publish_revolved!(kernel,pending,caps=nothing)
+    for (dimension,tag,id,shape) in pending
+        _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
+    end
+    _occ_explorer_revolved!(kernel,pending,caps)
+    kernel.next_shape=last(pending)[3]+UInt64(1)
+    return nothing
+end
+
 # UV bounds for a `:plane` record built against not-yet-bound edges:
 # `trange` maps a pcurve's edge tag to its (t0,t1) span.
 function _model_occ_prim_uvb(pcurves,trange)
@@ -158,10 +168,7 @@ function _model_occ_add_cylinder!(m::GeoModel,x,y,z,dx,dy,dz,r;
                 primitive=(occ=:cylinder,
                            record=(center=base,axis=axis,radius=radius,
                                    height=h))),UInt64[shell_id]))]
-    for (dimension,ptag,id,shape) in pending
-        _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
-    end
-    kernel.next_shape=solid_id+UInt64(1)
+    _model_occ_publish_revolved!(kernel,pending)
     return allocated
 end
 
@@ -308,12 +315,12 @@ function _model_occ_add_cylinder_sector!(m::GeoModel,kernel,allocated,base,
                            UInt64[cid_rb0,cid_bot,cid_rba])),
         (-1,wb+4,wid_s0,
             _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(cid_rb0,false),
-                (cid_axis,true),(cid_rt0,true),(cid_seam_s,false)],),
-                           UInt64[cid_rb0,cid_axis,cid_rt0,cid_seam_s])),
+                (cid_seam_s,false),(cid_rt0,true),(cid_axis,true)],),
+                           UInt64[cid_rb0,cid_seam_s,cid_rt0,cid_axis])),
         (-1,wb+5,wid_sa,
             _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(cid_seam_e,false),
-                (cid_rba,false),(cid_axis,true),(cid_rta,true)],),
-                           UInt64[cid_seam_e,cid_rba,cid_axis,cid_rta])),
+                (cid_rta,true),(cid_axis,true),(cid_rba,false)],),
+                           UInt64[cid_seam_e,cid_rta,cid_axis,cid_rba])),
         (2,s_lat,fid_lat,
             _ModelOCCShape(2,(kind=:cylinder,
                 geometry=(occ=:cylinder,center=base,axis=n,X=X,Y=Y,
@@ -354,10 +361,7 @@ function _model_occ_add_cylinder_sector!(m::GeoModel,kernel,allocated,base,
                 sector=(occ=:cylinder,center=base,axis=axis,X=Xc,Y=Yc,
                         radius=radius,height=h,angle=a)),
                 UInt64[shell_id]))]
-    for (dimension,ptag,id,shape) in pending
-        _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
-    end
-    kernel.next_shape=solid_id+UInt64(1)
+    _model_occ_publish_revolved!(kernel,pending,(true,true))
     return allocated
 end
 
@@ -522,10 +526,7 @@ function _model_occ_add_cone!(m::GeoModel,x,y,z,dx,dy,dz,r1,r2;
             primitive=(occ=:cone,
                        record=(center=base,axis=axis,r1=ra,r2=rb,
                                height=h))),UInt64[shell_id])))
-    for (dimension,ptag,id,shape) in pending
-        _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
-    end
-    kernel.next_shape=solid_id+UInt64(1)
+    _model_occ_publish_revolved!(kernel,pending)
     return allocated
 end
 
@@ -770,16 +771,15 @@ function _model_occ_add_cone_sector!(m::GeoModel,kernel,allocated,base,axis,
         # OpenCASCADE starts the wire of the end face at the seam, the other
         # one at the bottom radius (at the axis without one).
         side_uses=Tuple{UInt64,Bool}[(c_axis,true)]
-        if !apex_top
-            side_pc[t_rt_u]=(fwd=(lin2d=((0.0,h),(1.0,0.0)),),rev=nothing)
-            push!(side_uses,(c_rt_u,true))
-        end
-        push!(side_uses,(c_seam_u,false))
-        start=u_end ? length(side_uses) : 1
         if !apex_bot
             side_pc[t_rb_u]=(fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),rev=nothing)
             push!(side_uses,(c_rb_u,false))
-            u_end || (start=length(side_uses))
+        end
+        push!(side_uses,(c_seam_u,false))
+        start=u_end ? length(side_uses) : length(side_uses)-1
+        if !apex_top
+            side_pc[t_rt_u]=(fwd=(lin2d=((0.0,h),(1.0,0.0)),),rev=nothing)
+            push!(side_uses,(c_rt_u,true))
         end
         circshift!(side_uses,1-start)
         nf+=1
@@ -803,10 +803,7 @@ function _model_occ_add_cone_sector!(m::GeoModel,kernel,allocated,base,axis,
             sector=(occ=:cone,center=base,axis=axis,X=Xc,Y=Yc,r1=ra,r2=rb,
                     height=h,angle=a)),
             UInt64[shell_id])))
-    for (dimension,ptag,id,shape) in pending
-        _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
-    end
-    kernel.next_shape=solid_id+UInt64(1)
+    _model_occ_publish_revolved!(kernel,pending,(!apex_top,!apex_bot))
     return allocated
 end
 
@@ -905,10 +902,7 @@ function _model_occ_add_sphere!(m::GeoModel,xc,yc,zc,radius;
                 primitive=(occ=:sphere,
                            record=(center=center,radius=r))),
                 UInt64[shell_id]))]
-    for (dimension,ptag,id,shape) in pending
-        _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
-    end
-    kernel.next_shape=solid_id+UInt64(1)
+    _model_occ_publish_revolved!(kernel,pending)
     return allocated
 end
 # Partial `BRepPrim_OneAxis` sphere — `angle1`/`angle2` trim the latitude
@@ -1183,10 +1177,7 @@ function _model_occ_add_sphere_sector!(m,kernel,allocated,center,r,
             sector=(occ=:sphere,center=center,axis=n,X=X,Y=Y,radius=r,
                     angle=a3,lat1=a1,lat2=a2)),
             UInt64[shell_id])))
-    for (dimension,ptag,id,shape) in pending
-        _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
-    end
-    kernel.next_shape=solid_id+UInt64(1)
+    _model_occ_publish_revolved!(kernel,pending,azim ? (!pole_top,!pole_bot) : nothing)
     return allocated
 end
 
@@ -1383,9 +1374,6 @@ function _model_occ_add_torus!(m::GeoModel,x,y,z,r1,r2;
             (3,allocated,solid_id,
                 _ModelOCCShape(3,(kind=:solid,),UInt64[shell_id]))]
     end
-    for (dimension,ptag,id,shape) in pending
-        _model_occ_bind_shape!(kernel,dimension,ptag,id,shape)
-    end
-    kernel.next_shape=solid_id+UInt64(1)
+    _model_occ_publish_revolved!(kernel,pending)
     return allocated
 end
