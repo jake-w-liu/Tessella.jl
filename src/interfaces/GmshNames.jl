@@ -421,6 +421,10 @@ module gmsh
             import .._forward
             addPoint(args...; kwargs...) = API.model.geo.add_point(args...; kwargs...)
             const add_point = addPoint
+            addGeometry(args...; kwargs...) = API.model.geo.add_geometry(args...; kwargs...)
+            const add_geometry = addGeometry
+            addPointOnGeometry(args...; kwargs...) = API.model.geo.add_point_on_geometry(args...; kwargs...)
+            const add_point_on_geometry = addPointOnGeometry
             addLine(args...; kwargs...) = API.model.geo.add_line(args...; kwargs...)
             const add_line = addLine
             addCircleArc(args...; kwargs...) = API.model.geo.add_circle_arc(args...; kwargs...)
@@ -642,6 +646,11 @@ module gmsh
             const convert_to_nurbs = convertToNURBS
             importShapes(args...; kwargs...) = _forward(API.model.occ.import_shapes, 1, (:highestDimOnly,:format,), args, kwargs)
             const import_shapes = importShapes
+            """Not available: Gmsh takes a pointer to an OpenCASCADE C++ object here."""
+            importShapesNativePointer(shape,highestDimOnly=true) = throw(ArgumentError(
+                "importShapesNativePointer: Tessella has no OpenCASCADE objects; "*
+                "write the shape to a BREP file and read it with importShapes"))
+            const import_shapes_native_pointer = importShapesNativePointer
             getEntities(args...; kwargs...) = API.model.occ.get_entities(args...; kwargs...)
             const get_entities = getEntities
             getEntitiesInBoundingBox(args...; kwargs...) = _forward(API.model.occ.get_entities_in_bounding_box, 6, (:dim,), args, kwargs)

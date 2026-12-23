@@ -969,7 +969,8 @@ function _model_minimum_curve_segments(m::GeoModel,curve::Integer,
     native=is_occ && hasproperty(occ,:native_type) ? occ.native_type : nothing
     if native!==nothing && !(native in ("Line","Circle","Ellipse"))
         np=options.min_curve_nodes-1
-    elseif kind in (:line,:polyline) || (is_occ && occ.occ===:line)
+    elseif kind in (:line,:polyline) || (is_occ && occ.occ===:line) ||
+            _declared_curve_type(m,Int(curve))===:line
         np=options.min_line_nodes-1
     elseif kind in (:circle,:ellipse) ||
            (is_occ && occ.occ in (:circle,:ellipse))

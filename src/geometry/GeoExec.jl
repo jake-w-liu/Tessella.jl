@@ -3246,12 +3246,26 @@ function _geo_exec_point_sphere!(m::GeoModel,tag::Int,values,
     # `gmshSphere::New*` registers the surface in `allGmshSurfaces` and the
     # grammar installs it as `myGmshSurface` (`$$.Type = 0`). A repeated tag
     # reports through `Msg::Error`, then the registry entry is replaced.
-    surface=(kind=kind,tag=itag,center=c,radius=r)
-    haskey(context.parametric_surfaces,itag) &&
-        _geo_msg_error!(context,"Surface $itag already exists")
-    context.parametric_surfaces[itag]=surface
+    _geo_register_geometry!(context,itag,kind=="sphere" ? Model._geometry_sphere(c,r) :
+        Model._geometry_polar_sphere(c,r))
+    return nothing
+end
+
+# A repeated tag reports, then replaces the geometry; the following Points lie on it.
+function _geo_register_geometry!(context::_GeoNumericContext,tag::Int,surface)
+    haskey(context.parametric_surfaces,tag) &&
+        _geo_msg_error!(context,"Surface $tag already exists")
+    context.parametric_surfaces[tag]=surface
     context.parametric_surface=surface
     return nothing
+end
+
+# `Parametric Surface(n) = "x" "y" "z";`, expressions of u and v.
+function _geo_exec_parametric_surface!(captures,context::_GeoNumericContext)
+    caller="execute_geo: Parametric Surface"
+    tag=_geo_signed_gmsh_int_value(_geo_eval_numeric(captures[1],context,"$caller tag"),"$caller tag")
+    return _geo_register_geometry!(context,tag,
+        Model._geometry_parametric((String(captures[2]),String(captures[3]),String(captures[4])),caller))
 end
 
 # `GEO_Internals::addX` emits `GEO <type> with tag <n> already exists`
@@ -3312,6 +3326,7 @@ function _geo_store_curve!(m::GeoModel,tag,found::Vector{Int};
     control_points && (m.curve_control_points[itag]=copy(found))
     kind!==nothing && (m.curve_types[itag]=kind)
     geometry!==nothing && (m.curve_geometry[itag]=geometry)
+    native_geo && Model._geometry_bind_curve!(m,itag)
     native_geo && Model._native_geo_kernel_admit_curve!(m,itag)
     return nothing
 end
@@ -8572,15 +8587,20 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         _geo_dup_entity!(context,haskey(m.points,trunc(Int,tag)),
                          :point,"point",tag,zero_literal,allocator_state) &&
             return
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
+        # On a geometry the first two components are its parameters.
+        surface=occ ? nothing : context.parametric_surface
+        uv=(x,y)
+        surface===nothing || ((x,y,z)=surface(x,y))
         t=Base.inferencebarrier(add_point!)(m,x,y,z;
                    tag=tag,mesh_size=lc>0 ? lc : 1.0,
                    _zero_literal=zero_literal)
         # `gmshVertex` keeps the `lc` component verbatim — `lc <= 0` is the
         # unset default (`point_size` reads fall back to 0).
         lc<=0 && (m.point_size[t]=lc)
-        if allocator_state===nothing || allocator_state.factory!==:opencascade
-            Base.inferencebarrier(Model._native_geo_kernel_admit_point!)(m,t)
-        end
+        surface===nothing ||
+            (m.meshing.native_geo_kernel.point_geometry[t]=(geometry=surface,uv=uv))
+        occ || Base.inferencebarrier(Model._native_geo_kernel_admit_point!)(m,t)
         return
     elseif (mm=match(
             r"^Line\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",
@@ -8986,6 +9006,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             geometry=Base.inferencebarrier(_geo_occ_axis_plane_geometry)(m,loops)
             geometry===nothing || (m.surface_geometry[t]=geometry)
         end
+        ok && !occ && Model._geometry_bind_surface!(m,t)
         ok || _geo_yyerror!(context,"Could not add plane surface")
         return
     elseif (mm=match(
@@ -9050,6 +9071,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         (sphere_center!==nothing && sphere_center>=0 &&
          haskey(m.points,sphere_center)) &&
             (m.surface_geometry[t]=(sphere_center=sphere_center,))
+        ok && Model._geometry_bind_surface!(m,t)
         ok || _geo_yyerror!(context,"Could not add surface")
         return
     elseif (mm=match(
@@ -9384,11 +9406,10 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             "Surface $surface_tag does not exist")
         context.parametric_surface=surface
         return
-    elseif match(r"^Parametric\s+Surface\s*\(",line)!==nothing
-        # `Parametric Surface` belongs to Gmsh's expression-driven
-        # `myGmshSurface` subsystem, which Tessella does not implement.
-        throw(ArgumentError(
-            "execute_geo: parametric surfaces are not supported: $line"))
+    elseif (mm=match(r"^Parametric\s+Surface\s*\(\s*(.*?)\s*\)\s*=\s*\"([^\"]*)\"\s*\"([^\"]*)\"\s*\"([^\"]*)\"\s*;$",
+            line))!==nothing
+        _geo_exec_parametric_surface!(mm.captures,context)
+        return
     elseif match(r"^(Curve|Surface)\s+\"",line)!==nothing
         # `Curve "name"(n)` / `Surface "name"(n)` are not grammar forms —
         # upstream aborts at the string token.

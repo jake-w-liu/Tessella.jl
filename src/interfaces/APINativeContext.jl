@@ -2,7 +2,14 @@
 const NATIVE_CONTEXT_LC=Ref{Float64}(1.0)
 const NATIVE_CONTEXT_FORCED_BBOX=Ref{Bool}(false)
 
+import ..Model
+
+# The geometries that Points can lie on, by tag. All models share them, and removing
+# one model forgets them all, as in Gmsh.
+const SESSION_GEOMETRIES=Dict{Int,Model._ModelGeometry}()
+
 function _reset_native_context_locked!()
+    empty!(SESSION_GEOMETRIES)
     NATIVE_CONTEXT_LC[]=1.0
     NATIVE_CONTEXT_FORCED_BBOX[]=false
     return nothing
@@ -44,6 +51,43 @@ function _add_native_geo_point(x,y,z;meshSize=0.0,tag=-1)
         Model._native_geo_kernel_add_point!(_model_locked(),x,y,z,meshSize,tag)
     end
 end
+function _add_native_geometry(kind,numbers,strings,tag)
+    caller="API.model.geo.add_geometry"
+    requested=Model._mesh_attr_positive_int(tag,caller,"tag")
+    sphere=kind in ("Sphere","PolarSphere")
+    sphere || kind=="ParametricSurface" || throw(ArgumentError("$caller: unknown geometry '$kind'"))
+    sphere && length(numbers)!=4 && throw(ArgumentError(
+        "$caller: a $kind needs 4 numbers, its center and its radius"))
+    sphere || length(strings)==3 || throw(ArgumentError(
+        "$caller: a ParametricSurface needs 3 strings, the coordinates as expressions of u and v"))
+    geometry=if sphere
+        values=ntuple(i->Model._finite_scalar(numbers[i],caller,"number $i"),4)
+        (kind=="Sphere" ? Model._geometry_sphere : Model._geometry_polar_sphere)(values[1:3],values[4])
+    else
+        Model._geometry_parametric(ntuple(i->String(strings[i]),3),caller)
+    end
+    return lock(STATE_LOCK) do
+        _model_locked()
+        assigned=requested<0 ? maximum(keys(SESSION_GEOMETRIES);init=0)+1 : requested
+        haskey(SESSION_GEOMETRIES,assigned) && throw(ArgumentError(
+            "$caller: geometry $assigned already exists"))
+        SESSION_GEOMETRIES[assigned]=geometry
+        assigned
+    end
+end
+
+# `z` is there for the signature only: a place on a geometry has two coordinates.
+function _add_native_geo_point_on_geometry(geometry,x,y,z,size,tag)
+    caller="API.model.geo.add_point_on_geometry"
+    return lock(STATE_LOCK) do
+        surface=get(SESSION_GEOMETRIES,geometry,nothing)
+        surface===nothing && throw(ArgumentError("$caller: geometry $geometry does not exist"))
+        scale=OPTIONS["Geometry.ScalingFactor"]
+        Model._native_geo_kernel_add_point_on_geometry!(_model_locked(),surface,
+            scale*x,scale*y,scale*size,tag)
+    end
+end
+
 function _add_native_geo_line(first,last;tag=-1)
     return lock(STATE_LOCK) do
         Model._native_geo_kernel_add_line!(_model_locked(),first,last,tag)

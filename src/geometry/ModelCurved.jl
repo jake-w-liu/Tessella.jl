@@ -42,6 +42,12 @@ function _curve_type(m::GeoModel, tag::Int)
 end
 _surface_type(m::GeoModel, tag::Int) = get(m.surface_types, tag, :plane)
 
+# What a built-in curve was declared as, also when it lies on a geometry.
+function _declared_curve_type(m::GeoModel, tag::Int)
+    kind=get(m.curve_types,tag,:line)
+    return kind===:on_geometry ? m.curve_geometry[tag].kind::Symbol : kind
+end
+
 # `gmshEdge::geomType()` — all four spline-family records report `Nurb`.
 const _CURVE_TYPE_NAMES = Dict{Symbol,String}(
     :line=>"Line", :polyline=>"Line", :circle=>"Circle", :ellipse=>"Ellipse",

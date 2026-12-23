@@ -607,6 +607,8 @@ end
 
 function _ruled_surface_point(m::GeoModel,tag::Int,u::Float64,v::Float64,
                               caller::AbstractString,old_ruled::Bool=false)
+    geometry=_surface_on_geometry(m,tag)
+    geometry===nothing || return geometry(u,v)
     gens=m.loops[first(m.surfaces[tag])]
     isempty(gens) && throw(ArgumentError(
         "$caller: no curves on boundary of ruled surface $tag"))
@@ -744,13 +746,16 @@ end
 # Gmsh 4.15.2 differentiates its 1e-8 one-sided differences once more, which
 # leaves rounding noise (0.06 to 4.7 on a unit sphere's octant); the step here
 # keeps seven digits. The stencil stays inside the patch, whose generatrices
-# need not continue past their ends: the unit square, or its triangle v<=u.
+# need not continue past their ends: the unit square, or its triangle v<=u. A
+# geometry (`_OpenDomain`) has no end.
 const _RU_CURVATURE_STEP=1.0e-3
 function _ruled_principal_curvatures(surface::F,u::Float64,v::Float64,
-                                     triangle::Bool) where {F}
+                                     triangle::Union{Bool,_OpenDomain}) where {F}
     h=_RU_CURVATURE_STEP
-    u=clamp(u,h,1.0-h);v=clamp(v,h,1.0-h)
-    if triangle && u-v<2h
+    if triangle isa Bool
+        u=clamp(u,h,1.0-h);v=clamp(v,h,1.0-h)
+    end
+    if triangle===true && u-v<2h
         middle=clamp(0.5*(u+v),2h,1.0-2h)
         u=middle+h;v=middle-h
     end
@@ -788,6 +793,7 @@ end
 # generatrices blended by `TransfiniteTriB`. A swept triangle covers the
 # square.
 function _ruled_triangle_domain(m::GeoModel,tag::Int,caller::AbstractString)
+    _surface_on_geometry(m,tag)===nothing || return _OpenDomain()
     gens=m.loops[first(m.surfaces[tag])]
     return length(gens)==3 && _ruled_exact_extrusion(m,tag,gens,caller)===nothing
 end
@@ -934,6 +940,12 @@ end
 # inversions on an unchanged model.
 function _ruled_inverter(m::GeoModel,tag::Int,caller::AbstractString,
                          old_ruled::Bool=false)
+    geometry=_surface_on_geometry(m,tag)
+    if geometry!==nothing
+        low,high=_geometry_parameter_bounds(m,tag,caller)
+        return (target,relax,lc,test_xyz,warn,info;on_surface::Bool=true)->_geometry_parameters(
+            geometry,target,low,high,relax,lc,test_xyz,warn,info,tag;on_surface)
+    end
     gens=m.loops[first(m.surfaces[tag])]
     exact=_ruled_exact_extrusion(m,tag,gens,caller)
     ws=_RuledInverseWork()
@@ -987,6 +999,8 @@ end
 # of 23 screw extrusions) that was 87% of generate(2).
 function _ruled_surface_evaluator(m::GeoModel,tag::Int,caller::AbstractString,
                                   old_ruled::Bool=false)
+    geometry=_surface_on_geometry(m,tag)
+    geometry===nothing || return geometry
     gens=m.loops[first(m.surfaces[tag])]
     isempty(gens) && throw(ArgumentError(
         "$caller: no curves on boundary of ruled surface $tag"))
@@ -1151,7 +1165,20 @@ end
 function _ruled_vertex_parameters(m::GeoModel,tag::Int,point_tag::Int,
                                   lc::Float64,test_xyz::Bool,warn,info,
                                   caller::AbstractString,old_ruled::Bool)
+    geometry=_surface_on_geometry(m,tag)
+    if geometry!==nothing
+        # `gmshVertex::reparamOnFace`: the only Point of a closed curve is where the
+        # curve starts, which a closed B-spline does beside its first control point.
+        incident=[curve for (curve,ends) in m.curves if point_tag in ends]
+        if length(incident)==1 && allequal(m.curves[only(incident)])
+            return _ruled_curve_parameters(m,tag,only(incident),0.0,lc,test_xyz,warn,info,caller,old_ruled)
+        end
+        kernel=m.meshing.native_geo_kernel
+        place=get(kernel.point_geometry,get(kernel.point_aliases,point_tag,point_tag),nothing)
+        place!==nothing && place.geometry==geometry && return place.uv
+    end
     gens=m.loops[first(m.surfaces[tag])]
+    geometry===nothing || (gens=Int[])
     touches(i)=begin
         endpoints=m.curves[abs(gens[i])]
         point_tag==endpoints[1] || point_tag==endpoints[2]
@@ -1166,7 +1193,7 @@ function _ruled_vertex_parameters(m::GeoModel,tag::Int,point_tag::Int,
         elseif touches(3)&&touches(4)
             return (0.0,1.0)
         end
-    else
+    elseif geometry===nothing
         if touches(1)&&touches(3)
             return (0.0,0.0)
         elseif touches(1)&&touches(2)
@@ -1194,8 +1221,15 @@ function _ruled_curve_parameters(m::GeoModel,tag::Int,curve_tag::Int,
                                  parameter::Float64,lc::Float64,
                                  test_xyz::Bool,warn,info,
                                  caller::AbstractString,old_ruled::Bool)
+    geometry=_surface_on_geometry(m,tag)
+    if geometry!==nothing && haskey(m.curves,curve_tag) && _curve_type(m,curve_tag)===:on_geometry &&
+            m.curve_geometry[curve_tag].geometry==geometry
+        return _geometry_curve_uv(m,curve_tag,parameter,caller)
+    end
     gens=m.loops[first(m.surfaces[tag])]
-    if length(gens)>=4
+    if geometry!==nothing
+        # an embedded curve that is not on the geometry itself: projected below
+    elseif length(gens)>=4
         if gens[1]==curve_tag
             return (parameter,0.0)
         elseif gens[1]==-curve_tag
@@ -2096,6 +2130,12 @@ function model_parametrization_bounds(m::GeoModel,dim,tag)
         # of them the face covers.
         return _occ_surface_bounds(_occ_trimmed_record(m,surface_geometry))
     end
+    # Gmsh takes the box of a Surface on a geometry in the frame of its mean plane,
+    # which has nothing to do with the parameters.
+    if _surface_on_geometry(m,entity_tag)!==nothing
+        lower,upper=_geometry_parameter_bounds(m,entity_tag,caller)
+        return collect(lower),collect(upper)
+    end
     # `gmshFace` sets `[0,1]²` bounds on every non-plane patch.
     _surface_type(m,entity_tag) in (:ruled,:tric) &&
         return [0.0,0.0],[1.0,1.0]
@@ -2204,6 +2244,17 @@ function model_is_inside(m::GeoModel,dim,tag,coordinates,parametric=false)
             surface_geometry,
             (values[index],values[index+1],values[index+2])),
             1:3:length(values))
+    end
+    if _surface_on_geometry(m,entity_tag)!==nothing
+        polygons=_geometry_boundary_polygons(m,entity_tag,caller)
+        parametric && return count(index->_geometry_contains(polygons,values[index],values[index+1]),
+            1:2:length(values))
+        tolerance=1e-8*_model_lc(m)
+        return count(1:3:length(values)) do index
+            point=(values[index],values[index+1],values[index+2])
+            closest,uv,_=_model_closest_ruled_native(m,entity_tag,point,caller)
+            hypot((closest.-point)...)<=tolerance && _geometry_contains(polygons,uv...)
+        end
     end
     if parametric && _surface_type(m,entity_tag) in (:ruled,:tric)
         # `gmshFace::parBounds` of a non-plane patch is the unit square.

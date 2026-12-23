@@ -743,6 +743,116 @@ end
     end
 end
 
+# Points on a sphere or a parametric surface, and what is built on them. Coordinates,
+# types and node counts are Gmsh 4.15.2's.
+@testset "Gmsh GEO geometries that points lie on" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        m = gmsh.model;geo = m.geo
+        function patch(kind,numbers,strings,places,size)
+            surface = geo.addGeometry(kind,numbers,strings)
+            p = [geo.addPointOnGeometry(surface,x,y,0,size) for (x,y) in places]
+            l = [geo.addLine(p[i],p[mod1(i+1,length(p))]) for i in eachindex(p)]
+            geo.addPlaneSurface([geo.addCurveLoop(l)]);geo.synchronize()
+        end
+        triangle = ((0.1,0.2),(0.5,0.2),(0.3,0.6))
+        counts() = [length(m.mesh.getNodes(d)[1]) for d in 1:2]
+        patch("PolarSphere",[0,0,0,2],[],triangle,0.2)
+        @test m.getValue(0,1,[]) ≈ [-8/21,-16/21,38/21]
+        @test m.getValue(1,1,[0.5]) ≈ [-1.0619469026548674,-0.7079646017699115,1.5398230088495575]
+        @test (m.getType(1,1),m.getType(2,1)) == ("Line","Parametric surface")
+        @test m.getValue(2,1,[0.2,0.3]) ≈ [-0.7079646017699116,-1.0619469026548674,1.5398230088495577]
+        @test m.reparametrizeOnSurface(1,2,[0.5],1) ≈ [0.4,0.4]
+        @test m.getParametrization(2,1,m.getValue(2,1,[0.2,0.3])) ≈ [0.2,0.3]
+        @test vcat(m.getParametrizationBounds(2,1)...) ≈ [0.1,0.2,0.5,0.6]
+        @test m.isInside(2,1,[m.getValue(2,1,[0.3,0.3]);m.getValue(2,1,[0.12,0.5])]) == 1
+        @test m.getClosestPoint(2,1,1.5*m.getValue(2,1,[0.3,0.3]))[1] ≈ m.getValue(2,1,[0.3,0.3]) rtol=1e-6
+        m.mesh.generate(2)
+        @test counts() == [20,20]
+        radii = [hypot(x...) for x in eachcol(reshape(m.mesh.getNodes()[2],3,:))]
+        @test radii ≈ fill(2,43)
+        gmsh.clear()
+        patch("ParametricSurface",[],["u","v","u*u+v^2"],triangle,0.1)
+        @test m.getValue(1,3,[0.5]) ≈ [0.2,0.4,0.2]
+        m.mesh.generate(2)
+        @test counts() == [14,10]
+        # Splines keep their kind, in the parameters.
+        gmsh.clear()
+        surface = geo.addGeometry("PolarSphere",[0,0,0,1],[],5)
+        p = [geo.addPointOnGeometry(surface,x,y) for (x,y) in
+            ((0,0),(0.4,-0.1),(0.8,0.1),(1,0.5),(0.7,0.9),(0.2,0.8))]
+        geo.addSpline(p[1:4]);geo.addBSpline(p[3:6]);geo.addBezier(p[2:5]);geo.addPolyline(p)
+        geo.addSpline([p;p[1]]);geo.addBSpline([p;p[1]]);geo.addCircleArc(p[1],p[2],p[3])
+        geo.synchronize()
+        for (curve,x) in ((1,(-0.8901757075136961,0.04541712793437223,0.45334809389991193)),
+                (2,(-0.7687484273966475,-0.6345529413174321,-0.07980238117109517)),
+                (3,(-0.920272542252898,-0.3681090169011592,0.13264312892664368)),
+                (4,(-0.9473684210526314,-0.31578947368421045,0.05263157894736852)),
+                (5,(-8/9,-4/9,-1/9)),(6,(-0.8770764119601329,-0.47840531561461797,-0.043189368770764076)))
+            @test m.getValue(1,curve,[0.5]) ≈ collect(x)
+        end
+        @test [m.getType(1,c) for c in 1:6] == ["Nurb","Nurb","Nurb","Line","Nurb","Nurb"]
+        # What moves takes its geometry along; what stays behind is straight again.
+        gmsh.clear()
+        patch("Sphere",[0,0,0,1],[],((0,0),(1,0),(1,1),(0,1)),0.3)
+        place = m.getValue(2,1,[0.5,0.4])
+        copy = only(geo.copy([(2,1)]));geo.translate([copy],3,0,0);geo.dilate([copy],3,0,0,2,2,2)
+        geo.synchronize()
+        @test m.getValue(2,1,[0.5,0.4]) == place
+        @test m.getValue(2,copy[2],[0.5,0.4]) ≈ [3,0,0]+2place
+        m.mesh.generate(2)
+        x = reshape(m.mesh.getNodes(2,copy[2])[2],3,:)
+        @test [hypot(x[1,i]-3,x[2,i],x[3,i]) for i in axes(x,2)] ≈ fill(2,size(x,2))
+        geo.translate([(0,1)],0,0,-1);geo.synchronize()
+        @test (m.getType(2,1),m.getValue(1,1,[0.5])) == ("Plane",(m.getValue(0,1,[])+m.getValue(0,2,[]))/2)
+        # A transfinite grid is laid out in the parameters.
+        gmsh.clear()
+        patch("PolarSphere",[0,0,0,1],[],((0,0),(1,0),(1,1),(0,1)),0.3)
+        for c in 1:4;m.mesh.setTransfiniteCurve(c,5);end
+        m.mesh.setTransfiniteSurface(1);m.mesh.generate(2)
+        @test counts() == [12,9]
+        # Tags, and what is refused.
+        gmsh.clear()
+        @test [geo.addGeometry("Sphere",[0,0,0,1]),geo.addGeometry("Sphere",[0,0,0,3],[],10),
+               geo.addGeometry("PolarSphere",[0,0,0,3])] == [1,10,11]
+        for (kind,numbers,strings,tag) in (("Sphere",[0,0,0,3],[],10),("Cube",[1],[],-1),("Sphere",[1,2],[],-1),
+                ("ParametricSurface",[],["u"],-1),("ParametricSurface",[],["u","v","x"],-1))
+            @test_throws ArgumentError geo.addGeometry(kind,numbers,strings,tag)
+        end
+        @test_throws ArgumentError geo.addPointOnGeometry(99,0,0)
+        @test geo.addPointOnGeometry(1,0,0,7,0.1,5) == 5
+        @test_throws ArgumentError geo.addPointOnGeometry(1,0,0,7,0.1,5)
+        # The same numbers do not make two spheres one.
+        geo.addGeometry("Sphere",[0,0,0,1],[],2)
+        geo.addPointOnGeometry(2,1,0);geo.addLine(5,6);geo.synchronize()
+        @test m.getValue(1,1,[0.5]) ≈ [(1+cos(1))/2,sin(1)/2,0]
+        m.add("other");@test geo.addPointOnGeometry(2,0,0) == 1
+        m.remove();@test_throws ArgumentError geo.addPointOnGeometry(2,0,0)
+        # Scripts define them with their own statements, and calls go on with them.
+        gmsh.clear()
+        mktempdir() do directory
+            path = joinpath(directory,"sphere.geo")
+            body = "Point(3)={0.1,0.2,0,0.2};Point(4)={0.5,0.2,0,0.2};Point(5)={0.3,0.6,0,0.2};\n"*
+                "Line(1)={3,4};Line(2)={4,5};Line(3)={5,3};Curve Loop(1)={1,2,3};Plane Surface(1)={1};\n"
+            centers = "Point(1)={0,0,0};Point(2)={0,0,2};\n"
+            for (head,x) in ((centers*"PolarSphere(1)={1,2};\n",[-8/21,-16/21,38/21]),
+                    (centers*"Sphere(1)={1,2};\n",2*[cos(0.2)*cos(0.1),cos(0.2)*sin(0.1),sin(0.2)]),
+                    ("Parametric Surface(1)=\"u\" \"v\" \"u*u+v*v\";\n",[0.1,0.2,0.05]))
+                write(path,head*body*"Euclidian Coordinates;\nPoint(9)={0.1,0.2,0};\nCoordinates Surface 1;\nPoint(10)={0.1,0.2,0};\n")
+                gmsh.open(path)
+                @test m.getValue(0,3,[]) ≈ x && m.getValue(0,10,[]) ≈ x
+                @test m.getValue(0,9,[]) == [0.1,0.2,0]
+                @test m.getType(2,1) == "Parametric surface"
+                @test geo.addPointOnGeometry(1,0.1,0.2) == 11
+                geo.synchronize();@test m.getValue(0,11,[]) ≈ x
+            end
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try

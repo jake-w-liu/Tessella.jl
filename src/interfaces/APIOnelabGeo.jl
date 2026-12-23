@@ -20,6 +20,7 @@ end
 
 function _onelab_geo_adopt_namespace!(stage)
     _ONELAB_LIVE_GEO[]=(;context=stage.context,allocator=stage.allocator)
+    empty!(SESSION_GEOMETRIES);merge!(SESSION_GEOMETRIES,stage.context.parametric_surfaces)
     empty!(_PARSER_NUMBERS);merge!(_PARSER_NUMBERS,stage.numbers)
     empty!(_PARSER_STRINGS);merge!(_PARSER_STRINGS,stage.strings)
     return nothing
@@ -172,6 +173,7 @@ end
 
 
 function _onelab_geo_seed_namespace!(context)
+    merge!(context.parametric_surfaces,SESSION_GEOMETRIES)
     allocator=GeoExec._GeoTagAllocatorState()
     previous=_ONELAB_LIVE_GEO[]
     if previous!==nothing

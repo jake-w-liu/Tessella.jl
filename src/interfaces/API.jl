@@ -809,6 +809,7 @@ function clear()
         empty!(MODEL_SLOTS);push!(MODEL_SLOTS,_new_slot(""))
         _slot_load_locked!(MODEL_SLOTS[1])
         empty!(SESSION_VIEWS);VIEW_TAG_MAX[]=-1
+        empty!(SESSION_GEOMETRIES)
         # `ClearProject` ends with `Msg::ResetErrorCounter()`: an error left in
         # the session no longer makes `set_order`, `optimize` or `recombine`
         # return early under General.AbortOnError.
@@ -916,6 +917,7 @@ function _model_remove(;keep_empty=false)
             "API.model.remove: the current model is not in the model list"))
         _native_lookup_remove_slot_locked!(MODEL_SLOTS[index])
         deleteat!(MODEL_SLOTS,index)
+        empty!(SESSION_GEOMETRIES)
         keep_empty && isempty(MODEL_SLOTS) && push!(MODEL_SLOTS,_new_slot(""))
         if isempty(MODEL_SLOTS)
             _slot_clear_globals_locked!()
@@ -1633,10 +1635,32 @@ using ...API: _with_model,_remove_physical_groups
 using ...API: OPTIONS,_synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
     _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
     _native_geo_extrude_boundary_layer,_native_geo_copy,_native_geo_remove,_native_geo_edit,
-    _native_geo_transform,_native_geo_split_curve,_native_geo_compound_curve
+    _native_geo_transform,_native_geo_split_curve,_native_geo_compound_curve,
+    _add_native_geometry,_add_native_geo_point_on_geometry
 # Gmsh's `addPoint(x, y, z, meshSize=0., tag=-1)` order also works positionally.
 add_point(x,y,z,size=0.0,id=-1;meshSize=size,tag=id)=
     _add_native_geo_point(x,y,z;meshSize,tag)
+"""
+    add_geometry(geometry, numbers=[], strings=[], tag=-1)
+
+Define a surface that points can lie on: a "Sphere" or "PolarSphere" with its center
+and radius as `numbers`, or a "ParametricSurface" with its coordinates as three
+`strings`, expressions of `u` and `v` in the notation of the MathEval field. A sphere
+has longitude and latitude, a polar sphere the coordinates of the stereographic
+projection from its south pole. All models share the geometries, whose tags are their
+own; `clear` and removing a model forget them.
+"""
+add_geometry(geometry,values=Float64[],texts=String[],id=-1;numbers=values,strings=texts,tag=id)=
+    _add_native_geometry(geometry,numbers,strings,tag)
+"""
+    add_point_on_geometry(geometryTag, x, y, z=0, meshSize=0, tag=-1)
+
+Add the point with the parameters `x` and `y` of a geometry. Lines and splines between
+points of one geometry stay on it, and a plane surface or filling bounded by such
+curves is a part of it.
+"""
+add_point_on_geometry(geometry,x,y,z=0.0,size=0.0,id=-1;meshSize=size,tag=id)=
+    _add_native_geo_point_on_geometry(geometry,x,y,z,meshSize,tag)
 add_line(first,last,id=-1;tag=id)=_add_native_geo_line(first,last;tag)
 """
     add_circle_arc(startTag, centerTag, endTag, tag=-1, nx=0, ny=0, nz=0)

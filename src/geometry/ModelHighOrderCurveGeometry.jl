@@ -119,12 +119,17 @@ function _model_high_order_curve_point(adapter::_ModelHighOrderCurveGeometry,u,c
     throw(ArgumentError("$caller: unsupported high-order Curve geometry $kind"))
 end
 
+# `InterpolateCurve`'s step, which is that of a Line for a Line on a geometry as well.
+_model_high_order_curve_step(adapter::_ModelHighOrderCurveGeometry)=adapter.kind===:line ||
+    adapter.kind===:spline && get(adapter.geometry,:base,nothing)===:line ? 1e-5 : 1e-8
+
 function _model_high_order_curve_derivative(adapter::_ModelHighOrderCurveGeometry,u,caller)
     frame=adapter.geometry;kind=adapter.kind
     kind===:discrete && return _discrete_curve_derivative(frame.frames,u,caller)
     if kind in (:arc,:spline)
-        curved_left_step=u<1e-8 ? 0.0 : 1e-8
-        curved_right_step=u>1.0-1e-8 ? 0.0 : 1e-8
+        step=_model_high_order_curve_step(adapter)
+        curved_left_step=u<step ? 0.0 : step
+        curved_right_step=u>1.0-step ? 0.0 : step
         curved_left=_model_high_order_curve_point(adapter,u-curved_left_step,caller)
         curved_right=_model_high_order_curve_point(adapter,u+curved_right_step,caller)
         curved_reciprocal=1.0/(curved_left_step+curved_right_step)
@@ -153,7 +158,7 @@ function _model_native_curve_second_derivative(adapter::_ModelHighOrderCurveGeom
     kind=adapter.kind
     kind===:discrete && return _model_discrete_curve_second_derivative(adapter.geometry,u,caller)
     if kind in (:line,:arc,:spline)
-        step=kind===:line ? 1e-5 : 1e-8
+        step=_model_high_order_curve_step(adapter)
         left_step=u<step ? 0.0 : step
         right_step=u>1.0-step ? 0.0 : step
         first=_model_high_order_curve_derivative(adapter,u-left_step,caller)

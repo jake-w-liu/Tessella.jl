@@ -34,10 +34,12 @@ function _model_entity_type_name(m::GeoModel,dimension::Int,tag::Int)
                 k===:tensor_bezier && return "Bezier"
             end
         end
-        return _curve_type_name(_curve_type(m,tag))
+        return _curve_type_name(_declared_curve_type(m,tag))
     end
     if dimension==2
         geometry=get(m.surface_geometry,tag,nothing)
+        geometry isa NamedTuple && haskey(geometry,:geometry) && geometry.declared===:plane &&
+            return "Parametric surface"
         # an exact NURBS stand-in for an OCC surface kind without a native
         # record (a swept surface) reports the kind Gmsh names
         geometry isa NamedTuple && hasproperty(geometry,:native_type) &&

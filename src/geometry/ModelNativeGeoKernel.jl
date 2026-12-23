@@ -39,7 +39,7 @@ function _native_geo_owns(m::GeoModel,dim::Int,tag::Int)
     dim==1 && return !haskey(get(m.curve_geometry,tag,(;)),:occ)
     if dim==2
         geometry=get(m.surface_geometry,tag,nothing)
-        return geometry===nothing || haskey(geometry,:sphere_center)
+        return geometry===nothing || haskey(geometry,:sphere_center) || haskey(geometry,:geometry)
     end
     return true
 end
@@ -81,7 +81,9 @@ function _native_geo_kernel_adopt!(m::GeoModel)
         largest[2]=max(largest[2],tag)
         record=get(k.curves,tag,nothing)
         if record===nothing || record.endpoints!=ends ||
-                record.controls!=get(m.curve_control_points,tag,nothing)
+                record.controls!=get(m.curve_control_points,tag,nothing) ||
+                record.kind!==get(m.curve_types,tag,:line) ||
+                record.kind===:on_geometry && record.geometry!=m.curve_geometry[tag]
             _native_geo_kernel_admit_curve!(m,tag)
             law=record===nothing ? get(m.meshing.transfinite_curves,tag,nothing) : nothing
             law===nothing || _native_geo_kernel_declare_transfinite!(m,tag,law)
@@ -97,12 +99,14 @@ function _native_geo_kernel_adopt!(m::GeoModel)
     for (tag,loops) in m.surfaces
         _native_geo_owns(m,2,tag) || continue
         largest[3]=max(largest[3],tag)
-        haskey(k.surface_wires,tag) && continue
+        # A script that names an unknown loop reports it and keeps the Surface.
+        (haskey(k.surface_wires,tag) || !all(loop->haskey(m.loops,loop),loops)) && continue
         boundary=[m.loops[loop] for loop in loops]
         get(k.copied_surfaces,tag,nothing)==boundary ||
             (k.copied_surfaces[tag]=copy.(boundary))
-        haskey(m.surface_types,tag) && (k.filling_centers[tag]=
-            get(get(m.surface_geometry,tag,(;)),:sphere_center,-1))
+        record=get(m.surface_geometry,tag,(;))
+        get(record,:declared,_surface_type(m,tag))===:plane ||
+            (k.filling_centers[tag]=get(record,:sphere_center,-1))
     end
     for tag in keys(m.volumes)
         _native_geo_owns(m,3,tag) && (largest[4]=max(largest[4],tag))
@@ -179,6 +183,7 @@ function _native_geo_kernel_update_point!(m::GeoModel,tag::Int)
     coordinate=m.points[tag]
     kernel.points[origin]=(
         coordinate[1],coordinate[2],coordinate[3],get(m.point_size,tag,0.0))
+    haskey(kernel.point_geometry,origin) && _geometry_left!(m,tag,origin)
     return nothing
 end
 
@@ -252,6 +257,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
                 add_ruled_surface!(m,loops;tag,_zero_literal=true,
                     sphere_center=center<0 ? nothing : center)
             end
+            _geometry_bind_surface!(m,tag)
         elseif !copied
             # A negative reference was published as a derived wire. Its
             # slot can have moved if a later Curve Loop claimed its tag.
@@ -263,7 +269,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
                     m.loops[published[i]] == -reverse(kernel.curve_loops[-wires[i]])
             end || throw(ArgumentError("native GEO synchronize: conflicting Surface[$tag] declaration"))
         end
-        center===nothing || continue
+        center===nothing && _surface_on_geometry(m,tag)===nothing || continue
         # Every explicit GEO synchronization resets its native CAD frame.
         # This happens before the session bounding-box update, including
         # repeat synchronization of an already published Plane.
@@ -446,8 +452,8 @@ end
 
 # Native geo.addPoint/addLine buffer internal records until synchronization.
 # Keep the existing model.add_* convenience factories separate.
-function _native_geo_kernel_add_point!(m::GeoModel,x,y,z,mesh_size,tag)
-    caller="API.model.geo.add_point"
+function _native_geo_kernel_add_point!(m::GeoModel,x,y,z,mesh_size,tag;
+                                       caller="API.model.geo.add_point")
     coordinate=_finite3(x,y,z,caller)
     size=_mesh_attr_finite(mesh_size,caller,"mesh_size")
     requested=_mesh_attr_positive_int(tag,caller,"tag")
@@ -457,6 +463,19 @@ function _native_geo_kernel_add_point!(m::GeoModel,x,y,z,mesh_size,tag)
         "$caller: built-in GEO Point[$assigned] already exists"))
     kernel.points[assigned]=(coordinate[1],coordinate[2],coordinate[3],size)
     kernel.point_max=max(kernel.point_max,assigned)
+    return assigned
+end
+
+# A Point at (u,v) of a geometry.
+function _native_geo_kernel_add_point_on_geometry!(m::GeoModel,geometry,u,v,mesh_size,tag)
+    caller="API.model.geo.add_point_on_geometry"
+    uv=(_finite_scalar(u,caller,"x"),_finite_scalar(v,caller,"y"))
+    place=try geometry(uv...) catch err
+        err isa ArgumentError || rethrow()
+        throw(ArgumentError("$caller: "*err.msg))
+    end
+    assigned=_native_geo_kernel_add_point!(m,place...,mesh_size,tag;caller)
+    m.meshing.native_geo_kernel.point_geometry[assigned]=(geometry=geometry,uv=uv)
     return assigned
 end
 
@@ -471,7 +490,10 @@ function _native_geo_kernel_add_line!(m::GeoModel,first,last,tag)
         "$caller: built-in GEO Curve[$assigned] already exists"))
     haskey(kernel.points,first_tag) && haskey(kernel.points,last_tag) ||
         throw(ArgumentError("$caller: unknown built-in GEO endpoint"))
-    kernel.curves[assigned]=_ModelNativeGeoCurve((first_tag,last_tag),nothing,:line,nothing)
+    ends=Int[first_tag,last_tag];place=_geometry_curve_record(kernel,ends,:line)
+    kernel.curves[assigned]=place===nothing ?
+        _ModelNativeGeoCurve((first_tag,last_tag),nothing,:line,nothing) :
+        _ModelNativeGeoCurve((first_tag,last_tag),ends,:on_geometry,place)
     kernel.curve_max=max(kernel.curve_max,assigned)
     return assigned
 end
@@ -498,6 +520,8 @@ function _native_geo_kernel_add_control_curve!(m::GeoModel,controls,kind::Symbol
         _arc_geometry(points,kind,n,assigned,caller)
         geometry=(n=n,)
     end
+    place=_geometry_curve_record(kernel,ids,kind)
+    place===nothing || ((kind,geometry)=(:on_geometry,place))
     kernel.curves[assigned]=_ModelNativeGeoCurve((first(ids),last(ids)),ids,kind,geometry)
     kernel.curve_max=max(kernel.curve_max,assigned)
     return assigned
@@ -625,7 +649,7 @@ end
 # Whether `_native_geo_kernel_copy!` can copy the entities: Points, Curves and
 # Surfaces of which the kernel's record says all.
 _native_geo_kernel_stages_copy(m::GeoModel,entities)=all(entities) do (dim,tag)
-    dim<2 || dim==2 && !haskey(m.surface_types,tag)
+    dim<2 || dim==2 && !haskey(m.surface_types,tag) && !haskey(m.surface_geometry,tag)
 end
 
 # Stage just the requested topology in a detached model. Reuse Duplicata's
@@ -689,6 +713,7 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
             throw(ArgumentError("$caller: expected a Point, Curve or Surface"))
         end
     end
+    stage.meshing.native_geo_kernel.point_geometry=k.point_geometry
     result=duplicate_entities!(stage,entities;caller)
     stage.meshing.native_geo_kernel=k
     for tag in k.point_max+1:stage.next_tag[1]
@@ -711,6 +736,7 @@ function _native_geo_kernel_forget!(m::GeoModel,removed)
     for (dimension,tag) in removed
         if dimension==0
             delete!(kernel.points,tag)
+            delete!(kernel.point_geometry,tag)
             delete!(kernel.point_aliases,tag)
             tag==kernel.point_max && (kernel.point_max-=1)
         elseif dimension==1
