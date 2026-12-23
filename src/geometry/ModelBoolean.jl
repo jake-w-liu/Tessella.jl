@@ -1670,16 +1670,17 @@ function _brep_partner_field(sg::NamedTuple)
         # the patch (P on S ⇒ foot≈P ⇒ f≈0); off-surface the field is a
         # faithful signed distance, which is all the level-set tracer
         # needs.
-        fld=P->begin
+        # The projection searches the whole patch, and a Newton step asks for the
+        # distance and the normal of one point: keep the last.
+        last=(NaN,NaN,NaN);foot=(0.0,(1.0,0.0,0.0))
+        function at(P)
+            P===last && return foot
             u,v,_=_model_nurbs_surface_project(sg,P)
-            F=_brep_surface_eval(sg,u,v)
-            _b3dot(_b3(P,F),_brep_surface_normal(sg,u,v))
+            n=_brep_surface_normal(sg,u,v)
+            foot=(_b3dot(_b3(P,_brep_surface_eval(sg,u,v)),n),n);last=P
+            return foot
         end
-        grd=P->begin
-            u,v,_=_model_nurbs_surface_project(sg,P)
-            _brep_surface_normal(sg,u,v)
-        end
-        return (fld,grd)
+        return (P->at(P)[1],P->at(P)[2])
     end
     throw(ArgumentError(
         "_brep_partner_field: unsupported surface $(sg.occ)"))
@@ -2403,6 +2404,9 @@ const _brep_sec_tensor_analytic=_brep_sec_msq
 # section has no parameters on `sgB`.
 function _brep_msq_clip(ts,sgB,refine,comps,ftol,uper,vper)
     (ulo,vlo),(uhi,vhi)=_occ_surface_bounds(sgB)
+    # the seam of a closed patch is no edge
+    _brep_uperiod(sgB)>0 && ((ulo,uhi)=(-Inf,Inf))
+    _brep_vperiod(sgB)>0 && ((vlo,vhi)=(-Inf,Inf))
     # how far a point of the trace lies beyond each edge of the patch,
     # negative on the patch: smooth across the edge
     function beyond(q)
@@ -2411,9 +2415,10 @@ function _brep_msq_clip(ts,sgB,refine,comps,ftol,uper,vper)
         w=_b3(P,F)
         _,du,dv=_model_nurbs_surface_d1(sgB,u,v)
         lu,lv=_b3norm(du),_b3norm(dv)
-        eu=lu>0 ? _b3dot(w,du)/lu : 0.0
-        ev=lv>0 ? _b3dot(w,dv)/lv : 0.0
-        return ((ulo-u)*lu-eu,(u-uhi)*lu+eu,(vlo-v)*lv-ev,(v-vhi)*lv+ev)
+        off(x,e,l)=l>0 ? x*l+e/l : -Inf
+        eu,ev=_b3dot(w,du),_b3dot(w,dv)
+        return (off(ulo-u,-eu,lu),off(u-uhi,eu,lu),
+                off(vlo-v,-ev,lv),off(v-vhi,ev,lv))
     end
     outside(g)=any(>(ftol),g)
     # where the offset `k` vanishes between two points of the chain, by the
