@@ -1131,6 +1131,23 @@ end
     end
 end
 
+# Elements that repeat have one centroid, which no octree can part. Gmsh 4.15.2
+# finds tetrahedra 1 and n+1 for up to 100 of them and never ends for more.
+@testset "search among $n equal tetrahedra" for n in (60, 100, 101, 350)
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.addDiscreteEntity(3, 1);mesh = gmsh.model.mesh
+        mesh.addNodes(3, 1, 1:5, [0.,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1,1])
+        mesh.addElementsByType(1, 4, 1:n+1, [repeat([1,2,3,4], n);[2,3,4,5]])
+        @test mesh.getElementByCoordinates(.1,.1,.1)[1] in 1:n
+        @test mesh.getElementByCoordinates(.6,.6,.6)[1] == n+1
+        @test sort(mesh.getElementsByCoordinates(.1,.1,.1)) == 1:n
+    finally
+        gmsh.finalize()
+    end
+end
+
 # Curves of a compound are not joined yet, which a mesh must not hide.
 @testset "a compound of curves is reported" begin
     gmsh.initialize()
