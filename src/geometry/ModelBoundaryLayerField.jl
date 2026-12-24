@@ -113,8 +113,10 @@ function _bl_field_offsets(bl::_ModelBoundaryLayerField,hwall::Float64,
     hw=hwall
     (isfinite(hw) && hw>0) || throw(ArgumentError(
         "$caller: BoundaryLayer Field[$(bl.tag)].Size must be positive"))
-    (isfinite(bl.ratio) && bl.ratio>1) || throw(ArgumentError(
-        "$caller: BoundaryLayer Field[$(bl.tag)].Ratio must exceed 1"))
+    # 1 gives layers of equal height, less than 1 ever thinner ones; the count
+    # below ends a schedule that never gets to the thickness.
+    (isfinite(bl.ratio) && bl.ratio>0) || throw(ArgumentError(
+        "$caller: BoundaryLayer Field[$(bl.tag)].Ratio must be positive"))
     (isfinite(bl.thickness) && bl.thickness>0) || throw(ArgumentError(
         "$caller: BoundaryLayer Field[$(bl.tag)].Thickness must be positive"))
     offsets=Float64[]
