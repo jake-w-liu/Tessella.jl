@@ -507,6 +507,12 @@ end
 # record carries no coordinates.
 function _transform_occ_curve_record(m::GeoModel, curve::Int, g,
                                      t::_AffineTransform, caller, what;tensor_cache=nothing)
+    if hasproperty(g,:native_type) && g.occ in (:line,:circle,:ellipse)
+        # a moved curve keeps the type that Gmsh gives it
+        moved=_transform_occ_curve_record(m,curve,Base.structdiff(g,(native_type=nothing,)),
+            t,caller,what;tensor_cache)
+        return merge(moved,(native_type=g.native_type,))
+    end
     if g.occ===:surface_iso
         return merge(g,(face=_transform_occ_surface_record(g.face,t,caller,what;tensor_cache),))
     end
@@ -595,6 +601,11 @@ function _occ_carry_orientation(new,old,t::_AffineTransform)
 end
 
 function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tensor_cache=nothing)
+    if hasproperty(g,:native_type) && !_model_nurbs_surface(g)
+        moved=_transform_occ_surface_record(Base.structdiff(g,(native_type=nothing,)),
+            t,caller,what;tensor_cache)
+        return merge(moved,(native_type=g.native_type,))
+    end
     if hasproperty(g,:natural_bounds)
         source=Base.structdiff(g,(natural_bounds=nothing,natural_collapsed=nothing))
         out=_transform_occ_surface_record(source,t,caller,what;tensor_cache)

@@ -22,7 +22,6 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Geometry.OCCSewFaces"=>"imported faces are not sewn",
     "Geometry.OCCUseGenericClosestPoint"=>"there is one projection algorithm",
     "Geometry.OldCircle"=>"the old description of circles is not supported",
-    "Geometry.PipeDefaultTrihedron"=>"pipes always use the discrete trihedron",
     "Geometry.ReparamOnFaceRobust"=>"there is one projection algorithm",
     "Geometry.ToleranceBoolean"=>"Booleans have their own tolerances",
     "Mesh.AngleToleranceFacetOverlap"=>"boundary recovery always uses the default",

@@ -146,12 +146,12 @@ end
     # Upstream's `VExpr_Single` needs 3–5 components — `{a,b}` is a syntax
     # error at the closing `}`.
     @test occursin("syntax error",sprint(showerror,point_count_error))
-    # multi-operand lists are legal; a tag appearing in both operand groups
-    # is the rejected case
+    # Lists of operands are legal, also with a tag in both groups. Two volumes
+    # cannot take one tag, though.
     boolean_count_error=_geometry_expression_error(
         "SetFactory(\"OpenCASCADE\"); Box(1)={0,0,0,1,1,1}; Box(2)={2,0,0,1,1,1}; " *
         "BooleanUnion(3)={Volume{1,2};}{Volume{2};};")
-    @test occursin("Boolean operands must be distinct entities",
+    @test occursin("Cannot bind multiple volumes to single tag 3",
                    sprint(showerror,boolean_count_error))
     range_error=_geometry_expression_error(
         "Point(1)={0,0,0,1}; Line(1)={1:$(Tessella.IO._MAX_GEO_LIST_ITEMS+1)};")

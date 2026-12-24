@@ -130,8 +130,20 @@ add_bezier_filling(wire_tag;tag=-1,type="")=_with_model() do m
     Model._model_occ_patch_filling(m,tag,wire_tag,:bezier,type)
 end
 
-add_pipe(dim_tag,wire_tag;tag=-1)=_with_model() do m
-    Model._model_occ_add_pipe!(m,tag,dim_tag,wire_tag)
+"""
+    add_pipe(dim_tags, wire_tag; tag=-1, trihedron="")
+
+Sweep Curves or Surfaces along the curves of a wire: a `(dim, tag)` pair, a list of
+such pairs, which share the walls over their common boundaries, or the tag of a wire.
+`trihedron` says how the section turns along a curve of the wire: "DiscreteTrihedron" or
+"CorrectedFrenet" without a twist, "Frenet" with the curve's torsion. Without it the
+option `Geometry.PipeDefaultTrihedron` decides.
+"""
+add_pipe(dim_tags,wire_tag;tag=-1,trihedron="")=_with_model() do m
+    name=isempty(trihedron) ? get(API.SESSION_OPTIONS[].strings,
+        ("Geometry",0,"PipeDefaultTrihedron"),"") : trihedron
+    kind=Model._pipe_trihedron(name,text->_native_diagnostic_emit_locked(:warning,text))
+    Model._model_occ_pipe!(m,dim_tags,wire_tag;tag,trihedron=kind)
 end
 
 add_trimmed_surface(wire_tag,surface_tag=-1;tag=-1,wire_3d=true)=_with_model() do m

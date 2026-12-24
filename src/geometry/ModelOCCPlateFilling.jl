@@ -248,8 +248,8 @@ function _fill_plate_geometry(m,uses,inner,tag_of,degree,count,iterations,tol3d,
     kernel=m.occ_kernel
     edges=map(uses) do (id,rev)
         g=kernel.shapes[id].geometry.geometry;etag=tag_of(id)
-        _fill_edge(s->_pipe_edge_point(m,g,etag,s>=1 ? (rev ? g.t0 : g.t1) :
-            s<=0 ? (rev ? g.t1 : g.t0) : (rev ? g.t1+s*(g.t0-g.t1) : g.t0+s*(g.t1-g.t0))))
+        _fill_edge(s->_model_occ_edge_point(m,g,etag,s>=1 ? (rev ? g.t0 : g.t1) :
+            s<=0 ? (rev ? g.t1 : g.t0) : (rev ? g.t1+s*(g.t0-g.t1) : g.t0+s*(g.t1-g.t0)),caller))
     end
     plane=_fill_mean_plane([edge.point(k/20) for edge in edges for k in 0:19],inner,caller)
     normal=_occ_cross(plane.X,plane.Y)

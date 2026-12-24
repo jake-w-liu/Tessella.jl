@@ -179,7 +179,7 @@ four curves in the styles "Stretch", "Coons" and "Curved".
 wire as the exterior and any following wires as holes. By default the
 wire coordinates are surface parameters. Pass `wire3D=true` to project
 spatial wires onto the surface while retaining the original curves.
-`addPipe` accepts one surface profile with the default frame.
+`addPipe` takes curves and surfaces, also with holes; neighbours share their walls.
 
 ## Add boundary layers
 

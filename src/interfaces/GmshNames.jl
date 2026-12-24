@@ -600,17 +600,9 @@ module gmsh
             const add_thick_solid = addThickSolid
             extrude(args...; kwargs...) = _forward(API.model.occ.extrude, 4, (:numElements,:heights,:recombine,), args, kwargs)
             revolve(args...; kwargs...) = _forward(API.model.occ.revolve, 8, (:numElements,:heights,:recombine,), args, kwargs)
-            """Sweep one surface profile along a wire with the default frame."""
-            function addPipe(dimTags,wire,trihedron="")
-                isempty(trihedron) && length(dimTags)==1 || throw(ArgumentError(
-                    "addPipe: expected one profile and the default trihedron"))
-                profile=only(dimTags)
-                length(profile)==2 && first(profile)==2 || throw(ArgumentError(
-                    "addPipe: expected a single (2, surfaceTag) profile"))
-                API.model.occ.add_pipe((2,last(profile)),wire)
-            end
-            addPipe(profile::Union{Integer,Tuple{Integer,Integer}},wire;kwargs...) =
-                API.model.occ.add_pipe(profile,wire;kwargs...)
+            """Sweep curves or surfaces along a wire; neighbours share their walls."""
+            addPipe(dimTags,wire,trihedron=""; kwargs...) =
+                API.model.occ.add_pipe(dimTags,wire;trihedron,kwargs...)
             const add_pipe = addPipe
             """Round edges of solid volumes. Pass `false` as the fourth argument to keep the source."""
             fillet(args...; kwargs...) = _forward(API.model.occ.fillet, 3, (:removeVolume,), args, kwargs)

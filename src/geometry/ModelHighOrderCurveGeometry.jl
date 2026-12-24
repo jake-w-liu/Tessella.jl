@@ -195,12 +195,10 @@ function _model_native_curve_curvature(m::GeoModel,adapter::_ModelHighOrderCurve
             abs(first(boundary)[2])==abs(last(boundary)[2])
         return _model_discrete_curve_curvature(adapter.geometry,u,closed,caller)
     end
-    if kind in (:occ_circle,:occ_line,:occ_degenerate,:occ_ellipse)
-        return _occ_curve_curvature(m,adapter.geometry,adapter.tag,u,caller)
-    end
     kind===:arc && return _arc_exact_curvature(adapter.geometry,Float64(u))
     kind===:spline && return _spline_curvature_exact(adapter.geometry,Float64(u))
-    return _model_curve_difference_curvature(adapter,u,caller)
+    # `OCCEdge::curvature` is exact for every kind of curve
+    return _occ_curve_curvature(m,adapter.geometry,adapter.tag,u,caller)
 end
 
 # `GEdge::curvature` on the native first and second derivatives.
