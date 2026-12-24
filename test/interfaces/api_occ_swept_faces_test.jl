@@ -82,6 +82,22 @@ const SIDES = [
     end
 end
 
+# Gmsh sweeps the listed faces as one shape: the wall over the common circle belongs
+# to both volumes and is listed for each.
+@testset "a plate and the disk in it share a wall" for sweep in (
+        faces -> occ.extrude(faces, 0, 0, 1), faces -> occ.revolve(faces, 0, 0, 0, 0, 1, 0, 1.0))
+    g.initialize()
+    try
+        g.option.setNumber("General.Terminal", 0)
+        faces, _ = occ.fragment([(2, occ.addRectangle(1, 0, 0, 1, 1))], [(2, occ.addDisk(1.5, 0.5, 0, 0.2, 0.2))])
+        @test sweep(faces) == [(2, 9), (3, 1), (2, 4), (2, 5), (2, 6), (2, 7), (2, 8), (2, 10), (3, 2), (2, 8)]
+        occ.synchronize()
+        @test [length(g.model.getEntities(d)) for d in 0:3] == [10, 15, 9, 2]
+    finally
+        g.finalize()
+    end
+end
+
 @testset "OpenCASCADE's parameters of swept faces" begin
     g.initialize()
     try
