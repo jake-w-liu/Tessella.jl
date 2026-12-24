@@ -27,7 +27,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
         apart=!isvol[i] && !isvol[j] && op===:intersection
         for (fi,fI) in enumerate(Si.faces), (fj,fJ) in enumerate(Sj.faces)
             _brep_boxes_apart(face_boxes[i][fi],face_boxes[j][fj],reach) && continue
-            if _brep_faces_coincident(fI.sg,fJ.sg)
+            if _brep_faces_coincident(fI.sg,fJ.sg) || _brep_faces_overlap(Si,fI,Sj,fJ,tol)
                 push!(coinc,(i,fi,j,fj))
                 continue
             end
@@ -102,9 +102,9 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
           for i in 1:N]
     for (i,fi,j,fj) in coinc
         _brep_coinc_imprints_n!(solids,i,fi,j,fj,esplits,sec_cuts,
-            get!(Vector{NamedTuple},imps[i][fi],j),sections,onface,tol)
+            get!(Vector{NamedTuple},imps[i][fi],j),sections,onface,tol,caller)
         _brep_coinc_imprints_n!(solids,j,fj,i,fi,esplits,sec_cuts,
-            get!(Vector{NamedTuple},imps[j][fj],i),sections,onface,tol)
+            get!(Vector{NamedTuple},imps[j][fj],i),sections,onface,tol,caller)
     end
     # sections whose curve coincides with an operand edge degenerate: the
     # lowest-indexed owning operand's edge becomes the result edge and the
@@ -388,7 +388,7 @@ function _brep_stand_in!(faces,replaced,tol)
     for (i,owner,sg,P,before) in replaced
         run=(before,run[1]==before ? run[2]+1 : 1)
         rank=before+1-1/(run[2]+1)
-        fo=findfirst(ks->get(ks,:oi,0)==owner && _brep_faces_coincident(ks.sg,sg) &&
+        fo=findfirst(ks->get(ks,:oi,0)==owner && _brep_on_surface(ks.sg,P,10tol) &&
                          _brep_spec_has_point(ks,P,tol),faces)
         fo===nothing || (faces[fo]=merge(faces[fo],
             (also=vcat(get(faces[fo],:also,Tuple{Int,Float64}[]),[(i,rank)]),)))
@@ -461,7 +461,7 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
             joined=NamedTuple[]
             regions,arcs,cycles=_brep_face_regions(
                 S,f,i,es,secs_pf[i][fidx],extras[fidx],tol,caller;joined)
-            inner_arcs=_brep_inner_arcs(secs_pf[i][fidx],extras[fidx],regions,arcs,cycles)
+            inner_arcs=_brep_inner_arcs(S,f,secs_pf[i][fidx],extras[fidx],regions,arcs,cycles)
             # the order of the pieces, and in which their wires store the arcs
             regions,stored,flipped,_=_brep_face_orders(S,f,regions,arcs,cycles,tol;joined,
                 sections=secs_pf[i][fidx],inner=!isempty(inner_arcs),rank=curve->rank_of[curve],renewed,
@@ -481,7 +481,7 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
                 for (oj,ofidx) in cofaces
                     of=solids[oj].faces[ofidx]
                     _brep_point_in_face(solids[oj].edges,of,P,tol) || continue
-                    push!(_brep_coinc_sameside(f,of) ? same_p : opp_p,oj)
+                    push!(_brep_coinc_sameside(f,of,P) ? same_p : opp_p,oj)
                     uncut!==nothing && uncut[oj][ofidx] && (whole_p=min(whole_p,oj))
                 end
                 coincident=!isempty(same_p)||!isempty(opp_p)
@@ -618,27 +618,28 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
     # carry coincident rims under distinct operand keys — relabel them onto
     # one canonical key first or the unify cannot see the shared edge and
     # each kept partner emits its own copy (a dangling curve in the shell).
-    # Operands that come to share an edge of fragments are both rebuilt around
-    # the one curve.
-    function weld_rims!(;cross=false)
-        before=[Set(ar.key for w in s.wires for ar in w) for s in kept]
-        kept=_occ_shared_rim_keys(kept,tol;cross)
-        for (k,s) in enumerate(kept), w in s.wires, ar in w
+    # Operands that come to share an edge of fragments, and sheets of a union, are
+    # both rebuilt around the one curve.
+    function weld_rims!(faces;cross=false)
+        before=[Set(ar.key for w in s.wires for ar in w) for s in faces]
+        faces=_occ_shared_rim_keys(faces,tol;cross)
+        for (k,s) in enumerate(faces), w in s.wires, ar in w
             ar.key in before[k] && continue
             touched[s.oi]=rebuilt[s.oi]=true
-            for (k2,s2) in enumerate(kept)
+            for (k2,s2) in enumerate(faces)
                 ar.key in before[k2] && (touched[s2.oi]=rebuilt[s2.oi]=true)
             end
         end
+        return faces
     end
     if op===:fragments && mixed
-        weld_rims!()
+        kept=weld_rims!(kept)
     else
         kept=_occ_shared_rim_keys(kept,tol)
     end
     if op===:fragments && !mixed
         # solids touching along an edge share it
-        weld_rims!(cross=true)
+        kept=weld_rims!(kept;cross=true)
         # Contact alone modifies no solid (Gmsh 4.15.2: a rod standing on a
         # box, or filling a hole of it, keeps its Volume, Surface, Curve and
         # Point tags; the box is rebuilt around the rod's face).
@@ -648,12 +649,14 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
         end
     end
     # what goes on in one another is joined (`Geometry.OCCBooleanSimplify`)
-    op===:union && (sheet_out=_occ_shared_rim_keys(sheet_out,tol))
+    op===:union && (sheet_out=weld_rims!(sheet_out))
     merged=false
     if join
         names(faces)=Set(ar.key for s in faces for w in s.wires for ar in w)
         before=(length(kept),names(kept))
-        kept=_brep_unify_union(kept,tol,caller;same_uses=op!==:union)
+        shells=op===:union ? [_brep_shell_bfs(cf,kept) for cf in
+            _brep_face_shells(kept,collect(eachindex(kept)),fi->kept[fi].uses[1][2])] : nothing
+        kept=_brep_unify_union(kept,tol,caller;same_uses=op!==:union,shells)
         merged=(length(kept),names(kept))!=before
         _brep_touch_merged_sheets!(touched,sheet_out,tol)
         sheet_out=_brep_unify_union(sheet_out,tol,caller)

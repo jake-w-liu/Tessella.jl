@@ -17,40 +17,39 @@ function _model_occ_closure(kernel:: _ModelNativeOCCKernel, roots)
         id=pop!(stack)
         id in seen && continue
         push!(seen,id); push!(order,id)
-        children=kernel.shapes[id].children
-        for i in length(children):-1:1
-            push!(stack,children[i])
-        end
+        append!(stack,Iterators.reverse(collect(_model_occ_parts(kernel.shapes[id]))))
     end
     return order
 end
 
 # The shapes under `root` in the order Gmsh's recursive `_bind` meets them
-# (`TopExp_Explorer` at each level: a face's edges, an edge's vertices, in
-# the kernel's explorer order where it records one); new sub-shapes take
-# their tags in this order. => id => walk position.
+# (`TopExp_Explorer` at each level: a face's edges, an edge's vertices, in the
+# kernel's explorer order where it records one), then the curves and points that
+# it does not meet, as `_addShapeToMaps` finds them; new sub-shapes take their tags
+# in this order. => id => walk position.
 function _model_occ_walk_rank(kernel::_ModelNativeOCCKernel,root)
     rank=Dict{UInt64,Int}()
-    stack=UInt64[root]
-    while !isempty(stack)
-        id=pop!(stack)
-        haskey(rank,id) && continue
-        rank[id]=length(rank)+1
-        sh=kernel.shapes[id]
-        children=sh.children
-        if sh.dimension in (1,2) && haskey(kernel.explorer,id)
-            # a face's wires take their own rank, its edges come in explorer
-            # order rather than through the wires
-            if sh.dimension==2
-                for w in sh.children
-                    haskey(rank,w) || (rank[w]=length(rank)+1)
-                end
+    function walk!(start)
+        stack=UInt64[start]
+        while !isempty(stack)
+            id=pop!(stack)
+            haskey(rank,id) && continue
+            rank[id]=length(rank)+1
+            sh=kernel.shapes[id]
+            parts=collect(UInt64,_model_occ_tagged_parts(kernel.shapes,sh))
+            if sh.dimension in (1,2) && haskey(kernel.explorer,id)
+                # a face's wires take their own rank, its edges come in explorer
+                # order rather than through the wires
+                sh.dimension==2 && foreach(w->get!(rank,w,length(rank)+1),sh.children)
+                parts=unique!(vcat(kernel.explorer[id],filter(x->!(x in sh.children),parts)))
             end
-            children=kernel.explorer[id]
+            append!(stack,Iterators.reverse(parts))
         end
-        for i in length(children):-1:1
-            push!(stack,children[i])
-        end
+    end
+    walk!(root)
+    left=UInt64[id for id in _model_occ_closure(kernel,UInt64[root]) if !haskey(rank,id)]
+    for d in (1,0), id in left
+        kernel.shapes[id].dimension==d && walk!(id)
     end
     return rank
 end
@@ -268,12 +267,14 @@ function _model_occ_transform_geometry(m::GeoModel,shape,t,caller,what;
     return g
 end
 
-# Remap `(child_id, reverse)` use lists and plain child references to the new
-# shape identities.
+# Remap `(child_id, reverse)` use lists and what lies inside to the new shape
+# identities.
 function _model_occ_remap_uses(geometry,remap)
-    haskey(geometry,:uses) || return geometry
-    uses=Tuple{UInt64,Bool}[(remap[id],rev) for (id,rev) in geometry.uses]
-    return merge(geometry,(uses=uses,))
+    haskey(geometry,:uses) && (geometry=merge(geometry,
+        (uses=Tuple{UInt64,Bool}[(remap[id],rev) for (id,rev) in geometry.uses],)))
+    haskey(geometry,:internal) && (geometry=merge(geometry,
+        (internal=UInt64[remap[id] for id in geometry.internal],)))
+    return geometry
 end
 
 # Recursive bind of a new shape tree: the top takes `tag`, each not-yet-bound
@@ -291,7 +292,7 @@ function _model_occ_bind_tree!(kernel:: _ModelNativeOCCKernel,shapes,id,dim,
         old=ctx.inverse[id]
         haskey(ctx.oldtags,old) && (ctx.tagmap0[ctx.oldtags[old]]=tag)
     end
-    for cid in shapes[id].children
+    for cid in _model_occ_tagged_parts(shapes,shapes[id])
         haskey(kernel.shape_tags,cid) && continue
         cdim=shapes[cid].dimension
         # Re-bound sub-shapes take their precomputed `getMaxTag+1` tag —
@@ -516,7 +517,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
     end
     isempty(entries) && return nothing
     union=_model_occ_closure(kernel,[id for (_,_,id) in entries])
-    _model_occ_need_parts!(m,kernel,union,caller)
+    foreach(((_,_,id),)->_model_occ_need_parts!(m,kernel,_model_occ_tagged_closure(kernel,id),caller),entries)
     converted=_model_occ_affine_prepare!(m,kernel,union,
         Tuple{Int,Int}[(d,tg) for (d,tg,_) in entries],t,caller)
     remap=Dict{UInt64,UInt64}(zip(
@@ -585,7 +586,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
     ctx=(inverse=inverse,oldtags=oldtags,newtags=newtags,
          tagmap=Dict{Int,Int}(),tagmap0=Dict{Int,Int}(),caller=caller)
     closures=Dict{UInt64,Vector{UInt64}}(
-        id=>_model_occ_closure(kernel,UInt64[id]) for (_,_,id) in entries)
+        id=>_model_occ_tagged_closure(kernel,id) for (_,_,id) in entries)
     walks=Dict{UInt64,Dict{UInt64,Int}}(
         id=>_model_occ_walk_rank(kernel,id) for (_,_,id) in entries)
     # `getMaxTag` counts every live GModel entity — including lazily-bound
@@ -601,14 +602,14 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
     end
     freed=UInt64[]
     for (d,tg,id) in entries
-        kernel.fast_unbind ? _model_occ_unbind_all!(kernel,id,freed) : _model_occ_unbind!(kernel,id,true,freed)
+        kernel.fast_unbind>0 ? _model_occ_unbind_all!(kernel,id,freed) : _model_occ_unbind!(kernel,id,true,freed)
         kernel.maxima.=max.(kernel.maxima,lazy)
         order=Tuple{Int,Int,UInt64}[]
         rank=walks[id]
         for cid in closures[id]
             # the input itself keeps its tag (`_bind(new, tag)`); a point's
             # still-used old vertex needs one if it is bound again at once (below)
-            cid==id && (d!=0 || kernel.fast_unbind) && continue
+            cid==id && (d!=0 || kernel.fast_unbind>0) && continue
             haskey(oldtags,cid) || continue
             nid=remap[cid]
             (haskey(newtags,nid) || haskey(kernel.shape_tags,nid)) && continue
@@ -635,6 +636,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         end
         _model_occ_bind_tree!(kernel,newshapes,remap[id],d,tg,ctx)
     end
+    foreach(((id,shape),)->get!(kernel.shapes,id,shape),newshapes)   # parts without a tag
     _model_occ_rekey_pcurves!(kernel,newshapes,ctx.tagmap;
         tagmap0=ctx.tagmap0)
     kernel.next_shape=max(kernel.next_shape,
@@ -642,8 +644,20 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
     # Copies of parts that stayed with another owner may be left unused, too.
     _model_occ_release_shapes!(kernel,Iterators.flatten((union,values(remap),freed)))
     kernel.parts_left|=any(id->haskey(kernel.shapes,id) && kernel.shapes[id].dimension>=0 &&
-        !_model_occ_is_bound(kernel,id),union)
+        !_model_occ_is_bound(kernel,id),Iterators.flatten((union,values(remap))))
     return nothing
+end
+
+# The shapes under `root` that take their tags with it.
+function _model_occ_tagged_closure(kernel,root::UInt64)
+    order=UInt64[];seen=Set{UInt64}();stack=UInt64[root]
+    while !isempty(stack)
+        id=pop!(stack)
+        id in seen && continue
+        push!(seen,id);push!(order,id)
+        append!(stack,Iterators.reverse(collect(_model_occ_tagged_parts(kernel.shapes,kernel.shapes[id]))))
+    end
+    return order
 end
 
 # `OCC_Internals::copy` — a deep copy of the input subgraph rebound entirely
@@ -671,7 +685,7 @@ function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString;tag_map=no
     top=maximum(u[1] for u in units)
     units=[u for u in units if u[1]==top]
     union=_model_occ_closure(kernel,[u[2] for u in units])
-    _model_occ_need_parts!(m,kernel,union,caller)
+    foreach(((_,id),)->_model_occ_need_parts!(m,kernel,_model_occ_tagged_closure(kernel,id),caller),units)
     remap=Dict{UInt64,UInt64}(zip(
         union,_model_occ_reserve_shapes(kernel,length(union),caller)))
     inverse=Dict{UInt64,UInt64}(v=>k for (k,v) in remap)
@@ -705,7 +719,7 @@ function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString;tag_map=no
         counters=copy(kernel.maxima)
         order=Tuple{Int,Int,UInt64}[]
         rank=_model_occ_walk_rank(kernel,id)
-        for cid in _model_occ_closure(kernel,UInt64[id])
+        for cid in _model_occ_tagged_closure(kernel,id)
             cid==id && continue
             haskey(oldtags,cid) || continue
             haskey(kernel.shape_tags,remap[cid]) && continue
@@ -721,6 +735,7 @@ function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString;tag_map=no
         _model_occ_bind_tree!(kernel,newshapes,nid,d,tag,ctx)
         push!(out,(d,tag))
     end
+    foreach(((id,shape),)->get!(kernel.shapes,id,shape),newshapes)   # parts without a tag
     _model_occ_rekey_pcurves!(kernel,newshapes,ctx.tagmap;
         tagmap0=ctx.tagmap0)
     if tag_map!==nothing
@@ -731,6 +746,8 @@ function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString;tag_map=no
     end
     kernel.next_shape=max(kernel.next_shape,maximum(collect(values(remap)))+
         UInt64(1))
+    kernel.parts_left|=any(id->kernel.shapes[id].dimension>=0 && !_model_occ_is_bound(kernel,id),
+        filter(id->haskey(kernel.shapes,id),collect(values(remap))))
     return out
 end
 

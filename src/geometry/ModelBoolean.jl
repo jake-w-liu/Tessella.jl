@@ -936,6 +936,19 @@ function _brep_plane_record(m::GeoModel,stag::Int,caller::AbstractString)
             reversed=false,pcurves=Dict{Int,NamedTuple}())
 end
 
+# A plane that an affine map or a sweep has made a patch (its record holds the plane
+# as `plane_rec`) takes part as a plane on the patch's side, so that its sections are
+# exact. Its pieces become patches again (`_brep_piece_sg`). `nothing` for any other
+# record.
+function _brep_patched_plane(sg)
+    sg isa NamedTuple && hasproperty(sg,:plane_rec) && hasproperty(sg,:patch) || return nothing
+    lo,hi=_occ_surface_bounds(sg)
+    center,du,dv=_occ_surface_d1(sg,(lo[1]+hi[1])/2,(lo[2]+hi[2])/2)
+    axis=_b3unit(_b3cross(du,dv));X=_b3unit(du)
+    return (occ=:plane,center=center,axis=axis,X=X,Y=_b3cross(axis,X),reversed=false,patched=sg,
+            pcurves=Dict{Int,NamedTuple}())
+end
+
 # The pcurve of an edge on a synthesized plane record. A line projects its
 # endpoints over its own parameter range; a circle projects its center and
 # X direction into the face frame. An anti-aligned circle (e.g. a hole rim
@@ -963,11 +976,7 @@ function _brep_synth_pcurve(sg,curve::NamedTuple,t0,t1,caller::AbstractString)
                 _brep_plane_uv(sg,c) for c in cv.curve.controls]
             return (spl2d=(cv.curve.knots,cv.curve.degree,cps),)
         end
-        # rational / reparametrized trace — the importer's own convention:
-        # a monotone C1 cubic through edge-parameter samples
-        ts=[t0+(t1-t0)*i/16 for i in 0:16]
-        uvs=[_brep_plane_uv(sg,_brep_curve_eval(curve,t)) for t in ts]
-        return (spl2d=_pchip_bspline_2d(ts,uvs),)
+        return _brep_fit_trace(sg,curve,t0,t1,caller)        # rational or reparametrized
     end
     curve.kind in (:line,:degenerate) || throw(ArgumentError(
         "$caller: unsupported $(curve.kind) edge on an untyped plane"))
@@ -991,9 +1000,9 @@ function _brep_extract(m::GeoModel,tag::Int,caller::AbstractString)
         first_face=length(faces)+1
         for ssigned in m.surface_loops[shell]
             stag=abs(ssigned);orev=ssigned>0 ? 1 : -1
-            sg=get(m.surface_geometry,stag,nothing)
-            occ_face=sg!==nothing && hasproperty(sg,:occ)
-            occ_face || (sg=_brep_plane_record(m,stag,caller))
+            sg=get(m.surface_geometry,stag,nothing);patched=_brep_patched_plane(sg)
+            occ_face=patched===nothing && sg!==nothing && hasproperty(sg,:occ)
+            occ_face || (sg=patched===nothing ? _brep_plane_record(m,stag,caller) : patched)
             wires=Vector{Tuple{Int,Int,NamedTuple}}[]
             for loop_tag in m.surfaces[stag]
                 wire=Tuple{Int,Int,NamedTuple}[]
@@ -1023,6 +1032,7 @@ function _brep_extract(m::GeoModel,tag::Int,caller::AbstractString)
                             e=edges[eidx]
                             pc=_occ_pcurve_record_range(pc,e.t0,e.t1)
                         end
+                        pc=_brep_plain_pc(pc,edges[eidx].t0,edges[eidx].t1,caller)
                     else
                         e=edges[eidx]
                         pc=_brep_synth_pcurve(sg,e.curve,e.t0,e.t1,caller)
@@ -1059,8 +1069,22 @@ function _brep_orient_shell!(m::GeoModel,faces,first_face::Int,edges)
     # faces the OpenCASCADE faces' uses are trusted
     planar=all(k->faces[k].sg.occ===:plane,idx)
     typed(k)=!planar && typed0(k)
+    # each face's edges in the sense its boundary runs: a hole runs against the
+    # outer wire, however its Curve Loop winds
+    winding(wire)=sum(wire;init=0.0) do (eidx,sgn,pc)
+        e=edges[eidx]
+        _brep_pc_arc_area(pc,sgn>0 ? e.t0 : e.t1,sgn>0 ? e.t1 : e.t0)
+    end
+    rims=map(idx) do k
+        wires=faces[k].wires
+        length(wires)==1 && return Tuple{Int,Int}[(e,sgn) for (e,sgn,_) in wires[1]]
+        outer=winding(wires[1])
+        return Tuple{Int,Int}[(e,n>1 && winding(wire)*outer>0 ? -sgn : sgn)
+                              for (n,wire) in enumerate(wires) for (e,sgn,_) in wire]
+    end
+    rim(k)=rims[k-first_face+1]
     uses=Dict{Int,Vector{Tuple{Int,Int}}}()
-    for k in idx, wire in faces[k].wires, (eidx,sgn,_) in wire
+    for k in idx, (eidx,sgn) in rim(k)
         push!(get!(Vector{Tuple{Int,Int}},uses,eidx),(k,sgn))
     end
     orev=Dict{Int,Int}()
@@ -1071,7 +1095,7 @@ function _brep_orient_shell!(m::GeoModel,faces,first_face::Int,edges)
         queue=[seed]
         while !isempty(queue)
             k=popfirst!(queue)
-            for wire in faces[k].wires, (eidx,sgn,_) in wire
+            for (eidx,sgn) in rim(k)
                 for (j,sj) in uses[eidx]
                     (j==k || haskey(orev,j)) && continue
                     typed(j) && (orev[j]=faces[j].orev;push!(queue,j);continue)
@@ -2929,14 +2953,61 @@ function _brep_face_sections(fa,fb,caller;Sa=nothing,Sb=nothing)
         _msq_rank(x)=x===:tensor_bspline||x===:tensor_bezier ? 0 :
                      x===:sphere ? 1 : x===:cylinder ? 2 :
                      x===:cone ? 3 : x===:torus ? 4 : 5
-        if _msq_rank(ka)<=_msq_rank(kb)
-            return _brep_sec_msq(fa.sg,fb.sg,true,caller)
-        else
-            return _brep_sec_msq(fb.sg,fa.sg,false,caller)
-        end
+        traced=_msq_rank(ka)<=_msq_rank(kb) ? _brep_sec_msq(fa.sg,fb.sg,true,caller) :
+            _brep_sec_msq(fb.sg,fa.sg,false,caller)
+        rims=_brep_rim_sections(Sa,fa,Sb,fb,traced,caller)
+        return isempty(rims) ? traced :
+            NamedTuple[rims;filter(s->!_brep_along_rims(s.curve,rims),traced)]
     end
     throw(ArgumentError(
         "$caller: unsupported Boolean face pair $(ka)×$(kb)"))
+end
+
+# An edge of a face that lies in the other face's surface is a section of the two,
+# and known exactly. The tracer finds it to its tolerance only, and in pieces where
+# it runs along the rim of a patch.
+function _brep_rim_sections(Sa,fa,Sb,fb,traced,caller)
+    out=NamedTuple[]
+    (isempty(traced) || Sa===nothing || Sb===nothing) && return out
+    tol=_BREP_TOL
+    for (S,f,sg) in ((Sa,fa,fb.sg),(Sb,fb,fa.sg)), w in f.wires, (eidx,_,_) in w
+        e=S.edges[eidx]
+        (e.curve.kind===:degenerate || _brep_along_rims(e.curve,out,e.t0,e.t1)) && continue
+        on(x)=(P=_brep_curve_eval(e.curve,e.t0+x*(e.t1-e.t0));
+               _brep_on_surface(sg,P,10tol*max(1.0,maximum(abs,P))))
+        count(on,(0.0,0.21,0.5,0.79,1.0))<2 && continue
+        for (lo,hi) in _brep_ranges_on(sg,e,tol)
+            trace(g)=((pc,neg)=_brep_pc_on_surface(g,e.curve,lo,hi,tol,caller);
+                      neg ? (neg2d=(pc,),) : pc)
+            turn=e.curve.kind in (:circle,:ellipse) && abs(hi-lo-_OCC_TWO_PI)<=tol
+            push!(out,(curve=e.curve,closed=turn,pcA=trace(fa.sg),pcB=trace(fb.sg),range=(lo,hi)))
+        end
+    end
+    return out
+end
+
+# Whether a curve runs along the rims all the way, as near as the tracer comes
+# (operands are about one unit large here).
+function _brep_along_rims(curve,rims,lo=nothing,hi=nothing)
+    isempty(rims) && return false
+    if lo===nothing
+        curve.kind===:bspline || return false
+        lo,hi=_model_occ_curve_bounds(curve.curve)
+    end
+    return all(k->(P=_brep_curve_eval(curve,lo+(hi-lo)*k/8);
+        any(rim->_brep_curve_distance(rim.curve,P,rim.range...)<=1e-5,rims)),0:8)
+end
+
+# How far P is from the part [lo,hi] of a curve.
+function _brep_curve_distance(curve,P,lo,hi)
+    if curve.kind===:bspline
+        # the projection finds feet of perpendiculars, not the ends
+        near=min(_b3dist(_brep_curve_eval(curve,lo),P),_b3dist(_brep_curve_eval(curve,hi),P))
+        found=_model_occ_curve_project(curve.curve,P,lo,hi)
+        return found===nothing ? near : min(near,_b3dist(found[2],P))
+    end
+    t=clamp(_brep_curve_param(curve,P,(lo+hi)/2),lo,hi)
+    return _b3dist(_brep_curve_eval(curve,t),P)
 end
 
 function _brep_sec_plane_plane(pa,pb,caller)
@@ -3739,6 +3810,8 @@ function _brep_pc_intersect(sec_pc,edge_pc,et0,et1,tol;
                           ptol=_brep_position_tol(sec_crv,sec_pc.circ2d))
     elseif hasproperty(sec_pc,:circ2d) && hasproperty(edge_pc,:circ2d)
         _brep_ix_circ_circ(sec_pc.circ2d,edge_pc.circ2d,et0,et1,tol)
+    elseif _brep_pc_run_along(sec_pc,edge_pc,tol)
+        Float64[]                  # like two parallel lines they cross nowhere
     elseif hasproperty(edge_pc,:lin2d)
         # generic trace × line-pcurve edge: solve on the section's own
         # chart — more robust than the level-field + inversion route for
@@ -3757,6 +3830,11 @@ function _brep_pc_intersect(sec_pc,edge_pc,et0,et1,tol;
                          sec_crv=sec_crv,edge_crv=edge_crv,pu=pu,pv=pv)
     end
     return nsec ? .-out : out
+end
+
+# Whether one of two traces lies on the other all the way.
+_brep_pc_run_along(a,b,tol)=any(((a,b),(b,a))) do (x,y)
+    isfinite(first(_brep_pc_domain(x))) && _brep_pc_same_carrier(x,y,tol)
 end
 
 # snap a circle parameter into [lo,hi] modulo 2π; nothing when out of range.
@@ -4386,6 +4464,26 @@ function _brep_touch_params(sg,curve,roots,tol)
     return out
 end
 
+# The roots of a curve on a surface that it may run along: over such a stretch
+# rounding makes roots everywhere, and only its ends count.
+function _brep_without_stretches(sg,curve,params,lo,hi,tol)
+    length(params)<2 && return params
+    ts=unique!(sort!(Float64[lo;filter(t->lo<t<hi,params);hi]))
+    middles=(ts[1:end-1].+ts[2:end])./2;along=[_brep_curve_on(sg,curve,t,tol) for t in middles]
+    any(along) || return params
+    out=Float64[t for t in params if t<=lo || t>=hi]
+    for k in 2:length(ts)-1
+        along[k-1] && along[k] && continue
+        t=ts[k]
+        if along[k-1] || along[k]                      # where the stretch ends
+            t=_brep_leaves_surface(sg,curve,(along[k-1] ? (middles[k-1],middles[k]) :
+                                             (middles[k],middles[k-1]))...)
+        end
+        push!(out,t)
+    end
+    return out
+end
+
 function _brep_edge_face_params(solid,e,face,tol)
     curve=e.curve
     curve.kind===:degenerate && return Float64[]
@@ -4393,8 +4491,8 @@ function _brep_edge_face_params(solid,e,face,tol)
     params=Float64[]
     if sg.occ in (:tensor_bspline,:tensor_bezier)
         # signed closest-foot distance roots — see `_brep_edge_pierce_tensor`
-        append!(params,_brep_edge_pierce_tensor(sg,curve,
-                                                minmax(e.t0,e.t1)...,tol))
+        append!(params,_brep_without_stretches(sg,curve,
+            _brep_edge_pierce_tensor(sg,curve,minmax(e.t0,e.t1)...,tol),minmax(e.t0,e.t1)...,tol))
     elseif curve.kind===:line
         append!(params,_brep_line_surface(sg,curve))
     elseif curve.kind===:circle && sg.occ===:plane
@@ -5100,161 +5198,6 @@ function _brep_cycle_area(arcs,cycle)
     return total
 end
 
-# A rebuilt face in OpenCASCADE's orientation. General Fuse keeps a split
-# face's orientation on its surface: its outer wire winds in uv the way the
-# source face's outer wire does. The traced regions wind one fixed way, so
-# a face whose source winds the other way (every face of an OpenCASCADE box
-# whose plane normal is the inward one) is stored reversed: the cycle runs
-# backwards from the same first arc. Gmsh 4.15.2 then lists the bottom slab
-# of a box as `-21,23,22,16` where the traced region gives `21,-16,-22,-23`.
-# Returns the spec and whether the uses of the face in shells flip with it: the
-# normal of a plane is that of its wire, but a curved face keeps its own.
-function _brep_spec_natural(spec,src,edges)
-    (src===nothing || isempty(spec.wires) || isempty(src.wires)) &&
-        return spec,false
-    sa=0.0
-    for (e,sgn,pc) in src.wires[1]
-        ed=edges[e]
-        sa+=_brep_pc_arc_area(pc,sgn>0 ? ed.t0 : ed.t1,sgn>0 ? ed.t1 : ed.t0)
-    end
-    best=0.0
-    for w in spec.wires
-        a=0.0
-        for ar in w
-            a+=_brep_pc_arc_area(ar.pc,ar.fwd ? ar.t0 : ar.t1,
-                                 ar.fwd ? ar.t1 : ar.t0)
-        end
-        abs(a)>abs(best) && (best=a)
-    end
-    (sa==0.0 || best==0.0 || (sa>0)==(best>0)) && return spec,false
-    wires=map(spec.wires) do w
-        r=[merge(ar,(fwd=!ar.fwd,)) for ar in Iterators.reverse(w)]
-        vcat(r[end:end],r[1:end-1])
-    end
-    return merge(spec,(wires=wires,)),spec.sg.occ===:plane
-end
-
-# Where OpenCASCADE starts the outer wire of a rebuilt face (the first edge
-# Gmsh lists). Its source wire is stored as the chain's first edge, then the
-# rest backwards. A face cut by another shape (its wire holds an arc that
-# lies on no source edge) starts at the first piece of the first split
-# source edge in that stored order; whole source edges are passed over.
-# Otherwise its source edges keep their order and the first one starts it.
-# Measured against Gmsh 4.15.2 on boxes cut by boxes and by walls.
-function _brep_spec_start(spec,src,edges,ctags;alias::Bool=false)
-    use_alias=alias
-    (src===nothing || isempty(spec.wires) || isempty(src.wires)) && return spec
-    sw=src.wires[1]
-    n=length(sw)
-    spos=Dict{Int,Tuple{Int,Int,Float64,Float64}}()   # ctag -> (stored, sgn, t0, t1)
-    for (k,(e,sgn,_)) in enumerate(sw)
-        ed=edges[e]
-        spos[ctags[e]]=(k==1 ? 1 : n+2-k,sgn,min(ed.t0,ed.t1),max(ed.t0,ed.t1))
-    end
-    outer=1;best=-1.0
-    for (wi,w) in enumerate(spec.wires)
-        a=0.0
-        for ar in w
-            a+=_brep_pc_arc_area(ar.pc,ar.fwd ? ar.t0 : ar.t1,
-                                 ar.fwd ? ar.t1 : ar.t0)
-        end
-        abs(a)>best && (best=abs(a);outer=wi)
-    end
-    w=spec.wires[outer]
-    foreign=false
-    cands=Tuple{Bool,Int,Float64,Int}[]   # (whole, stored pos, param, arc)
-    alias=use_alias ? _brep_src_alias(spec,src,edges,ctags) : Dict{Any,Int}()
-    for (k,ar) in enumerate(w)
-        key=ar.key
-        pos=key isa Tuple && length(key)>=4 && key[1]===:e ?
-            get(spos,key[2],nothing) : nothing
-        if pos===nothing && haskey(alias,key)
-            # another operand's coincident copy of a whole source edge
-            si,_,_,_=spos[alias[key]]
-            push!(cands,(true,si,0.0,k))
-            continue
-        end
-        if pos===nothing
-            foreign=true;continue
-        end
-        si,sgn,t0,t1=pos
-        lo,hi=minmax(key[3],key[4])
-        tol=1e-9*max(1.0,abs(t0),abs(t1))
-        whole=abs(lo-t0)<=tol && abs(hi-t1)<=tol
-        push!(cands,(whole,si,sgn>0 ? lo : -hi,k))
-    end
-    isempty(cands) && return spec
-    rank(c)=foreign ? (c[1],c[2],c[3]) : (false,c[2],c[3])
-    k=cands[argmin([rank(c) for c in cands])][4]
-    k==1 && return spec
-    wires=copy(spec.wires)
-    wires[outer]=vcat(w[k:end],w[1:k-1])
-    return merge(spec,(wires=wires,))
-end
-
-# OpenCASCADE's wire splitter collects a face's edges into blocks
-# (BOPAlgo_WireSplitter::MakeConnexityBlocks): from each not yet reached
-# vertex in the order the input edges first store them, level by level, each
-# vertex's edges in input order. `sv[k]` are edge k's stored vertices (of
-# `nv`), `input` the edge input order; returns the edges in block order.
-function _brep_level_blocks(sv::Vector{NTuple{2,Int}},input::Vector{Int},
-                            nv::Int)
-    vorder=Int[]
-    ve=[Int[] for _ in 1:nv]
-    for k in input, v in sv[k]
-        isempty(ve[v]) && push!(vorder,v)
-        k in ve[v] || push!(ve[v],k)
-    end
-    out=Int[]
-    vseen=falses(nv);eseen=falses(length(sv))
-    level=Int[];nxt=Int[]
-    for v0 in vorder
-        vseen[v0] && continue
-        vseen[v0]=true
-        empty!(level);push!(level,v0)
-        while !isempty(level)
-            empty!(nxt)
-            for v in level, k in ve[v]
-                eseen[k] && continue
-                eseen[k]=true;push!(out,k)
-                for u in sv[k]
-                    vseen[u] || (vseen[u]=true;push!(nxt,u))
-                end
-            end
-            level,nxt=nxt,level
-        end
-    end
-    return out
-end
-
-# Arcs of a result face that are another operand's coincident copy of one
-# of its source face's whole edges (a wall two boxes share keeps the lower
-# box's edge keys): arc key => source curve tag.
-function _brep_src_alias(spec,src,edges,ctags)
-    alias=Dict{Any,Int}()
-    (src===nothing || isempty(src.wires)) && return alias
-    own=Set{Int}()
-    for sw in src.wires, (e,_,_) in sw
-        push!(own,ctags[e])
-    end
-    for w in spec.wires, ar in w
-        key=ar.key
-        (key isa Tuple && length(key)>=4 && key[1]===:e &&
-         !(key[2] in own)) || continue
-        p=_brep_curve_eval(ar.crv,key[3]);q=_brep_curve_eval(ar.crv,key[4])
-        for sw in src.wires, (e,_,_) in sw
-            ed=edges[e]
-            a=_brep_curve_eval(ed.curve,ed.t0);b=_brep_curve_eval(ed.curve,ed.t1)
-            if (_b3dist(p,a)<=_BREP_TOL && _b3dist(q,b)<=_BREP_TOL) ||
-               (_b3dist(p,b)<=_BREP_TOL && _b3dist(q,a)<=_BREP_TOL)
-                alias[key]=ctags[e]
-                break
-            end
-        end
-    end
-    return alias
-end
-
 # A hole wire's signed curve list in the model's convention: the negated
 # reversal of its traversal (it then winds like the outer wire).
 function _brep_hole_loop(ids::Vector{Int})
@@ -5584,7 +5527,7 @@ function _brep_shift_pc(pc,shift)
         inner,uu,v0,vs=pc.tan2dv
         return (tan2dv=(inner,uu-shift,v0,vs),)
     end
-    throw(ArgumentError("_brep_shift_pc: unsupported pcurve record"))
+    throw(ArgumentError("_brep_shift_pc: unsupported pcurve record $(keys(pc))"))
 end
 
 # every parameter in (t0,t1) where the pcurve's u crosses a cut-domain seam
@@ -5634,6 +5577,7 @@ function _brep_pc_split_all_useams(pc,t0,t1,period,ulo,tol)
     else
         # generic records — seam crossings found on the curve's knot grid
         umin,umax=_brep_pc_urange(pc,t0,t1)
+        umax-umin<=tol && return [(t0,t1)]             # along the seam, or beside it
         kmin=ceil(Int,(umin-ulo)/period)-1
         kmax=floor(Int,(umax-ulo)/period)+1
         lo,hi=minmax(t0,t1)
@@ -5681,6 +5625,18 @@ function _brep_shift_pc_v(pc,shift)
     if hasproperty(pc,:lin2d)
         o,d=pc.lin2d
         return (lin2d=((o[1],o[2]-shift),d),)
+    elseif hasproperty(pc,:circ2d)
+        c,x,r=pc.circ2d
+        return (circ2d=((c[1],c[2]-shift),x,r),)
+    elseif hasproperty(pc,:ellips2d)
+        o,x,a,b=pc.ellips2d
+        return (ellips2d=((o[1],o[2]-shift),x,a,b),)
+    elseif hasproperty(pc,:tan2d)
+        inner,u0,us,vv=pc.tan2d
+        return (tan2d=(inner,u0,us,vv-shift),)
+    elseif hasproperty(pc,:tan2dv)
+        inner,uu,v0,vs=pc.tan2dv
+        return (tan2dv=(inner,uu,v0-shift,vs),)
     elseif hasproperty(pc,:spl2d)
         knots,p,cps=pc.spl2d
         out=(spl2d=(knots,p,
@@ -5692,7 +5648,7 @@ function _brep_shift_pc_v(pc,shift)
         hasproperty(pc,:per2d) && (out=merge(out,(per2d=pc.per2d,)))
         return out
     end
-    throw(ArgumentError("_brep_shift_pc_v: unsupported pcurve record"))
+    throw(ArgumentError("_brep_shift_pc_v: unsupported pcurve record $(keys(pc))"))
 end
 
 # Parameters in (lo,hi) where a section's trace on `face` crosses one of the
@@ -6202,10 +6158,110 @@ function _brep_cylinders_coincident(ca,cb)
 end
 
 # Two face carriers that are one physical surface and imprint each other.
-_brep_faces_coincident(a,b) =
-    (a.occ===:plane && b.occ===:plane && _brep_planes_coincident(a,b)) ||
-    (a.occ===:cylinder && b.occ===:cylinder &&
-     _brep_cylinders_coincident(a,b))
+function _brep_faces_coincident(a,b)
+    a.occ===b.occ || return false
+    a.occ===:plane && return _brep_planes_coincident(a,b)
+    a.occ===:cylinder && return _brep_cylinders_coincident(a,b)
+    at(p,q)=_b3dist(p,q)<=_BREP_TOL
+    parallel()=_b3norm(_b3cross(a.axis,b.axis))<_BREP_TOL
+    a.occ===:sphere && return at(a.center,b.center) && abs(a.radius-b.radius)<=_BREP_TOL
+    a.occ===:torus && return at(a.center,b.center) && parallel() &&
+        abs(a.r1-b.r1)<=_BREP_TOL && abs(a.r2-b.r2)<=_BREP_TOL
+    a.occ===:cone && return parallel() && all(((0.0,a.r1),(a.height,a.r2))) do (h,r)
+        # b's axis and radius at both ends of a
+        d=_b3(_b3add(a.center,_b3mul(a.axis,h)),b.center);z=_b3dot(d,b.axis)
+        at(d,_b3mul(b.axis,z)) && abs(b.r1+(b.r2-b.r1)/b.height*z-r)<=_BREP_TOL
+    end
+    return hasproperty(a,:patch) && hasproperty(b,:patch) && _brep_same_patch(a.patch.surface,b.patch.surface)
+end
+
+function _brep_same_patch(p,q)
+    p===q && return true
+    (p.degree_u,p.degree_v)==(q.degree_u,q.degree_v) && size(p.controls)==size(q.controls) || return false
+    near(x,y)=length(x)==length(y) && all(abs(s-t)<=_BREP_TOL for (s,t) in zip(x,y))
+    return near(p.knots_u,q.knots_u) && near(p.knots_v,q.knots_v) && near(p.weights,q.weights) &&
+        all(_b3dist(s,t)<=_BREP_TOL for (s,t) in zip(p.controls,q.controls))
+end
+
+# Whether two faces, one of them at least a tensor patch, share a piece of surface.
+# Records do not tell that: an extruded spline can lie along a higher one, a patch in
+# a plane. Points of each face are tried, some in the middle and some beside its
+# edges, since what two faces share is bounded by edges of theirs. Surfaces that only
+# cross or touch in the point part next to it.
+function _brep_faces_overlap(Sa,fa,Sb,fb,tol)
+    tensor(f)=f.sg.occ in (:tensor_bspline,:tensor_bezier)
+    tensor(fa) || tensor(fb) || return false
+    for (S,f,O,of) in ((Sa,fa,Sb,fb),(Sb,fb,Sa,fa))
+        lo=(Inf,Inf);hi=(-Inf,-Inf);beside=NTuple{4,Float64}[]
+        for w in f.wires, (eidx,_,pc) in w
+            e=S.edges[eidx]
+            for k in 0:8
+                uv=_brep_pc_eval(pc,e.t0+(e.t1-e.t0)*k/8)
+                lo=min.(lo,uv);hi=max.(hi,uv)
+                k in (2,4,6) && e.curve.kind!==:degenerate &&
+                    push!(beside,(uv...,_brep_pc_tangent(pc,e.t0+(e.t1-e.t0)*k/8)...))
+            end
+        end
+        size=hi.-lo
+        points=NTuple{2,Float64}[lo.+size.*(x,y) for x in (0.17,0.5,0.83) for y in (0.17,0.5,0.83)]
+        for (u,v,du,dv) in beside, side in (1e-3,-1e-3)
+            l=hypot(du/size[1],dv/size[2])
+            l>0 && push!(points,(u-side*size[1]*dv/size[2]/l,v+side*size[2]*du/size[1]/l))
+        end
+        for uv in points
+            _brep_uv_in_face(S.edges,f,uv,tol) || continue
+            P=_brep_surface_eval(f.sg,uv...);reach=10tol*max(1.0,maximum(abs,P))
+            _brep_on_surface(of.sg,P,reach) && _brep_point_in_face(O.edges,of,P,tol) || continue
+            all(((0.01,0.0),(0.0,0.01))) do step
+                q=uv.+size.*step
+                all(lo.<=q.<=hi) || (q=uv.-size.*step)
+                Q=_brep_surface_eval(f.sg,q...)
+                # beyond the edge of the other patch the surfaces need not agree
+                _brep_on_surface(of.sg,Q,reach) || !_brep_point_in_face(O.edges,of,Q,1e-6)
+            end && return true
+        end
+    end
+    return false
+end
+
+# How far the point of a curve at `t` is from a surface, and whether that is on it.
+function _brep_curve_off(sg,curve,t)
+    P=_brep_curve_eval(curve,t)
+    return _b3dist(_brep_surface_eval(sg,_brep_surface_uv(sg,P)...),P)
+end
+_brep_curve_on(sg,curve,t,tol)=
+    _brep_curve_off(sg,curve,t)<=10tol*max(1.0,maximum(abs,_brep_curve_eval(curve,t)))
+
+# Where a curve that lies on the surface at `inside` leaves it before `outside`. The
+# distance grows with the way beyond the end, so what counts is not the tolerance but
+# how well the curve lies on the surface before it.
+function _brep_leaves_surface(sg,curve,inside,outside)
+    near=max(4*_brep_curve_off(sg,curve,inside),1e-12)
+    for _ in 1:60
+        middle=(inside+outside)/2
+        _brep_curve_off(sg,curve,middle)<=near ? (inside=middle) : (outside=middle)
+    end
+    return inside
+end
+
+# The parts of the edge `e` that lie on the surface `sg`. Only a patch has an end.
+function _brep_ranges_on(sg,e,tol)
+    lo,hi=minmax(e.t0,e.t1)
+    sg.occ in (:tensor_bspline,:tensor_bezier) || return [(lo,hi)]
+    n=32;ts=[lo+(hi-lo)*k/n for k in 0:n];flags=[_brep_curve_on(sg,e.curve,t,tol) for t in ts]
+    ends(inside,outside)=_brep_leaves_surface(sg,e.curve,inside,outside)
+    out=NTuple{2,Float64}[];k=1
+    while k<=n+1
+        flags[k] || (k+=1;continue)
+        first_on=k
+        while k<=n && flags[k+1];k+=1;end
+        a=first_on==1 ? lo : ends(ts[first_on],ts[first_on-1])
+        b=k==n+1 ? hi : ends(ts[k],ts[k+1])
+        b-a>tol*max(1.0,abs(a),abs(b)) && push!(out,(a,b))
+        k+=1
+    end
+    return out
+end
 
 # src-uv → dst-uv between coaxial equal-radius cylinders. Both charts are
 # (angle about the axis, axial height), so the map is affine: u turns by the
@@ -6223,9 +6279,17 @@ function _brep_cylinder_map(dst,src)
     return (c1=(s,0.0),c2=(0.0,σ),b=(φ,Δv))
 end
 
-# The uv map of a coincident carrier pair (`_brep_faces_coincident`).
-_brep_coinc_map(dst,src) = dst.occ===:cylinder ?
-    _brep_cylinder_map(dst,src) : _brep_plane_map(dst,src)
+# The uv map of a coincident carrier pair (`_brep_faces_coincident`): affine, or `:same`
+# for one chart, or `nothing`: edges are then traced on the surface.
+function _brep_coinc_map(dst,src)
+    dst.occ===src.occ || return nothing
+    dst.occ===:cylinder && return _brep_cylinder_map(dst,src)
+    dst.occ===:plane && return _brep_plane_map(dst,src)
+    hasproperty(dst,:patch) && return hasproperty(src,:patch) &&
+        _brep_same_patch(dst.patch.surface,src.patch.surface) ? :same : nothing
+    return all(k->!hasproperty(dst,k) || maximum(abs,getproperty(dst,k).-getproperty(src,k))<=1e-12,
+        (:center,:X,:Y,:axis,:radius,:r1,:r2,:height)) ? :same : nothing
+end
 
 # The lifts of an imprinted pcurve on face f. On a plane it is the pcurve
 # itself. On a periodic chart the first lift is the one whose u-range starts
@@ -6234,29 +6298,30 @@ _brep_coinc_map(dst,src) = dst.occ===:cylinder ?
 # and a partner edge crossing the face's seam meets the wire pieces past it
 # only on a neighbouring lift.
 function _brep_coinc_lifts(S,f,mpc,slo,shi)
-    uper=_brep_uperiod(f.sg)
-    uper>0 || return [mpc]
-    ulo=_brep_face_ubase(S.edges,f)
-    u0,_=_brep_pc_urange(mpc,slo,shi)
-    k=floor((u0-ulo)/uper)
-    # an image starting on the right seam starts the next period
-    u0-ulo-(k+1)*uper>=-_BREP_TOL && (k+=1)
-    base=k==0 ? mpc : _brep_shift_pc(mpc,k*uper)
-    return [base,_brep_shift_pc(base,uper),_brep_shift_pc(base,-uper)]
+    lifts=Any[mpc]
+    for (period,range,shift) in ((_brep_uperiod(f.sg),_brep_pc_urange,_brep_shift_pc),
+                                 (_brep_vperiod(f.sg),_brep_pc_vrange,_brep_shift_pc_v))
+        period>0 || continue
+        base=minimum(first(range(pc,minmax(S.edges[e].t0,S.edges[e].t1)...)) for w in f.wires for (e,_,pc) in w)
+        start,_=range(mpc,slo,shi)
+        k=floor((start-base)/period)
+        # an image starting on the far seam starts the next period
+        start-base-(k+1)*period>=-_BREP_TOL && (k+=1)
+        lifts=Any[k+n==0 ? pc : shift(pc,(k+n)*period) for n in (0,1,-1) for pc in lifts]
+    end
+    return lifts
 end
 
-# Do two coincident faces put their material on the same side at P? Each
-# face's outward normal is its shell sign times the chart normal Su×Sv: a
-# plane's axis, a cylinder's radial direction times its chart handedness
-# (X×Y along or against the axis). Coaxial equal radii share the radial
-# direction, so only the signs and handedness decide.
-function _brep_coinc_sameside(f,of)
-    if f.sg.occ===:cylinder
-        hf=_b3dot(_b3cross(f.sg.X,f.sg.Y),f.sg.axis)>0 ? 1 : -1
-        ho=_b3dot(_b3cross(of.sg.X,of.sg.Y),of.sg.axis)>0 ? 1 : -1
-        return f.orev*of.orev*hf*ho>0
+# Do two coincident faces put their material on the same side at P? Each face's
+# outward normal is its shell sign times the chart normal Su×Sv, a plane's its axis.
+function _brep_coinc_sameside(f,of,P)
+    f.sg.occ===:plane && of.sg.occ===:plane && return f.orev*of.orev*_b3dot(f.sg.axis,of.sg.axis)>0
+    function normal(sg)
+        sg.occ===:plane && return sg.axis
+        _,du,dv=_occ_surface_d1(sg,_brep_surface_uv(sg,P)...)
+        return _b3cross(du,dv)
     end
-    return (f.orev*of.orev*_b3dot(f.sg.axis,of.sg.axis))>0
+    return f.orev*of.orev*_b3dot(normal(f.sg),normal(of.sg))>0
 end
 
 # Does a kept region spec contain the 3-D point P of its carrier? Its arcs
@@ -6556,6 +6621,14 @@ function _brep_pc_on_surface(sg,crv,t0,t1,tol,caller)
     for t in ts
         push!(us,_brep_surface_uv(sg,_brep_curve_eval(crv,t)))
     end
+    # a pole or an apex has no angle of its own: there it goes on from the curve's
+    if sg.occ in (:sphere,:cone)
+        turn(x)=rem(x,_OCC_TWO_PI,RoundNearest)
+        for (k,k1,k2) in ((1,2,3),(5,4,3))
+            _brep_uv_singular(sg,us[k],1e-9) &&
+                (us[k]=(us[k1][1]+turn(us[k1][1]-us[k2][1]),us[k][2]))
+        end
+    end
     # Project a conic's frame directly. Fitting a tiny circle to samples
     # far from the origin can move its centre by a few ulps, splitting
     # the same rim at different angles on its adjacent faces.
@@ -6601,21 +6674,16 @@ function _brep_pc_on_surface(sg,crv,t0,t1,tol,caller)
     d1=(b[1]-a[1],b[2]-a[2]);d2=(c[1]-b[1],c[2]-b[2])
     m1=((a[1]+b[1])/2,(a[2]+b[2])/2);m2=((b[1]+c[1])/2,(b[2]+c[2])/2)
     det=d1[1]*d2[2]-d1[2]*d2[1]
-    abs(det)<tol*hypot(d1[1],d1[2])*hypot(d2[1],d2[2]) && throw(ArgumentError(
-        "$caller: coincident edge's uv trace is neither line nor circle " *
-        "— unrepresentable pcurve"))
+    abs(det)<tol*hypot(d1[1],d1[2])*hypot(d2[1],d2[2]) &&
+        return _brep_fit_trace(sg,crv,t0,t1,caller),false
     r1=m1[1]*d1[1]+m1[2]*d1[2];r2=m2[1]*d2[1]+m2[2]*d2[2]
     ctr=((r1*d2[2]-r2*d1[2])/det,(d1[1]*r2-d2[1]*r1)/det)
     rr=hypot(ws[1][1]-ctr[1],ws[1][2]-ctr[2])
     rr<tol && throw(ArgumentError(
         "$caller: coincident edge degenerates to a point in the face " *
         "domain — unrepresentable pcurve"))
-    for i in 2:length(ws)
-        abs(hypot(ws[i][1]-ctr[1],ws[i][2]-ctr[2])-rr)<100tol ||
-            throw(ArgumentError(
-                "$caller: coincident edge's uv trace is neither line nor " *
-                "circle — unrepresentable pcurve"))
-    end
+    all(w->abs(hypot(w[1]-ctr[1],w[2]-ctr[2])-rr)<100tol,ws) ||
+        return _brep_fit_trace(sg,crv,t0,t1,caller),false
     w0=((ws[1][1]-ctr[1])/rr,(ws[1][2]-ctr[2])/rr)
     t0s=ts[1]
     for neg in (false,true)
@@ -6630,9 +6698,112 @@ function _brep_pc_on_surface(sg,crv,t0,t1,tol,caller)
             abs(pe[1]-ws[i][1])<100tol && abs(pe[2]-ws[i][2])<100tol
         end && return pc,neg
     end
-    throw(ArgumentError(
-        "$caller: coincident edge's circular uv trace has a " *
-        "non-angular parametrization — unrepresentable pcurve"))
+    return _brep_fit_trace(sg,crv,t0,t1,caller),false
+end
+
+# The trace of a curve on the surface it lies on, where it is neither a line nor a
+# circle of the chart: a C1 cubic through chart points with their velocities,
+# bisected until it runs along the curve in space.
+function _brep_fit_trace(sg,crv,t0,t1,caller)
+    periods=(_brep_uperiod(sg),_brep_vperiod(sg))
+    t0,t1=minmax(Float64(t0),Float64(t1))
+    points=[_brep_curve_eval(crv,t0+(t1-t0)*k/8) for k in 0:8]
+    size=maximum(p->_b3dist(p,points[1]),points)
+    fit=max(1e-9*size,64eps(maximum(p->maximum(abs,p),points)))
+    lift(uv,near)=map((x,y,period)->period>0 ? x+period*round((y-x)/period) : x,uv,near,periods)
+    # (parameter, chart point nearest `near`, chart velocity); at a pole or an apex the
+    # chart has no velocity, and one direction of it no value
+    function node(t,near)
+        P,V=_brep_curve_d1(crv,t)
+        uv=_brep_surface_uv(sg,P)
+        near===nothing || (uv=lift(uv,near))
+        # Newton steps to the foot of P: a projection onto a patch stops short of it
+        for step in 1:3
+            S,du,dv=_occ_surface_d1(sg,uv...)
+            a=_b3dot(du,du);b=_b3dot(du,dv);d=_b3dot(dv,dv);det=a*d-b*b
+            det>1e-12*a*d || break
+            along(w)=(p=_b3dot(w,du);q=_b3dot(w,dv);((d*p-b*q)/det,(a*q-b*p)/det))
+            step==3 && return t,uv,along(V)
+            uv=uv.+along(_b3(P,S))
+        end
+        _,du,dv=_occ_surface_d1(sg,uv...);a=_b3dot(du,du);d=_b3dot(dv,dv)
+        t in (t0,t1) || throw(ArgumentError("$caller: a curve runs through a pole of the face it lies on"))
+        h=1e-6*(t1-t0)*(t==t0 ? 1 : -1)
+        _,uv1,_=node(t+h,near);_,uv2,_=node(t+2h,uv1)
+        ends=(a>1e-12*d ? uv[1] : 2uv1[1]-uv2[1],d>1e-12*a ? uv[2] : 2uv1[2]-uv2[2])
+        return t,ends,(uv1.-ends)./h
+    end
+    return _brep_cubic_trace(node,t0,t1,caller,sg.occ) do uv,t,many
+        far=_b3dist(_brep_surface_eval(sg,uv...),_brep_curve_eval(crv,t))
+        return far<=fit || many && far<=1e-6*size
+    end
+end
+
+# A C1 cubic through the nodes `node(t,near)` = (t, point, velocity), at `breaks` and
+# bisected until `close(point,t,many)` holds between them; `many` tells that there are
+# many already.
+function _brep_cubic_trace(close,node,t0,t1,caller,what;breaks=())
+    function hermite(n0,n1,t)
+        h=n1[1]-n0[1];x=(t-n0[1])/h
+        return @. (1+2x)*(1-x)^2*n0[2]+x*(1-x)^2*h*n0[3]+x*x*(3-2x)*n1[2]+x*x*(x-1)*h*n1[3]
+    end
+    nodes=[node(t0,nothing)]
+    for t in sort!(vcat(Float64[t0+(t1-t0)*k/8 for k in 1:7],Float64[b for b in breaks if t0<b<t1]))
+        t-nodes[end][1]>1e-7*(t1-t0)<t1-t && push!(nodes,node(t,nodes[end][2]))
+    end
+    push!(nodes,node(t1,nodes[end][2]))
+    k=1
+    while k<length(nodes)
+        n0,n1=nodes[k],nodes[k+1]
+        all(x->(t=n0[1]+x*(n1[1]-n0[1]);close(hermite(n0,n1,t),t,length(nodes)>400)),
+            (0.25,0.5,0.75)) && (k+=1;continue)
+        n1[1]-n0[1]>1e-9*(t1-t0) && length(nodes)<1600 || throw(ArgumentError(
+            "$caller: the trace of a curve on a $what face does not converge"))
+        middle=(n0[1]+n1[1])/2
+        insert!(nodes,k+1,node(middle,hermite(n0,n1,middle)))
+    end
+    return (spl2d=_hermite_bspline_2d(first.(nodes),getindex.(nodes,2),last.(nodes)),)
+end
+
+# A trace in the terms the engine knows, from the record of an import, a conversion to
+# NURBS or a change of parameters: a spline stays one, a trace along the rim or the
+# seam of a patch is a line, and any other is fitted.
+function _brep_plain_pc(pc,t0,t1,caller)
+    inner,turned=_brep_pc_unneg(pc)
+    any(k->hasproperty(inner,k),(:lin2d,:circ2d,:ellips2d,:spl2d,:tan2d,:tan2dv)) && return pc
+    finish(plain)=turned ? (neg2d=(plain,),) : plain
+    if hasproperty(inner,:brep_map2d) && hasproperty(inner.brep_map2d[1],:spl2d)
+        base,a,b,scale,shift=inner.brep_map2d
+        knots,p,cps=base.spl2d
+        knots=Float64[(k-b)/a for k in knots]
+        cps=NTuple{2,Float64}[scale.*c.+shift for c in cps]
+        return finish((spl2d=a<0 ? (reverse!(knots),p,reverse!(cps)) : (knots,p,cps),))
+    end
+    lo,hi=turned ? minmax(-t0,-t1) : minmax(t0,t1)
+    p0,p1=_occ_pcurve_d0(inner,lo),_occ_pcurve_d0(inner,hi);d=(p1.-p0)./(hi-lo)
+    line=(lin2d=(p0.-lo.*d,d),)
+    near(uv,t,_)=(p=_occ_pcurve_d0(inner,t);hypot((uv.-p)...)<=1e-11*max(1.0,abs(p[1]),abs(p[2])))
+    all(x->(t=lo+x*(hi-lo);near(_brep_pc_eval(line,t),t,false)),(0.17,0.35,0.5,0.71,0.9)) &&
+        return finish(line)
+    return finish(_brep_cubic_trace(near,(t,_)->(t,_occ_pcurve_d1(inner,t)...),lo,hi,caller,
+        "converted";breaks=_brep_trace_breaks(inner)))
+end
+
+# Where a trace is less smooth than between: the knots of its pieces.
+function _brep_trace_breaks(pc)
+    hasproperty(pc,:spl2d) && return unique(pc.spl2d[1])
+    hasproperty(pc,:brep_nurbs2d) && return unique(pc.brep_nurbs2d.curve.knots)
+    if hasproperty(pc,:brep_map2d)
+        base,a,b=pc.brep_map2d
+        return Float64[(k-b)/a for k in _brep_trace_breaks(base)]
+    elseif hasproperty(pc,:brep_conversion2d)
+        base,input,_=pc.brep_conversion2d
+        inner=_brep_trace_breaks(base)
+        input===nothing && return inner
+        own=hasproperty(input,:knots) ? Float64.(input.knots) : Float64[]
+        return append!(own,(first(_occ_conic_reparam(input,k)) for k in inner))
+    end
+    return Float64[]
 end
 
 # An imprinted ellipse and a new section can both lie on the same two
@@ -6821,6 +6992,7 @@ function _brep_imprint_arcs(S,O,f,imps,es_O,secs_f,oside,also,tol)
         e=O.edges[im.eidx]
         pieces=_brep_split_ranges(e.t0,e.t1,get(es_O,im.eidx,Float64[]),tol)
         for (k,(ta,tb)) in enumerate(pieces)
+            im.range[1]<=(ta+tb)/2<=im.range[2] || continue
             sa,sb=im.neg ? (-tb,-ta) : (ta,tb)
             uvm=_brep_pc_eval(im.pc,(sa+sb)/2)
             covered=false
@@ -6943,6 +7115,8 @@ end
 # bounded face that overlaps a member region becomes a merged face spec.
 function _brep_merge_union_faces(kept,comp,tol,caller)
     ref=kept[comp[1]]
+    # joined faces lie in a plane, which has no end as a patch does
+    hasproperty(ref.sg,:patched) && (ref=merge(ref,(sg=Base.structdiff(ref.sg,(patched=nothing,)),stag=0)))
     maps=Dict{Int,Any}(mi => (kept[mi].sg.occ===:plane ?
         _brep_plane_map(ref.sg,kept[mi].sg) : nothing) for mi in comp)
     # Periodic-carrier unwrap: two member pieces of one periodic patch are
@@ -7408,27 +7582,24 @@ function _brep_seam_pair_v(a,b,vper,tol)
     return abs(abs(a0-b0)-vper)<=10tol
 end
 
-# Kept pieces cut from coaxial equal-radius cylinders charted from different
-# centres along the axis, with the same seam and senses, are one carrier
-# whose charts differ by a v translation. Moving them onto the first such
-# piece's record lets `_brep_unifiable` see the one carrier, so the merge
-# glues them like OCC's same-domain unification. Rotated or reversed charts
-# keep their own records and their pieces stay separate faces.
-function _brep_cylinder_rechart(kept,tol)
+# Kept pieces of one cylinder or cone charted from different centres along the axis,
+# with the same seam and senses, are one carrier whose charts differ by a v
+# translation. Moving them onto the first such piece's record lets `_brep_unifiable`
+# see the one carrier, so the merge glues them like OCC's same-domain unification.
+# Rotated or reversed charts keep their own records and their pieces stay separate
+# faces.
+function _brep_axial_rechart(kept,tol)
     out=kept
     for (i,s) in enumerate(kept)
-        s.sg.occ===:cylinder || continue
+        s.sg.occ in (:cylinder,:cone) || continue
         for r in 1:i-1
             ref=out[r].sg
-            ref.occ===:cylinder || continue
-            _brep_cylinders_coincident(ref,s.sg) || continue
-            _b3dist(ref.center,s.sg.center)<=100tol && break
-            (_b3dist(ref.X,s.sg.X)<=100tol && _b3dist(ref.Y,s.sg.Y)<=100tol &&
-             _b3dist(ref.axis,s.sg.axis)<=100tol) || continue
-            mp=_brep_cylinder_map(ref,s.sg)
-            mp.b[1]==0.0 || continue
-            wires=[[merge(ar,(pc=first(_brep_map_pc(ar.pc,mp)),)) for ar in w]
-                   for w in s.wires]
+            ref.occ===s.sg.occ && _brep_faces_coincident(ref,s.sg) || continue
+            all(k->_b3dist(getproperty(ref,k),getproperty(s.sg,k))<=100tol,(:X,:Y,:axis)) || continue
+            up=_b3dot(_b3(s.sg.center,ref.center),ref.axis)
+            ref.occ===:cone && (up*=_occ_cone_slant(ref.height,ref.r2-ref.r1)/ref.height)
+            abs(up)<=100tol && (ref.occ===:cylinder || abs(ref.height-s.sg.height)<=100tol) && break
+            wires=[[merge(ar,(pc=_brep_shift_pc_v(ar.pc,-up),)) for ar in w] for w in s.wires]
             out===kept && (out=copy(kept))
             out[i]=merge(s,(sg=ref,wires=wires))
             break
@@ -7437,8 +7608,8 @@ function _brep_cylinder_rechart(kept,tol)
     return out
 end
 
-function _brep_unify_union(kept,tol,caller;same_uses::Bool=false)
-    kept=_brep_cylinder_rechart(kept,tol)
+# Which kept faces are pieces of one face: the same number for all of them.
+function _brep_face_groups(kept,tol;same_uses::Bool=false)
     # an edge where more than two faces meet (crossing sheets) stays
     meeting=Dict{Any,Int}()
     for s in kept, key in unique(ar.key for w in s.wires for ar in w)
@@ -7453,11 +7624,11 @@ function _brep_unify_union(kept,tol,caller;same_uses::Bool=false)
         j===nothing && (push!(reps,i);j=length(reps))
         gid[i]=j
     end
-    out=NamedTuple[]
+    group=zeros(Int,length(kept));groups=0
     for g in eachindex(reps)
         mem=findall(==(g),gid)
         if length(mem)==1
-            push!(out,kept[mem[1]]);continue
+            group[mem[1]]=(groups+=1);continue
         end
         # connected components via shared result-edge keys
         uf=Dict{Int,Int}(mi=>mi for mi in mem)
@@ -7540,18 +7711,23 @@ function _brep_unify_union(kept,tol,caller;same_uses::Bool=false)
         for mi in mem
             push!(get!(Vector{Int},comps,findr(mi)),mi)
         end
-        # components emit in first-face order — `Dict` iteration order
-        # would make result order depend on the runtime's hashing
         for comp in sort!(collect(values(comps));by=minimum)
-            if length(comp)==1
-                push!(out,kept[comp[1]])
-            else
-                append!(out,_brep_merge_union_faces(kept,comp,tol,caller))
-            end
+            groups+=1
+            for mi in comp;group[mi]=groups;end
         end
     end
-    out=_brep_merge_edge_pieces(out,tol,caller)
-    return out
+    return group
+end
+
+# Join what goes on in one another. A union has `shells`, the faces of each of its
+# shells in order, which decide the order of the result.
+function _brep_unify_union(kept,tol,caller;same_uses::Bool=false,shells=nothing)
+    kept=_brep_axial_rechart(kept,tol)
+    group=_brep_face_groups(kept,tol;same_uses)
+    shells===nothing && (shells=[collect(eachindex(kept))])
+    kept=_brep_unify_shells(kept,group,shells,tol,caller)
+    T=_brep_edge_table(kept)
+    return _brep_join_runs(kept,T,_brep_edge_runs(T,kept,tol),tol,caller)
 end
 
 # affine map v_new → v_old between two result curves on one carrier, or
@@ -7595,12 +7771,6 @@ function _brep_canonical_map(cm,cc,vm0,tol)
     return nothing
 end
 
-# Fuse piece-edges: result-edge keys on one carrier sharing a 3-D endpoint
-# and bounded by the same pair of faces merge into a single edge (OCC's
-# same-domain edge gluing — the vertex between two collinear pieces of one
-# boundary is not a result vertex). Every arc keyed to a member is relabeled
-# into the canonical edge's parametrization, then consecutive arcs of one
-# key inside a wire join.
 # Authoritative endpoints survive canonical reparametrization and piece joins.
 function _brep_piece_vertex(spec,ar,t)
     t==ar.vt0 && hasproperty(ar,:v0) && return ar.v0
@@ -7626,228 +7796,6 @@ function _brep_record_piece_vertices!(vertices,ei,spec,ar,curve)
         (t0=min(lo,old.t0),t1=max(hi,old.t1),
          v0=lo<old.t0 ? p0 : old.v0,v1=hi>old.t1 ? p1 : old.v1)
     return nothing
-end
-
-function _brep_merge_edge_pieces(kept,tol,caller)
-    # Use the same anchored vertices as result materialization. A fitted
-    # section can miss its operand-edge pierce by more than the weld tolerance.
-    endpoint=_brep_piece_vertex
-    scale=1.0
-    for s in kept,w in s.wires,ar in w
-        for t in (ar.vt0,ar.vt1)
-            p=endpoint(s,ar,t)
-            scale=max(scale,abs(p[1]),abs(p[2]),abs(p[3]))
-        end
-    end
-    tol3=1e-9*scale
-    keyfaces=Dict{Any,Set{Int}}()
-    keyrep=Dict{Any,NamedTuple}()
-    # every key whose span ends at a junction point — a junction used by a
-    # third edge key is a real degree-3+ vertex, not a removable piece split
-    junction=Dict{NTuple{3,Float64},Set{Any}}()
-    jpts=NTuple{3,Float64}[]
-    for (fi,s) in enumerate(kept),w in s.wires,ar in w
-        push!(get!(Set{Int},keyfaces,ar.key),fi)
-        haskey(keyrep,ar.key) ||
-            (keyrep[ar.key]=(crv=ar.crv,vt0=ar.vt0,vt1=ar.vt1,
-                p0=endpoint(s,ar,ar.vt0),p1=endpoint(s,ar,ar.vt1)))
-        for tt in (ar.vt0,ar.vt1)
-            p=endpoint(s,ar,tt)
-            i=findfirst(q->_b3dist(q,p)<tol3,jpts)
-            i===nothing && (push!(jpts,p);i=length(jpts))
-            push!(get!(Set{Any},junction,jpts[i]),ar.key)
-        end
-    end
-    ks=collect(keys(keyrep))
-    uf=Dict{Any,Any}(k=>k for k in ks)
-    function findk(k)
-        r=k
-        while uf[r]!=r; r=uf[r] end
-        uf[k]=r
-        return r
-    end
-    for i in eachindex(ks), j in i+1:length(ks)
-        k1,k2=ks[i],ks[j]
-        keyfaces[k1]==keyfaces[k2] || continue
-        r1,r2=keyrep[k1],keyrep[k2]
-        _brep_same_curve3d(r1.crv,r2.crv,tol) || continue
-        # a junction pairing one piece's domain-start to the other's
-        # domain-end on the same bounded evaluator is the carrier's own
-        # periodic wrap, not a removable vertex: the merged edge would
-        # span the whole closed domain and appear twice in one wire
-        wrap=false
-        if r1.crv.kind===:bspline && r1.crv.curve===r2.crv.curve
-            blo,bhi=_model_occ_curve_bounds(r1.crv.curve)
-            if bhi>blo
-                for (s1,p1) in ((r1.vt0,r1.p0),(r1.vt1,r1.p1)),
-                    (s2,p2) in ((r2.vt0,r2.p0),(r2.vt1,r2.p1))
-                    _b3dist(p1,p2)<tol3 || continue
-                    ((abs(s1-blo)<tol3 && abs(s2-bhi)<tol3) ||
-                     (abs(s1-bhi)<tol3 && abs(s2-blo)<tol3)) &&
-                        (wrap=true;break)
-                end
-            end
-        end
-        # a closed ellipse keeps its vertex at its own origin (OpenCASCADE's
-        # intersection ellipse; Gmsh 4.15.2 keeps it in a fuse of crossed
-        # cylinders)
-        if !wrap && r1.crv.kind===:ellipse && r2.crv.kind===:ellipse
-            for (s1,p1) in ((r1.vt0,r1.p0),(r1.vt1,r1.p1)),
-                (_,p2) in ((r2.vt0,r2.p0),(r2.vt1,r2.p1))
-                _b3dist(p1,p2)<tol3 || continue
-                m=mod(s1,_OCC_TWO_PI)
-                (m<tol || _OCC_TWO_PI-m<tol) && (wrap=true;break)
-            end
-        end
-        wrap && continue
-        adj=false
-        for p in (r1.p0,r1.p1), p2 in (r2.p0,r2.p1)
-            _b3dist(p,p2)<tol3 || continue
-            i=findfirst(q->_b3dist(q,p)<tol3,jpts)
-            # merge through this junction only when no third key ends there
-            if i!==nothing && issubset(junction[jpts[i]],Set{Any}((k1,k2)))
-                adj=true;break
-            end
-        end
-        adj || continue
-        # every member must afford an affine map onto the root's carrier —
-        # otherwise the pieces stay distinct rather than misparametrized
-        findk(k1)==findk(k2) && continue
-        uf[findk(k1)]=findk(k2)
-    end
-    # components → canonical (root) key; verify affine maps for all members
-    comps=Dict{Any,Vector{Any}}()
-    for k in ks
-        push!(get!(Vector{Any},comps,findk(k)),k)
-    end
-    canon=Dict{Any,Tuple{Any,Float64,Float64}}()   # key → (root,α,β)
-    for (root,mem) in comps
-        length(mem)>1 || continue
-        cc=keyrep[root].crv
-        maps=NamedTuple[]
-        ok=true
-        for k in mem
-            r=keyrep[k]
-            ab=_brep_canonical_map(r.crv,cc,r.vt0,tol)
-            ab===nothing && (ok=false;break)
-            push!(maps,(k=k,α=ab[1],β=ab[2]))
-        end
-        ok || continue
-        # a closed conic's canonical map is unique only mod 2π — members
-        # meeting the root through the parametrization seam must unwrap onto
-        # the covered span or their canonical intervals stay disjoint
-        per=cc.kind in (:circle,:ellipse) ? _OCC_TWO_PI : 0.0
-        covered=Tuple{Float64,Float64}[]
-        iroot=findfirst(mp->mp.k==root,maps)
-        if iroot===nothing
-            mp=maps[1];r=keyrep[mp.k]
-            push!(covered,minmax(mp.α*r.vt0+mp.β,mp.α*r.vt1+mp.β))
-        else
-            mp=maps[iroot];r=keyrep[root]
-            push!(covered,minmax(mp.α*r.vt0+mp.β,mp.α*r.vt1+mp.β))
-        end
-        # A closed curve cut into pieces meets the covered span at both ends
-        # once the last piece is placed; of the touching lifts, the one
-        # joining through a removable junction (no key outside this
-        # component ends there) keeps the real vertex — where a face's seam
-        # line meets the curve — as the merged edge's end.
-        memset=Set{Any}(mem)
-        removable=function(t)
-            p=_brep_curve_eval(cc,t)
-            i=findfirst(q->_b3dist(q,p)<tol3,jpts)
-            return i!==nothing && issubset(junction[jpts[i]],memset)
-        end
-        for mp in maps
-            α,β=mp.α,mp.β
-            if per>0 && mp.k!=root
-                r=keyrep[mp.k]
-                lo,hi=minmax(α*r.vt0+β,α*r.vt1+β)
-                bg=Inf;bk=0;brem=false
-                for ks in (-2,-1,0,1,2)
-                    l2=lo+ks*per;h2=hi+ks*per
-                    g=Inf;tp=l2
-                    for (cl,ch) in covered
-                        gg=l2>ch ? l2-ch : (h2<cl ? cl-h2 : 0.0)
-                        gg<g && (g=gg;tp=abs(l2-ch)<=abs(h2-cl) ? l2 : h2)
-                    end
-                    rem=g<=tol && removable(tp)
-                    if g<bg-tol || (g<=bg+tol && rem && !brem)
-                        bg=g;bk=ks;brem=rem
-                    end
-                end
-                β+=bk*per
-                push!(covered,(lo+bk*per,hi+bk*per))
-            end
-            canon[mp.k]=(root,α,β)
-        end
-    end
-    isempty(canon) && return kept
-    out=NamedTuple[]
-    for s in kept
-        # join consecutive arc-uses of one merged edge inside a wire: the
-        # chain links exit parameter to entry parameter (each is t0 or t1
-        # depending on traversal direction)
-        exitp(ar)=ar.fwd ? ar.t1 : ar.t0
-        entryp(ar)=ar.fwd ? ar.t0 : ar.t1
-        joinable(last,rec)=last.key==rec.key && last.neg==rec.neg &&
-            last.fwd==rec.fwd && _brep_pc_same_carrier(last.pc,rec.pc,tol) &&
-            (abs(exitp(last)-entryp(rec))<tol ||
-             # seam-unwrapped canonical pieces meet end-to-start in stored
-             # parameters independent of the traversal flag convention
-             abs(last.t1-rec.t0)<tol || abs(rec.t1-last.t0)<tol)
-        join(last,rec)=(key=last.key,fwd=last.fwd,pc=last.pc,
-                        t0=min(last.t0,rec.t0),t1=max(last.t1,rec.t1),
-                        crv=last.crv,vt0=min(last.vt0,rec.vt0),
-                        vt1=max(last.vt1,rec.vt1),neg=last.neg,
-                        v0=last.vt0<=rec.vt0 ? last.v0 : rec.v0,
-                        v1=last.vt1>=rec.vt1 ? last.v1 : rec.v1)
-        wires=Vector{NamedTuple}[]
-        for w in s.wires
-            nw=NamedTuple[]
-            for ar in w
-                p0=endpoint(s,ar,ar.vt0);p1=endpoint(s,ar,ar.vt1)
-                c=get(canon,ar.key,nothing)
-                rec=ar
-                if c!==nothing
-                    root,α,β=c
-                    # canonical param u = α·t_member + β, so the merged
-                    # pcurve in u composes the member pcurve with the
-                    # inverse map t = (u−β)/α — negated for a neg arc,
-                    # whose stored pcurve takes s = −t_member
-                    γ,δ=ar.neg ? (-1/α,β/α) : (1/α,-β/α)
-                    vlo,vhi=minmax(α*ar.vt0+β,α*ar.vt1+β)
-                    pc2,f=_brep_pc_reparam(ar.pc,γ,δ,tol,caller)
-                    # `fwd` is a traversal flag in the arc's stored
-                    # parameters — the affine map from member to canonical
-                    # stored params changes sign whenever the neg flags or
-                    # α differ, so the traversal flag composes with it
-                    fwd2=xor(ar.fwd,α<0,ar.neg,f)
-                    rec= f ? (key=root,fwd=fwd2,pc=pc2,t0=-vhi,t1=-vlo,
-                              crv=keyrep[root].crv,vt0=vlo,vt1=vhi,neg=true) :
-                             (key=root,fwd=fwd2,pc=pc2,t0=vlo,t1=vhi,
-                              crv=keyrep[root].crv,vt0=vlo,vt1=vhi,neg=false)
-                    α<0 && ((p0,p1)=(p1,p0))
-                end
-                rec=merge(rec,(v0=p0,v1=p1))
-                if !isempty(nw) && joinable(nw[end],rec)
-                    nw[end]=join(nw[end],rec)
-                else
-                    push!(nw,rec)
-                end
-            end
-            # the cycle may wrap: the last piece joins the first
-            if length(nw)>1 && joinable(nw[end],nw[1])
-                nw[1]=join(nw[end],nw[1])
-                pop!(nw)
-            end
-            push!(wires,nw)
-        end
-        spec=(sg=s.sg,sgn=s.sgn,wires=wires,stag=s.stag)
-        hasproperty(s,:uses) && (spec=merge(spec,(uses=s.uses,)))
-        hasproperty(s,:sev) && (spec=merge(spec,(sev=s.sev,)))
-        push!(out,spec)
-    end
-    return out
 end
 
 # ── multi-operand arrangement ───────────────────────────────────────────────
@@ -7965,7 +7913,7 @@ end
 # One direction of a coincident pair: operand `oj`'s face `fj` is imprinted
 # onto operand `si`'s face `fi`.
 function _brep_coinc_imprints_n!(solids,si,fi,oj,fj,esplits,sec_cuts,imps_out,
-                                 sections,onface,tol)
+                                 sections,onface,tol,caller)
     S=solids[si];O=solids[oj]
     f=S.faces[fi];of=O.faces[fj]
     mp=_brep_coinc_map(f.sg,of.sg)
@@ -7975,20 +7923,27 @@ function _brep_coinc_imprints_n!(solids,si,fi,oj,fj,esplits,sec_cuts,imps_out,
         push!(seen,eidx)
         e=O.edges[eidx]
         e.curve.kind===:degenerate && continue
-        mpc,neg=_brep_map_pc(epc,mp)
-        elo,ehi=minmax(e.t0,e.t1)
-        slo,shi=neg ? (-ehi,-elo) : (elo,ehi)
-        lifts=_brep_coinc_lifts(S,f,mpc,slo,shi)
-        for lift in lifts
-            _brep_imprint_contacts_n!(solids,si,fi,oj,eidx,lift,neg,slo,shi,
-                                      esplits,sec_cuts,sections,onface,tol)
+        for (elo,ehi) in _brep_ranges_on(f.sg,e,tol)
+            mpc,neg=mp===:same ? (epc,false) : mp===nothing ?
+                _brep_pc_on_surface(f.sg,e.curve,elo,ehi,tol,String(caller)) : _brep_map_pc(epc,mp)
+            slo,shi=neg ? (-ehi,-elo) : (elo,ehi)
+            for t in (elo,ehi)
+                t in (e.t0,e.t1) || push!(get!(Vector{Float64},esplits[oj],eidx),t)
+            end
+            lifts=_brep_coinc_lifts(S,f,mpc,slo,shi)
+            for lift in lifts
+                _brep_imprint_contacts_n!(solids,si,fi,oj,eidx,lift,neg,slo,shi,
+                                          esplits,sec_cuts,sections,onface,tol)
+            end
+            push!(imps_out,(eidx=eidx,pc=lifts[1],neg=neg,crv=e.curve,range=(elo,ehi)))
         end
-        push!(imps_out,(eidx=eidx,pc=lifts[1],neg=neg,crv=e.curve))
     end
     return nothing
 end
 
 include("ModelBooleanSweptTube.jl")
+
+include("ModelBooleanUnify.jl")
 
 include("ModelBooleanCollect.jl")
 
@@ -8915,6 +8870,49 @@ function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
     return nothing
 end
 
+# The faces `fis` of a result as the shells they form, each with its faces in
+# order; `signof` gives a face's sign in its shell.
+function _brep_face_shells(kept,fis,signof)
+    n=length(fis)
+    pos=Dict{Int,Int}(fi=>k for (k,fi) in enumerate(fis))
+    parent=collect(1:n)
+    function findroot(uf,x)
+        while uf[x]!=x
+            uf[x]=uf[uf[x]];x=uf[x]
+        end
+        x
+    end
+    # each key's face uses, keys in first-use order
+    edge_faces=Dict{Any,Vector{Int}}()
+    keyorder=Any[]
+    for fi in fis, wire in kept[fi].wires, ar in wire
+        haskey(edge_faces,ar.key) || push!(keyorder,ar.key)
+        push!(get!(Vector{Int},edge_faces,ar.key),fi)
+    end
+    # A key shared by two faces is an ordinary manifold edge — join them
+    # even across operands (section rims bound both cells).
+    for fs in values(edge_faces)
+        length(fs)==2 || continue
+        fi,fj=fs
+        ri,rj=findroot(parent,pos[fi]),findroot(parent,pos[fj])
+        ri!=rj && (parent[ri]=rj)
+    end
+    # A key shared by MORE than two faces is a non-manifold tangent
+    # contact: a rim imprinted across operands carries ONE key, and
+    # joining all four faces would glue disjoint volumes into a broken
+    # shell.
+    for key in keyorder
+        fs=edge_faces[key]
+        length(fs)>2 || continue
+        _brep_join_open_shells!(parent,findroot,fs,fi->pos[fi],kept,key,signof)
+    end
+    compsd=Dict{Int,Vector{Int}}()
+    for fi in fis
+        push!(get!(Vector{Int},compsd,findroot(parent,pos[fi])),fi)
+    end
+    return sort!(collect(values(compsd));by=minimum)
+end
+
 # ── multi-operand materialization ───────────────────────────────────────────
 #
 # Group an N-way Boolean's kept face regions into result solids. A fuse
@@ -8958,47 +8956,8 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     end
     pieces=NamedTuple[]     # (srcs,pseudo,comps,order)
     for (gi,fis) in enumerate(gspecs)
-        n=length(fis)
-        pos=Dict{Int,Int}(fi=>k for (k,fi) in enumerate(fis))
-        parent=collect(1:n)
-        function findroot(uf,x)
-            while uf[x]!=x
-                uf[x]=uf[uf[x]];x=uf[x]
-            end
-            x
-        end
-        # each key's face uses, keys in first-use order
-        edge_faces=Dict{Any,Vector{Int}}()
-        keyorder=Any[]
-        for fi in fis, wire in kept[fi].wires, ar in wire
-            haskey(edge_faces,ar.key) || push!(keyorder,ar.key)
-            push!(get!(Vector{Int},edge_faces,ar.key),fi)
-        end
-        # A key shared by two faces is an ordinary manifold edge — join them
-        # even across operands (section rims bound both cells).
-        for fs in values(edge_faces)
-            length(fs)==2 || continue
-            fi,fj=fs
-            ri,rj=findroot(parent,pos[fi]),findroot(parent,pos[fj])
-            ri!=rj && (parent[ri]=rj)
-        end
-        # A key shared by MORE than two faces is a non-manifold tangent
-        # contact: a rim imprinted across operands carries ONE key, and
-        # joining all four faces would glue disjoint volumes into a broken
-        # shell.
-        for key in keyorder
-            fs=edge_faces[key]
-            length(fs)>2 || continue
-            _brep_join_open_shells!(parent,findroot,fs,fi->pos[fi],kept,key,
-                fi->op===:union ? kept[fi].uses[1][2] :
-                    kept[fi].uses[findfirst(u->u[1]==gmasks[gi],
-                                            kept[fi].uses)][2])
-        end
-        compsd=Dict{Int,Vector{Int}}()
-        for fi in fis
-            push!(get!(Vector{Int},compsd,findroot(parent,pos[fi])),fi)
-        end
-        comp_faces=sort!(collect(values(compsd));by=minimum)
+        comp_faces=_brep_face_shells(kept,fis,fi->op===:union ? kept[fi].uses[1][2] :
+            kept[fi].uses[findfirst(u->u[1]==gmasks[gi],kept[fi].uses)][2])
         ncomp=length(comp_faces)
         inside=falses(ncomp,ncomp);inside_count=zeros(Int,ncomp)
         for i in 1:ncomp, j in 1:ncomp
@@ -9068,8 +9027,6 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     # Both frontends number split solids and their images in shell traversal
     # order. Visiting the two opposite end faces before the shared walls
     # would put the middle piece of three overlapping boxes last.
-    srcrep=Dict{Int,Any}()
-    source(i)=get!(()->merge(_brep_extract(m,tags[i],caller),something(listing,(;))),srcrep,i)
     if op!==:union && any(img->length(img)>1,image)
         prank(pi,rk)=begin
             best=typemax(Int)
@@ -9207,18 +9164,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     flipped=falses(length(kept))
     for (fi,spec) in enumerate(kept)
         (listing!==nothing && emit[fi]) || continue
-        if haskey(spec,:stored)
-            laid[fi],flipped[fi]=_brep_in_own_sense(spec)
-            continue
-        end
-        oi=get(spec,:oi,0)
-        (oi>0 && spec.stag>0 && haskey(m.volumes,tags[oi])) || continue
-        rep=source(oi)
-        k=findfirst(f->f.stag==spec.stag,rep.faces)
-        k===nothing && continue
-        s2,fl=_brep_spec_natural(spec,rep.faces[k],rep.edges)
-        s2=_brep_spec_start(s2,rep.faces[k],rep.edges,rep.ctags)
-        laid[fi]=s2;flipped[fi]=fl
+        laid[fi],flipped[fi]=_brep_in_own_sense(spec)
     end
     points=Int[];curves=Int[];loops=Int[];surfaces=Int[];shells=Int[]
     pieces_out=Vector{NamedTuple}(undef,length(pieces))
@@ -9323,8 +9269,9 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                 stored_out!==nothing && haskey(laid[fi],:stored) &&
                     (stored_out[lt]=Int[abs(ids[p]) for p in laid[fi].stored[wi]])
             end
-            sg=_brep_piece_sg(spec,pcdict)
-            st=_add_occ_surface!(m,spec.sg.occ,loop_tags,sg)
+            sg=_brep_piece_sg(m,spec,pcdict,caller,ar->haskey(reuse_ctag,ar.key) ?
+                reuse_ctag[ar.key] : ctag[emap[ar.key]])
+            st=_add_occ_surface!(m,sg.occ,loop_tags,sg)
             push!(surfaces,st);stag[fi]=st
             face=m.surface_geometry[st]
             for wire in spec.wires, ar in wire
@@ -9345,7 +9292,8 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             for cf in p.comps
                 # OpenCASCADE's face order (its owner is the lowest operand)
                 if listing!==nothing && op===:union
-                    cf=_brep_shell_bfs(cf,laid)
+                    cf=all(fi->haskey(kept[fi],:place),cf) ? sort(cf;by=fi->kept[fi].place) :
+                        _brep_shell_bfs(cf,laid)
                 elseif listing!==nothing
                     own=trailing_zeros(p.srcs)+1
                     draft=_brep_piece_draft(p.comps,kept,own,length(image[own]))
@@ -9411,14 +9359,32 @@ end
 # imprint and is a trimmed face now: the measures integrate its wires, not
 # the patch (component8.step cut by a plane kept both halves of a bore face
 # at the whole face's area).
-function _brep_piece_sg(spec,pcdict)
+# `name(arc)` is the Curve an arc of the piece became.
+function _brep_piece_sg(m::GeoModel,spec,pcdict,caller,name)
     sg=merge(spec.sg,(pcurves=_brep_pc_slots(pcdict),))
+    if hasproperty(sg,:patched)
+        patch=sg.patched;traces=Dict{Int,NamedTuple}()
+        for w in spec.wires, ar in w
+            c=name(ar)
+            haskey(traces,c) && continue
+            pc,neg=_brep_pc_on_surface(patch,ar.crv,minmax(ar.vt0,ar.vt1)...,_BREP_TOL,caller)
+            pc=_brep_stored_pc(m,c,neg ? _brep_flip_pc(pc,caller) : pc)
+            traces[c]=(fwd=pc,rev=sg.pcurves[c].rev===nothing ? nothing : pc)
+        end
+        arcs=collect(Iterators.flatten(spec.wires))
+        us=[_brep_pc_urange(ar.pc,ar.t0,ar.t1) for ar in arcs];vs=[_brep_pc_vrange(ar.pc,ar.t0,ar.t1) for ar in arcs]
+        plane=merge(Base.structdiff(sg,(patched=nothing,)),(uvb=([minimum(minimum,us),minimum(minimum,vs)],
+            [maximum(maximum,us),maximum(maximum,vs)]),))
+        return merge(patch,(pcurves=traces,trimmed=true,plane_rec=plane,
+            vertex_uv=Dict{Int,NTuple{2,Float64}}()))
+    end
     # the source face of a rebuilt plane face: its OpenCASCADE frame is the
     # piece's (`_brep_source_frame`)
     sg.occ===:plane && spec.stag>0 && (sg=merge(sg,(src_face=spec.stag,)))
     (hasproperty(sg,:patch) && !get(sg,:trimmed,false)) || return sg
     for w in spec.wires, ar in w
-        ar.key isa Tuple && ar.key[1]===:e && continue
+        key=ar.key isa Tuple && ar.key[1]===:j ? ar.key[2] : ar.key        # `:j`: joined edges
+        key isa Tuple && key[1]===:e && continue
         return merge(sg,(trimmed=true,))
     end
     return sg

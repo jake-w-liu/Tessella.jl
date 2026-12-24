@@ -13,6 +13,12 @@ Base.:(==)(a::_ModelOCCShape,b::_ModelOCCShape)=
 
 # What a shape is made of: its children, and what a face or a solid holds inside.
 _model_occ_parts(shape)=Iterators.flatten((shape.children,get(shape.geometry,:internal,())))
+# The parts that take a tag with it and lose theirs with it. Gmsh's `_bind` and
+# `_unbind` pass wires and shells, in which the curves inside a face and the faces
+# inside a solid lie, but not points in a face, nor curves and points in a solid:
+# those get their tags in `synchronize`, and stay when the solid is removed.
+_model_occ_tagged_parts(shapes,shape)=Iterators.flatten((shape.children,
+    (x for x in get(shape.geometry,:internal,()) if shapes[x].dimension==shape.dimension-1)))
 
 # The shapes of a kernel by id. `users` lists the shapes that have a shape as a
 # part, once for each use; it is made when first asked for and kept since.
@@ -116,9 +122,10 @@ mutable struct _ModelNativeOCCKernel
     # Mesh sizes by place, each with the vertex it was set for
     # (`_model_occ_vertex_size`).
     sizes::_PointIndex{Tuple{UInt64,Float64}}
-    # `Geometry.OCCFastUnbind`: a transformation takes the tags of all parts of
-    # what it moves, also of those that something else still uses.
-    fast_unbind::Bool
+    # `Geometry.OCCFastUnbind`: a transformation (from 1 on) and a Boolean (at 2)
+    # take the tags of all parts of what they replace, also of those that
+    # something else still uses.
+    fast_unbind::Int
     # Whether it has left such parts. They get new tags in `synchronize`.
     parts_left::Bool
 end
@@ -128,7 +135,7 @@ _ModelNativeOCCKernel()=_ModelNativeOCCKernel(
     _ModelOCCShapeTable(),ntuple(_->_ModelOCCEntityMap(),6),zeros(Int,6),UInt64(1),
     Set{Tuple{Int,Int}}(),false,Dict{UInt64,Int}(),
     Dict{Int,NTuple{3,Float64}}(),Dict{UInt64,Int}(),Dict{UInt64,Vector{UInt64}}(),
-    Set{Int}(),Set{Tuple{Int,Int}}(),_PointIndex{Tuple{UInt64,Float64}}(1e-6),true,false)
+    Set{Int}(),Set{Tuple{Int,Int}}(),_PointIndex{Tuple{UInt64,Float64}}(1e-6),1,false)
 
 Base.:(==)(a::_ModelNativeOCCKernel,b::_ModelNativeOCCKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeOCCKernel))

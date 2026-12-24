@@ -400,103 +400,36 @@ end
     end
 end
 
-@testset "occ.fuse — coincident curved carriers classify same-domain" begin
-    # Coincident curved carriers are a same-domain contact, not a Boolean
-    # section — every identical pair but coaxial cylinders (imprinted like
-    # coplanar faces) throws a named same-domain rejection instead of
-    # fabricating a section or welding fake geometry. Distinct
-    # coaxial/concentric carriers of one family keep their real semantics:
-    # nested spheres fuse silently and different-slope coaxial cones cut a
-    # genuine section circle. Identical tori trip the pre-existing operand
-    # PLC weakness upstream of the section stage (torus×box fails the same
-    # way), so the torus check exercises `_brep_face_sections` directly.
-    A.initialize()
-    try
-        occ=A.model.occ
-        occ.add_sphere(0.0,0.0,0.0,1.0)
-        occ.add_sphere(0.0,0.0,0.0,1.0)
-        occ.synchronize()
-        err=_errtext(()->occ.fuse([(3,1)],[(3,2)]))
-        @test occursin("coincident spheres",err)
-        @test occursin("same-domain",err)
-    finally
-        A.finalize()
-    end
-    A.initialize()
-    try
-        occ=A.model.occ
-        # equal coaxial cylinders — different extents, one carrier: the
-        # lateral faces imprint each other and the fuse glues them into one
-        # face, like OCC (Gmsh 4.15.2: 2 points, 3 curves, 3 surfaces)
-        occ.add_cylinder(0.0,0.0,-1.0,0.0,0.0,3.0,0.5)
-        occ.add_cylinder(0.0,0.0,0.0,0.0,0.0,2.0,0.5)
-        occ.synchronize()
-        out,_=occ.fuse([(3,1)],[(3,2)])
-        occ.synchronize()
-        @test length(out)==1
-        @test occ.get_mass(3,only(out)[2])≈0.75π rtol=1e-12
-        @test Tuple(length(A.model.get_entities(d)) for d in 0:2)==(2,3,3)
-    finally
-        A.finalize()
-    end
-    A.initialize()
-    try
-        occ=A.model.occ
-        occ.add_cone(0.0,0.0,0.0,0.0,0.0,2.0,0.5,0.95)
-        occ.add_cone(0.0,0.0,0.0,0.0,0.0,2.0,0.5,0.95)
-        occ.synchronize()
-        err=_errtext(()->occ.fuse([(3,1)],[(3,2)]))
-        @test occursin("coincident cone faces",err)
-        @test occursin("same-domain",err)
-    finally
-        A.finalize()
-    end
-    A.initialize()
-    try
-        occ=A.model.occ
-        # identical tori — classified at the section stage (the
-        # end-to-end fuse hits the pre-existing torus operand PLC first)
-        a=occ.add_torus(0.0,0.0,0.0,1.0,0.3)
-        b=occ.add_torus(0.0,0.0,0.0,1.0,0.3)
-        # same spine circle, smaller tube — a DIFFERENT nested carrier
-        c=occ.add_torus(0.0,0.0,0.0,1.0,0.25)
-        occ.synchronize()
-        m=A._with_model(identity)
-        fa=M._brep_extract(m,a,"occ.fuse").faces[1]
-        fb=M._brep_extract(m,b,"occ.fuse").faces[1]
-        fc=M._brep_extract(m,c,"occ.fuse").faces[1]
-        err=_errtext(()->M._brep_face_sections(fa,fb,"occ.fuse"))
-        @test occursin("coincident torus faces",err)
-        @test occursin("same-domain",err)
-        # distinct nested tori are NOT coincident — empty section set
-        @test isempty(M._brep_face_sections(fa,fc,"occ.fuse"))
-    finally
-        A.finalize()
-    end
-    A.initialize()
-    try
-        occ=A.model.occ
-        # distinct coaxial cones — different slopes cross in a real
-        # section circle; the carrier-identity certificate must compare
-        # r1/r2/height, not just apex+axis
-        occ.add_cone(0.0,0.0,0.0,0.0,0.0,2.0,0.5,1.0)
-        occ.add_cone(0.0,0.0,0.0,0.0,0.0,2.0,0.6,0.9)
-        occ.synchronize()
-        out,_=occ.fuse([(3,1)],[(3,2)];removeObject=false,removeTool=false)
-        @test length(out)>=1
-    finally
-        A.finalize()
-    end
-    A.initialize()
-    try
-        occ=A.model.occ
-        # nested distinct spheres — no contact at all, quiet fuse
-        occ.add_sphere(0.0,0.0,0.0,1.0)
-        occ.add_sphere(0.0,0.0,0.0,0.6)
-        occ.synchronize()
-        out,_=occ.fuse([(3,1)],[(3,2)];removeObject=false,removeTool=false)
-        @test length(out)>=1
-    finally
-        A.finalize()
+# Numbers of points, curves, surfaces and volumes and the volumes' sizes in Gmsh 4.15.2.
+@testset "two bodies around one axis or centre: $name" for (name,a,b,results) in (
+        ("equal spheres",o->o.add_sphere(0,0,0,1),o->o.add_sphere(0,0,0,1),
+            ((2,3,1,1),[4.188790205],(2,3,1,1),[4.188790205],(0,0,0,0),Float64[],(2,3,1,1),[4.188790205])),
+        ("equal cones",o->o.add_cone(0,0,0,0,0,2,0.5,0.95),o->o.add_cone(0,0,0,0,0,2,0.5,0.95),
+            ((2,3,3,1),[3.408628029],(2,3,3,1),[3.408628029],(0,0,0,0),Float64[],(2,3,3,1),[3.408628029])),
+        ("equal tori",o->o.add_torus(0,0,0,1,0.3),o->o.add_torus(0,0,0,1,0.3),
+            ((1,2,1,1),[1.776528792],(1,2,1,1),[1.776528792],(0,0,0,0),Float64[],(1,2,1,1),[1.776528792])),
+        ("cylinders of one radius",o->o.add_cylinder(0,0,-1,0,0,3,0.5),o->o.add_cylinder(0,0,0,0,0,2,0.5),
+            ((2,3,3,1),[2.35619449],(2,3,3,1),[1.570796327],(2,3,3,1),[0.785398163],
+             (3,5,5,2),[1.570796327,0.785398163])),
+        ("cones that cross",o->o.add_cone(0,0,0,0,0,2,0.5,1),o->o.add_cone(0,0,0,0,0,2,0.6,0.9),
+            ((3,5,4,1),[3.858922976],(3,5,4,1),[3.387684078],(3,5,3,1),[0.277507351],
+             (5,9,8,3),[0.277507351,3.387684078,0.193731547])),
+        ("nested tori",o->o.add_torus(0,0,0,1,0.3),o->o.add_torus(0,0,0,1,0.25),
+            ((1,2,1,1),[1.776528792],(1,2,1,1),[1.23370055],(2,4,2,1),[0.542828242],
+             (2,4,2,2),[1.23370055,0.542828242])),
+        ("nested spheres",o->o.add_sphere(0,0,0,1),o->o.add_sphere(0,0,0,0.6),
+            ((2,3,1,1),[4.188790205],(2,3,1,1),[0.904778684],(4,6,2,1),[3.284011521],
+             (4,6,2,2),[0.904778684,3.284011521])))
+    occ=A.model.occ
+    for (k,op) in enumerate((:fuse,:intersect,:cut,:fragment))
+        A.initialize()
+        try
+            a(occ);b(occ);getproperty(occ,op)([(3,1)],[(3,2)]);occ.synchronize()
+            @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==results[2k-1]
+            masses=Float64[occ.get_mass(3,t) for (_,t) in A.model.get_entities(3)]
+            @test length(masses)==length(results[2k]) && isapprox(masses,results[2k];rtol=1e-9)
+        finally
+            A.finalize()
+        end
     end
 end

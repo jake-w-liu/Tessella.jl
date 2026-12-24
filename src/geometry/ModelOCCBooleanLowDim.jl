@@ -27,28 +27,6 @@ mutable struct _LDCurve
     status::Symbol
 end
 
-function _model_occ_boolean_lowdim(m::GeoModel,op::Symbol,in_dt::Vector{Tuple{Int,Int}},
-                                   objects,tools,caller;
-                                   msg_out::Union{Nothing,AbstractVector{String}}=nothing,
-                                   join::Bool=op===:union)
-    upper=filter(e->e[1]>=2,in_dt);lower=filter(e->e[1]<2,in_dt)
-    select=op!==:fragments || isempty(upper)
-    if select || length(upper)==1
-        return _model_occ_lowdim_embed!(m,upper,lower,in_dt,
-            Dict{Tuple{Int,Int},Vector{Tuple{Int,Int}}}(e=>[e] for e in upper),String(caller);
-            selection=select ? (;op,objects,tools,join) : nothing)
-    end
-    # The solids and faces cut each other first, and the curves then go into
-    # what they became. `m` has a kernel of its own for that.
-    out,maps=_model_occ_boolean(m,:fragments,upper[1:1],upper[2:end],-1,true,true,caller;msg_out,
-        simplify=join ? 2 : 1)
-    plan=_model_occ_lowdim_embed!(m,out,lower,in_dt,
-        Dict{Tuple{Int,Int},Vector{Tuple{Int,Int}}}(zip(upper,maps)),String(caller))
-    kernel=m.occ_kernel
-    return merge(plan,(shapes=merge(kernel.shapes,plan.shapes),
-                       explorer=merge(kernel.explorer,plan.explorer)))
-end
-
 # ── scratch-model geometry ──────────────────────────────────────────────────
 
 _ld_dist(a::NTuple{3,Float64},b::NTuple{3,Float64})=sqrt(_sqdist(a,b))
@@ -1018,6 +996,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         if k!==nothing && k<findfirst(==(p),loV)
             lomerge[p]=loV[k];push!(renewed,loV[k]);continue
         end
+        p in hostP && continue           # a vertex they share
         h=0
         for x in hostP
             _ld_dist(sm.points[x],q)<=tol && (h=x;break)
@@ -1207,7 +1186,8 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     on_host(pc)=(q=middle(pc);any(f->_ld_in_box(fbox[f],q) &&
         _ld_face_hit(sm,f,q,lc,tol)===:in,hostF))
     first_host=something(findfirst(e->e[1]>=2,in_dt),typemax(Int))
-    after(c)=first_host<findfirst(==((1,c.tag)),in_dt)
+    # (a curve that a host holds comes after the host's edges)
+    after(c)=first_host<something(findfirst(==((1,c.tag)),in_dt),typemax(Int))
     for c in curves, (n,pc) in enumerate(c.pieces)
         t0,t1=_ld_curve_range(sm,pc)
         at(x)=_ld_curve_point(sm,pc,t0+x*(t1-t0),caller)
@@ -1429,21 +1409,19 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         f in touchedF && _ld_stage_face!(pub,f,caller)
     end
     for c in curves, pc in c.pieces
-        _model_occ_boolean_edge!(pub,pc,caller)
+        haskey(operand,(1,c.tag)) && _model_occ_boolean_edge!(pub,pc,caller)
     end
     for p in loP
-        _model_occ_boolean_vertex!(pub,get(lomerge,p,p),caller)
+        haskey(operand,(0,p)) && _model_occ_boolean_vertex!(pub,get(lomerge,p,p),caller)
     end
-    _ld_explorer!(pub,met_before,stored,inner_wires)
+    _ld_explorer!(pub,met_before,stored,inner_wires,end_first)
     # 9. the shapes of the result and what each operand turned into
     shape(d,s)=get(()->get(()->kernel.bindings[(d,s)],matmap,(d,s)),pub.ids,(d,s))
+    became(d,t)=d==2 && haskey(split_of,t) ? UInt64[shape(2,f) for f in split_of[t]] : UInt64[shape(d,t)]
     images=map(in_dt) do (d,t)
         ids=UInt64[]
         if d>=2
-            for (dd,tt) in get(maps_hi,(d,t),Tuple{Int,Int}[])
-                append!(ids,dd==2 && haskey(split_of,tt) ? (shape(2,f) for f in split_of[tt]) :
-                    (shape(dd,tt),))
-            end
+            foreach(e->append!(ids,became(e...)),get(maps_hi,(d,t),Tuple{Int,Int}[]))
         elseif d==1
             k=findfirst(c->c.tag==t,curves)
             append!(ids,(shape(1,e) for e in (k===nothing ? get(pieces_of,t,(t,)) : curves[k].pieces)))
@@ -1453,20 +1431,23 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         return unique!(ids)
     end
     result=UInt64[]
-    for d in 0:3, (i,e) in enumerate(in_dt)
+    for d in 0:1, (i,e) in enumerate(in_dt)
         e[1]==d && append!(result,images[i])
+    end
+    for d in 2:3, e in hosts
+        e[1]==d && append!(result,became(e...))
     end
     itself=Int[i for (i,(d,t)) in enumerate(in_dt)
                if d==1 && any(c->c.tag==t && c.status!==:kept,curves)]
-    return (shapes=pub.staged,tags=_model_occ_boolean_tags(kernel,pub),explorer=pub.explorer,
-        tops=unique!(result),images=collect(Vector{UInt64},images),stays=Int[],itself)
+    return _occ_boolean_plan(pub.staged,_model_occ_boolean_tags(kernel,pub),pub.explorer,
+        unique!(result),collect(Vector{UInt64},images);itself)
 end
 
 # The orders in which the explorer meets the edges of the new faces. A face whose
 # edges alone were cut lists them as before. One the builder made anew around
 # internal edges lists them as its splitter collects them, level by level from
 # the first one's vertex, and the internal ones at the end.
-function _ld_explorer!(pub::_ModelOCCBooleanPub,met_before,stored,inner_wires)
+function _ld_explorer!(pub::_ModelOCCBooleanPub,met_before,stored,inner_wires,end_first)
     sm=pub.sm
     for ((d,s),id) in pub.ids
         d==2 && haskey(pub.staged,id) && !isempty(sm.surfaces[s]) || continue
@@ -1476,7 +1457,7 @@ function _ld_explorer!(pub::_ModelOCCBooleanPub,met_before,stored,inner_wires)
         elseif isempty(inner)
             met_before(s)
         else
-            reduce(vcat,_ld_levels(sm,met_before(s));init=Int[])
+            reduce(vcat,_ld_levels(sm,met_before(s),end_first);init=Int[])
         end
         pub.explorer[id]=unique!(UInt64[pub.ids[(1,e)] for e in vcat(order,inner)
                                         if haskey(pub.ids,(1,e))])
@@ -1484,10 +1465,12 @@ function _ld_explorer!(pub::_ModelOCCBooleanPub,met_before,stored,inner_wires)
     return nothing
 end
 
-# The connected blocks of `edges` as BOPAlgo_WireSplitter collects them.
-function _ld_levels(sm::GeoModel,edges)
+# The connected blocks of `edges` as BOPAlgo_WireSplitter collects them. Those in
+# `end_first` list their end vertex first.
+function _ld_levels(sm::GeoModel,edges,end_first)
+    ends(e)=e in end_first ? reverse(sm.curves[e]) : sm.curves[e]
     blocks=Vector{Int}[];taken=Set{Int}();seen=Set{Int}()
-    for e in edges, x in sm.curves[e]
+    for e in edges, x in ends(e)
         x in seen && continue
         push!(seen,x);block=Int[];level=Int[x]
         while !isempty(level)
@@ -1495,7 +1478,7 @@ function _ld_levels(sm::GeoModel,edges)
             for v in level, n in edges
                 (n in taken || !(v in sm.curves[n])) && continue
                 push!(taken,n);push!(block,n)
-                for y in sm.curves[n]
+                for y in ends(n)
                     y in seen || (push!(seen,y);push!(following,y))
                 end
             end

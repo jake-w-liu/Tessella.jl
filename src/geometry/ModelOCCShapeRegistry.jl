@@ -432,9 +432,9 @@ function _model_occ_transaction(f,m::GeoModel)
 end
 
 function _model_occ_contains_shape(kernel,parent,id)
-    for child in kernel.shapes[parent].children
-        child==id && return true
-        _model_occ_contains_shape(kernel,child,id) && return true
+    for part in _model_occ_parts(kernel.shapes[parent])
+        part==id && return true
+        _model_occ_contains_shape(kernel,part,id) && return true
     end
     return false
 end
@@ -594,8 +594,8 @@ function _model_occ_unbind_tree!(kernel,id,recursive,dimensions,freed,preserve)
     push!(kernel.removed,entry);push!(dimensions,dimension)
     kernel.changed=true
     if recursive
-        for child in kernel.shapes[id].children
-            _model_occ_unbind_tree!(kernel,child,true,dimensions,freed,preserve)
+        for part in _model_occ_tagged_parts(kernel.shapes,kernel.shapes[id])
+            _model_occ_unbind_tree!(kernel,part,true,dimensions,freed,preserve)
         end
     end
     return nothing
@@ -628,7 +628,7 @@ function _model_occ_release_shapes!(kernel,ids)
         (shape===nothing || _model_occ_is_bound(kernel,id) ||
             !isempty(_model_occ_users(kernel.shapes,id))) && continue
         delete!(kernel.shapes,id);delete!(kernel.explorer,id);delete!(kernel.former_tags,id)
-        append!(stack,shape.children)
+        append!(stack,_model_occ_parts(shape))
     end
     return nothing
 end
@@ -640,7 +640,7 @@ function _model_occ_collect_shapes!(kernel)
         id=pop!(stack)
         id in reachable && continue
         push!(reachable,id)
-        append!(stack,kernel.shapes[id].children)
+        append!(stack,_model_occ_parts(kernel.shapes[id]))
     end
     filter!(pair->first(pair) in reachable,kernel.shapes)
     filter!(pair->first(pair) in reachable,kernel.explorer)
