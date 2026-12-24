@@ -32,18 +32,16 @@ function _execute_geo_source(source::AbstractString;_initial_model=nothing)
     return execute_geo(path;_initial_model=_initial_model)
 end
 
-@testset "degenerate self-fragment reports recoverable diagnostics" begin
+@testset "a box fragmented with its own face stays as it is" begin
     ex=_execute_geo_source("""
         SetFactory("OpenCASCADE");
         Box(1) = {0,0,0, 1,1,1};
         BooleanFragments(7) = { Volume{1}; Delete; }{ Surface{2}; Delete; };
         Point(99) = {9,9,9};
         """)
-    # The engine's own message is recorded, followed by the recoverable
-    # `Could not apply boolean operator` pair — nothing escapes the call.
-    @test any(e->occursin("not found",e),ex.errors)
-    @test "Could not apply boolean operator" in ex.errors
-    # The statement stream continues after the failed boolean.
+    # as in Gmsh 4.15.2, without a message
+    @test isempty(ex.errors) && isempty(ex.warnings)
+    @test (length(ex.model.surfaces),length(ex.model.volumes))==(6,1)
     @test haskey(ex.model.points,99)
 end
 
@@ -116,7 +114,7 @@ end
             { Physical GeoEntity{3}(77)={1}; Delete; }
         """)
     @test isempty(ex.errors)
-    @test isempty(ex.warnings)
+    @test ex.warnings==["Boolean fragments skipped - too few arguments"]
     @test ex.model.physical[(3,77)]==[1]
 
     # Top-level create, compound modify, named form, and expression dims all

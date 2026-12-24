@@ -230,7 +230,7 @@ Plane Surface(1) = {1};
 Point(5) = {0.5,0.5,0,1};
 Point(6) = {0.5,0.5,1,1};
 Line(5) = {5,6};
-Curve Loop(2) = {5};
+Wire(2) = {5};
 """
 
 @testset "OCC `Extrude {shapes} Using Wire {expr}`" begin
@@ -252,7 +252,7 @@ Curve Loop(2) = {5};
 
     # A `Curve{}` profile produces a piped surface rather than a solid.
     r2=_execute_geo_source("SetFactory(\"OpenCASCADE\");\n" * _PIPE_SQUARE * """
-        s[] = Extrude { Curve{5}; } Using Wire {2};
+        s[] = Extrude { Curve{1}; } Using Wire {2};
         """)
     stags=Int.(r2.lists["s"])
     @test any(t->haskey(r2.model.surfaces,t),stags)

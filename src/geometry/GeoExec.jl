@@ -5864,9 +5864,8 @@ end
 # paths). The pipe itself runs in the OCC kernel, so the referenced profile
 # and spine entities bind into `m.occ_kernel` at their existing tags first —
 # vertices/edges/faces from `m.points`/`m.curves`/`m.surfaces`, wires from
-# `m.loops` — then `Model._model_occ_add_pipe!` executes the parallel-
-# transport loft and `_model_occ_synchronize!` publishes the generated shapes
-# back as GEO entities. Under the built-in factory the suffix still rejects
+# `m.loops` — then `Model._model_occ_pipe!` sweeps them and
+# `_model_occ_synchronize!` publishes the generated shapes back as GEO entities. Under the built-in factory the suffix still rejects
 # (the statement parses first, matching upstream's action-order gates).
 
 # Bind a `.geo` point into the OCC kernel as a vertex at its own tag.
@@ -5976,18 +5975,6 @@ function _geo_occ_pipe_wire!(m::GeoModel,tag::Int,kernel,caller;
     return wid
 end
 
-# A single `Curve{t}` profile becomes a fresh (open) kernel wire — upstream
-# `OCCGeoInternals` wraps the lone edge the same way.
-function _geo_occ_pipe_profile_wire!(m::GeoModel,tag::Int,kernel,caller)
-    eid=_geo_occ_pipe_edge!(m,tag,kernel,caller)
-    wtag=Model._model_occ_next_tag(kernel,-1,-1,caller)
-    wid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
-    Model._model_occ_bind_shape!(kernel,-1,wtag,wid,
-        Model._ModelOCCShape(-1,(uses=((eid,false),),),[eid]))
-    kernel.next_shape=wid+UInt64(1)
-    return wtag
-end
-
 # Bind a `.geo` `Surface` (plane surface with boundary loops) into the kernel
 # as a face. `Plane Surface` already records an OCC plane geometry under the
 # OCC factory; otherwise an axis-aligned loop can still produce one through
@@ -6045,6 +6032,11 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
     return fid
 end
 
+# The trihedron of a pipe: `Geometry.PipeDefaultTrihedron`.
+_geo_pipe_trihedron(context,caller)=Model._pipe_trihedron(something(_geo_option_string(
+    context,"Geometry",0,"PipeDefaultTrihedron",caller),""),
+    message->_geo_msg_warn!(context,message))
+
 # `Extrude {shapes} Using Wire {expr}` — upstream's `addPipe` action. The
 # `ListOfShapes` already resolved before this arm runs; the OCC factory gate
 # sits inside the action, and a failed `addPipe` leaves `r=false` — upstream
@@ -6087,17 +6079,13 @@ function _geo_exec_extrude_pipe_run!(m::GeoModel,entities,wire_group,
     try
         _geo_occ_pipe_wire!(m,wire_tag,kernel,caller)
         for (dim,tag) in entities
-            if dim==2
-                _geo_occ_pipe_face!(m,tag,kernel,caller)
-                append!(out,Model._model_occ_add_pipe!(m,-1,(2,tag),wire_tag))
-            elseif dim==1
-                wtag=_geo_occ_pipe_profile_wire!(m,tag,kernel,caller)
-                append!(out,Model._model_occ_add_pipe!(m,-1,wtag,wire_tag))
-            else
-                throw(ArgumentError(
-                    "$caller: cannot pipe-extrude $(_entity_label(dim))[$tag]"))
-            end
+            dim in (1,2) || throw(ArgumentError(
+                "$caller: cannot pipe-extrude $(_entity_label(dim))[$tag]"))
+            dim==2 ? _geo_occ_pipe_face!(m,tag,kernel,caller) :
+                _geo_occ_pipe_edge!(m,tag,kernel,caller)
         end
+        append!(out,Model._model_occ_pipe!(m,entities,wire_tag;
+            trihedron=_geo_pipe_trihedron(context,"")))
         Model._model_occ_synchronize!(m)
     catch err
         err isa InterruptException && rethrow()

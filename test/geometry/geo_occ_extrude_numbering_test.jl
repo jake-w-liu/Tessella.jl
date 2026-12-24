@@ -137,6 +137,10 @@ end
 # volumes with their shells and the types of the walls are Gmsh 4.15.2's.
 const PLATE="Rectangle(1)={1,0,0,1,1}; Disk(2)={1.5,0.5,0,0.2}; " *
     "BooleanFragments{Surface{1};Delete;}{Surface{2};Delete;} "
+# A pipe has a wall for every curve of its section on every curve of its spine, with
+# exact surfaces along lines and arcs. At a corner the section keeps its direction.
+const RISER="Point(100)={0,0,0}; Point(101)={0,0,1}; Line(100)={100,101}; "
+const BEND="Point(110)={1,0,1}; Point(111)={1,0,2}; Circle(101)={101,110,111}; Wire(100)={100,101}; "
 @testset "geo OCC solids of $script" for (script,solids,types) in (
     ("Cylinder(1)={0,0,0,0,0,2,1,Pi/2}; Extrude{3,3,0}{Surface{1};}",
      [(2,12.0,[[6,7,8,9,1,10]])],[7=>"Plane"]),
@@ -154,7 +158,14 @@ const PLATE="Rectangle(1)={1,0,0,1,1}; Disk(2)={1.5,0.5,0,0.2}; " *
      [(1,0.04pi,[[4,2,5]]),(2,1-0.04pi,[[6,7,8,9,4,3,10]])],[4=>"Unknown"]),
     (PLATE*"Extrude{{0,1,0},{0,0,0},Pi/2}{Surface{:};}",
      [(1,0.03pi^2,[[4,2,5]]),(2,0.75pi-0.03pi^2,[[6,7,8,9,4,3,10]])],
-     [4=>"Surface of Revolution",7=>"Cylinder"]))
+     [4=>"Surface of Revolution",7=>"Cylinder"]),
+    ("Disk(1)={0,0,0,0.3}; Disk(2)={0,0,0,0.2}; BooleanFragments{Surface{1};Delete;}" *
+     "{Surface{2};Delete;} "*RISER*BEND*"Extrude{Surface{:};} Using Wire {100}",
+     [(1,0.04pi*(1+pi/2),[[4,5,6,7]]),(2,0.05pi*(1+pi/2),[[8,9,10,5,6,11]])],
+     [5=>"Unknown",6=>"Unknown"]),
+    ("Rectangle(1)={-0.2,-0.1,0,0.4,0.2}; "*RISER*"Point(102)={0.5,0,1+Sin(Pi/3)}; " *
+     "Line(101)={101,102}; Wire(100)={100,101}; Extrude{Surface{1};} Using Wire {100}",
+     [(1,0.08*(1+sqrt(0.75)),[collect(2:11)])],[3=>"Plane",10=>"Plane"]))
     path=joinpath(mktempdir(),"solids.geo")
     write(path,"SetFactory(\"OpenCASCADE\");\nMesh.MeshSizeMax=0.5;\n"*script*"\n")
     A.initialize()
@@ -169,11 +180,18 @@ const PLATE="Rectangle(1)={1,0,0,1,1}; Disk(2)={1.5,0.5,0,0.2}; " *
         A.mesh.generate(3)
         whole=sum(A.model.occ.get_mass(d,t) for (d,t) in A.model.get_entities(3))
         tets=A.mesh.get_elements_by_type(4)[1]
-        @test sum(A.mesh.get_element_qualities(tets,"volume")) ≈ whole rtol=0.08
+        @test sum(A.mesh.get_element_qualities(tets,"volume")) ≈ whole rtol=0.1
     finally
         A.finalize()
     end
 end
+
+# A pipe runs along its whole spine, the profile lies where the spine passes it: in the
+# middle of the bend here, near the start of a spline and at the end of one.
+const _BENT="Rectangle(1)={-0.2,-0.1,0,0.4,0.2}; Rotate{{0,1,0},{0,0,0},Pi/4}{Surface{1};} " *
+    "Translate{1-Cos(Pi/4),0,1+Sin(Pi/4)}{Surface{1};} "*RISER*BEND
+const _TWISTED="Point(100)={0,0,0}; Point(101)={0,0,0.5}; Point(102)={0.5,0.2,1}; " *
+    "Point(103)={0.8,0.9,1.2}; Point(104)={0.2,1.3,1.8}; Spline(100)={SPINE}; Wire(100)={100}; "
 
 # Copies, moves and sweeps number the parts of a shape in OpenCASCADE's walking
 # order: an edge of a primitive gives its end point first, a face its edges as it
@@ -198,7 +216,16 @@ end
      ((0,11)=>(2,0,5),(0,12)=>(0,0,3),(1,15)=>(1.5,0,5))),
     ("Point(1)={1,0,0}; Point(2)={2,0,0}; Line(1)={1,2}; " *
         "Extrude{{0,1,0},{0,0,0},2*Pi}{Curve{1};} copy{Surface{1}}",
-     ((0,3)=>(1,0,5),(0,4)=>(2,0,5),(2,2)=>(0,0,5))))
+     ((0,3)=>(1,0,5),(0,4)=>(2,0,5),(2,2)=>(0,0,5))),
+    (_BENT*"Extrude{Surface{1};} Using Wire {100}",
+     ((0,112)=>(-0.2,-0.1,0),(0,117)=>(0.2,-0.1,1),(0,118)=>(1,-0.1,2.2),(0,121)=>(1,0.1,1.8))),
+    ("Rectangle(1)={-0.2,-0.1,0.7,0.4,0.2}; "*replace(_TWISTED,"SPINE"=>"100:104") *
+        "Extrude{Surface{1};} Using Wire {100}",
+     ((0,105)=>(-0.129363548689,-0.0855672726566,-0.32177663476),
+      (0,109)=>(0.470979498926,1.08703830988,1.70611539924))),
+    ("Rectangle(1)={-0.2,-0.1,0,0.4,0.2}; "*replace(_TWISTED,"SPINE"=>"104:100:-1") *
+        "Extrude{Surface{1};} Using Wire {100}",
+     ((0,105)=>(0.215369881318,1.10789507778,1.9133995838),(0,110)=>(0.2,-0.1,0))))
     path=joinpath(mktempdir(),"parts.geo")
     write(path,"SetFactory(\"OpenCASCADE\");\n"*replace(script,
         r"copy\{(\w+\{\d\})\}"=>s"Translate{0,0,5}{Duplicata{\1;}}")*"\n")

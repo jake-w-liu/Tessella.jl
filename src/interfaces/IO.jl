@@ -9690,8 +9690,10 @@ end
 
 # `Extrude { ListOfShapes }` alone is a complete `}`-terminated statement
 # (boundary-layer form) but stays open for the `Using Wire {expr}` pipe
-# suffix — the splitters hold the emit until the next token decides.
+# suffix — the splitters hold the emit until the next token decides. Blanks may
+# stand before it, after another statement on the line.
 function _geo_extrude_pipe_candidate(stmt::AbstractString)
+    stmt=String(lstrip(stmt))
     match(r"^Extrude\b",stmt)===nothing && return false
     grp=_geo_brace_group(String(strip(stmt[nextind(stmt,firstindex(stmt),
                                                   7):end])))
@@ -9753,6 +9755,7 @@ end
 # brace group after `Extrude` (`_geo_extrude_pipe_candidate` guarantees it
 # is the shape-list group and nothing follows it yet).
 function _geo_extrude_pending_params(stmt::AbstractString)
+    stmt=String(lstrip(stmt))
     rest=String(strip(stmt[nextind(stmt,firstindex(stmt),7):end]))
     grp=_geo_brace_group(rest)
     grp===nothing && return false

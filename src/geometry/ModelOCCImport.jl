@@ -522,7 +522,7 @@ function _occ_import_project_pcurve(m,kernel,face_g,eid,hint,rev,caller)
     for k in 0:ns-1
         i=rev ? ns-k : k+1
         t=rev ? t1-(t1-t0)*k/(ns-1) : t0+(t1-t0)*k/(ns-1)
-        P=_pipe_edge_point(m,g,etag,t)
+        P=_model_occ_edge_point(m,g,etag,t,caller)
         uv=_occ_import_project_hinted(face_g,P,prev)
         uv===nothing && throw(ArgumentError(
             "$caller: Curve[$etag] does not project onto the surface"))

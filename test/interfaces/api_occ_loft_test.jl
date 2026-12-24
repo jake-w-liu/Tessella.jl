@@ -231,6 +231,7 @@ turned(degrees, x) = (occ.add_disk(1, 0, 0, 0.2, 0.2; zAxis=[0, 1, 0], xAxis=[x,
         ("a circular wire along a line", () -> (circle(0.5, 0), segment((0, 0, 0), (0, 0, 1))), [5, 5, 1, 0], (1, 0), π, 1e-12),
         ("a circle along a line", () -> ((1, occ.add_circle(0, 0, 0, 0.5)), segment((0, 0, 0), (0, 0, 1))), [5, 5, 1, 0], (1, 0), π, 1e-12),
         ("a disk along a line", () -> ((2, occ.add_disk(0, 0, 0, 0.5, 0.5)), segment((0, 0, 0), (0, 0, 1))), [5, 5, 4, 1], (3, 1), π / 4, 1e-12),
+        ("a ring upwards", () -> ((2, occ.add_plane_surface([circle(1, 0), circle(0.5, 0)])), segment((0, 0, 0), (0, 0, 1))), [8, 9, 5, 1], (6, 1), 3π / 4, 1e-12),
         # past 180° a pipe came out inside-out
         ("a disk along 270°", () -> (((s, w) = turned(270, 1)); ((2, s), w)), nothing, (3, 1), 0.06π^2, 1e-5),
         ("a disk along 270°, seam inside", () -> (((s, w) = turned(270, -1)); ((2, s), w)), nothing, (3, 1), 0.06π^2, 1e-5),
@@ -245,24 +246,48 @@ turned(degrees, x) = (occ.add_disk(1, 0, 0, 0.2, 0.2; zAxis=[0, 1, 0], xAxis=[x,
     @test occ.get_max_tag.((-1, -2)) == before .+ new
     if endswith(name, "line")
         d == 3 && @test center(d, t) ≈ [0, 0, 0.5] atol = 1e-9
-        box = [-0.5, -0.5, 0, 0.5, 0.5, 1]                 # the wall is a cylinder
+        box = [-0.5, -0.5, 0, 0.5, 0.5, 1] .+ 1e-7 .* [-1, -1, -1, 1, 1, 1]     # Gmsh's, as its type of the wall
         @test collect(occ.get_bounding_box(d, t)) ≈ box atol = 1e-12
         occ.synchronize()
         @test collect(A.model.get_bounding_box(d, t)) ≈ box atol = 1e-12
-        @test "Cylinder" in [A.model.get_type(2, f) for (_, f) in A.model.get_entities(2)]
+        @test "Unknown" in [A.model.get_type(2, f) for (_, f) in A.model.get_entities(2)]
     end
 end
 
 @testset "errors of pipes" begin
     fresh()
     w = segment((0, 0, 0), (0, 0, 1)); c = circle(0.5, 0)
-    annulus = occ.add_plane_surface([circle(1, 0), c])     # Gmsh sweeps 3π/4; the hole was filled
+    square = occ.add_rectangle(-0.5, -0.5, 0, 1, 1)
+    corner = (p = [point(x...) for x in ((0, 0, 0), (0, 0, 1), (1, 1, 1))]; occ.add_wire([occ.add_line(p[1], p[2]), occ.add_line(p[2], p[3])]))
     occ.add_cylinder(9, 0, 0, 0, 0, 1, 0.5); occ.synchronize()
     lateral = only(t for (_, t) in A.model.get_entities(2) if A.model.get_type(2, t) == "Cylinder")
     for (message, profile, spine) in (("unknown", 99999, w), ("unknown", c, 99999), ("unknown", (2, 99999), w),
-            ("unknown", (1, 999), w), ("dimension", (0, 1), w), (ArgumentError, (2, annulus), w),
+            ("unknown", (1, 999), w), ("dimension", (0, 1), w), ("stays in the face", (2, square), corner),
             (ArgumentError, (2, lateral), segment((9, 0, 0), (11, 0, 0))))     # fails after transporting the sections
         unchanged(message, () -> occ.add_pipe(profile, spine))
+    end
+end
+
+# How the section turns along a curve, `Geometry.PipeDefaultTrihedron` or the argument:
+# the corner is Gmsh's. As the spine passes the middle of the section, the volume is the
+# area times the length times the cosine of the angle that the two keep.
+@testset "trihedron $name of a pipe" for (name, corner) in (
+        ("DiscreteTrihedron", [0.215369881318, 1.10789507778, 1.9133995838]),
+        ("Frenet", [0.0714422428539, 1.48174676463, 1.82100039578]),
+        ("bogus", [0.215369881318, 1.10789507778, 1.9133995838]))
+    for by_option in (false, true)
+        fresh(); A.logger.start(); said = length(A.logger.get())
+        by_option && A.option_string("Geometry.PipeDefaultTrihedron", name)
+        f = occ.add_rectangle(-0.2, -0.1, 0, 0.4, 0.2)
+        s = occ.add_spline([point(x...) for x in ((0, 0, 0), (0, 0, 0.5), (0.5, 0.2, 1), (0.8, 0.9, 1.2), (0.2, 1.3, 1.8))])
+        options = by_option ? (;) : (; trihedron=name)
+        (_, v), = occ.add_pipe([(2, f)], occ.add_wire([s]); options...)
+        occ.synchronize()
+        along = A.model.get_derivative(1, s, [0.0])
+        @test mass(3, v) ≈ 0.08 * mass(1, s) * along[3] / sqrt(sum(abs2, along)) rtol = 2e-5
+        @test minimum(maximum(abs, A.model.get_value(0, t, Float64[]) - corner) for (_, t) in A.model.get_entities(0)) < 1e-10
+        @test (name == "bogus") == any(contains("Unknown trihedron mode"), A.logger.get()[said+1:end])
+        A.option_string("Geometry.PipeDefaultTrihedron", "DiscreteTrihedron")
     end
 end
 
