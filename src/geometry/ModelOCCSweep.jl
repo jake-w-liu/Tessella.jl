@@ -135,7 +135,7 @@ end
 # The circle or circular arc of an edge record, nothing for other curves. addDisk
 # bounds its disk by an ellipse of equal radii, which Gmsh 4.15.2 types Ellipse.
 _model_occ_as_circle(g)=g.occ===:circle ? g :
-    g.occ===:ellipse && abs(g.rx-g.ry)<=_OCC_CONFUSION*g.rx ?
+    g.occ===:ellipse && abs(g.rx-g.ry)<=_OCC_ANGULAR*g.rx ?
     (occ=:circle,center=g.center,n=g.n,X=g.X,Y=g.Y,r=g.rx,t0=g.t0,t1=g.t1,
      native_type="Ellipse") : nothing
 
@@ -1105,7 +1105,7 @@ end
 # [0,2π) on a torus and lies in [-π/2,π/2] on a sphere.
 function _model_occ_revol_surface(g,p,n,a,caller)
     circle=_model_occ_as_circle(g)
-    if circle!==nothing && circle!==g
+    if circle!==nothing && haskey(circle,:native_type)
         # addDisk's circle sweeps what Gmsh 4.15.2 types a Surface of
         # Revolution; the record is the exact sphere or torus
         kind,surface,offset=_model_occ_revol_surface(
