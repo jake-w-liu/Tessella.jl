@@ -241,6 +241,11 @@ end
     fresh(); unit_box(); occ.synchronize()             # plane faces have none
     A.option("Mesh.MeshSizeFromCurvature", 16); A.option("Mesh.MeshSizeMax", 10); A.mesh.generate(1)
     @test allequal(length(A.mesh.get_elements(1, c)[2][1]) for c in 1:12)
+    # a spline that leaves the axis of its surface of revolution
+    fresh(); occ.add_spline([occ.add_point(sinh(u), 2cosh(u), 0) for u in range(0, 1, length=20)])
+    occ.revolve([(1, 1)], 0, 0, 0, 0, 1, 0, 2pi); occ.synchronize()
+    A.option("Mesh.MeshSizeFromCurvature", 20); A.mesh.generate(1)
+    @test sort(A.mesh.get_nodes(1, 1, false, true)[3]) ≈ [0.1483, 0.3123, 0.5037, 0.7326, 1.0073, 1.3274] atol = 1e-4
 end
 
 # A volume is filled from its faces by Delaunay insertion.
