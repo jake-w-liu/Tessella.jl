@@ -44,7 +44,7 @@ using ..Recombine: recombine_triangles, _recombine_triangles
 using ..Elements: ElementBlock, msh_family, msh_dimension, msh_spec, NodeParameter, NodeParameterColumn
 using ..Model: GeoModel, add_point!, add_line!, add_curve_loop!, add_plane_surface!
 using ..Mesh3D: _gopt_gamma
-import ..MeshTypes, ..Mesh3D
+import ..MeshTypes, ..Mesh3D, ..Recombine
 using ..Model: add_bezier_surface!, add_bspline_surface!
 using ..Model: add_surface_loop!, add_volume!
 using ..Model: add_box!, add_cylinder!, add_sphere!, add_cone!, boolean_volumes!
@@ -344,6 +344,7 @@ function _set_model_options!(model,options=OPTIONS)
     settings.first_node_tag=Int(options["Mesh.FirstNodeTag"])
     settings.first_element_tag=Int(options["Mesh.FirstElementTag"])
     settings.save_without_orphans=!iszero(options["Mesh.SaveWithoutOrphans"])
+    foreach(name->IO._set_model_rule!(settings.rules,name,options[name]),keys(IO._MODEL_RULES))
     return nothing
 end
 
@@ -2299,85 +2300,59 @@ function _api_remap_support_entities(class,mesh,primary_map=nothing)
     !edges_unbuilt && isempty(class.edge_entities) && isempty(class.face_entities) &&
         isempty(class.quad_entities) &&
         return class.edge_entities,class.face_entities,class.quad_entities
-    face_keys=Set{NTuple{3,Int32}}()
-    quad_keys=Set{NTuple{4,Int32}}()
-    face_capacity=0;quad_capacity=0
-    for (msh,cells,_) in _cache_native_blocks(mesh)
-        family=msh_family(msh)
-        face_capacity+=length(_api_support_faces(family))*size(cells,2)
-        quad_capacity+=length(_api_support_quads(family))*size(cells,2)
-    end
-    sizehint!(face_keys,face_capacity)
-    sizehint!(quad_keys,quad_capacity)
-    for (msh,cells,_) in _cache_native_blocks(mesh)
-        family=msh_family(msh)
-        for column in axes(cells,2)
-            for (i,j,k) in _api_support_faces(family)
-                push!(face_keys,_api_support_face(cells[i,column],cells[j,column],cells[k,column]))
-            end
-            for (i,j,k,l) in _api_support_quads(family)
-                push!(quad_keys,_api_support_quad(cells[i,column],cells[j,column],cells[k,column],cells[l,column]))
-            end
-        end
-    end
-    faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
-    quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
-    sizehint!(faces,min(length(face_keys),length(class.face_entities)))
-    sizehint!(quads,min(length(quad_keys),length(class.quad_entities)))
     # An edge table not yet built stays unbuilt: its remap runs when it is read.
     edges=edges_unbuilt ?
         _LazySupportTable(_RemapEdgeBuild(class.edge_entities,mesh,primary_map)) :
         _api_remap_edge_supports(class.edge_entities,mesh,primary_map)
-    for (key,owner) in class.face_entities
-        a,b,c=primary_map===nothing ? key :
-            (primary_map[key[1]],primary_map[key[2]],primary_map[key[3]])
-        (a==0 || b==0 || c==0 || a==b || a==c || b==c) && continue
-        mapped=_api_support_face(Int32(a),Int32(b),Int32(c))
-        mapped in face_keys || continue
-        _api_support_insert!(faces,face_conflicts,mapped,owner)
-    end
-    for (key,owner) in class.quad_entities
-        a,b,c,d=primary_map===nothing ? key :
-            (primary_map[key[1]],primary_map[key[2]],primary_map[key[3]],primary_map[key[4]])
-        (a==0 || b==0 || c==0 || d==0) && continue
-        mapped=_api_support_quad(Int32(a),Int32(b),Int32(c),Int32(d))
-        (mapped[1]==mapped[2] || mapped[2]==mapped[3] || mapped[3]==mapped[4]) && continue
-        mapped in quad_keys || continue
-        _api_support_insert!(quads,quad_conflicts,mapped,owner)
-    end
+    faces,face_conflicts=_api_remap_supports(class.face_entities,mesh,primary_map,_api_support_faces,_api_support_face)
+    quads,quad_conflicts=_api_remap_supports(class.quad_entities,mesh,primary_map,_api_support_quads,_api_support_quad)
     _api_check_support_conflicts(Set{NTuple{2,Int32}}(),face_conflicts,quad_conflicts)
     return edges,faces,quads
 end
 
-# The edge part of `_api_remap_support_entities`.
-function _api_remap_edge_supports(table,mesh,primary_map)
-    edge_keys=Set{NTuple{2,Int32}}()
-    edge_capacity=0
-    for (msh,cells,_) in _cache_native_blocks(mesh)
-        edge_capacity+=length(_api_support_edges(msh_family(msh)))*size(cells,2)
+# The supports of `table` on the new rows of their nodes, as far as a cell of the
+# mesh has them. Only cells with all nodes of a side on supports are looked up:
+# those of the boundary, not of the inside.
+function _api_remap_supports(table::Dict{NTuple{N,Int32},Tuple{Int,Int32}},mesh,primary_map,
+                             sides::S,canonical::C) where {N,S,C}
+    moved=Tuple{NTuple{N,Int32},Tuple{Int,Int32}}[];sizehint!(moved,length(table))
+    on_support=falses(nnodes(mesh))
+    for (key,owner) in table
+        rows=primary_map===nothing ? key : map(node->Int32(primary_map[node]),key)
+        any(==(0),rows) && continue
+        side=canonical(rows...)
+        allunique(side) || continue
+        push!(moved,(side,owner))
+        foreach(row->on_support[row]=true,side)
     end
-    sizehint!(edge_keys,edge_capacity)
-    for (msh,cells,_) in _cache_native_blocks(mesh)
-        family=msh_family(msh)
-        for column in axes(cells,2)
-            for (i,j) in _api_support_edges(family)
-                push!(edge_keys,minmax(cells[i+1,column],cells[j+1,column]))
-            end
+    wanted=Set{NTuple{N,Int32}}(first.(moved));present=Set{NTuple{N,Int32}}()
+    if !isempty(wanted)
+        for (msh,cells,_) in _cache_native_blocks(mesh)
+            _api_supports_present!(present,wanted,on_support,cells,sides(msh_family(msh)),canonical)
         end
     end
-    edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    sizehint!(edges,min(length(edge_keys),length(table)))
-    for (key,owner) in table
-        a,b=primary_map===nothing ? key : (primary_map[key[1]],primary_map[key[2]])
-        (a==0 || b==0 || a==b) && continue
-        mapped=minmax(Int32(a),Int32(b))
-        mapped in edge_keys || continue
-        _api_support_insert!(edges,edge_conflicts,mapped,owner)
+    result=Dict{NTuple{N,Int32},Tuple{Int,Int32}}();conflicts=Set{NTuple{N,Int32}}()
+    sizehint!(result,length(present))
+    for (side,owner) in moved
+        side in present && _api_support_insert!(result,conflicts,side,owner)
     end
-    _api_check_support_conflicts(edge_conflicts,(),())
+    return result,conflicts
+end
+function _api_supports_present!(present,wanted,on_support,cells,sides,canonical::C) where {C}
+    for column in axes(cells,2),slots in sides
+        nodes=map(slot->cells[slot,column],slots)
+        all(node->on_support[node],nodes) || continue
+        side=canonical(nodes...)
+        side in wanted && push!(present,side)
+    end
+    return present
+end
+
+# The edge part of `_api_remap_support_entities`.
+function _api_remap_edge_supports(table,mesh,primary_map)
+    edges,conflicts=_api_remap_supports(table isa _LazySupportTable ? _support_table(table) : table,
+        mesh,primary_map,family->map(((i,j),)->(i+1,j+1),_api_support_edges(family)),minmax)
+    _api_check_support_conflicts(conflicts,(),())
     return edges
 end
 
@@ -3030,8 +3005,9 @@ function _generate_native_lookup_live(dim::Integer)
                 generation_meshing=_generation_meshing_options(order)))::NamedTuple
             Base.inferencebarrier(_higher_capture_dim01_authority!)(plan)
             reconciled=(_dim01_plan_records_reconciled(plan) &&
-                !_high_order_optimize_relocation())::Bool
-            plan=(Base.inferencebarrier(_high_order_optimize_plan!)(plan,caller))::NamedTuple
+                !_high_order_optimize_relocation() &&
+                iszero(OPTIONS["Mesh.HighOrderPeriodic"]))::Bool
+            plan=(Base.inferencebarrier(_high_order_finish_plan!)(plan,caller))::NamedTuple
             (Base.inferencebarrier(_commit_tagged_plan_locked!)(plan;preserve_visibility=true,keep_numbering=false,
                                        element_tag_map=plan.visibility_tag_map,
                                        reconcile_records=!reconciled))::Nothing
@@ -3078,8 +3054,9 @@ function _generate_native_lookup_live(dim::Integer)
             initial_max_node_tag=NODE_TAG_MAX[],initial_max_element_tag=ELEMENT_TAG_MAX[],
             preserve_geometry))::NamedTuple
         reconciled=(_dim01_plan_records_reconciled(plan) &&
-            !_high_order_optimize_relocation())::Bool
-        plan=(Base.inferencebarrier(_high_order_optimize_plan!)(plan,caller))::NamedTuple
+            !_high_order_optimize_relocation() &&
+                iszero(OPTIONS["Mesh.HighOrderPeriodic"]))::Bool
+        plan=(Base.inferencebarrier(_high_order_finish_plan!)(plan,caller))::NamedTuple
         (Base.inferencebarrier(_commit_tagged_plan_locked!)(plan;preserve_visibility=true,keep_numbering=false,
             element_tag_map=plan.visibility_tag_map,reconcile_records=!reconciled))::Nothing
         for (kind,message) in get(plan,:native_recombine_events,())
@@ -4122,17 +4099,12 @@ function _mesh_barycenters(mesh::Union{Mesh,MixedMesh,P2TriMesh,P2Mesh},cells::A
     return result
 end
 
-function _mesh_pattern_nodes(cells::AbstractMatrix{Int32},patterns)
+function _mesh_pattern_nodes(nodes::Vector{UInt64},width::Int,patterns)
     isempty(patterns) && return UInt64[]
-    pattern_width=length(first(patterns))
-    per_element=Base.checked_mul(length(patterns),pattern_width)
-    count=Base.checked_mul(size(cells,2),per_element)
-    result=Vector{UInt64}(undef,count)
-    cursor=0
-    @inbounds for cell in axes(cells,2),pattern in patterns,
-                  local_node in pattern
-        cursor+=1
-        result[cursor]=UInt64(cells[local_node,cell])
+    result=Vector{UInt64}(undef,(length(nodes)÷width)*sum(length,patterns))
+    position=0
+    @inbounds for first in 0:width:length(nodes)-1, pattern in patterns, place in pattern
+        result[position+=1]=nodes[first+place]
     end
     return result
 end
@@ -5049,9 +5021,19 @@ function _get_nodes_locked(model,dimension::Int,entity::Int,boundary::Bool,
                 end
             end
             # Gmsh never returns parameters on the aggregate (-1,-1) query.
+            count=length(node_tags)
+            owners=class===nothing || count!=length(class.node_entities) ? Tuple{Int,Int32}[] :
+                copy(class.node_entities)
             for (edim,etag,record) in _discrete_mesh_records(model)
                 _append_record_nodes!(
                     node_tags,coordinates,parameters,record,false)
+                append!(owners,Iterators.repeated((edim,Int32(etag)),length(record.node_tags)))
+            end
+            if 0<count<length(node_tags)==length(owners)
+                # nodes that records hold beside the mesh go to those of their entity
+                turn=sortperm(owners;alg=MergeSort)
+                node_tags=node_tags[turn]
+                coordinates=vec(reshape(coordinates,3,:)[:,turn])
             end
             return node_tags,coordinates,parameters
         end
@@ -5117,7 +5099,7 @@ function _get_nodes_locked(model,dimension::Int,entity::Int,boundary::Bool,
                                  include_boundary=boundary)
             return node_tags,coordinates,parameters
         end
-        # All entities of `dimension`: classified entities first, then records.
+        # All entities of `dimension`, each with the nodes that records hold beside the mesh.
         class=nothing
         node_tags=UInt64[]
         coordinates=Float64[]
@@ -5132,14 +5114,21 @@ function _get_nodes_locked(model,dimension::Int,entity::Int,boundary::Bool,
             end
             return node_tags,coordinates,parameters
         end
+        meshed=Int32[]
         if cached!==nothing
             class=_cached_classification_locked(cached)
             class===nothing && throw(ArgumentError(
                 "$caller: dimension-specific nodes require mesh " *
                 "classification metadata; use dim=-1 for all cached nodes"))
             index=_entity_node_index(class)
-            for entity_tag in _mesh_classified_entities(class,dimension;node_index=index)
-                group=_mesh_entity_node_positions(class,(dimension,entity_tag);node_index=index)
+            meshed=_mesh_classified_entities(class,dimension;node_index=index)
+        end
+        records=Dict(Int(etag)=>record for (edim,etag,record) in
+            _discrete_mesh_records(model;dim=dimension) if edim==dimension)
+        classified=isempty(records) ? nothing : Set{Int}(meshed)
+        for entity_tag in (isempty(records) ? meshed : sort!(collect(union(classified,keys(records)))))
+            if classified===nothing || entity_tag in classified
+                group=_mesh_entity_node_positions(class,(dimension,Int32(entity_tag));node_index=index)
                 nt,co=_mesh_nodes_payload(cached,group)
                 append!(node_tags,nt)
                 append!(coordinates,co)
@@ -5148,18 +5137,10 @@ function _get_nodes_locked(model,dimension::Int,entity::Int,boundary::Bool,
                 _append_p2_midnodes!(node_tags,coordinates,parameters,
                                      model,cached,dimension,
                                      Int(entity_tag),parametric;
-                                     include_boundary=boundary)
+                                     include_boundary=false)
             end
-        end
-        for (edim,etag,record) in _discrete_mesh_records(model;dim=dimension)
-            edim==dimension || continue
-            _append_record_nodes!(
-                node_tags,coordinates,parameters,record,parametric;query_dim=dimension)
-            if boundary
-                haskey(model.discrete,(edim,etag)) ?
-                    _append_record_boundary_nodes!(node_tags,coordinates,parameters,model,dimension,etag,parametric) :
-                    _append_native_boundary_nodes!(node_tags,coordinates,parameters,model,cached,dimension,etag,parametric)
-            end
+            haskey(records,entity_tag) && _append_record_nodes!(
+                node_tags,coordinates,parameters,records[entity_tag],parametric;query_dim=dimension)
         end
         return node_tags,coordinates,parameters
     end
@@ -5548,8 +5529,28 @@ function _record_elements_of_type(m::GeoModel,msh::Int32,tag::Int)
     return element_tags,node_tags
 end
 
-function _get_elements_by_type(element_type,tag=-1,task=0,num_tasks=1)
-    caller="API.mesh.get_elements_by_type"
+_get_elements_by_type(element_type,tag=-1,task=0,num_tasks=1)=
+    _elements_by_type(element_type,tag,task,num_tasks,"API.mesh.get_elements_by_type")
+
+# The mesh with all elements of a type and the columns of those that a query of
+# `entity` lists (all, entity by entity, for a negative tag), when records hold
+# some of them beside the cached mesh. Nothing otherwise.
+function _joined_type_cells(model,msh::Int32,entity::Int,caller)
+    LAST_MESH[]===nothing && return nothing
+    dimension=msh_dimension(msh)
+    any(_discrete_mesh_records(model;dim=dimension)) do (_,tag,record)
+        (entity<0 || tag==entity) && msh in record.element_types
+    end || return nothing
+    mesh,class=_mesh_query_pair_locked(caller)
+    for (kind,_,offset,cells,owners) in _cache_catalog(mesh,class)
+        kind==msh || continue
+        columns=entity<0 ? collect(axes(cells,2)) : findall(==(Int32(entity)),owners)
+        return (;mesh,public=class.public_tags,offset,cells,columns)
+    end
+    return nothing
+end
+
+function _elements_by_type(element_type,tag,task,num_tasks,caller)
     return _read_session(;moves=true) do
         model=_model_locked()
         entity=_mesh_query_integer(tag,caller,"tag")
@@ -5569,6 +5570,12 @@ function _get_elements_by_type(element_type,tag=-1,task=0,num_tasks=1)
             end
             found || throw(ArgumentError(
                 "$caller: unknown entity tag $entity"))
+        end
+        joined=_joined_type_cells(model,msh32,entity,caller)
+        if joined!==nothing
+            columns=joined.columns[_mesh_task_range(length(joined.columns),task_index,task_count)]
+            return _cache_element_tags(joined.public,joined.offset .+ columns),
+                _cache_node_tags(joined.public,vec(@view joined.cells[:,columns]))
         end
         # Cache columns stay virtual until the task slice is known so a
         # partition only materializes its own share of the data.
@@ -5751,6 +5758,19 @@ function _get_nodes_by_element_type(element_type,tag=-1,
         node_tags=UInt64[]
         coordinates=Float64[]
         parameters=Float64[]
+        family=msh_spec(msh32).family
+        if entity<0 && cached!==nothing && any(_discrete_mesh_records(model)) do (_,_,record)
+                any(kind->msh_spec(kind).family==family,record.element_types)
+            end
+            mesh,joined=_mesh_query_pair_locked(caller)
+            for (kind,_,_,nodes,_) in _cache_catalog(mesh,joined)
+                msh_spec(kind).family==family || continue
+                append!(node_tags,_cache_node_tags(joined.public_tags,vec(nodes)))
+                append!(coordinates,vec(@view mesh.coords[:,vec(nodes)]))
+                parametric && _mesh_append_stored_parameters!(parameters,joined,nodes)
+            end
+            return node_tags,coordinates,parameters
+        end
         if cached!==nothing
             # Gmsh selects the parent element family here, independently of
             # the requested order, and emits every actual interpolation node.
@@ -5858,20 +5878,6 @@ function _mesh_append_stored_parameters!(parameters::Vector{Float64},class,nodes
     return parameters
 end
 
-# Node-tag lists of record elements of type `msh` on entity `tag` (all records
-# when `tag` is negative).
-function _record_cells_of_type(m::GeoModel,msh::Int32,tag::Int)
-    cells=Vector{UInt64}[]
-    edim_filter=tag<0 ? -1 : Int(msh_spec(msh).dim)
-    for (edim,etag,record) in _discrete_mesh_records(m)
-        (tag<0 || (etag==tag && edim==edim_filter)) || continue
-        for i in eachindex(record.element_tags)
-            record.element_types[i]==msh && push!(cells,record.element_nodes[i])
-        end
-    end
-    return cells
-end
-
 function _get_barycenters(element_type,tag,fast,primary,task=0,num_tasks=1)
     caller="API.mesh.get_barycenters"
     return _read_session() do
@@ -5901,7 +5907,11 @@ function _get_barycenters(element_type,tag,fast,primary,task=0,num_tasks=1)
         cells=nothing
         columns=nothing
         ncache=0
-        if cached!==nothing
+        joined=_joined_type_cells(model,msh32,entity,caller)
+        if joined!==nothing
+            query_mesh,cells,columns=joined.mesh,joined.cells,joined.columns
+            ncache=length(columns)
+        elseif cached!==nothing
             query_mesh,_,block,positions=_published_mesh_query_type_block(
                 cached,element_type,tag,caller)
             if block!==nothing
@@ -5913,6 +5923,7 @@ function _get_barycenters(element_type,tag,fast,primary,task=0,num_tasks=1)
         record_dim=entity<0 ? -1 : Int(msh_spec(msh).dim)
         record_count=0
         for (edim,etag,record) in _discrete_mesh_records(model)
+            joined===nothing || break
             (entity<0 || (etag==entity && edim==record_dim)) || continue
             record_count+=count(==(msh32),record.element_types)
         end
@@ -5969,109 +5980,30 @@ function _get_barycenters(element_type,tag,fast,primary,task=0,num_tasks=1)
     end
 end
 
-# `patterns` applied to record-element node-tag lists — the record equivalent
-# of `_mesh_pattern_nodes`.
-function _record_pattern_nodes(cells::Vector{Vector{UInt64}},patterns)
-    isempty(patterns) && return UInt64[]
-    result=UInt64[]
-    for cell in cells,pattern in patterns,local_node in pattern
-        push!(result,UInt64(cell[local_node]))
+# The nodes of the edges or faces of the elements that `_elements_by_type` lists.
+# `patterns` has the places of the nodes of each edge or face in an element.
+function _get_element_side_nodes(patterns_of,element_type,tag,primary,task,num_tasks,caller)
+    return _read_session(;moves=true) do
+        _mesh_query_bool(primary,caller,"primary")
+        _,nodes=_elements_by_type(element_type,tag,task,num_tasks,caller)
+        return _mesh_pattern_nodes(nodes,Int(msh_spec(Int(element_type)).nnodes),patterns_of())
     end
-    return result
 end
 
-function _get_element_edge_nodes(element_type,tag=-1,primary=false,
-                                 task=0,num_tasks=1)
+function _get_element_edge_nodes(element_type,tag=-1,primary=false,task=0,num_tasks=1)
     caller="API.mesh.get_element_edge_nodes"
-    return _read_session(;moves=true) do
-        model=_model_locked()
-        entity=_mesh_query_integer(tag,caller,"tag")
-        msh=_mesh_query_integer(element_type,caller,"element_type")
-        msh32=try Int32(msh) catch err
-            err isa InterruptException && rethrow()
-            throw(ArgumentError(
-                "$caller: element_type exceeds the Int32 range"))
-        end
-        _mesh_query_bool(primary,caller,"primary")
-        task_index,task_count=_mesh_query_tasks(task,num_tasks,caller)
-        patterns=_mesh_query_edge_patterns(msh,primary,caller)
-        cached=LAST_MESH[]
-        cache_columns=0:-1
-        cells=nothing
-        if cached!==nothing
-            _,_,block,positions=_published_mesh_query_type_block(
-                cached,element_type,tag,caller)
-            if block!==nothing
-                _,cells=block
-                cache_columns=_mesh_selected_columns(cells,positions)
-            end
-        end
-        record_cells=_record_cells_of_type(model,msh32,entity)
-        count=length(cache_columns)+length(record_cells)
-        isempty(patterns) && return UInt64[]
-        selected=_mesh_task_range(count,task_index,task_count)
-        isempty(selected) && return UInt64[]
-        output=UInt64[]
-        cache_count=length(cache_columns)
-        cache_selected=selected[1]:min(selected[end],cache_count)
-        if !isempty(cache_selected) && cache_selected[1]<=cache_count
-            append!(output,_cache_node_tags(_mesh_public_tags(cached),_mesh_pattern_nodes(
-                @view(cells[:,cache_columns[cache_selected]]),patterns)))
-        end
-        record_first=max(selected[1],cache_count+1)
-        record_first<=selected[end] && append!(output,_record_pattern_nodes(
-            record_cells[record_first-cache_count:selected[end]-cache_count],
-            patterns))
-        return output
+    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do
+        _mesh_query_edge_patterns(Int(element_type),primary,caller)
     end
 end
 
-function _get_element_face_nodes(element_type,face_type,tag=-1,primary=false,
-                                 task=0,num_tasks=1)
+function _get_element_face_nodes(element_type,face_type,tag=-1,primary=false,task=0,num_tasks=1)
     caller="API.mesh.get_element_face_nodes"
-    return _read_session(;moves=true) do
-        model=_model_locked()
-        entity=_mesh_query_integer(tag,caller,"tag")
-        msh=_mesh_query_integer(element_type,caller,"element_type")
-        msh32=try Int32(msh) catch err
-            err isa InterruptException && rethrow()
-            throw(ArgumentError(
-                "$caller: element_type exceeds the Int32 range"))
-        end
-        face=_mesh_query_integer(face_type,caller,"face_type")
-        face in (3,4) || throw(ArgumentError(
-            "$caller: face_type must be 3 (triangle) or 4 (quadrangle)"))
-        _mesh_query_bool(primary,caller,"primary")
-        task_index,task_count=_mesh_query_tasks(task,num_tasks,caller)
-        patterns=_mesh_query_face_patterns(msh,face,primary,caller)
-        cached=LAST_MESH[]
-        cache_columns=0:-1
-        cells=nothing
-        if cached!==nothing
-            _,_,block,positions=_published_mesh_query_type_block(
-                cached,element_type,tag,caller)
-            if block!==nothing
-                _,cells=block
-                cache_columns=_mesh_selected_columns(cells,positions)
-            end
-        end
-        record_cells=_record_cells_of_type(model,msh32,entity)
-        count=length(cache_columns)+length(record_cells)
-        isempty(patterns) && return UInt64[]
-        selected=_mesh_task_range(count,task_index,task_count)
-        isempty(selected) && return UInt64[]
-        output=UInt64[]
-        cache_count=length(cache_columns)
-        cache_selected=selected[1]:min(selected[end],cache_count)
-        if !isempty(cache_selected) && cache_selected[1]<=cache_count
-            append!(output,_cache_node_tags(_mesh_public_tags(cached),_mesh_pattern_nodes(
-                @view(cells[:,cache_columns[cache_selected]]),patterns)))
-        end
-        record_first=max(selected[1],cache_count+1)
-        record_first<=selected[end] && append!(output,_record_pattern_nodes(
-            record_cells[record_first-cache_count:selected[end]-cache_count],
-            patterns))
-        return output
+    face=_mesh_query_integer(face_type,caller,"face_type")
+    face in (3,4) || throw(ArgumentError(
+        "$caller: face_type must be 3 (triangle) or 4 (quadrangle)"))
+    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do
+        _mesh_query_face_patterns(Int(element_type),face,primary,caller)
     end
 end
 
@@ -8182,6 +8114,7 @@ function _create_topology(make_simply_connected=true,export_discrete=true)
     flag1=_mesh_query_bool(make_simply_connected,caller,"make_simply_connected")
     flag2=_mesh_query_bool(export_discrete,caller,"export_discrete")
     return lock(STATE_LOCK) do
+        Model._model_has_topology(_model_locked()) && return nothing
         create_topology!(_model_locked();
                          make_simply_connected=flag1,export_discrete=flag2)
         # The records own the reorganized mesh (see _classify_surfaces).
@@ -8500,41 +8433,76 @@ function _remove_constraints(dim_tags=())
     end
 end
 
-# Reverse Cuthill-McKee over the graph of nodes sharing a selected element.
-# Components are processed from the minimum-degree unvisited node and each
-# breadth-first frontier enqueues neighbors in increasing degree order; the
-# reversed traversal assigns the new dense tags.
-function _mesh_rcm_node_order(adjacency)
-    count=length(adjacency)
-    degree=[length(neighbors) for neighbors in adjacency]
-    visited=falses(count)
-    order=Int[]
-    queue=Int[]
-    while length(order)<count
-        root=0
-        best=typemax(Int)
-        for node in 1:count
-            if !visited[node] && degree[node]<best
-                best=degree[node];root=node
-            end
+# Reverse Cuthill-McKee as in Gmsh's meshRenumber.cpp: nodes count in the order
+# in which the elements meet them, each hands on its neighbours by degree, and
+# equal degrees stay as `std::sort` leaves them.
+struct _DegreeNode
+    degree::Int32
+    node::Int32
+end
+Recombine._gmsh_pair_less(a::_DegreeNode,b::_DegreeNode)=a.degree<b.degree
+
+# `visit(add)` calls `add(cells,columns)` for the elements in order. Gives the
+# rows of the nodes met and the new number of each.
+function _mesh_rcmk_numbers(visit,node_count::Int)
+    local_number=zeros(Int32,node_count);met=Int32[];pairs=UInt64[]
+    visit((cells,columns)->_mesh_rcmk_pairs!(local_number,met,pairs,cells,columns))
+    unique!(sort!(pairs))
+    nodes=length(met);start=zeros(Int,nodes+1)
+    neighbours=Vector{_DegreeNode}(undef,length(pairs))
+    foreach(pair->start[Int(pair>>32)+1]+=1,pairs)
+    start[1]=1;cumsum!(start,start)
+    degree(node)=Int32(start[node+1]-start[node])
+    for (position,pair) in enumerate(pairs)
+        node=Int32(pair&0xffffffff);neighbours[position]=_DegreeNode(degree(node),node)
+    end
+    for node in 1:nodes
+        degree(node)>1 && Recombine._gmsh_pair_sort!(@view neighbours[start[node]:start[node+1]-1])
+    end
+    number=zeros(Int,nodes);left=nodes;queue=Int32[];head=1
+    # Every part of the graph starts at its first node of least degree.
+    starts=sort!(collect(Int32,1:nodes);by=degree,alg=Base.Sort.DEFAULT_STABLE);next=1
+    while left>0
+        if head>length(queue)
+            while number[starts[next]]!=0;next+=1;end
+            push!(queue,starts[next])
         end
-        visited[root]=true
-        push!(order,root)
-        empty!(queue);push!(queue,root)
-        head=1
-        while head<=length(queue)
-            node=queue[head];head+=1
-            pending=sort!(Int[neighbor for neighbor in adjacency[node]
-                              if !visited[neighbor]];
-                          by=neighbor->degree[neighbor])
-            for neighbor in pending
-                visited[neighbor]=true
-                push!(order,neighbor)
-                push!(queue,neighbor)
+        node=queue[head];head+=1
+        number[node]==0 || continue
+        number[node]=left;left-=1
+        foreach(position->push!(queue,neighbours[position].node),start[node]:start[node+1]-1)
+    end
+    return met,number
+end
+function _mesh_rcmk_pairs!(local_number,met,pairs,cells,columns)
+    sizehint!(pairs,length(pairs)+length(columns)*size(cells,1)*(size(cells,1)-1);shrink=false)
+    for column in columns
+        for slot in axes(cells,1)
+            node=cells[slot,column]
+            local_number[node]==0 && (push!(met,node);local_number[node]=Int32(length(met)))
+        end
+        for i in axes(cells,1),j in axes(cells,1)
+            i==j || push!(pairs,UInt64(local_number[cells[i,column]])<<32|UInt64(local_number[cells[j,column]]))
+        end
+    end
+    return nothing
+end
+
+function _mesh_rcmk_renumbering(cached,listed)
+    class=_cached_classification_locked(cached)
+    met,number=_mesh_rcmk_numbers(nnodes(cached)) do add
+        if isempty(listed)
+            # All elements but points, entity by entity.
+            catalog,keys=_entity_element_order(cached,class)
+            _entity_order_runs((block,columns)->catalog[block][2]>0 && add(catalog[block][4],columns),keys)
+        else
+            for index in listed,(_,_,offset,cells,_) in _cache_catalog(cached)
+                offset<index<=offset+size(cells,2) && add(cells,index-offset:index-offset)
             end
         end
     end
-    return reverse!(order)
+    tags=_cache_node_tags(_mesh_public_tags(cached),met);order=sortperm(tags)
+    return tags[order],UInt64.(number[order])
 end
 
 function _compute_renumbering(method="RCMK",element_tags=())
@@ -8549,13 +8517,15 @@ function _compute_renumbering(method="RCMK",element_tags=())
     return _joined_mesh_change(caller) do
         cached=_cached_mesh_locked(caller)
         _,_,total=_mesh_element_offsets(cached)
-        selected=Set{Int}()
+        listed=Int[]
         for value in element_tags
             tag=_mesh_public_element_index(cached,value,caller)
             (1<=tag<=total) || throw(ArgumentError(
                 "$caller: unknown element $tag"))
-            push!(selected,tag)
+            push!(listed,tag)
         end
+        method=="RCMK" && return _mesh_rcmk_renumbering(cached,listed)
+        selected=Set{Int}(listed)
         isempty(element_tags) &&
             (selected=Set{Int}(1:total))
         cells=Tuple{Int,Matrix{Int32}}[(offset,cells)
@@ -8595,11 +8565,8 @@ function _compute_renumbering(method="RCMK",element_tags=())
                     end
                 end
             end
-            if method=="RCMK"
-                order=_mesh_rcm_node_order(adjacency)
-            else  # "Metis": native nested dissection on the same node graph
-                order=_mesh_node_nd_order(adjacency)
-            end
+            # "Metis": native nested dissection on the node graph
+            order=_mesh_node_nd_order(adjacency)
         end
         position=Vector{Int}(undef,length(old_tags))
         for (rank,node) in enumerate(order)
@@ -8742,14 +8709,14 @@ function _set_order_native_lookup_live(order)
         if order<=2 && cached isa Mesh && class!==nothing && class.public_tags!==nothing
             model.meshing.order=previous_order
             plan=_native_set_order_labels_plan(model,cached,class,Int(order),"API.mesh.set_order")
-            plan=_high_order_optimize_plan!(plan,"API.mesh.set_order")
+            plan=_high_order_finish_plan!(plan,"API.mesh.set_order")
             _commit_renumber_labels_locked!(plan)
             return nothing
         end
         if order<=2 && cached isa MixedMesh && cached.entity_data===nothing && class!==nothing && class.public_tags!==nothing
             model.meshing.order=previous_order
             plan=_native_mixed_set_order_labels_plan(model,cached,class,Int(order),"API.mesh.set_order")
-            plan=_high_order_optimize_plan!(plan,"API.mesh.set_order")
+            plan=_high_order_finish_plan!(plan,"API.mesh.set_order")
             _commit_renumber_labels_locked!(plan)
             return nothing
         end
@@ -8764,7 +8731,7 @@ function _set_order_native_lookup_live(order)
                 linear=!iszero(OPTIONS["Mesh.SecondOrderLinear"]),
                 incomplete=!iszero(OPTIONS["Mesh.SecondOrderIncomplete"]))
             plan.model.meshing.order=Int(order)
-            plan=_high_order_optimize_plan!(plan,"API.mesh.set_order")
+            plan=_high_order_finish_plan!(plan,"API.mesh.set_order")
             _commit_tagged_plan_locked!(plan;
                                        preserve_visibility=true,
                                        element_tag_map=plan.visibility_tag_map)
@@ -9062,7 +9029,7 @@ Base.in(uid::UInt64,entries::_MeshEntries)=uid in entries.added ||
     _record_entry(Returns(false),entries.model,uid,entries.elements)!==nothing
 Base.push!(entries::_MeshEntries,uid::UInt64)=(push!(entries.added,uid);entries)
 
-function _mesh_entries_locked(model,elements::Bool,questions::Int)
+function _mesh_entries_locked(model,elements::Bool,questions::Integer)
     public=elements ? nothing : _mesh_public_tags(LAST_MESH[])
     questions<=64 && (elements || public!==nothing || LAST_MESH[]===nothing) &&
         return _MeshEntries(model,public,elements,Set{UInt64}())
@@ -9479,9 +9446,10 @@ end
 
 # Rows that are not a higher-order node: a row is higher-order when it only
 # ever occupies a non-corner slot of a cell (rows no cell references stay primary).
-function _mesh_primary_node_mask(mesh::MixedMesh)
-    corner=falses(nnodes(mesh));higher=falses(nnodes(mesh))
-    for block in mesh.blocks
+_mesh_primary_node_mask(mesh::MixedMesh)=_mesh_primary_node_mask(mesh.blocks,nnodes(mesh))
+function _mesh_primary_node_mask(blocks,count)
+    corner=falses(count);higher=falses(count)
+    for block in blocks
         block isa ElementBlock || continue
         family=msh_spec(block.msh).family
         corners=family===:pnt ? 1 : family===:lin ? 2 : family===:tri ? 3 :
@@ -11864,7 +11832,7 @@ Return `(element_tag, element_type, node_tags, u, v, w)` for the first cached
 element at a finite point, using its actual interpolation nodes and reference
 map. With `dim=-1`, the deterministic first
 match has the greatest dimension and then the smallest public tag. `strict=true`
-uses the pinned Gmsh 4.15.2 reference tolerance of `1e-6`; relaxed search widens
+uses the tolerance `Mesh.ToleranceReferenceElement`; relaxed search widens
 that tolerance by decades through `1.0` and stops at the first nonempty level.
 No match is an error.
 """

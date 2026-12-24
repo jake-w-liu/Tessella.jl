@@ -108,7 +108,6 @@ function _model_native_hybrid_component_receipt(m,region_tags,input,caller)
     all(uid->haskey(positions,uid),ids) || throw(ArgumentError(
         "$caller: connected hybrid Face incidence omits an actual current node UID"))
     coordinates=actual.coords[:,Int32[positions[uid] for uid in ids]]
-    _model_native_hybrid_vectors_certificate(m,input,faces,caller)
     constructor=_model_native_hybrid_constructor_input(input,faces,ids,coordinates,caller;
         orientation_flips=_model_orientation_flip_set(m))
     embedded=_model_native_hybrid_embedded_component_input(m,tags,input,boundaries,

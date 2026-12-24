@@ -221,7 +221,7 @@ end
         lower, upper = M._brep_curve_box(curve, lo, hi)
         @test all(all(lower .- 1e-12 .<= M._brep_curve_eval(curve, lo + k * (hi - lo) / 64) .<= upper .+ 1e-12) for k in 0:64)
     end
-    @test M._brep_curve_box((kind=:ellipse,), 0.0, 1.0) === nothing
+    @test M._brep_curve_box((kind=:unknown,), 0.0, 1.0) === nothing
 end
 
 # Each patch keeps the polynomials of the knot spans projections evaluated in,

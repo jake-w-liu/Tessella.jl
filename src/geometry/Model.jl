@@ -15,6 +15,7 @@ module Model
 import Mmap
 import ..Elements
 using ..Elements: NodeParameter, NodeParameterColumn
+using ..IO: ModelRules
 using ..DiscreteCurvature: triangle_mesh_curvatures
 import ..NURBS
 import ..BRep
@@ -563,6 +564,8 @@ mutable struct ModelMeshingAttributes
     first_node_tag::Int
     first_element_tag::Int
     save_without_orphans::Bool
+    # The options that decide what a geometry is. A script shares this record.
+    rules::ModelRules
 end
 
 ModelMeshingAttributes() = ModelMeshingAttributes(
@@ -629,7 +632,8 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}(),false,
     1,
     1,
-    false)
+    false,
+    ModelRules())
 
 Base.:(==)(a::ModelMeshingAttributes,b::ModelMeshingAttributes)=
     all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelMeshingAttributes))
@@ -9061,11 +9065,20 @@ end
 _transfinite_junctions(m::GeoModel,signed_curves)=
     Int[signed>0 ? m.curves[signed][1] : m.curves[-signed][2] for signed in signed_curves]
 
+# A curve without length, like the pole of a sphere: a transfinite surface has no side there.
+function _transfinite_skips(m::GeoModel,curve::Int)
+    curve in m.meshing.degenerated && return true
+    geometry=get(m.curve_geometry,curve,nothing)
+    return geometry!==nothing && get(geometry,:occ,nothing)===:degenerate
+end
+_transfinite_boundary(m::GeoModel,t::Int)=
+    Int[signed for signed in m.loops[only(m.surfaces[t])] if !_transfinite_skips(m,abs(signed))]
+
 # The record of a transfinite surface with its corners in walking order.
 function _transfinite_surface_spec(m::GeoModel,t::Int)
     spec=m.meshing.transfinite_surfaces[t]
     (isempty(spec.corners) || length(m.surfaces[t])!=1) && return spec
-    curves=Int[s for s in m.loops[only(m.surfaces[t])] if !(abs(s) in m.meshing.degenerated)]
+    curves=_transfinite_boundary(m,t)
     return (arrangement=spec.arrangement,
             corners=_transfinite_walk_corners(_transfinite_junctions(m,curves),spec.corners))
 end
@@ -9089,7 +9102,8 @@ function _transfinite_sides_agree(m::GeoModel,t::Int,signed_curves,cells)
                for i in eachindex(corners)]
         backward && reverse!(sides)
     end
-    length(sides)==4 && return sides[1]==sides[3] && sides[2]==sides[4]
+    length(sides)==4 && return m.meshing.rules.quasi_transfinite ||
+        sides[1]==sides[3] && sides[2]==sides[4]
     length(sides)==3 || return true
     # The collapsed corner is the first one, or the second when Gmsh chooses.
     return sides[1]==sides[3] || (isempty(corners) && sides[1]==sides[2])
@@ -9191,11 +9205,7 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
     loops=m.surfaces[t]
     length(loops)==1 || throw(ArgumentError(
         "$caller: transfinite Surface[$t] requires exactly one curve loop"))
-    # `findVertices` skips `degenerate(0)` curves entirely — a `Degenerated`
-    # boundary curve drops out of the side chain, so the surface meshes as
-    # `nboundary - ndegenerated`-sided.
-    signed_curves=[s for s in m.loops[only(loops)]
-                   if !(abs(s) in m.meshing.degenerated)]
+    signed_curves=_transfinite_boundary(m,t)
     nside=length(signed_curves)
     # Upstream `MeshTransfiniteSurface` walks the boundary vertices and cuts
     # the loop at the 3 or 4 explicit corners, so a side may chain several
@@ -9268,9 +9278,6 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
     (nside!=4 || kind in (:plane,:ruled) || occ_curved) || throw(ArgumentError(
         "$caller: transfinite Surface[$t] requires a planar or ruled " *
         "surface-filling kind"))
-    nside==3 && occ_curved && throw(ArgumentError(
-        "$caller: a three-sided transfinite grid on the curved OpenCASCADE " *
-        "Surface[$t] is not yet supported"))
     # A three-sided `Surface` (Gmsh `MSH_SURF_TRIC` — geomType RuledSurface)
     # interpolates its interior in real space (`TRAN_TRI` on the boundary
     # nodes) and projects the result back through `XYZtoUV -> point(Up,Vp)`
@@ -9563,9 +9570,11 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
                 m,signed_curves,curve_points,t,caller)
         end
         s1,s2,s3=curve_points
-        project=ruled_tri ? _transfinite_ruled_tri_project(m,t,caller) :
-            nothing
         recombined=_model_surface_recombined(m,t)
+        project=ruled_tri ? _transfinite_ruled_tri_project(m,t,caller) :
+            _model_transfinite_occ_record(m,t)===nothing ? nothing :
+            _model_transfinite_occ_triangle(m,t,signed_curves,junctions,curve_points,composite,_mesh_input,
+                isempty(spec.corners),caller)
         kernel=if m.meshing.transfinite_tri==1 && length(s1)==length(s2)==length(s3)
             # `Recombine Surface` selects the `_patch` variant, which emits
             # quadrangle blocks where the arrangement pairs base triangles.
@@ -9626,7 +9635,14 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         (interpolate=_transfinite_quad_sphere_eval(m,t,signed_curves,junctions,sphere_center,caller))
     bottom,right,top,left=curve_points
     smoothing=_transfinite_surface_smoothing(m,t)
-    kernel=if _model_surface_recombined(m,t)
+    quasi=length(bottom)!=length(top) || length(right)!=length(left)
+    quasi && !m.meshing.rules.quasi_transfinite && throw(ArgumentError(
+        "$caller: opposite sides of transfinite Surface[$t] have different numbers of nodes"))
+    kernel=if quasi
+        Transfinite._quasi_transfinite_patch(bottom,right,top,left;arrangement=spec.arrangement,
+            recombine=_model_surface_recombined(m,t),allow_warped,project_plane,interpolate,smoothing,
+            side_tags=_transfinite_side_tags(m,signed_curves,junctions,composite,caller))
+    elseif _model_surface_recombined(m,t)
         mesh_transfinite_quad_patch(bottom,right,top,left;
                                      side_tags=_transfinite_side_tags(m,signed_curves,junctions,composite,caller),
                                     arrangement=spec.arrangement,
@@ -9650,9 +9666,10 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
     (composite===nothing ? _transfinite_quad_frame_reversed(m,signed_curves,junctions,caller,t) : composite.reversed) &&
         (mesh=_reversed_surface_mesh(mesh,caller,t))
     mesh=_consume_surface_attributes(m,t,_model_orientation_canonical_occ(m,t,mesh,caller),caller)
-    L=length(bottom)-1;H=length(right)-1
-    birth_rows=Int32[i+1+j*(L+1) for i in 0:L for j in 0:H]
-    producer_parameters=_model_transfinite_ruled_parameters(interpolate,mesh,L,H,caller)
+    L=max(length(bottom),length(top))-1;H=max(length(right),length(left))-1
+    rows=quasi ? Transfinite._quasi_grid_rows(length.(curve_points)) : Base.OneTo(Int32((L+1)*(H+1)))
+    birth_rows=unique!(Int32[rows[i+1+j*(L+1)] for i in 0:L for j in 0:H])
+    producer_parameters=_model_transfinite_ruled_parameters(interpolate,mesh,L,H,rows,caller)
     return _return_surface_production && _mesh_input!==nothing ?
         _model_transfinite_surface_production(m,t,kernel,mesh,_mesh_input,
             _mesh_node_high_water,param_sizes,caller;size_field,_geometry_points,

@@ -147,7 +147,7 @@ end
 # and the in-plane major-axis inclination `incl` (0 for circles).
 function _arc_geometry(cps::Vector{NTuple{3,Float64}}, kind::Symbol,
                        stored_n::NTuple{3,Float64}, tag::Int,
-                       caller::AbstractString)
+                       caller::AbstractString, rules::ModelRules=ModelRules())
     length(cps) in (3,4) || throw(ErrorException(
         "$caller: Curve[$tag] has $(length(cps)) control points; " *
         "an arc needs 3 or 4"))
@@ -168,6 +168,10 @@ function _arc_geometry(cps::Vector{NTuple{3,Float64}}, kind::Symbol,
         end
     end
     v=_arc_norme(_arc_cross(n,u))
+    # `Geometry.OldCircle`: seen from above, an arc in a plane of constant z runs
+    # counterclockwise from its first to its last point, however far that is.
+    rules.old_circle && n[1]==0.0 && n[2]==0.0 &&
+        ((u,v,n)=((1.0,0.0,0.0),(0.0,1.0,0.0),(0.0,0.0,1.0)))
     x0=_arc_dot(raw0,u); y0=_arc_dot(raw0,v)
     x2=_arc_dot(raw2,u); y2=_arc_dot(raw2,v)
     R=sqrt(fma(x0,x0,y0*y0)); R2=sqrt(fma(x2,x2,y2*y2))
@@ -210,7 +214,8 @@ function _arc_geometry(cps::Vector{NTuple{3,Float64}}, kind::Symbol,
     A1=_angle_02pi(A1); A3=_angle_02pi(A3)
     A1>=A3 && (A3+=2π)
     span=A3-A1
-    span>1.01π && throw(ArgumentError(
+    # Gmsh checks an arc when it is made, not one that it reverses for a loop.
+    span>1.01π && tag>0 && !rules.long_arcs && throw(ArgumentError(
         "$caller: circle or ellipse arc $tag greater than Pi (angle=$span)"))
     return (center=C, u=u, v=v, n=n, t1=A1, t2=A3, f1=f1, f2=f2, incl=A4)
 end
@@ -230,7 +235,7 @@ function _arc_geometry(m::GeoModel, tag::Int, caller::AbstractString)
     end
     stored=get(m.curve_geometry, tag, nothing)
     n=stored===nothing ? (0.0,0.0,1.0) : stored.n
-    return _arc_geometry(coords, kind, n, tag, caller)
+    return _arc_geometry(coords, kind, n, tag, caller, m.meshing.rules)
 end
 
 # Gmsh's `InterpolateCurve` arc branch: θ sweeps from t1 down to t2 at u=1,
@@ -349,7 +354,7 @@ function add_circle_arc!(m::GeoModel, start, center, stop; tag::Integer=0,
     # Gmsh validates inside `EndCurve` at construction; Tessella rejects the
     # whole statement instead of storing a broken arc.
     _arc_geometry([m.points[p1],m.points[pc],m.points[p2]],
-                  :circle,n,t,caller)
+                  :circle,n,t,caller,m.meshing.rules)
     m.curves[t]=(p1,p2)
     m.curve_control_points[t]=[p1,pc,p2]
     m.curve_types[t]=:circle
@@ -380,7 +385,7 @@ function add_ellipse_arc!(m::GeoModel, start, center, major, stop;
     (haskey(m.curves,t) || haskey(m.discrete,(1,t))) && throw(ArgumentError(
         "$caller: Curve[$t] already exists"))
     _arc_geometry([m.points[p1],m.points[pc],m.points[pm],m.points[p2]],
-                  :ellipse,n,t,caller)
+                  :ellipse,n,t,caller,m.meshing.rules)
     m.curves[t]=(p1,p2)
     m.curve_control_points[t]=[p1,pc,pm,p2]
     m.curve_types[t]=:ellipse

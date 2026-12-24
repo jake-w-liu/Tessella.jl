@@ -2,15 +2,16 @@
 # the result as its explorer meets it, so the order in which a face stores its
 # edges and a solid its faces decides the tags.
 
-# The curves of an operand's face as the explorer meets them. `S.listed` holds
+# The curves of an operand's face as the explorer meets them. `S.listing` holds
 # them for operands of the OpenCASCADE kernel. Without it a solid's face lists
 # its wire's first edge and then the rest backwards, a sheet its chain.
 function _brep_listed_curves(S,f)
-    haskey(S,:listed) && haskey(S.listed,f.stag) && return S.listed[f.stag]
+    known=S.listing
+    known!==nothing && haskey(known.listed,f.stag) && return known.listed[f.stag]
     out=Int[]
     for w in f.wires
         n=length(w)
-        for q in (get(S,:sheet,false) ? (1:n) : Iterators.flatten((1:min(1,n),n:-1:2)))
+        for q in (S.sheet ? (1:n) : Iterators.flatten((1:min(1,n),n:-1:2)))
             push!(out,S.ctags[w[q][1]])
         end
     end
@@ -129,8 +130,8 @@ function _brep_face_orders(S,f,regions,arcs,cycles,tol;sections=(),joined=(),
         curve=ar.key[2]
         range=named(ar) ? (ed=S.edges[edge_of[curve]];(ed.t0,ed.t1)) : span(curve)
         range===nothing && return false
-        (haskey(S,:end_first) ? curve in S.end_first :
-            named(ar) && f.sg.occ===:plane && !get(S,:sheet,false)) || return false
+        (S.listing!==nothing ? curve in S.listing.end_first :
+            named(ar) && f.sg.occ===:plane && !S.sheet) || return false
         lo,hi=minmax(range...);a,b=minmax(ar.key[3],ar.key[4])
         reach=1e-9*max(1.0,abs(lo),abs(hi))
         return abs(a-lo)<=reach && abs(b-hi)<=reach &&

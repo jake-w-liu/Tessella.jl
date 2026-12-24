@@ -3184,7 +3184,7 @@ function _attribute_forced_parameters(m::GeoModel,t::Int,
         # A `Degenerated` curve collapses to a single edge before the
         # transfinite branch is considered (Gmsh `meshGEdge` checks
         # `degenerate(0)` first), so it overrides every other attribute.
-        curve in m.meshing.degenerated && continue
+        _transfinite_skips(m,curve) && continue
         haskey(forced,curve) && throw(ArgumentError(
             "$caller: Curve[$curve] has both periodic and transfinite " *
             "constraints"))

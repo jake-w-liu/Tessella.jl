@@ -1097,6 +1097,15 @@ function _tri_link_audit(tris::AbstractMatrix{<:Integer},v::Int32,
     return (true,"ok")
 end
 
+# Whether two triangles have the same nodes (`keys` has them, sorted). Two entities with
+# one boundary may each have a triangle on the same three nodes of it.
+function _repeats_triangle(tris,keys,owners)
+    any(keys[i]==keys[i-1] for i in 2:length(keys)) || return false
+    owners===nothing && return true
+    owned=[(_sort3(Int32(tris[1,t]),Int32(tris[2,t]),Int32(tris[3,t]))...,owners[t]) for t in axes(tris,2)]
+    return !allunique(owned)
+end
+
 # Triangle analogue of the tetrahedral vertex-link audit.  At each original vertex,
 # every incident triangle contributes one edge to its link.  A 2-manifold link is a
 # connected cycle (interior vertex) or a connected path (boundary vertex).  This
@@ -1125,9 +1134,7 @@ function _tri_topology(tris::AbstractMatrix{<:Integer},
         for v in (a,b,c);ri+=1;vertex_tris[ri]=(v,ti);end
     end
     sort!(trikeys;alg=QuickSort)
-    @inbounds for i in 2:nt
-        trikeys[i]==trikeys[i-1]&&return (false,"duplicate triangle")
-    end
+    _repeats_triangle(tris,trikeys,owners) && return (false,"duplicate triangle")
     sort!(vertex_tris;alg=QuickSort)
     endpoints=NTuple{2,Int32}[] # (link vertex, local link-edge id)
     parent=Int32[];i=1
@@ -1439,8 +1446,7 @@ function validate(m::Mesh; require_positive_tets::Bool=true,
         # Lower-dimensional cells in a volume mesh may be arbitrary physical or embedded
         # entity subsets. They still may not duplicate a canonical cell globally.
         sort!(trikeys;alg=QuickSort)
-        duplicate=!allow_duplicate_cells &&
-            any(trikeys[i]==trikeys[i-1] for i in 2:length(trikeys))
+        duplicate=!allow_duplicate_cells && _repeats_triangle(m.tris,trikeys,tri_owners)
         if duplicate
             push!(msgs,"non-manifold triangle complex: duplicate triangle")
         elseif require_manifold_tris

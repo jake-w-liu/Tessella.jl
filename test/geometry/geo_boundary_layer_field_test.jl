@@ -388,6 +388,31 @@ Mesh 2;
     end
 end
 
+# A ratio of 1 gives layers of equal height. Three times 0.1 is more than 0.3 in
+# floating point, so there are two (Gmsh 4.15.2: 16 nodes, 4 quadrangles).
+@testset "BoundaryLayer Field — layers of equal height" begin
+    options=(;ratio)->_BLF_SQUARE_HEAD*"""
+Mesh.MeshSizeMin = 0.5;
+Mesh.MeshSizeMax = 0.5;
+Field[1]=BoundaryLayer;
+Field[1].CurvesList={1};
+Field[1].PointsList={1,2};
+Field[1].Size=0.1;
+Field[1].Ratio=$ratio;
+Field[1].Thickness=0.3;
+Field[1].Quads=1;
+BoundaryLayer Field = 1;
+Mesh 2;
+"""
+    mesh=_blf_execute(options(;ratio=1)).mesh
+    @test nnodes(mesh)==16 && size(only(b.nodes for b in mesh.blocks if b.msh==3),2)==4
+    for (x,heights) in ((0.0,[0,0.1,0.2,0.6,1]),(0.5,[0,0.1,0.2,1]))
+        @test sort([p[2] for p in eachcol(mesh.coords) if abs(p[1]-x)<1e-6])≈heights atol=1e-9
+    end
+    # Ever thinner layers never get this high.
+    @test occursin("does not converge",sprint(showerror,_blf_error(options(;ratio=0.5))))
+end
+
 # Negative `FanPointsSizesList` fan types −1/−2/−3 — upstream's
 # `boundaryLayersData.cpp` `fanType` 1/2/3 (cross, mix, tail). The wall
 # corner carries `nlayers+1` (cross/mix) or `2·nlayers` (tail) angular

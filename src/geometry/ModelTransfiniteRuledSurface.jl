@@ -50,6 +50,18 @@ function _model_transfinite_occ_record(m,t)
     return record!==nothing && hasproperty(record,:occ) ? record : nothing
 end
 
+# The chord parameters of the grid. A side with fewer nodes than the opposite one
+# repeats its first node (`Mesh.QuasiTransfinite`).
+function _model_transfinite_ruled_sides!(sides,points,caller)
+    counts=ntuple(k->max(length(points[k]),length(points[mod1(k+2,4)])),4)
+    for k in 1:4
+        prepend!(sides[k],fill(sides[k][1],counts[k]-length(sides[k])))
+    end
+    whole=ntuple(k->Transfinite._repeat_first(points[k],counts[k]),4)
+    return _model_transfinite_ruled_chords(whole[1],reverse(whole[3]),caller),
+        _model_transfinite_ruled_chords(whole[2],reverse(whole[4]),caller)
+end
+
 # (u,v) of a boundary Curve's nodes on an OpenCASCADE face, in the Curve's
 # direction: its parameter curve on the face at the nodes' own parameters.
 function _model_transfinite_occ_side(m,t,record,curve,input,caller)
@@ -95,8 +107,7 @@ function _model_transfinite_occ_grid(m,t,record,side_curves,points,input,caller)
             "$caller: the boundary of transfinite Surface[$t] is not closed in the " *
             "parameters of its OpenCASCADE surface"))
     end
-    u=_model_transfinite_ruled_chords(points[1],reverse(points[3]),caller)
-    v=_model_transfinite_ruled_chords(points[2],reverse(points[4]),caller)
+    u,v=_model_transfinite_ruled_sides!(sides,points,caller)
     return _ModelTransfiniteRuledGrid(m,t,record,sides,
         Dict{Tuple{Int,Int},NTuple{2,Float64}}(),Dict{Tuple{Int,Int},NTuple{3,Float64}}(),
         u,v,String(caller))
@@ -159,8 +170,7 @@ function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;
         signed<0 && reverse!(uv)
         uv
     end
-    u=_model_transfinite_ruled_chords(points[1],reverse(points[3]),caller)
-    v=_model_transfinite_ruled_chords(points[2],reverse(points[4]),caller)
+    u,v=_model_transfinite_ruled_sides!(sides,points,caller)
     return _ModelTransfiniteRuledGrid(m,t,nothing,sides,
         Dict{Tuple{Int,Int},NTuple{2,Float64}}(),Dict{Tuple{Int,Int},NTuple{3,Float64}}(),
         u,v,String(caller))
@@ -209,14 +219,14 @@ function Transfinite._smooth_interpolated!(grid::_ModelTransfiniteRuledGrid,coor
     return true
 end
 
-_model_transfinite_ruled_parameters(grid,mesh,L,H,caller)=nothing
-function _model_transfinite_ruled_parameters(grid::_ModelTransfiniteRuledGrid,mesh,L,H,caller)
+_model_transfinite_ruled_parameters(grid,mesh,L,H,rows,caller)=nothing
+function _model_transfinite_ruled_parameters(grid::_ModelTransfiniteRuledGrid,mesh,L,H,rows,caller)
     length(grid.parameters)==(L-1)*(H-1) || throw(ArgumentError(
         "$caller: ruled Surface[$(grid.surface)] lacks its emitted UV rows"))
     parameters=Dict{Int32,Vector{Float64}}()
     for ((i,j),uv) in grid.parameters
         0<i<L && 0<j<H || throw(ArgumentError("$caller: ruled Surface UV row is outside its interior"))
-        row=Int32(i+1+j*(L+1))
+        row=Int32(rows[i+1+j*(L+1)])
         point=grid.points[(i,j)]
         all(axis->isequal(point[axis],mesh.coords[axis,row]),1:3) || throw(ArgumentError(
             "$caller: ruled Surface[$(grid.surface)] emitted UV no longer binds its actual coordinate"))
@@ -257,16 +267,86 @@ function TransfiniteTriangle._project_point(project::_ModelTransfiniteRuledTriPr
     return _ruled_surface_point(project.model,project.surface,uv[1],uv[2],project.caller)
 end
 
-_model_transfinite_projection_parameters(project,mesh,caller)=nothing
-function _model_transfinite_projection_parameters(project::_ModelTransfiniteRuledTriProjection,
-                                                  mesh,caller)
+_model_transfinite_projection_parameters(::Nothing,mesh,caller)=nothing
+_model_transfinite_triangle_point(project::_ModelTransfiniteRuledTriProjection,uv,caller)=
+    _ruled_surface_point(project.model,project.surface,uv[1],uv[2],caller)
+function _model_transfinite_projection_parameters(project,mesh,caller)
     parameters=Dict{Int32,Vector{Float64}}()
     for (row,uv) in project.parameters
         1<=row<=nnodes(mesh) || throw(ArgumentError("$caller: ruled triangular UV row is outside its grid"))
-        point=_ruled_surface_point(project.model,project.surface,uv[1],uv[2],caller)
+        point=_model_transfinite_triangle_point(project,uv,caller)
         all(axis->isequal(point[axis],mesh.coords[axis,row]),1:3) || throw(ArgumentError(
             "$caller: ruled Surface[$(project.surface)] projected UV no longer binds its actual coordinate"))
         parameters[row]=collect(uv)
     end
     return parameters
 end
+
+# A triangular grid on a curved OpenCASCADE face blends the parameters of the nodes on
+# its sides, as Gmsh does. The first corner is the collapsed one, so that it can be the
+# pole of a sphere or the tip of a cone, where the parameters of two sides differ.
+struct _ModelTransfiniteOccTriangle
+    model::GeoModel
+    surface::Int
+    record::Any
+    sides::NTuple{3,Vector{NTuple{2,Float64}}}
+    corners::NTuple{2,NTuple{2,Float64}}    # the second and the third
+    compact::Bool                   # rows as in `mesh_transfinite_triangle`
+    along::Vector{Float64}          # chord parameters of the first and last side
+    across::Vector{Float64}         # and of the second one
+    caller::String
+    parameters::Dict{Int32,NTuple{2,Float64}}
+end
+
+function _model_transfinite_occ_triangle(m,t,signed_curves,junctions,points,composite,input,rotates,caller)
+    record=_model_transfinite_occ_record(m,t)
+    curves=composite===nothing ? map(tuple,_model_transfinite_side_keys(m,signed_curves,junctions,caller)) :
+        composite.curves
+    sides=Tuple(map(curves) do side
+        chain=NTuple{2,Float64}[]
+        for signed in side
+            uv=_model_transfinite_occ_side(m,t,record,abs(signed),input,caller)
+            signed<0 && reverse!(uv)
+            append!(chain,isempty(chain) ? uv : @view uv[2:end])
+        end
+        chain
+    end)
+    compact=m.meshing.transfinite_tri==1 && allequal(length.(points))
+    # Without given corners the sides are turned until the first and the last one agree.
+    turn=rotates && !compact && length(points[1])!=length(points[3])
+    order=turn ? (2,3,1) : (1,2,3)
+    sides=map(k->sides[k],order);points=map(k->points[k],order)
+    corners=map(order[2:3]) do k
+        uv=model_reparametrize_on_surface(m,0,junctions[k],Float64[],t)
+        (uv[1],uv[2])
+    end
+    chords(first,last)=begin
+        total=cumsum([0.0;[(hypot((first[i+1].-first[i])...)+hypot((last[i+1].-last[i])...))/2 for i in 1:length(first)-1]])
+        total./total[end]
+    end
+    return _ModelTransfiniteOccTriangle(m,t,record,sides,corners,compact,chords(points[1],reverse(points[3])),
+        chords(points[2],points[2]),String(caller),Dict{Int32,NTuple{2,Float64}}())
+end
+
+function TransfiniteTriangle._project_point(grid::_ModelTransfiniteOccTriangle,point,row::Int32)
+    first_,second_,third_=grid.sides;L=length(first_)-1;H=length(second_)-1
+    if grid.compact
+        i=(isqrt(8*(row-1)+1)-1)÷2;j=row-1-(i*(i+1))÷2;v=j/i
+        k=clamp(searchsortedfirst(grid.across,v),2,H+1)
+        a=(v-grid.across[k-1])/(grid.across[k]-grid.across[k-1])
+        side=second_[k-1].+a.*(second_[k].-second_[k-1])
+    else
+        i=(row-2)÷(H+1)+1;j=(row-2)%(H+1);v=grid.across[j+1];side=second_[j+1]
+    end
+    u=grid.along[i+1]
+    uv=u.*side.+(1-v).*first_[i+1].+v.*third_[L-i+1].-(u*(1-v)).*grid.corners[1].-(u*v).*grid.corners[2]
+    grid.parameters[row]=uv
+    return _model_transfinite_triangle_point(grid,uv,grid.caller)
+end
+_model_transfinite_triangle_point(grid::_ModelTransfiniteOccTriangle,uv,caller)=
+    Tuple(Float64.(_occ_surface_point(grid.record,uv[1],uv[2])))
+
+# A place that smoothing found goes back to the face.
+(grid::_ModelTransfiniteOccTriangle)(point)=
+    Tuple(first(model_closest_point(grid.model,2,grid.surface,collect(Float64,point))))
+

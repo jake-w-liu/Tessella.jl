@@ -19,37 +19,41 @@ finally
 end
 ```
 
-## Export planar solids to STEP
+## Export CAD geometry
 
-In Tessella 0.3, use `.step` or `.stp` to save the synchronized solid
-geometry before generating a mesh. The writer uses the
-[STEP faceted B-rep representation](https://steptools.com/docs/stp_aim/html/t_faceted_brep_shape_representation.html).
-Coordinates are written as millimetres. Convert the model coordinates first
-if you work in other units. Mesh options such as `Mesh.ScalingFactor` and
-`Mesh.SaveAll` have no effect on STEP output.
+Use `.step` (or `.stp`), `.brep` or `.xao` to save the synchronized geometry.
+No mesh is needed, and mesh options such as `Mesh.ScalingFactor` have no
+effect.
 
 ```julia
-using Tessella: API, import_step
+using Tessella: API
 API.initialize()
 try
     API.model.occ.add_box(0, 0, 0, 20, 10, 5)
+    API.model.occ.add_cylinder(10, 5, -1, 0, 0, 7, 2)
+    API.model.occ.cut([(3, 1)], [(3, 2)])
     API.model.occ.synchronize()
     API.write("block.step")
 finally
     API.finalize()
 end
-surface = import_step("block.step"; fill=false)
 ```
 
-Each volume needs one closed, connected shell of planar faces bounded by
-straight edges. A face may have disjoint polygonal holes, so a through-hole
-can be represented. Curved geometry, separate interior void shells, discrete
-entities and models without volumes raise an error. If a volume fails
-validation, the writer leaves any existing destination unchanged.
+The files contain the volumes, and the surfaces, curves and points that belong
+to nothing else, with their exact curves and surfaces. Intersection curves that
+have no exact form become B-splines. Set `Geometry.OCCExportOnlyVisible = 1` to
+leave hidden entities out.
 
-The file contains each volume and its boundary geometry. Free points,
-curves and surfaces, physical groups, mesh elements and mesh constraints are
-omitted. Use MSH 4.1 to preserve physical groups with a mesh.
+| Format | What else to know |
+| --- | --- |
+| STEP | Coordinates are written as millimetres. Volumes do not share their boundaries: call `occ.remove_all_duplicates` after reading the file to join them again |
+| BREP | The format of OpenCASCADE. `Geometry.OCCBrepFormatVersion` is 1, 2 or 3 |
+| XAO | A BREP file with the names, mesh sizes and physical groups of the entities |
+
+The built-in kernel can save volumes with planar faces and straight edges, as
+[faceted STEP solids](https://steptools.com/docs/stp_aim/html/t_faceted_brep_shape_representation.html).
+Each volume needs one connected shell, and its faces can have polygonal holes.
+If something cannot be written, an existing file is left unchanged.
 
 ## Choose a mesh format
 
@@ -68,7 +72,7 @@ The filename extension is case insensitive. [Import](model_import.md) and
 | Surface formats | `.stl`, `.mail`, `.off`, `.obj`, `.ply2` | Explicit surface elements, with cell types depending on the format |
 | VRML and X3D | `.wrl`, `.vrml`, `.x3d` | VRML line and face sets or an X3D scene with a companion `*_x3d.html` file |
 | Mesh statistics | `.pos` | A post-processing view with one record per saved element |
-| Model script | `.geo_unrolled` | The built-in geometry, physical groups and size fields as an unrolled GEO script |
+| Model script | `.geo_unrolled` | The geometry, physical groups and size fields as an unrolled GEO script. A model with OpenCASCADE shapes only is saved to a `.xao` file that the script loads |
 | Options | `.opt` | The options that differ from their defaults, as GEO statements |
 
 PLOT3D (`.p3d`) files have the structured grids of the transfinite Surfaces

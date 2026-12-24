@@ -157,11 +157,25 @@ function preserves(f,directory,target)
     @test readdir(directory)==listing
 end
 
+# A cube of the built-in kernel at (o,o,o), with a square bore if asked for.
+function builtin_cube(o,side;bore=false)
+    geo=A.model.geo
+    square(a,s)=(p=[geo.add_point(a+x*s,a+y*s,o) for (x,y) in ((0,0),(1,0),(1,1),(0,1))];
+        geo.add_curve_loop([geo.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4]))
+    loops=[square(o,side)];bore && push!(loops,square(o+side/4,side/2))
+    geo.extrude([(2,geo.add_plane_surface(loops))],0,0,side)
+    geo.synchronize()
+end
+
+# Solids of the built-in kernel are written as faceted STEP solids; those of
+# OpenCASCADE are in api_cad_export_test.jl.
 @testset "STEP geometry output from CLI, GEO and API" begin
     mktempdir() do directory
         source=joinpath(directory,"source.geo")
         dest=joinpath(directory,"unit.step")
-        box="SetFactory(\"OpenCASCADE\");\nBox(1) = {0,0,0,1,1,1};\n"
+        box="Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,1,0};Point(4)={0,1,0};\n"*
+            "Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};\n"*
+            "Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};Extrude{0,0,1}{Surface{1};}\n"
         write(source,box)
         @test C.main([source,"-0","-o",dest])==dest
         check_solid(dest,8,12,1.0)
@@ -198,21 +212,16 @@ end
 
         A.initialize()
         try
-            occ=A.model.occ
-            fixture=joinpath(@__DIR__,"..","fixtures","brep_occ_planar_through_hole.step")
-            occ.import_shapes(fixture)
-            occ.synchronize()
+            builtin_cube(0.0,1.0;bore=true)
             @test A.write(dest)===nothing
             check_solid(dest,16,32,0.75)
             # Ten faces, two of them holed, around one open bore.
             solid=audit_solid(dest;vertices=16,loops=12,holes=2,genus=1,
                 volume=0.75,centroid=(0.5,0.5,0.5))
             @test solid.faces==10
+            # OpenCASCADE shapes have to be synchronized first.
             saved=read(dest)
-            occ.add_sphere(5,0,0,0.4)
-            @test_throws ArgumentError A.write(dest)
-            @test read(dest)==saved
-            occ.synchronize()
+            A.model.occ.add_sphere(5,0,0,0.4)
             @test_throws ArgumentError A.write(dest)
             @test read(dest)==saved
         finally
@@ -222,9 +231,7 @@ end
         for (offset,side) in ((1.0e9,2.0),(0.0,1.0e-4))
             A.initialize()
             try
-                occ=A.model.occ
-                occ.add_box(offset,offset,offset,side,side,side)
-                occ.synchronize()
+                builtin_cube(offset,side)
                 A.option("Mesh.ScalingFactor",10)
                 A.write(dest)
                 shell=check_solid(dest,8,12,side^3)
@@ -251,22 +258,20 @@ end
         # Several solids give one FACETED_BREP each and import as separate regions.
         A.initialize()
         try
-            occ=A.model.occ
-            occ.add_box(0,0,0,1,1,1);occ.add_box(3,0,0,2,1,1)
-            occ.synchronize()
+            builtin_cube(0.0,1.0);builtin_cube(3.0,2.0)
             A.write(dest)
         finally
             A.finalize()
         end
         solids=step_faceted_audit(dest)
         @test [solid.name for solid in solids]==["Volume 1","Volume 2"]
-        @test [solid.volume for solid in solids]≈[1.0,2.0] rtol=1e-12
+        @test [solid.volume for solid in solids]≈[1.0,8.0] rtol=1e-12
         @test Tessella.validate(import_step(dest;fill=true)).ok
         A.initialize()
         try
             occ=A.model.occ
             @test occ.import_shapes(dest)==[(3,1),(3,2)]
-            @test [occ.get_mass(3,1),occ.get_mass(3,2)]≈[1.0,2.0] rtol=1e-12
+            @test [occ.get_mass(3,1),occ.get_mass(3,2)]≈[1.0,8.0] rtol=1e-12
         finally
             A.finalize()
         end
@@ -280,33 +285,36 @@ end
         function export_model(build,path=target)
             A.initialize()
             try
-                build(A.model.occ)
+                build()
                 A.write(path)
             finally
                 A.finalize()
             end
         end
-        for build in (occ->(occ.add_sphere(0,0,0,1);occ.synchronize()),
-                      occ->(occ.add_cylinder(0,0,0,0,0,1,1);occ.synchronize()),
-                      # The first solid is written before the second fails.
-                      occ->(occ.add_box(0,0,0,1,1,1);occ.add_sphere(5,0,0,1);occ.synchronize()))
+        # A quarter of a cylinder in the built-in kernel, alone or after a cube
+        # that is written before it fails.
+        function wedge(x)
+            geo=A.model.geo
+            p=[geo.add_point(x+a,b,0) for (a,b) in ((0,0),(1,0),(0,1))]
+            loop=geo.add_curve_loop([geo.add_line(p[1],p[2]),geo.add_circle_arc(p[2],p[1],p[3]),geo.add_line(p[3],p[1])])
+            geo.extrude([(2,geo.add_plane_surface([loop]))],0,0,1);geo.synchronize()
+        end
+        for build in (()->wedge(0.0),()->(builtin_cube(0.0,1.0);wedge(5.0)))
             preserves(()->export_model(build),directory,target)
             message=try export_model(build);"" catch err;sprint(showerror,err) end
-            @test occursin("is not planar",message)
+            @test occursin(r"is not (planar|straight)",message)
         end
-        # An inner void shell and a free surface are not exportable solids.
+        # A surface alone is no solid.
         preserves(directory,target) do
-            export_model(occ->(occ.cut([(3,occ.add_box(0,0,0,3,3,3))],
-                [(3,occ.add_box(1,1,1,1,1,1))]);occ.synchronize()))
-        end
-        preserves(directory,target) do
-            export_model(occ->(occ.add_rectangle(0,0,0,1,1);occ.synchronize()))
+            export_model(()->(p=[A.model.geo.add_point(x,y,0) for (x,y) in ((0,0),(1,0),(0,1))];
+                A.model.geo.add_plane_surface([A.model.geo.add_curve_loop([A.model.geo.add_line(p[i],p[mod1(i+1,3)]) for i in 1:3])]);
+                A.model.geo.synchronize()))
         end
         stl=joinpath(directory,"triangle.stl")
         write(stl,"solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\n"*
             "vertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n")
         preserves(directory,target) do
-            export_model(_->A.merge(stl))
+            export_model(()->A.merge(stl))
         end
         # An open GEO shell fails in its Save statement.
         geo=joinpath(directory,"open.geo")
@@ -324,7 +332,7 @@ end
         @test read(target)==before
         # Directory destinations and missing parents fail before writing.
         folder=mkpath(joinpath(directory,"folder.step"))
-        box=occ->(occ.add_box(0,0,0,1,1,1);occ.synchronize())
+        box=()->builtin_cube(0.0,1.0)
         @test_throws ArgumentError export_model(box,folder)
         @test isdir(folder) && isempty(readdir(folder))
         @test_throws ArgumentError export_model(box,joinpath(directory,"missing","x.step"))

@@ -59,7 +59,7 @@ struct _ModelOCCBooleanPlaces
     staged::_PointIndex{Nothing}
 end
 
-function _model_occ_boolean_places(pub::_ModelOCCBooleanPub)
+function _model_occ_boolean_places(pub::_ModelOCCBooleanPub)::_ModelOCCBooleanPlaces
     pub.places isa _ModelOCCBooleanPlaces && return pub.places
     kernel=pub.kernel;scale=1.0
     for ((d,_),id) in kernel.bindings
@@ -102,7 +102,7 @@ end
 # section from the two planes; these are the carriers, in operand order
 # (BOPDS's shape order), each plane as gp_Pln::Coefficients reads it:
 # location and the parametrization normal X×Y.
-function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)
+function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)::_ModelOCCBooleanCarriers
     pub.carriers isa _ModelOCCBooleanCarriers && return pub.carriers
     lines=Tuple{NTuple{3,Float64},NTuple{3,Float64},Float64,Float64,Float64}[]
     planes=NTuple{2,NTuple{3,Float64}}[]
@@ -392,7 +392,7 @@ function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
     return id
 end
 _model_occ_boolean_point(pub::_ModelOCCBooleanPub,id::UInt64)=
-    get(()->pub.kernel.shapes[id],pub.staged,id).geometry.point
+    get(()->pub.kernel.shapes[id],pub.staged,id).geometry.point::NTuple{3,Float64}
 
 # Remap a face record's `pcurves` keys from scratch curve tags to kernel
 # edge tags (degenerate edges embed the record in their `face` field).
@@ -723,7 +723,7 @@ end
 # covers it on both sides — inside-inside answers); walk every accepted
 # wire-interior candidate before declaring the face unorientable.
 function _model_occ_boolean_face_rev(pub::_ModelOCCBooleanPub,stag::Int,
-                                     sv::NamedTuple,diag::Float64,
+                                     sv::_BrepSolid,diag::Float64,
                                      sm_rev::Bool,caller)
     get(pub.sm.surface_types,stag,:plane)===:plane || return sm_rev
     cands,n=_model_occ_boolean_face_probe_cands(pub.sm,stag,caller)
@@ -755,7 +755,7 @@ function _model_occ_boolean_face_rev(pub::_ModelOCCBooleanPub,stag::Int,
 end
 
 function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,
-                                   sv::NamedTuple,diag::Float64,caller)
+                                   sv::_BrepSolid,diag::Float64,caller)
     uses=Tuple{UInt64,Bool}[]
     for sf in pub.sm.surface_loops[sl]
         stag=abs(sf)
@@ -1503,11 +1503,11 @@ end
 # ════════════════════════════════════════════════════════════════════════════
 
 # `_brep_extract` for a bare surface entity: one face, no shell, orev=+1.
-function _occ_sheet_rep(m::GeoModel,tag::Int,caller)
+function _occ_sheet_rep(m::GeoModel,tag::Int,caller;listing=nothing)
     haskey(m.surfaces,tag) || throw(ArgumentError(
         "$caller: unknown Surface[$tag]"))
     pts=NTuple{3,Float64}[];ptags=Int[]
-    edges=NamedTuple[];ctags=Int[]
+    edges=_BrepEdge[];ctags=Int[]
     pmap=Dict{Int,Int}();emap=Dict{Int,Int}()
     function vertex(p)
         get!(pmap,p) do
@@ -1526,8 +1526,7 @@ function _occ_sheet_rep(m::GeoModel,tag::Int,caller)
             eidx=get!(emap,ctag) do
                 curve,t0,t1=_brep_edge_curve(m,ctag)
                 a,b=m.curves[ctag]
-                push!(edges,(curve=curve,t0=t0,t1=t1,
-                             v1=vertex(a),v2=vertex(b)))
+                push!(edges,_BrepEdge(curve,t0,t1,vertex(a),vertex(b)))
                 push!(ctags,ctag);length(edges)
             end
             local pc
@@ -1553,8 +1552,7 @@ function _occ_sheet_rep(m::GeoModel,tag::Int,caller)
     end
     isempty(wires) && throw(ArgumentError(
         "$caller: Surface[$stag] has no boundary wires"))
-    return (pts=pts,ptags=ptags,edges=edges,ctags=ctags,
-            faces=[(sg=sg,stag=stag,orev=orev,wires=wires)],sheet=true)
+    return _BrepSolid(pts,ptags,edges,ctags,[_BrepFace(sg,stag,orev,wires)],true,listing,nothing)
 end
 
 # `uses` entry of a kept spec: (membership mask of the adjacent cell, sign).
@@ -2085,7 +2083,7 @@ function _occ_mixed_attach_voids!(pieces,kept,member,touched,scale,tol,caller)
         count_of[p.srcs]=get(count_of,p.srcs,0)+1
     end
     all(==(1),values(count_of)) && return pieces
-    views=Dict{Int,NamedTuple}()
+    views=Dict{Int,_BrepSolid}()
     view(k)=get!(()->_brep_spec_solid_view(kept,first(pieces[k].comps)),views,k)
     holds(k,P)=try
         _brep_point_in_solid(view(k),P,tol,caller)
@@ -2401,15 +2399,9 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     kept_points=sort!(unique!(Int[p for i in stays for p in reps[i].ptags]))
     kept_curves=Set{Int}(c for i in stays for c in reps[i].ctags)
     # result edge table + 3-D vertex dedupe over everything emitted
-    res_edges=NamedTuple[]
-    res_verts=NTuple{3,Float64}[]
+    res_edges=_BrepEdge[]
+    vertex_of=_PlaceTable(scale,tol3);res_verts=vertex_of.points
     emap=Dict{Any,Int}()
-    function vertex_of(p)
-        for (i,q) in enumerate(res_verts)
-            _b3dist(p,q)<tol3 && return i
-        end
-        push!(res_verts,p);return length(res_verts)
-    end
     # anchored section span ends materialize at the operand-edge pierce
     # eval — every fitted trace's endpoint sits a few ulps off it, which
     # would split one result vertex into two and dead-end the wire
@@ -2422,7 +2414,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     function scan_arcs(spec)
         for wire in spec.wires, ar in wire
             ei=get!(emap,ar.key) do
-                push!(res_edges,(curve=ar.crv,t0=ar.vt0,t1=ar.vt1))
+                push!(res_edges,_BrepEdge(ar.crv,ar.vt0,ar.vt1))
                 length(res_edges)
             end
             # rim-relabeled partners share the key but carry their own
@@ -2432,7 +2424,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             if ar.crv===e.curve
                 lo=min(e.t0,ar.vt0,ar.vt1);hi=max(e.t1,ar.vt0,ar.vt1)
                 (lo==e.t0 && hi==e.t1) ||
-                    (res_edges[ei]=(curve=e.curve,t0=lo,t1=hi))
+                    (res_edges[ei]=_BrepEdge(e.curve,lo,hi))
             end
             if sev!==nothing && !haskey(emap_sev,ei) &&
                     ar.key isa Tuple && length(ar.key)>=2 &&
@@ -2446,7 +2438,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 reuse_ctag[ar.key]=ar.key[2]
                 continue
             end
-            push!(res_edges,(curve=ar.crv,t0=ar.vt0,t1=ar.vt1))
+            push!(res_edges,_BrepEdge(ar.crv,ar.vt0,ar.vt1))
             emap[ar.key]=length(res_edges)
             sev!==nothing && ar.key[1]===:s && ar.key[2]<=length(sev) &&
                 (emap_sev[length(res_edges)]=sev[ar.key[2]])
@@ -2829,11 +2821,8 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,in_dt,objects,tools,cal
     sm.next_tag[4]=max(sm.next_tag[4],maximum(keys(sm.volumes);init=0))
     tags=Int[t for (_,t) in in_dt]
     isvol=Bool[d==3 for (d,_) in in_dt]
-    reps=NamedTuple[];listing=_model_occ_boolean_listing(kernel,matmap)
-    for i in 1:N
-        push!(reps,merge(isvol[i] ? _brep_extract(sm,tags[i],caller) :
-                                    _occ_sheet_rep(sm,tags[i],caller),listing))
-    end
+    listing=_model_occ_boolean_listing(kernel,matmap)
+    reps=_BrepSolid[(isvol[i] ? _brep_extract : _occ_sheet_rep)(sm,tags[i],caller;listing) for i in 1:N]
     (;kept,sheet_out,touched,paired,ranks)=_brep_collect(op,reps,isvol,sides,caller;join)
     cells,uflat=_occ_mixed_cells(kept,caller)
     stored=Dict{Int,Vector{Int}}()

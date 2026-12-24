@@ -62,6 +62,9 @@ function _topo_exists(m::GeoModel)
     return true
 end
 
+# Whether `create_topology!` leaves the model as it is.
+_model_has_topology(m::GeoModel)=_topo_supported(m) && _topo_exists(m)
+
 function _topo_tags(m::GeoModel,dim::Int)
     tags=Int[]
     for key in keys(m.discrete)

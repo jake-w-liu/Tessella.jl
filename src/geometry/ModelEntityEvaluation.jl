@@ -454,7 +454,7 @@ function _ruled_arc_frame(m::GeoModel,signed::Int,caller::AbstractString)
             "$caller: Curve[$tag] references unknown Point[$p]"))
         push!(coords,m.points[p])
     end
-    return _arc_geometry(coords,kind,n,tag,caller)
+    return _arc_geometry(coords,kind,n,signed,caller,m.meshing.rules)
 end
 
 # Sphere-patch detection: `s->InSphereCenter` wins outright; otherwise every
@@ -573,6 +573,7 @@ end
 # apply.
 function _ruled_exact_slot(m::GeoModel,spec,source::Int,tag::Int,
                            gens::Vector{Int},caller::AbstractString)
+    m.meshing.rules.exact_extrusion || return 0
     spec.type in (:translate,:rotate,:translate_rotate) || return 0
     _occ_surface_entity(m,tag) && return 0
     slot=findfirst(==(source),gens)

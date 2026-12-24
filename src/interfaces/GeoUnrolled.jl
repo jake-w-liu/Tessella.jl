@@ -19,6 +19,7 @@ module GeoUnrolled
 using Printf: @sprintf
 using ..Model: GeoModel, _curve_type
 using ..Elements: MixedMesh
+import ..StepExport
 
 export write_geo_unrolled
 
@@ -145,6 +146,9 @@ with a `kind` and an `options` dictionary of evaluated `.geo` values, such as
 0 for none. `labels` and `only_physicals` are Gmsh's options `Print.GeoLabels`
 (physical groups with their names) and `Print.GeoOnlyPhysicals` (only the
 members of physical groups and what they are made of).
+
+A model with OpenCASCADE shapes only is saved to `<path>.xao`, and the script at
+`path` loads that file.
 """
 function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background::Integer=0,
                             labels::Bool=true,only_physicals::Bool=false)
@@ -293,9 +297,20 @@ function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background
     return nothing
 end
 
-function write_geo_unrolled(path::AbstractString,m::GeoModel;kwargs...)
-    # Serialize completely first: a failure must not truncate an older file.
-    text=sprint(io->write_geo_unrolled(io,m;kwargs...))
+function write_geo_unrolled(path::AbstractString,m::GeoModel;fields=Dict{Int,Any}(),
+                            background::Integer=0,kwargs...)
+    if StepExport.only_shapes(m)
+        # OpenCASCADE shapes have no complete `.geo` form. Like Gmsh, the script
+        # loads them from an XAO file beside it.
+        StepExport.write_shapes(path*".xao",m,".xao")
+        text=sprint() do io
+            println(io,"Merge \"",basename(path),".xao\";")
+            _unrolled_fields(io,fields,background)
+        end
+    else
+        # Serialize completely first: a failure must not truncate an older file.
+        text=sprint(io->write_geo_unrolled(io,m;fields,background,kwargs...))
+    end
     write(path,text)
     return path
 end

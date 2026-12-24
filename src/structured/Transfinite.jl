@@ -8,6 +8,7 @@ four-corner Gmsh transfinite-surface construction for an affine planar surface.
 """
 module Transfinite
 
+using ..Elements: ElementBlock, MixedMesh
 using ..MeshTypes: Mesh, boundary_edges, nnodes, nsegs, ntris, validate
 using ..Predicates: orient2, orient3
 
@@ -762,9 +763,9 @@ function _averaged_parameters(first,opposite,direction::AbstractString)
         "mesh_transfinite_patch: internal opposite-side count invariant failed"))
     result=zeros(Float64,length(first));total=0.0
     @inbounds for i in 1:length(first)-1
-        first_length=_distance(first[i+1],first[i],"$direction side interval $i")
-        opposite_length=_distance(opposite[i+1],opposite[i],
-                                  "$direction opposite-side interval $i")
+        # A node repeated on one side (`_quasi_transfinite_patch`) has no length there.
+        first_length=hypot((first[i+1].-first[i])...)
+        opposite_length=hypot((opposite[i+1].-opposite[i])...)
         increment=0.5first_length+0.5opposite_length
         (isfinite(increment)&&increment>0) || throw(ArgumentError(
             "mesh_transfinite_patch: $direction averaged chord $i is not finite and positive"))
@@ -1093,47 +1094,9 @@ function mesh_transfinite_patch(side1::AbstractVector,side2::AbstractVector,
             _normalize(point,origin,scale) for point in emit_ring])
     end
 
-    bottom=_normalized_side(interp_sides[1],origin,scale)
-    right=_normalized_side(interp_sides[2],origin,scale)
-    top=reverse(_normalized_side(interp_sides[3],origin,scale))
-    left=reverse(_normalized_side(interp_sides[4],origin,scale))
-    u=_averaged_parameters(bottom,top,"u")
-    v=_averaged_parameters(right,left,"v")
-    c2=bottom[end];c3=top[end];c4=top[1]
-
     width=L+1
-    coordinates=Matrix{Float64}(undef,3,nodes)
-    @inbounds for j in 0:H,i in 0:L
-        point = if j==0
-            sides[1][i+1]
-        elseif i==L
-            sides[2][j+1]
-        elseif j==H
-            sides[3][L-i+1]
-        elseif i==0
-            sides[4][H-j+1]
-        elseif interpolate===nothing
-            _physical_point(
-                _coons(left[j+1],right[j+1],bottom[i+1],top[i+1],
-                       c2,c3,c4,u[i+1],v[j+1]),origin,scale)
-        else
-            _interpolate_point(interpolate,u[i+1],v[j+1],i,j)
-        end
-        all(isfinite,point) || throw(ArgumentError(
-            "mesh_transfinite_patch: transfinite interpolation generated a non-finite coordinate"))
-        node=Int(_node(i,j,width))
-        coordinates[1,node]=point[1];coordinates[2,node]=point[2]
-        coordinates[3,node]=point[3]
-    end
-    # The (u,v) chart of a plane is a rigid map, so upstream's parametric
-    # elliptic smoother is applied verbatim to the in-plane coordinates.
-    if smoothing>0 && project_plane===nothing
-        if planar
-            _elliptic_smooth!(coordinates,width,L,H,Int(smoothing))
-        elseif interpolate!==nothing
-            _smooth_interpolated!(interpolate,coordinates,width,L,H,Int(smoothing))
-        end
-    end
+    coordinates=_patch_coordinates(sides,interp_sides,origin,scale,L,H,interpolate,
+                                   project_plane===nothing ? Int(smoothing) : 0,planar)
 
     segment_topology=Matrix{Int32}(undef,2,segments)
     segment_tags=Vector{Int32}(undef,segments)
@@ -1163,6 +1126,126 @@ function mesh_transfinite_patch(side1::AbstractVector,side2::AbstractVector,
         throw(ErrorException(
             "mesh_transfinite_patch: internal output count postcondition failed"))
     return mesh
+end
+
+# The nodes of the grid: the sides as they are, the rest from the averaged chords.
+function _patch_coordinates(sides,interp_sides,origin,scale,L::Int,H::Int,interpolate,
+                            smoothing::Int,planar::Bool)
+    bottom=_normalized_side(interp_sides[1],origin,scale)
+    right=_normalized_side(interp_sides[2],origin,scale)
+    top=reverse(_normalized_side(interp_sides[3],origin,scale))
+    left=reverse(_normalized_side(interp_sides[4],origin,scale))
+    u=_averaged_parameters(bottom,top,"u")
+    v=_averaged_parameters(right,left,"v")
+    c2=bottom[end];c3=top[end];c4=top[1]
+
+    width=L+1
+    coordinates=Matrix{Float64}(undef,3,width*(H+1))
+    @inbounds for j in 0:H,i in 0:L
+        point = if j==0
+            sides[1][i+1]
+        elseif i==L
+            sides[2][j+1]
+        elseif j==H
+            sides[3][L-i+1]
+        elseif i==0
+            sides[4][H-j+1]
+        elseif interpolate===nothing
+            _physical_point(
+                _coons(left[j+1],right[j+1],bottom[i+1],top[i+1],
+                       c2,c3,c4,u[i+1],v[j+1]),origin,scale)
+        else
+            _interpolate_point(interpolate,u[i+1],v[j+1],i,j)
+        end
+        all(isfinite,point) || throw(ArgumentError(
+            "mesh_transfinite_patch: transfinite interpolation generated a non-finite coordinate"))
+        node=Int(_node(i,j,width))
+        coordinates[1,node]=point[1];coordinates[2,node]=point[2]
+        coordinates[3,node]=point[3]
+    end
+    # The (u,v) chart of a plane is a rigid map, so upstream's parametric
+    # elliptic smoother is applied verbatim to the in-plane coordinates.
+    if smoothing>0
+        if planar
+            _elliptic_smooth!(coordinates,width,L,H,smoothing)
+        elseif interpolate!==nothing
+            _smooth_interpolated!(interpolate,coordinates,width,L,H,smoothing)
+        end
+    end
+    return coordinates
+end
+
+"""
+    _quasi_transfinite_patch(side1, side2, side3, side4; recombine, ...) -> Mesh or MixedMesh
+
+The grid of `Mesh.QuasiTransfinite`: opposite sides may have different numbers of
+nodes. The shorter side repeats its first node, a quadrangle that loses a side
+becomes a triangle, and a triangle that loses one is left out, as in Gmsh. The
+other arguments are those of `mesh_transfinite_patch`. Node (i,j) of the grid has the row
+that `_quasi_grid_rows` gives.
+"""
+function _quasi_transfinite_patch(side1,side2,side3,side4;arrangement=:left,recombine::Bool=false,
+        side_tags=(0,0,0,0),allow_warped::Bool=false,project_plane=nothing,interpolate=nothing,
+        smoothing::Integer=0)
+    mode=_arrangement(arrangement)
+    given=(_convert_side(side1,1),_convert_side(side2,2),_convert_side(side3,3),_convert_side(side4,4))
+    foreach(k->_validate_side_edges(given[k],k),1:4)
+    L=max(length(side1),length(side3))-1;H=max(length(side2),length(side4))-1
+    pad(chains)=ntuple(k->_repeat_first(chains[k],(isodd(k) ? L : H)+1),4)
+    flat=project_plane===nothing ? given : ntuple(4) do k
+        anchor,normal=project_plane
+        [_project_onto_plane(p,anchor,normal./_norm3(normal)) for p in given[k]]
+    end
+    ring=_boundary_ring(flat)
+    origin,scale=_normalization(ring)
+    _,planar=_patch_frame(ring,origin,scale,allow_warped || interpolate!==nothing)
+    grid=_patch_coordinates(pad(given),pad(flat),origin,scale,L,H,interpolate,
+        project_plane===nothing ? Int(smoothing) : 0,planar && interpolate===nothing)
+    rows=_quasi_grid_rows(length.(given))
+    coordinates=Matrix{Float64}(undef,3,maximum(rows))
+    for column in reverse(axes(grid,2))
+        coordinates[:,rows[column]]=@view grid[:,column]
+    end
+    width=L+1
+    node(i,j)=rows[_node(i,j,width)]
+    segments=Matrix{Int32}(undef,2,2*(L+H));tags=Vector{Int32}(undef,2*(L+H))
+    _fill_segments!(segments,tags,width,L,H,ntuple(k->_tag(side_tags[k],"side_tags[$k]"),4))
+    map!(row->rows[row],segments,segments)
+    kept=findall(k->segments[1,k]!=segments[2,k],axes(segments,2))
+    triangles=NTuple{3,Int32}[];quadrangles=NTuple{4,Int32}[]
+    triangle(a,b,c)=a==b || a==c || b==c || push!(triangles,(a,b,c))
+    for i in 0:L-1, j in 0:H-1
+        a,b,c,d=node(i,j),node(i+1,j),node(i+1,j+1),node(i,j+1)
+        if recombine
+            a==b ? triangle(a,c,d) : a==c || b==c ? triangle(a,b,d) :
+                a==d || b==d || c==d ? triangle(a,b,c) : push!(quadrangles,(a,b,c,d))
+        elseif _right_diagonal(mode,i,j)
+            triangle(a,b,c);triangle(c,d,a)
+        else
+            triangle(a,b,d);triangle(d,b,c)
+        end
+    end
+    matrix(cells,n)=reshape(collect(Int32,Iterators.flatten(cells)),n,:)
+    recombine || return Mesh(coordinates;segs=segments[:,kept],seg_tag=tags[kept],
+                             tris=matrix(triangles,3))
+    blocks=[ElementBlock(1,segments[:,kept],tags[kept])]
+    isempty(triangles) || push!(blocks,ElementBlock(2,matrix(triangles,3),zeros(Int32,length(triangles))))
+    isempty(quadrangles) || push!(blocks,ElementBlock(3,matrix(quadrangles,4),zeros(Int32,length(quadrangles))))
+    return MixedMesh(coordinates,blocks)
+end
+
+_repeat_first(chain,count)=vcat(fill(chain[1],count-length(chain)),chain)
+
+# Row of every grid node, column by column, when the sides have `counts` nodes.
+function _quasi_grid_rows(counts)
+    L=max(counts[1],counts[3])-1;H=max(counts[2],counts[4])-1;width=L+1
+    same=collect(Int32,1:width*(H+1))
+    for k in 1:L+1-counts[1]; same[_node(k,0,width)]=same[_node(0,0,width)]; end
+    for k in 1:H+1-counts[2]; same[_node(L,k,width)]=same[_node(L,0,width)]; end
+    for k in 1:L+1-counts[3]; same[_node(L-k,H,width)]=same[_node(L,H,width)]; end
+    for k in 1:H+1-counts[4]; same[_node(0,H-k,width)]=same[_node(0,H,width)]; end
+    order=Dict(row=>Int32(k) for (k,row) in enumerate(sort!(unique(same))))
+    return Int32[order[row] for row in same]
 end
 
 end # module Transfinite

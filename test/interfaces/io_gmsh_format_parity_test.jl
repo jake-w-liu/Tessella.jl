@@ -328,7 +328,7 @@ const SAVE_SQUARES = """
             Mesh.Binary = 0; Mesh.SaveAll = 1; Save "all.stl"; Save "all.msh2";
             Mesh.SaveAll = 0; Mesh.Format = 27; Save "format.txt"; Mesh.Format = 10;
             Save "r.geo_unrolled"; Save "r.opt";
-            Save "r.brep"; Save "r.bogus";
+            Save "r.iges"; Save "r.bogus";
             """)
         run = Tessella.execute_geo(geo)
         text(name) = read(joinpath(dir, name), String)
@@ -394,9 +394,9 @@ const SAVE_SQUARES = """
         @test "Print.PostElementary = 0;" in readlines(joinpath(dir, "r.opt"))
         @test "Mesh.Binary = 0;" ∉ readlines(joinpath(dir, "r.opt"))
         # Formats without a writer are reported and the script continues.
-        @test run.errors == ["Output format '.brep' is not implemented (BREP geometry output)",
+        @test run.errors == ["Output format '.iges' is not implemented (IGES geometry output)",
             "Unknown output file format"]
-        @test !isfile(joinpath(dir, "r.brep"))
+        @test !isfile(joinpath(dir, "r.iges"))
     end
 end
 

@@ -213,18 +213,12 @@ end
 # four triangles of its base and of the opposite faces of the tetrahedra around
 # it. Neighbouring tips change those planes, hence the passes.
 function raise_tips!(coords,plan,adjacency,order)
-    # the volume lies on one side of each surface: that of most of its tips
-    side=Dict{Any,Float64}()
-    for birth in plan.births
-        a,b,c,d=map(row->point(coords,row),Tuple(birth.base_rows))
-        height=dot(cross(sub(c,a),sub(d,b)),sub(point(coords,birth.apex_row),a))
-        side[birth.owner]=get(side,birth.owner,0.0)+height
-    end
+    sides=[volume_side(birth,adjacency[birth.apex_row]) for birth in plan.births]
     for _ in 1:10
         settled=true
         for ordinal in order
             birth=plan.births[ordinal];tip=birth.apex_row
-            planes=tip_planes(coords,tip,birth.base_rows,sign(side[birth.owner]),adjacency[tip])
+            planes=tip_planes(coords,tip,birth.base_rows,sides[ordinal],adjacency[tip])
             here=point(coords,tip)
             all(((n,d),)->dot(n,here)>d,planes) && continue
             settled=false
@@ -234,6 +228,21 @@ function raise_tips!(coords,plan,adjacency,order)
         settled && break
     end
     return coords
+end
+
+# 1.0 when the volume lies on the side of the normal of the pyramid's base, else -1.0:
+# the side of the tetrahedron on its first triangle, whose corners tell it by their
+# order. Every quadrangle has its own answer, as one of them can be reversed.
+function volume_side(birth,incident)
+    a,b=birth.base_rows[1],birth.base_rows[2];tip=birth.apex_row
+    for cell in incident
+        length(cell)==4 && a in cell && b in cell || continue
+        rows=(a,b,tip,only(row for row in cell if row!=a && row!=b && row!=tip))
+        places=map(row->findfirst(==(row),cell)::Int,rows)
+        turned=count(places[i]>places[j] for i in 1:3 for j in i+1:4)
+        return iseven(turned) ? 1.0 : -1.0
+    end
+    throw(ArgumentError("hybrid pyramid lacks the tetrahedron on its side"))
 end
 
 # Unit normals `n` and offsets `d` of the planes with `dot(n,x)>d` on the side

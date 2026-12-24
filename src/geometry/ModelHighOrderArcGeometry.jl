@@ -12,7 +12,7 @@ end
     a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
 function _model_high_order_arc_frame(cps::Vector{NTuple{3,Float64}}, kind::Symbol,
                        stored_n::NTuple{3,Float64}, tag::Int,
-                       caller::AbstractString)
+                       caller::AbstractString, rules::ModelRules)
     length(cps) in (3,4) || throw(ErrorException(
         "$caller: Curve[$tag] has $(length(cps)) control points; " *
         "an arc needs 3 or 4"))
@@ -33,6 +33,8 @@ function _model_high_order_arc_frame(cps::Vector{NTuple{3,Float64}}, kind::Symbo
         end
     end
     v=_model_high_order_arc_normalize(_model_high_order_arc_cross(n,u))
+    rules.old_circle && n[1]==0.0 && n[2]==0.0 &&
+        ((u,v,n)=((1.0,0.0,0.0),(0.0,1.0,0.0),(0.0,0.0,1.0)))
     x0=_model_high_order_arc_dot(raw0,u); y0=_model_high_order_arc_dot(raw0,v)
     x2=_model_high_order_arc_dot(raw2,u); y2=_model_high_order_arc_dot(raw2,v)
     R=sqrt(x0*x0+y0*y0); R2=sqrt(x2*x2+y2*y2)
@@ -71,7 +73,7 @@ function _model_high_order_arc_frame(cps::Vector{NTuple{3,Float64}}, kind::Symbo
     A1=_angle_02pi(A1); A3=_angle_02pi(A3)
     A1>=A3 && (A3+=2π)
     span=A3-A1
-    span>1.01π && throw(ArgumentError(
+    span>1.01π && !rules.long_arcs && throw(ArgumentError(
         "$caller: circle or ellipse arc $tag greater than Pi (angle=$span)"))
     return (center=C, u=u, v=v, n=n, t1=A1, t2=A3, f1=f1, f2=f2, incl=A4)
 end
@@ -85,5 +87,5 @@ function _model_high_order_arc_geometry(model::GeoModel,tag::Int,caller)
     coordinates=NTuple{3,Float64}[model.points[point] for point in controls]
     stored=get(model.curve_geometry,tag,nothing)
     normal=stored===nothing ? (0.0,0.0,1.0) : stored.n
-    return _model_high_order_arc_frame(coordinates,_curve_type(model,tag),normal,tag,caller)
+    return _model_high_order_arc_frame(coordinates,_curve_type(model,tag),normal,tag,caller,model.meshing.rules)
 end

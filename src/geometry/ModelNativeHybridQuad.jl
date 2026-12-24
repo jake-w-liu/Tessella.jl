@@ -180,22 +180,10 @@ function _model_native_hybrid_pyramid_production(plan,coordinates,element_clock:
     return _ModelNativeHybridPyramidProduction(nodes,labels,last,quads)
 end
 
-# The faces of a layered sweep are the only ones without a constructor vector
-# of their own: extrudeMesh and copyMesh make their cells once, in the order
-# of the product. Any other face that lost its vector is refused.
-function _model_native_hybrid_vectors_certificate(m,authority,boundaries,caller)
-    for surface in boundaries
-        tag=abs(surface)
-        haskey(authority.surface_constructor_inputs,(2,Int32(tag))) ||
-            _extrude_gate(m,2,tag)!==nothing || throw(ArgumentError(
-            "$caller: hybrid boundary lacks its owned Surface constructor vector"))
-    end
-    return nothing
-end
-
 # Boundary recovery uses GEntityPtrLessThan's face tag order; Pyramid
 # construction later uses the restored Region GFace vector. The constructor
-# receipt supplies each face's cell UID order in both traversals;
+# receipt supplies each face's cell UID order in both traversals, or the order of
+# the mesh when there is none (layers of a sweep, files, added or removed elements);
 # winding comes from the current authoritative cell with that exact UID.
 # Neither current public label order nor coincident coordinates select cells.
 function _model_native_hybrid_constructor_input(authority,boundaries,node_uids,
