@@ -12,21 +12,22 @@ const _API=Tessella.API
     _API.initialize()
     try
         field=_API.mesh.field
-        # Gmsh 4.15.2: automatic tags use the current model's live maximum.
+        # Gmsh 4.15.2: an automatic tag is the first free one of the current model. (`newf`
+        # in a script is the largest plus one.)
         @test field.add("MathEval")==1
         @test field.add("MathEval",10)==10
-        @test field.add("MathEval")==11
+        @test field.add("MathEval")==2
         _API.model.add("second")
         @test isempty(field.list())
         @test field.add("MathEval")==1
         _API.model.set_current("")
-        @test field.list()==Int32[1,10,11]
-        @test field.add("MathEval")==12
+        @test field.list()==Int32[1,2,10]
+        @test field.add("MathEval")==3
         field.remove(10)
-        @test field.add("MathEval")==13
-        field.remove(13)
-        @test field.add("MathEval")==13
-        field.remove(13);field.remove(12);field.remove(11)
+        @test field.add("MathEval")==4
+        field.remove(4)
+        @test field.add("MathEval")==4
+        field.remove(4);field.remove(3);field.remove(2)
         @test field.add("MathEval")==2
         field.remove(1);field.remove(2)
         @test field.add("MathEval")==1

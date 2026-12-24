@@ -100,6 +100,16 @@ end
         build()
         @test last(occ.get_curve_loops(s))[2:end] == holes
     end
+    # a face that its solid uses reversed is walked backwards from its first edge
+    for (build, loops) in (
+            (() -> occ.add_box(0, 0, 0, 1, 2, 3), [[1, 2, 3, 4], [5, 8, 7, 6], [9, 5, 10, 1], [11, 3, 12, 7], [4, 11, 8, 9], [2, 10, 6, 12]]),
+            (() -> occ.add_cylinder(0, 0, 0, 0, 0, 2, 1; angle=1.0), [[1, 4, 3, 2], [1, 6, 5], [3, 8, 7], [8, 4, 5, 9], [6, 2, 7, 9]]),
+            (() -> occ.extrude([(2, occ.add_rectangle(0, 0, 0, 1, 2))], 0, 0, 2),
+                [[1, 2, 3, 4], [5, 1, 6, 7], [6, 2, 8, 9], [8, 3, 10, 11], [10, 4, 5, 12], [7, 9, 11, 12]]))
+        fresh()
+        build()
+        @test [only(last(occ.get_curve_loops(s))) for s in eachindex(loops)] == loops
+    end
     @test_throws "Unknown OpenCASCADE surface with tag 99" occ.get_curve_loops(99)
 end
 

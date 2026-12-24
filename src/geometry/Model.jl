@@ -44,6 +44,7 @@ using ..SizeField: _DistanceCurve, AbstractField, AbstractSizeField, AbstractAni
                    GMSH_MAX_SIZE, _gmsh_bbox_characteristic_length, _metric_scale,
                    _metric_displacement
 import ..SizeField: metric_at, field_value
+using ..SizeField: parse_matheval, eval_matheval, matheval_field_tags, _MEProgram
 using ..Geometry: box_surface, cylinder_surface, sphere_surface, cone_surface
 using ..Mesh3D: tetrahedralize, mesh_boolean, _recover_constrained_exact,
                 refine_to_size, _refine_gmsh_delaunay3, _refine_frontal3, _gmsh_optimize_tetrahedra,
@@ -317,14 +318,8 @@ struct _ModelNativeCurveEndpoint
     point::NTuple{3,Float64}
 end
 
-"""
-Owned per-entity meshing attributes on a [`GeoModel`](@ref), mirroring the
-Gmsh `model.mesh` generation-attribute surface. Empty containers mean the
-attribute is unset; `remove_constraints!` clears the generation-scoped
-categories (transfinite, recombine, smoothing, reverse, algorithm, compound,
-outward orientation) while periodic relations, embeddings, and Point sizes
-live elsewhere on the model.
-"""
+include("ModelParametricGeometry.jl")
+
 struct _ModelNativeGeoCurve
     endpoints::NTuple{2,Int}
     controls::Union{Nothing,Vector{Int}}
@@ -364,6 +359,11 @@ mutable struct _ModelNativeGeoKernel
     volume_max::Int
     pending_physicals::Dict{Tuple{Int,Int},Vector{Int}}
     cleared_physicals::Set{Tuple{Int,Int}}
+    # The Points that lie on a geometry, with their parameters there.
+    point_geometry::Dict{Int,_ModelPointOnGeometry}
+    # What was declared about the mesh of built-in entities, by table, dimension and tag.
+    # What `mesh.set...` gives the model lasts until the next synchronization.
+    attributes::Dict{Tuple{Symbol,Int,Int},Any}
 end
 _ModelNativeGeoKernel()=_ModelNativeGeoKernel(
     Dict{Int,NTuple{4,Float64}}(),Dict{Int,_ModelNativeGeoCurve}(),
@@ -372,7 +372,8 @@ _ModelNativeGeoKernel()=_ModelNativeGeoKernel(
     Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),Dict{Int,Int}(),Dict{Int,Vector{Vector{Int}}}(),
     Dict{Int,_ModelNativePlaneFrameReceipt}(),Dict{Int,Int}(),0,0,
     Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),0,0,
-    Dict{Tuple{Int,Int},Vector{Int}}(),Set{Tuple{Int,Int}}())
+    Dict{Tuple{Int,Int},Vector{Int}}(),Set{Tuple{Int,Int}}(),Dict{Int,_ModelPointOnGeometry}(),
+    Dict{Tuple{Symbol,Int,Int},Any}())
 Base.:(==)(a::_ModelNativeGeoKernel,b::_ModelNativeGeoKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeGeoKernel))
 
@@ -410,6 +411,14 @@ struct _ModelBoundaryLayerField
     excluded_set::Set{Int}
 end
 
+"""
+Owned per-entity meshing attributes on a [`GeoModel`](@ref), mirroring the
+Gmsh `model.mesh` generation-attribute surface. Empty containers mean the
+attribute is unset; `remove_constraints!` clears the generation-scoped
+categories (transfinite, recombine, smoothing, reverse, algorithm, compound,
+outward orientation) while periodic relations, embeddings, and Point sizes
+live elsewhere on the model.
+"""
 mutable struct ModelMeshingAttributes
     transfinite_curves::Dict{Int,NamedTuple{(:num_nodes,:kind,:coef,:reversed),
                                            Tuple{Int,Symbol,Float64,Bool}}}
@@ -626,6 +635,7 @@ Base.:(==)(a::ModelMeshingAttributes,b::ModelMeshingAttributes)=
     all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelMeshingAttributes))
 
 include("ModelOCCEntityMap.jl")
+include("PointIndex.jl")
 include("ModelOCCShapeTypes.jl")
 
 mutable struct GeoModel
@@ -1238,6 +1248,7 @@ include("ModelTransforms.jl")
 include("ModelCurved.jl")
 include("ModelOCCArcGeometry.jl")
 include("ModelSplines.jl")
+include("ModelGeometryEntities.jl")
 include("ModelNURBSSurfaces.jl")
 include("ModelOCCCurves.jl")
 include("ModelNURBSProjectionCache.jl")
@@ -1257,10 +1268,15 @@ include("ModelOCCMeasures.jl")
 include("ModelOCCClosest.jl")
 include("ModelOCCSweep.jl")
 include("ModelBoolean.jl")
+include("ModelBooleanOrder.jl")
 include("ModelOCCBoolean.jl")
 include("ModelOCCBooleanLowDim.jl")
+include("ModelOCCBooleanSelect.jl")
+include("ModelOCCBooleanBind.jl")
+include("ModelOCCBooleanUnchanged.jl")
 include("ModelOCCNurbsConvert.jl")
 include("ModelOCCLoft.jl")
+include("ModelOCCPlateFilling.jl")
 include("ModelOCCFilletCorners.jl")
 include("ModelOCCExplorerOrder.jl")
 include("ModelOCCImport.jl")
@@ -2632,7 +2648,8 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         caller::AbstractString="boolean_volumes_multi!",
         image_out::Union{Nothing,Vector{Vector{Int}}}=nothing,
         msg_out::Union{Nothing,AbstractVector{String}}=nothing,
-        natural::Bool=false,fresh_floor::Int=0)
+        listing=nothing,stored_out=nothing,join::Bool=op===:union,
+        sides=_brep_sides(length(objects)),merged_out=nothing,fresh_floor::Int=0)
     op in (:union,:intersection,:difference,:fragments) || throw(ArgumentError(
         "$caller: op must be :union, :intersection, :difference, or :fragments"))
     remove_object isa Bool && remove_tool isa Bool || throw(ArgumentError(
@@ -2652,12 +2669,14 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
     requested!=0 && (haskey(m.volumes,requested) ||
         haskey(m.discrete,(3,requested))) && throw(ArgumentError(
             "$caller: Volume[$requested] already exists"))
-    # the OCC bridge publishes faces in OpenCASCADE's orientation and edge
-    # order (`natural`)
+    # for operands of the OpenCASCADE kernel `listing` tells how its explorer
+    # meets their edges (`_brep_listed_curves`), and `stored_out` receives how
+    # the wires of the result store theirs
     arranged=_native_in_boolean_frame(m,tags) do
-        kept,touched=_brep_collect_volumes(m,op,tags,nobj,caller)
+        (;kept,touched,merged,ranks)=_brep_collect_volumes(m,op,tags,sides,caller;listing,join)
+        merged_out===nothing || (merged_out[]=merged)
         isempty(kept) ? nothing : _brep_materialize_multi!(
-            m,op,tags,kept,touched,N,nobj,caller;natural)
+            m,op,tags,kept,touched,N,nobj,caller;listing,stored_out,ranks)
     end
     if arranged===nothing
         # empty result — OCC binds nothing; operands still get removed per
@@ -9289,7 +9308,7 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
     # auxiliary filling geometry — `Surface … In Sphere` — keep their own
     # parameterization and cannot use the Coons analogue.
     allow_warped=occ_curved || (nside==4 && kind==:ruled && sphere_center===nothing &&
-                 !haskey(m.surface_geometry,t))
+                 (!haskey(m.surface_geometry,t) || _surface_on_geometry(m,t)!==nothing))
     project_plane=nothing
     if !allow_warped && sphere_center===nothing && !ruled_tri
         # `Plane Surface` treats a non-coplanar boundary as Gmsh's

@@ -1428,6 +1428,41 @@ function _model_mesh_without_entities(previous,removed)
         select(previous.surface_constructor_inputs),previous.emitted_geometry)
 end
 
+# The authority of a mesh that differs from the previous one only in the places
+# of its nodes. Rows, products and ranks hold for it; the geometry carrier and
+# the constructor receipts follow the nodes.
+function _model_mesh_moved_authority(previous::_ModelMeshAuthority,mesh::MixedMesh)
+    previous.mesh===nothing && return previous
+    carrier=previous.carrier===previous.mesh ? mesh : _model_mesh_moved_carrier(previous,previous.carrier,mesh)
+    result=_ModelMeshAuthority(mesh,previous.products,previous.done,previous.private_rank,
+        Dict{Tuple{Int,Int32},Union{Mesh,MixedMesh}}(),carrier,previous.carrier_rows,
+        previous.producer_rows,previous.carrier_cells)
+    return _model_mesh_retained_constructors(result,previous)
+end
+
+_model_mesh_moved_carrier(previous,::Nothing,mesh)=nothing
+function _model_mesh_moved_carrier(previous,carrier::Union{Mesh,MixedMesh},mesh)
+    coords=copy(carrier.coords)
+    data=carrier isa MixedMesh ? carrier.entity_data : nothing
+    parameters=data===nothing ? nothing : copy(data.node_parametric)
+    # As in `_model_mesh_rebound_carrier`, a node that stays keeps what the carrier has.
+    for (slot,row) in enumerate(previous.carrier_rows)
+        _model_mesh_unchanged_node(previous.mesh,row,mesh,row) && continue
+        for axis in 1:3
+            coords[axis,slot]=mesh.coords[axis,row]
+        end
+        parameters===nothing || (parameters[slot]=mesh.entity_data.node_parametric[row])
+    end
+    carrier isa Mesh && return Mesh(coords;segs=carrier.segs,tris=carrier.tris,tets=carrier.tets,
+        seg_tag=carrier.seg_tag,tri_tag=carrier.tri_tag,tet_tag=carrier.tet_tag)
+    data===nothing || (data=Elements.MixedEntityData(Elements._OWNED_MIXED_ENTITY_DATA,data.entities,
+        data.node_entities,parameters,data.external_node_tags,data.block_entities,data.external_element_tags,
+        data.native_mesh_tags))
+    return MixedMesh(Elements._TRUSTED_MIXED_STORAGE,coords,carrier.blocks,carrier.physical_names,data,
+        carrier.elementary_entities,carrier.periodic_links,carrier.ancillary_sections,
+        carrier.data_sections,carrier.partition_data)
+end
+
 function _model_mesh_rebind_authority(previous::_ModelMeshAuthority,mesh::MixedMesh)
     previous.mesh===nothing && return previous
     old=previous.mesh.entity_data
@@ -1453,7 +1488,10 @@ function _model_mesh_rebind_authority(previous::_ModelMeshAuthority,mesh::MixedM
         all(>(0),rebound) || continue
         produced[owner]=rebound
     end
-    result=_model_mesh_with_producer_rows(authority,produced)
+    return _model_mesh_retained_constructors(_model_mesh_with_producer_rows(authority,produced),previous)
+end
+
+function _model_mesh_retained_constructors(result::_ModelMeshAuthority,previous::_ModelMeshAuthority)
     # Constructor receipts stay bound only while the rebound product keeps the
     # same node/cell identities; retain each receipt that still validates,
     # move the ones whose bound nodes only moved, and drop the ones the new

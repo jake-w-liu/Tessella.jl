@@ -826,6 +826,9 @@ function _model_occ_add_rectangle!(m::GeoModel,x,y,z,dx,dy;
         "$caller: Rectangle with zero width or height"))
     rr=_finite_scalar(rounded_radius,caller,"roundedRadius")
     rounded=rr>0.0
+    # OpenCASCADE makes no edge that is shorter than its tolerance.
+    rounded && (rr<=_OCC_CONFUSION || min(abs(w),abs(h))-2.0*rr<=_OCC_CONFUSION) && throw(ArgumentError(
+        "$caller: corners of radius $rr leave no straight sides on a rectangle of $(abs(w)) by $(abs(h))"))
     # `makeRectangle` sorts the corners only for the rounded outline. The
     # sharp one starts at (x,y) and runs through (x+dx,y), so a negative dx
     # or dy (not both) winds it clockwise and the face normal is -z.

@@ -82,9 +82,8 @@ end
     finally
         A.finalize()
     end
-    # examples/boolean/surface_filling.geo: three spline sides. Surface 2 is
-    # Gmsh's patch. Surface 1 is a patch, too, where Gmsh optimizes a plate
-    # (area 0.048931), and one that has to pass through Points is refused.
+    # examples/boolean/surface_filling.geo: three spline sides, filled by a
+    # plate, by a patch, and by a plate through two more Points. Gmsh's areas.
     example=joinpath(dir,"surface_filling.geo")
     write(example,"""
         SetFactory("OpenCASCADE");
@@ -98,16 +97,14 @@ end
         Point(7) = {-0.7, 0.1, -0.2, 1.0}; Point(8) = {-0.67, 0.1, -0.2, 1.0};
         Surface(4) = {1} Using Point {7,8};
         """)
-    ex=execute_geo(example)
-    @test sort!(collect(keys(ex.model.surfaces)))==[1,2]
-    @test count(e->occursin("Using Point",e),ex.errors)==length(ex.errors)==1
     A.initialize()
     try
         A.option("General.Terminal",0)
-        write(example,replace(read(example,String),r"Surface\(4\).*"=>""))
         A.open(example)
+        @test last.(A.model.get_entities(2))==[1,2,4]
         @test A.model.occ.get_mass(2,2)≈0.04792983843930629 rtol=1e-5
-        @test A.model.occ.get_mass(2,1)≈0.048931 rtol=0.03
+        @test [A.model.occ.get_mass(2,t) for t in (1,4)]≈[0.04893089,0.04973720] rtol=1e-4
+        @test A.model.get_closest_point(2,4,[-0.67,0.1,-0.2])[1]≈[-0.67,0.1,-0.2] atol=2e-5
     finally
         A.finalize()
     end

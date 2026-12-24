@@ -109,7 +109,7 @@ function _model_occ_sweep_vertex!(sw::_ModelOCCSweep,kernel,src_id)
     tag=_model_occ_sweep_tag!(sw,kernel,0)
     _model_occ_sweep_bind!(sw,0,tag,id,
         _ModelOCCShape(0,(point=point,
-                          mesh_size=source.geometry.mesh_size),UInt64[]))
+                          mesh_size=something(_model_occ_vertex_size(kernel,src_id),0.0)),UInt64[]))
     sw.vmap[src_id]=id
     return id
 end
@@ -367,7 +367,7 @@ function _model_occ_sweep_cap!(sw::_ModelOCCSweep,kernel,src_id,t,outward,xp,cal
     curves=Dict{Int,Int}(tag_of(e)=>tag_of(sw.emap[e]) for e in edges)
     points=Dict{Int,Int}(tag_of(v)=>tag_of(get(sw.vmap,v,v))
         for e in edges for v in kernel.shapes[e].children)
-    geometry=_model_occ_rekey_record(_transform_occ_surface_record(
+    geometry=_model_identity_record(_transform_occ_surface_record(
         source.geometry.geometry,t,caller,"the profile"),curves,points)
     reversed=_dot3(geometry.axis,outward)<0
     geometry=merge(Base.structdiff(geometry,(primitive=nothing,)),(reversed=reversed,))
@@ -929,7 +929,7 @@ function _model_occ_revol_vertex!(sw,kernel,src_id,p,n,Ma,loca,spec)
     _model_occ_sweep_bind!(sw,0,tag,id,
         _ModelOCCShape(0,(point=_extrude_rotate_point(
                               spec.axis,spec.origin,spec.angle,pt),
-                          mesh_size=source.geometry.mesh_size),UInt64[]))
+                          mesh_size=something(_model_occ_vertex_size(kernel,src_id),0.0)),UInt64[]))
     sw.vmap[src_id]=id
     return id
 end

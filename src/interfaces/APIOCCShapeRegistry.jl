@@ -6,27 +6,41 @@ import ...API
 using ...API: OPTIONS, _native_diagnostic_emit_locked,LAST_MESH,LAST_MESH_CLASS,CURRENT
 
 # The tags of a dimension that has no shape yet start at `Geometry.FirstEntityTag`.
-_with_model(f;options...)=API._with_model(;options...) do m
+# With `parts`, what a transformation has left without a tag gets one first: for
+# an operation, which may use it, or only while a query runs. A new shape, a
+# transformation, `remove` and `synchronize` do without.
+_with_model(f;parts::Bool=true,options...)=API._with_model(;options...) do m
+    parts && _based(m).occ_kernel.parts_left && Model._model_occ_bind_parts!(m,m.occ_kernel,"OCC")
+    f(_based(m))
+end
+_read_model(f;parts::Bool=true)=API._read_model() do m
+    parts && _based(m).occ_kernel.parts_left ? Model._model_occ_with_parts(()->f(m),m) : f(_based(m))
+end
+function _based(m)
     base=Int(OPTIONS["Geometry.FirstEntityTag"])-1
     base>0 && replace!(m.occ_kernel.maxima,0=>base)
     # A script leaves shapes to bind that none of its own operations needed.
     isempty(m.occ_kernel.unbound) || GeoExec._geo_occ_bind_unbound!(m,"API.model.occ")
-    f(m)
+    m.occ_kernel.fast_unbind=!iszero(OPTIONS["Geometry.OCCFastUnbind"])
+    return m
 end
 
 # Recoverable OCC `Msg::Error` diagnostics the operation survives — e.g.
 # `_multiBind`'s "Cannot bind multiple volumes to single tag" — ride the
 # `msg_out` sink and emit through the native Msg channel like upstream.
 function _occ_boolean_msgs(f)
-    msgs=String[]
-    out=f(msgs)
+    msgs=String[];warnings=String[]
+    out=f((msg_out=msgs,warn_out=warnings))
+    for text in warnings
+        _native_diagnostic_emit_locked(:warning,text)
+    end
     for msg in msgs
         _native_diagnostic_emit_locked(:error,msg)
     end
     return out
 end
 
-add_point(x,y,z;tag=-1,meshSize=0.0)=_with_model() do m
+add_point(x,y,z;tag=-1,meshSize=0.0)=_with_model(;parts=false) do m
     Model._model_occ_add_point!(m,x,y,z;tag,mesh_size=meshSize)
 end
 
@@ -42,32 +56,32 @@ add_spline(points;kwargs...)=_with_model() do m
     Model._model_occ_add_spline!(m,points;tolerance=OPTIONS["Geometry.Tolerance"],kwargs...)
 end
 
-add_line(start,stop;kwargs...)=_with_model() do m
+add_line(start,stop;kwargs...)=_with_model(;parts=false) do m
     Model._model_occ_add_line!(m,start,stop;kwargs...)
 end
 
-add_circle_arc(start,middle,stop;tag=-1,center=true)=_with_model() do m
+add_circle_arc(start,middle,stop;tag=-1,center=true)=_with_model(;parts=false) do m
     Model._model_occ_add_circle_arc!(m,start,middle,stop;tag,center)
 end
 
 add_circle(x,y,z,r;tag=-1,angle1=0.0,angle2=2*pi,
-           zAxis=Float64[],xAxis=Float64[])=_with_model() do m
+           zAxis=Float64[],xAxis=Float64[])=_with_model(;parts=false) do m
     Model._model_occ_add_circle!(m,x,y,z,r;tag,angle1,angle2,
                                  zaxis=zAxis,xaxis=xAxis)
 end
 
-add_ellipse_arc(start,center,major,stop;tag=-1)=API._session_call(()->_with_model() do m
+add_ellipse_arc(start,center,major,stop;tag=-1)=API._session_call(()->_with_model(;parts=false) do m
     Model._model_occ_add_ellipse_arc!(m,start,center,major,stop;tag)
 end)
 
 add_ellipse(x,y,z,rx,ry;tag=-1,angle1=0.0,angle2=2*pi,
-            zAxis=Float64[],xAxis=Float64[])=_with_model() do m
+            zAxis=Float64[],xAxis=Float64[])=_with_model(;parts=false) do m
     Model._model_occ_add_ellipse!(m,x,y,z,rx,ry;tag,angle1,angle2,
                                   zaxis=zAxis,xaxis=xAxis)
 end
 
 add_disk(x,y,z,rx,ry;tag=-1,
-         zAxis=Float64[],xAxis=Float64[])=_with_model() do m
+         zAxis=Float64[],xAxis=Float64[])=_with_model(;parts=false) do m
     Model._model_occ_add_disk!(m,x,y,z,rx,ry;tag,zaxis=zAxis,xaxis=xAxis)
 end
 
@@ -87,8 +101,18 @@ add_plane_surface(wire_tags;tag=-1)=_with_model() do m
     Model._model_occ_add_plane_surface!(m,wire_tags;tag)
 end
 
-add_surface_filling(wire_tag;tag=-1)=_with_model() do m
-    Model._model_occ_surface_filling(m,tag,wire_tag)
+"""
+    add_surface_filling(wire; tag=-1, points=[], degree=2, points_on_curves=15,
+                        iterations=2, tol3d=1e-4)
+
+Fill a wire with the smoothest surface through it and through `points`: the one of
+least bending energy in the derivatives of order `degree`, held at about
+`points_on_curves` points of each curve and at more in up to `iterations` passes
+where the wire is further than `tol3d` from it. A plane wire gives a plane.
+"""
+add_surface_filling(wire_tag;tag=-1,points=Int[],degree=2,points_on_curves=15,iterations=2,
+        tol3d=1e-4)=_with_model() do m
+    Model._model_occ_surface_filling(m,tag,wire_tag;points,degree,points_on_curves,iterations,tol3d)
 end
 
 """
@@ -208,32 +232,32 @@ add_volume(shell_tags;tag=-1)=_with_model() do m
     Model._model_occ_add_volume!(m,shell_tags;tag)
 end
 
-add_box(x,y,z,dx,dy,dz;tag=-1)=_with_model() do m
+add_box(x,y,z,dx,dy,dz;tag=-1)=_with_model(;parts=false) do m
     Model._model_occ_add_box!(m,x,y,z,dx,dy,dz;tag)
 end
 
-add_cylinder(x,y,z,dx,dy,dz,r;tag=-1,angle=2*pi)=_with_model() do m
+add_cylinder(x,y,z,dx,dy,dz,r;tag=-1,angle=2*pi)=_with_model(;parts=false) do m
     Model._model_occ_add_cylinder!(m,x,y,z,dx,dy,dz,r;tag,angle)
 end
 
-add_cone(x,y,z,dx,dy,dz,r1,r2;tag=-1,angle=2*pi)=_with_model() do m
+add_cone(x,y,z,dx,dy,dz,r1,r2;tag=-1,angle=2*pi)=_with_model(;parts=false) do m
     Model._model_occ_add_cone!(m,x,y,z,dx,dy,dz,r1,r2;tag,angle)
 end
 
 add_sphere(xc,yc,zc,radius;tag=-1,angle1=-pi/2,angle2=pi/2,
-           angle3=2*pi)=_with_model() do m
+           angle3=2*pi)=_with_model(;parts=false) do m
     Model._model_occ_add_sphere!(m,xc,yc,zc,radius;tag,angle1,angle2,angle3)
 end
 
-add_torus(x,y,z,r1,r2;tag=-1,angle=2*pi,zAxis=Float64[])=_with_model() do m
+add_torus(x,y,z,r1,r2;tag=-1,angle=2*pi,zAxis=Float64[])=_with_model(;parts=false) do m
     Model._model_occ_add_torus!(m,x,y,z,r1,r2;tag,angle,zAxis)
 end
 
-add_wedge(x,y,z,dx,dy,dz;tag=-1,ltx=0.,zAxis=Float64[])=_with_model() do m
+add_wedge(x,y,z,dx,dy,dz;tag=-1,ltx=0.,zAxis=Float64[])=_with_model(;parts=false) do m
     Model._model_occ_add_wedge!(m,x,y,z,dx,dy,dz;tag,ltx,zAxis)
 end
 
-add_rectangle(x,y,z,dx,dy;tag=-1,roundedRadius=0.)=_with_model() do m
+add_rectangle(x,y,z,dx,dy;tag=-1,roundedRadius=0.)=_with_model(;parts=false) do m
     Model._model_occ_add_rectangle!(m,x,y,z,dx,dy;tag,
                                     rounded_radius=roundedRadius)
 end
@@ -246,26 +270,26 @@ add_bspline_surface(points,num_points_u;kwargs...)=_with_model() do m
     Model._model_occ_add_bspline_surface!(m,points,num_points_u;kwargs...)
 end
 
-get_entities(dim=-1)=_with_model(m->Model._model_occ_entities(m,dim))
-get_max_tag(dim)=_with_model(m->Model._model_occ_max_tag(m,dim))
-set_max_tag(dim,tag)=_with_model(m->Model._model_occ_set_max_tag!(m,dim,tag))
-remove(dim_tags,recursive=false)=_with_model(m->Model._model_occ_remove!(m,dim_tags,recursive))
+get_entities(dim=-1)=_read_model(;parts=false) do m;Model._model_occ_entities(m,dim) end
+get_max_tag(dim)=_read_model(;parts=false) do m;Model._model_occ_max_tag(m,dim) end
+set_max_tag(dim,tag)=_with_model(;parts=false) do m;Model._model_occ_set_max_tag!(m,dim,tag) end
+remove(dim_tags,recursive=false)=_with_model(m->Model._model_occ_remove!(m,dim_tags,recursive);parts=false)
 
-translate(dim_tags,dx,dy,dz)=_with_model(m->Model._model_occ_translate!(m,dim_tags,dx,dy,dz))
-rotate(dim_tags,x,y,z,ax,ay,az,angle)=_with_model(m->Model._model_occ_rotate!(m,dim_tags,x,y,z,ax,ay,az,angle))
-dilate(dim_tags,x,y,z,a,b,c)=_with_model(m->Model._model_occ_dilate!(m,dim_tags,x,y,z,a,b,c))
-mirror(dim_tags,a,b,c,d)=_with_model(m->Model._model_occ_mirror!(m,dim_tags,a,b,c,d))
+translate(dim_tags,dx,dy,dz)=_with_model(;parts=false) do m;Model._model_occ_translate!(m,dim_tags,dx,dy,dz) end
+rotate(dim_tags,x,y,z,ax,ay,az,angle)=_with_model(;parts=false) do m;Model._model_occ_rotate!(m,dim_tags,x,y,z,ax,ay,az,angle) end
+dilate(dim_tags,x,y,z,a,b,c)=_with_model(;parts=false) do m;Model._model_occ_dilate!(m,dim_tags,x,y,z,a,b,c) end
+mirror(dim_tags,a,b,c,d)=_with_model(;parts=false) do m;Model._model_occ_mirror!(m,dim_tags,a,b,c,d) end
 symmetrize(dim_tags,a,b,c,d)=mirror(dim_tags,a,b,c,d)
 affine_transform(dim_tags,mat)=API._session_call(()->_with_model(m->
     Model._model_occ_affine_transform!(m,dim_tags,mat)))
 copy(dim_tags)=_with_model(m->Model._model_occ_copy_entities!(m,dim_tags))
 
-get_bounding_box(dim,tag)=_with_model(m->Model._model_occ_get_bounding_box(m,dim,tag))
+get_bounding_box(dim,tag)=_read_model(m->Model._model_occ_get_bounding_box(m,dim,tag))
 get_entities_in_bounding_box(xmin,ymin,zmin,xmax,ymax,zmax;dim=-1)=
-    _with_model(m->Model._model_occ_entities_in_bounding_box(
+    _read_model(m->Model._model_occ_entities_in_bounding_box(
         m,xmin,ymin,zmin,xmax,ymax,zmax,dim))
-get_curve_loops(surface_tag)=_with_model(m->Model._model_occ_get_curve_loops(m,surface_tag))
-get_surface_loops(volume_tag)=_with_model(m->Model._model_occ_get_surface_loops(m,volume_tag))
+get_curve_loops(surface_tag)=_read_model(m->Model._model_occ_get_curve_loops(m,surface_tag))
+get_surface_loops(volume_tag)=_read_model(m->Model._model_occ_get_surface_loops(m,volume_tag))
 # An entity a `.geo` OpenCASCADE statement left in the model only (a `Box`,
 # `Sphere`, ... the script never handed to a kernel operation) is bound the
 # way the script's own `Mass` query binds it: upstream every one of them is
@@ -281,22 +305,22 @@ function _occ_bind_for_query!(m,dim,tag)
     return nothing
 end
 
-get_mass(dim,tag)=_with_model() do m
+get_mass(dim,tag)=_read_model() do m
     _occ_bind_for_query!(m,dim,tag)
     Model._model_occ_get_mass(m,dim,tag)
 end
-get_center_of_mass(dim,tag)=_with_model() do m
+get_center_of_mass(dim,tag)=_read_model() do m
     _occ_bind_for_query!(m,dim,tag)
     Model._model_occ_get_center_of_mass(m,dim,tag)
 end
-get_matrix_of_inertia(dim,tag)=_with_model() do m
+get_matrix_of_inertia(dim,tag)=_read_model() do m
     _occ_bind_for_query!(m,dim,tag)
     Model._model_occ_get_matrix_of_inertia(m,dim,tag)
 end
 get_closest_entities(x,y,z,dim_tags,n=1)=
-    _with_model(m->Model._model_occ_get_closest_entities(m,x,y,z,dim_tags,n))
+    _read_model(m->Model._model_occ_get_closest_entities(m,x,y,z,dim_tags,n))
 get_distance(dim1,tag1,dim2,tag2)=
-    _with_model(m->Model._model_occ_get_distance(m,dim1,tag1,dim2,tag2))
+    _read_model(m->Model._model_occ_get_distance(m,dim1,tag1,dim2,tag2))
 extrude(dim_tags,dx,dy,dz;numElements=Int[],heights=Float64[],
         recombine=false)=_with_model(
     m->Model._model_occ_extrude(m,dim_tags,dx,dy,dz;
@@ -305,26 +329,29 @@ revolve(dim_tags,x,y,z,ax,ay,az,angle;numElements=Int[],
         heights=Float64[],recombine=false)=_with_model(
     m->Model._model_occ_revolve(m,dim_tags,x,y,z,ax,ay,az,angle;
         num_elements=numElements,heights=heights,recombine=recombine))
+# `Geometry.OCCBooleanSimplify` and `Geometry.OCCBooleanPreserveNumbering`
+_occ_boolean_rules()=(simplify=Int(OPTIONS["Geometry.OCCBooleanSimplify"]),
+    preserve=!iszero(OPTIONS["Geometry.OCCBooleanPreserveNumbering"]))
 fuse(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
     _with_model(m->_occ_boolean_msgs(
         msgs->Model._model_occ_boolean(
             m,:union,objectDimTags,toolDimTags,tag,removeObject,removeTool,
-            "OCC.fuse";msg_out=msgs)))
+            "OCC.fuse";msgs...,_occ_boolean_rules()...)))
 cut(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
     _with_model(m->_occ_boolean_msgs(
         msgs->Model._model_occ_boolean(
             m,:difference,objectDimTags,toolDimTags,tag,removeObject,
-            removeTool,"OCC.cut";msg_out=msgs)))
+            removeTool,"OCC.cut";msgs...,_occ_boolean_rules()...)))
 intersect(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
     _with_model(m->_occ_boolean_msgs(
         msgs->Model._model_occ_boolean(
             m,:intersection,objectDimTags,toolDimTags,tag,removeObject,
-            removeTool,"OCC.intersect";msg_out=msgs)))
+            removeTool,"OCC.intersect";msgs...,_occ_boolean_rules()...)))
 fragment(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
     _with_model(m->_occ_boolean_msgs(
         msgs->Model._model_occ_boolean(
             m,:fragments,objectDimTags,toolDimTags,tag,removeObject,removeTool,
-            "OCC.fragment";msg_out=msgs)))
+            "OCC.fragment";msgs...,_occ_boolean_rules()...)))
 remove_all_duplicates()=_with_model(
     m->Model._model_occ_remove_all_duplicates(m,"OCC.removeAllDuplicates"))
 fillet_2d(edge_tag1,edge_tag2,radius;tag=-1,pointTag=-1,reverse=false)=
@@ -365,7 +392,7 @@ module mesh
 end
 
 function synchronize()
-    _with_model(synchronize_geometry=true) do m
+    _with_model(;parts=false,synchronize_geometry=true) do m
         # Entities the kernel unbound since the last synchronize (removed, or
         # rebound to a new shape by a transform or a Boolean) leave the model
         # here, and with them their mesh: `OCC_Internals::synchronize` deletes

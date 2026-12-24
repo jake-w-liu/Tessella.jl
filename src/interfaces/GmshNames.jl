@@ -421,6 +421,10 @@ module gmsh
             import .._forward
             addPoint(args...; kwargs...) = API.model.geo.add_point(args...; kwargs...)
             const add_point = addPoint
+            addGeometry(args...; kwargs...) = API.model.geo.add_geometry(args...; kwargs...)
+            const add_geometry = addGeometry
+            addPointOnGeometry(args...; kwargs...) = API.model.geo.add_point_on_geometry(args...; kwargs...)
+            const add_point_on_geometry = addPointOnGeometry
             addLine(args...; kwargs...) = API.model.geo.add_line(args...; kwargs...)
             const add_line = addLine
             addCircleArc(args...; kwargs...) = API.model.geo.add_circle_arc(args...; kwargs...)
@@ -534,15 +538,23 @@ module gmsh
             const add_disk = addDisk
             addPlaneSurface(args...; kwargs...) = _forward(API.model.occ.add_plane_surface, 1, (:tag,), args, kwargs)
             const add_plane_surface = addPlaneSurface
-            """Fill a planar or four-sided boundary using the default filling parameters."""
-            function addSurfaceFilling(wire,id=-1,points=Int[],degree=2,numPointsOnCurves=15,
+            """
+            Fill a wire with the smoothest surface through it and through the points `pointTags`.
+            As in OpenCASCADE, `anisotropic` has no effect, and `tol2d`, `tolAng` and `tolCurv` have
+            none without tangent faces. The surface is stored exactly enough for `tol3d`, so
+            `maxDegree` and `maxSegments` do not limit it.
+            """
+            function addSurfaceFilling(wireTag,tag=-1,pointTags=Int[],degree=2,numPointsOnCurves=15,
                     numIter=2,anisotropic=false,tol2d=1e-5,tol3d=1e-4,tolAng=0.01,
-                    tolCurv=0.1,maxDegree=8,maxSegments=9;tag=id)
-                isempty(points) && (degree,numPointsOnCurves,numIter,anisotropic,tol2d,tol3d,
-                    tolAng,tolCurv,maxDegree,maxSegments)==(2,15,2,false,1e-5,1e-4,0.01,0.1,8,9) ||
-                    throw(ArgumentError("addSurfaceFilling: only default filling parameters are supported"))
-                API.model.occ.add_surface_filling(wire;tag)
+                    tolCurv=0.1,maxDegree=8,maxSegments=9)
+                API.model.occ.add_surface_filling(wireTag;tag,points=pointTags,degree,
+                    points_on_curves=numPointsOnCurves,iterations=numIter,tol3d)
             end
+            addSurfaceFilling(wireTag;tag=-1,pointTags=Int[],degree=2,numPointsOnCurves=15,numIter=2,
+                    anisotropic=false,tol2d=1e-5,tol3d=1e-4,tolAng=0.01,tolCurv=0.1,maxDegree=8,
+                    maxSegments=9)=
+                addSurfaceFilling(wireTag,tag,pointTags,degree,numPointsOnCurves,numIter,anisotropic,
+                    tol2d,tol3d,tolAng,tolCurv,maxDegree,maxSegments)
             const add_surface_filling = addSurfaceFilling
             addBSplineFilling(args...; kwargs...) = _forward(API.model.occ.add_bspline_filling, 1, (:tag,:type,), args, kwargs)
             const add_bspline_filling = addBSplineFilling
@@ -589,7 +601,7 @@ module gmsh
             const add_torus = addTorus
             addThruSections(args...; kwargs...) = _forward(API.model.occ.add_thru_sections, 1, (:tag,:makeSolid,:makeRuled,:maxDegree,:continuity,:parametrization,:smoothing,), args, kwargs)
             const add_thru_sections = addThruSections
-            addThickSolid(args...; kwargs...) = _forward(API.model.occ.add_thick_solid, 3, (:tag,), args, kwargs)
+            addThickSolid(args...; kwargs...) = [(3,_forward(API.model.occ.add_thick_solid, 3, (:tag,), args, kwargs))]
             const add_thick_solid = addThickSolid
             extrude(args...; kwargs...) = _forward(API.model.occ.extrude, 4, (:numElements,:heights,:recombine,), args, kwargs)
             revolve(args...; kwargs...) = _forward(API.model.occ.revolve, 8, (:numElements,:heights,:recombine,), args, kwargs)
@@ -642,6 +654,11 @@ module gmsh
             const convert_to_nurbs = convertToNURBS
             importShapes(args...; kwargs...) = _forward(API.model.occ.import_shapes, 1, (:highestDimOnly,:format,), args, kwargs)
             const import_shapes = importShapes
+            """Not available: Gmsh takes a pointer to an OpenCASCADE C++ object here."""
+            importShapesNativePointer(shape,highestDimOnly=true) = throw(ArgumentError(
+                "importShapesNativePointer: Tessella has no OpenCASCADE objects; "*
+                "write the shape to a BREP file and read it with importShapes"))
+            const import_shapes_native_pointer = importShapesNativePointer
             getEntities(args...; kwargs...) = API.model.occ.get_entities(args...; kwargs...)
             const get_entities = getEntities
             getEntitiesInBoundingBox(args...; kwargs...) = _forward(API.model.occ.get_entities_in_bounding_box, 6, (:dim,), args, kwargs)
@@ -676,7 +693,11 @@ module gmsh
         import .._forward
         add(args...; kwargs...) = API.view.add(args...; kwargs...)
         remove(args...; kwargs...) = API.view.remove(args...; kwargs...)
-        getIndex(args...; kwargs...) = API.view.get_index(args...; kwargs...)
+        function getIndex(tag)
+            index = API.view.get_index(tag)
+            index < 0 && throw(ArgumentError("gmsh.view.getIndex: Unknown view with tag $tag"))
+            return index
+        end
         const get_index = getIndex
         getTags(args...; kwargs...) = API.view.get_tags(args...; kwargs...)
         const get_tags = getTags
@@ -801,7 +822,8 @@ module gmsh
         import ..API
         import .._forward
         set(data,format="json") = API._onelab_set(data,format;client="Gmsh")
-        get(args...; kwargs...) = API.onelab.get(args...; kwargs...)
+        "The database as JSON, or the parameter `name`, empty if there is none."
+        get(name="",format="json") = API._onelab_get_database(name,format)
         "Names of the numbers, then strings, that match the regular expression `search`."
         getNames(search="") = API._onelab_search_names(search)
         const get_names = getNames
@@ -849,6 +871,7 @@ module gmsh
     end # module logger
     module algorithm
         import ..API
-        import .._forward
+        const triangulate = API.algorithm.triangulate
+        const tetrahedralize = API.algorithm.tetrahedralize
     end # module algorithm
 end # module gmsh

@@ -442,8 +442,8 @@ Reset the meshing constraints of the listed entities — every entity when
 calls `GEntity::resetMeshAttributes` on each entity once all are found: an
 unknown entry fails before anything changes. Transfinite, recombine,
 smoothing, reverse, algorithm and boundary-size records are cleared, except
-that a built-in GEO Curve takes back the transfinite law of its GEO
-declaration (`gmshEdge` copies its `Curve`'s). Extrusion and QuadTri records
+that a built-in GEO entity takes back what a script or `geo.mesh` declared.
+Extrusion and QuadTri records
 are cleared on OpenCASCADE entities and kept on built-in GEO ones, which
 restore them from their GEO declaration (no mesh setter writes them).
 OpenCASCADE and discrete Points lose their prescribed size (`MAX_LC`),
@@ -477,10 +477,6 @@ function remove_constraints!(m::GeoModel,dim_tags=NTuple{2,Int}[])
     occ(dimension,tag)=_remove_constraints_occ(m,dimension,tag,occ_points)
     if isempty(entities)
         empty!(meshing.transfinite_curves)
-        for curve in keys(m.curves)
-            declared=_remove_constraints_geo_transfinite(m,curve)
-            declared===nothing || (meshing.transfinite_curves[curve]=declared)
-        end
         empty!(meshing.transfinite_surfaces)
         empty!(meshing.transfinite_volumes)
         empty!(meshing.recombine)
@@ -489,6 +485,12 @@ function remove_constraints!(m::GeoModel,dim_tags=NTuple{2,Int}[])
         empty!(meshing.algorithm)
         empty!(meshing.size_from_boundary)
         empty!(meshing.outward_orientation)
+        for curve in keys(m.curves)
+            _native_geo_owns(m,1,curve) && _geo_reset_attributes!(m,1,curve)
+        end
+        for (dimension,tag) in _geo_attributed(m)
+            dimension==1 || _geo_reset_attributes!(m,dimension,tag)
+        end
         for store in (meshing.extrude,meshing.extrude_sources,meshing.extrude_specs)
             filter!(entry->!occ(first(entry)...),store)
         end
@@ -505,12 +507,7 @@ function remove_constraints!(m::GeoModel,dim_tags=NTuple{2,Int}[])
         if dimension==0
             _remove_constraints_point_size!(m,tag,occ_points)
         elseif dimension==1
-            declared=_remove_constraints_geo_transfinite(m,tag)
-            if declared===nothing
-                delete!(meshing.transfinite_curves,tag)
-            else
-                meshing.transfinite_curves[tag]=declared
-            end
+            delete!(meshing.transfinite_curves,tag)
         elseif dimension==2
             delete!(meshing.transfinite_surfaces,tag)
         else
@@ -522,6 +519,7 @@ function remove_constraints!(m::GeoModel,dim_tags=NTuple{2,Int}[])
                       meshing.algorithm,meshing.size_from_boundary)
             delete!(store,(dimension,tag))
         end
+        _native_geo_owns(m,dimension,tag) && _geo_reset_attributes!(m,dimension,tag)
         if occ(dimension,tag)
             for store in (meshing.extrude,meshing.extrude_sources,meshing.extrude_specs)
                 delete!(store,(dimension,tag))
@@ -557,15 +555,6 @@ function _remove_constraints_point_size!(m::GeoModel,point::Int,occ_points)
     (haskey(m.discrete,(0,point)) ||
      _remove_constraints_occ(m,0,point,occ_points)) && (m.point_size[point]=0.0)
     return nothing
-end
-
-# `gmshEdge::resetMeshAttributes` copies back the GEO Curve's own transfinite
-# declaration; `nothing` for other Curves and for undeclared ones.
-function _remove_constraints_geo_transfinite(m::GeoModel,curve::Int)
-    kernel=m.meshing.native_geo_kernel
-    origin=get(kernel.curve_aliases,curve,curve)
-    haskey(kernel.curves,origin) || return nothing
-    return get(kernel.transfinite_curves,origin,nothing)
 end
 
 """
@@ -982,7 +971,7 @@ exist — discrete entities use their own record, native entities a meshing
 attachment.
 """
 function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
-                             params=Float64[])
+                             params=Float64[];_new_node_tags::Bool=false)
     caller="add_discrete_nodes!"
     dimension=_dimension(dim,caller)
     t=_tag(tag,caller,dimension)
@@ -1011,6 +1000,7 @@ function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
     # supplied; retain the input validation before discarding those values.
     dimension==3 && empty!(pflat)
     record=_discrete_data(m,dimension,t,caller)
+    _new_node_tags && return _append_discrete_nodes!(m,dimension,t,record,tags,flat,pflat)
     requested=Set(tags)
     lowest,highest=isempty(tags) ? (typemax(UInt64),UInt64(0)) : extrema(tags)
     for (key,other) in _discrete_mesh_records_model(m)
@@ -1071,6 +1061,53 @@ function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
     haskey(m.discrete,(dimension,t)) ||
         (m.meshing.attached[(dimension,t)]=record)
     return nothing
+end
+
+# Nodes whose tags no record has yet. The columns grow like vectors, so nodes
+# that come one by one do not copy all the others each time.
+function _append_discrete_nodes!(m,dimension,t,record,tags,flat,pflat)
+    old=length(record.node_tags);total=old+length(tags)
+    append!(record.node_tags,tags)
+    record.node_coords=reshape(append!(vec(record.node_coords),flat),3,total)
+    rows=isempty(pflat) ? size(record.node_params,1) : dimension
+    if rows==size(record.node_params,1) && old==size(record.node_params,2)
+        values=isempty(pflat) ? zeros(rows*length(tags)) : pflat
+        record.node_params=reshape(append!(vec(record.node_params),values),rows,total)
+    else
+        parameters=zeros(rows,total)
+        rows==size(record.node_params,1) &&
+            (kept=1:min(old,size(record.node_params,2));parameters[:,kept]=record.node_params[:,kept])
+        isempty(pflat) || (parameters[:,old+1:total]=pflat)
+        record.node_params=parameters
+    end
+    for (index,node) in enumerate(tags)
+        record.node_native_params[node]=isempty(pflat) ? NodeParameter() :
+            @view pflat[dimension*(index-1)+1:dimension*index]
+    end
+    haskey(m.discrete,(dimension,t)) || (m.meshing.attached[(dimension,t)]=record)
+    return nothing
+end
+
+function _discrete_cell_dimension(msh_type,dimension,t,caller)
+    msh_dimension(msh_type)==dimension || throw(ArgumentError(
+        "$caller: wrong type of element for " *
+        "$(("Point","Curve","Surface","Volume")[dimension+1]) $t " *
+        "(MSH type $msh_type has dimension $(msh_dimension(msh_type)))"))
+    return nothing
+end
+
+# Elements of one type with new tags and known nodes.
+function _append_discrete_elements!(m::GeoModel,dimension::Int,t::Int,msh_type::Int,tags,connectivity,caller)
+    record=_discrete_data(m,dimension,t,caller)
+    isempty(tags) || _discrete_cell_dimension(msh_type,dimension,t,caller)
+    width=msh_num_nodes(msh_type);old=length(record.element_nodes.data)
+    append!(record.element_types,Iterators.repeated(Int32(msh_type),length(tags)))
+    append!(record.element_tags,tags)
+    append!(record.element_nodes.data,connectivity)
+    append!(record.element_nodes.start,range(old+1;step=width,length=length(tags)))
+    append!(record.element_nodes.width,Iterators.repeated(Int32(width),length(tags)))
+    haskey(m.discrete,(dimension,t)) || (m.meshing.attached[(dimension,t)]=record)
+    return record
 end
 
 """
@@ -1160,11 +1197,7 @@ function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
         # `_addElements` checks the block's family against the entity after
         # its nodes: points on Points, lines on Curves, triangles and
         # quadrangles on Surfaces, volume cells on Volumes.
-        isempty(block_tags) || msh_dimension(msh_type)==dimension ||
-            throw(ArgumentError(
-                "$caller: wrong type of element for " *
-                "$(("Point","Curve","Surface","Volume")[dimension+1]) $t " *
-                "(MSH type $msh_type has dimension $(msh_dimension(msh_type)))"))
+        isempty(block_tags) || _discrete_cell_dimension(msh_type,dimension,t,caller)
     end
     for (msh_type,element_tag,connectivity) in staged
         push!(record.element_types,msh_type)

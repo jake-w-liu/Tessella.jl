@@ -4101,6 +4101,21 @@ function _higher_alternate_births!(births,nodes::Vector{_Dim01Node},mapping,coor
     return births
 end
 
+# Whether the cells of these Surfaces close up: each side has an even number of them. A
+# Surface without cells leaves no hole when it is as thin as one side.
+function _higher_closed_boundary(assembly,faces)
+    open=Set{NTuple{2,Int32}}()
+    for cell in assembly.cells
+        cell.owner in faces || continue
+        corners=msh_spec(cell.msh).family===:tri ? 3 : 4
+        for k in 1:corners
+            side=minmax(cell.nodes[k],cell.nodes[mod1(k+1,corners)])
+            side in open ? delete!(open,side) : push!(open,side)
+        end
+    end
+    return isempty(open)
+end
+
 function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
                                size_field=nothing,source_nodes=length(assembly.nodes),ranks=nothing,
                                old_supports=nothing,geometry_parts=nothing,geometry_cells=nothing,
@@ -4118,11 +4133,15 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
     # Native extrusion is scheduled before meshGRegion's OnlyEmpty gate.
     meshed=_higher_volume_mesh_tags(m,entities,options,have)
     # Without cells on any of its Surfaces a Region stays empty: they were
-    # skipped, are hidden, or gave their cells to a partition.
+    # skipped, are hidden, or gave their cells to a partition. So does a Region
+    # with a hole in its boundary: `clear` takes the cells of a Surface, which
+    # still counts as meshed.
     filter!(meshed) do tag
         faces=[(2,Int32(abs(face))) for (_,face) in
             model_boundary(m,[(3,tag)],false,false,false)]
-        (isempty(faces) || any(in(have),faces)) && return true
+        closed=Model._extrude_gate(m,3,tag)!==nothing || all(in(have),faces) ||
+            _higher_closed_boundary(assembly,Set(faces))
+        closed && (isempty(faces) || any(in(have),faces)) && return true
         @warn "No elements in volume $tag"
         push!(discarded,(3,Int32(tag)));push!(done,(3,Int32(tag)))
         return false

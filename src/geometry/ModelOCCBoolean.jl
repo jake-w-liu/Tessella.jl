@@ -1,37 +1,81 @@
 # `gmsh.model.occ.fuse` / `cut` / `intersect` / `fragment` —
-# `OCC_Internals::booleanOperator`. The bounded implementation takes
-# volume (dim-3) operands only: object/tool dim-tag lists materialize into
-# a private scratch `GeoModel` through the closest-entities materializer
-# (kernel tags carry verbatim, so sub-shapes shared between operands dedup
-# through `seen`), the native analytic BREP engine runs there, and the
-# resulting volumes publish back into the pending-shape registry.
-# Disposition mirrors upstream `occBooleanPreserveNumbering`: a preserved
-# operand keeps its kernel binding, a 1:1-replaced operand unbinds and
-# republishes under its tag, deleted operands unbind recursively, and
-# fresh pieces allocate tags after the surviving maximum in `outDimTags`
-# order. Every record is staged before the first kernel mutation, so a
-# publication failure cannot leave a half-applied registry. Engine
-# limitation propagates loudly: operands must be materializable analytic
-# solids (plane/cylinder/sphere/cone faces, line/circle sections), and
-# `tag` <= 0 requests automatic numbering like upstream's negative tag
-# (an explicit `tag` only binds single-piece results).
+# `OCC_Internals::booleanOperator`. The operands go into a private scratch
+# `GeoModel` under their kernel tags, so what they share is there once; the
+# native BREP engine works on it, and the shapes of its result are staged here:
+# an entity the engine left alone is the kernel's own shape, any other a new
+# one. `_occ_finish_boolean!` then finds the new shapes that are an operand's
+# after all and gives the tags. Nothing changes in the kernel before all shapes
+# are made, so a failure leaves the model as it was.
 
 mutable struct _ModelOCCBooleanPub
     caller::String
     kernel::_ModelNativeOCCKernel
     sm::GeoModel
+    # (dim, scratch tag) => the kernel shape it was made from, if unchanged
     matmap::Dict{Tuple{Int,Int},UInt64}
     cursor::Vector{Int}
     next_id::UInt64
     staged::Dict{UInt64,_ModelOCCShape}
     planned::Vector{Tuple{Int,Int,UInt64}}
     ids::Dict{Tuple{Int,Int},UInt64}
+    # the tags the staged records use
     ktags::Dict{Tuple{Int,Int},Int}
-    # (dim, sm tag) -> operand tag the staged binding must rebind
-    # (upstream's "replaced by a single shape" preserve-numbering claim)
-    desired::Dict{Tuple{Int,Int},Int}
     # operand carriers, built on first use (`_model_occ_boolean_carriers`)
     carriers::Any
+    # the vertices by place, built on first use (`_model_occ_boolean_places`)
+    places::Any
+    # the order in which `TopExp_Explorer` meets a wire's or a face's edges and
+    # an edge's vertices, where it is not that of the shape's record
+    explorer::Dict{UInt64,Vector{UInt64}}
+    # scratch loop => its curves in the order its wire stores them, where the
+    # engine knows it
+    stored::Dict{Int,Vector{Int}}
+end
+_ModelOCCBooleanPub(caller,kernel,sm,matmap;stored=Dict{Int,Vector{Int}}())=
+    _ModelOCCBooleanPub(caller,kernel,sm,matmap,
+        collect(kernel.maxima),kernel.next_shape,Dict{UInt64,_ModelOCCShape}(),
+        Tuple{Int,Int,UInt64}[],Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
+        nothing,nothing,Dict{UInt64,Vector{UInt64}}(),stored)
+
+# How the explorer meets the edges of the operands' faces, by scratch tags, and
+# which edges list their end vertex first.
+function _model_occ_boolean_listing(kernel,matmap)
+    listed=Dict{Int,Vector{Int}}();end_first=Set{Int}()
+    for ((d,t),id) in matmap
+        if d==2
+            listed[t]=unique!(Int[last(kernel.shape_tags[e]) for e in _occ_face_edges(kernel,id)
+                                  if haskey(kernel.shape_tags,e)])
+        elseif d==1
+            met=get(kernel.explorer,id,kernel.shapes[id].children)
+            first(met)==first(kernel.shapes[id].children) || push!(end_first,t)
+        end
+    end
+    return (;listed,end_first)
+end
+
+# Where the vertices are: those bound in the kernel and those staged so far.
+struct _ModelOCCBooleanPlaces
+    bound::_PointIndex{Nothing}
+    staged::_PointIndex{Nothing}
+end
+
+function _model_occ_boolean_places(pub::_ModelOCCBooleanPub)
+    pub.places isa _ModelOCCBooleanPlaces && return pub.places
+    kernel=pub.kernel;scale=1.0
+    for ((d,_),id) in kernel.bindings
+        d==0 && (scale=max(scale,maximum(abs,kernel.shapes[id].geometry.point)))
+    end
+    for p in values(pub.sm.points);scale=max(scale,maximum(abs,p));end
+    cell=_point_index_cell(scale)
+    places=_ModelOCCBooleanPlaces(_PointIndex{Nothing}(cell),_PointIndex{Nothing}(cell))
+    for ((d,_),id) in kernel.bindings
+        d==0 && _point_index_add!(places.bound,kernel.shapes[id].geometry.point,nothing)
+    end
+    for shape in values(pub.staged)
+        shape.dimension==0 && _point_index_add!(places.staged,shape.geometry.point,nothing)
+    end
+    pub.places=places
+    return places
 end
 
 # The operand lines and planes a result's straight edges and fresh vertices
@@ -45,6 +89,9 @@ struct _ModelOCCBooleanCarriers
     # every coplanar one
     boxes::Vector{NTuple{2,NTuple{3,Float64}}}
     shift::Dict{Int,Float64}
+    # the trimmed lines and the face boxes by place
+    lines_at::_BoxIndex
+    planes_at::_BoxIndex
 end
 
 # The engine works on a scratch copy whose vertices are rounded to fifteen
@@ -80,7 +127,16 @@ function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)
         push!(planes,(g.center,n))
         push!(boxes,_model_occ_shape_box(pub.kernel,kid))
     end
-    pub.carriers=_ModelOCCBooleanCarriers(lines,planes,boxes,Dict{Int,Float64}())
+    # wider than any tolerance they are read with below
+    scale=maximum(p->maximum(abs,p),values(pub.sm.points);init=1.0)
+    spans=map(lines) do (o,d,a,b,_)
+        p=o.+a.*d;q=o.+b.*d
+        scale=max(scale,maximum(abs,p),maximum(abs,q))
+        (min.(p,q),max.(p,q))
+    end
+    reach=1e-8*scale
+    pub.carriers=_ModelOCCBooleanCarriers(lines,planes,boxes,Dict{Int,Float64}(),
+        _BoxIndex(spans,reach),_BoxIndex(boxes,reach))
     return pub.carriers
 end
 
@@ -153,14 +209,16 @@ function _model_occ_boolean_exact_point(pub::_ModelOCCBooleanPub,p::NTuple{3,Flo
     c=_model_occ_boolean_carriers(pub)
     tol=1e-9*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
     x1,x2,x3=p;s1=s2=s3=false
-    for (o,d,a,b,_) in c.lines
+    for i in _box_index_at(c.lines_at,p)
+        o,d,a,b,_=c.lines[i]
         _model_occ_on_line(p,o,d,tol) || continue
         a-tol<=_dot3(_arc_sub(p,o),d)<=b+tol || continue
         (d[1]==0.0 && !s1) && (x1=o[1];s1=true)
         (d[2]==0.0 && !s2) && (x2=o[2];s2=true)
         (d[3]==0.0 && !s3) && (x3=o[3];s3=true)
     end
-    for (l,n) in c.planes
+    for i in _box_index_at(c.planes_at,p)
+        l,n=c.planes[i]
         abs(_dot3(_arc_sub(p,l),n))<=tol || continue
         (n[2]==0.0 && n[3]==0.0 && !s1) && (x1=l[1];s1=true)
         (n[1]==0.0 && n[3]==0.0 && !s2) && (x2=l[2];s2=true)
@@ -177,7 +235,8 @@ function _model_occ_boolean_line_carrier(pub::_ModelOCCBooleanPub,g,pa,pb)
     o=g.origin;d=g.dir
     tol=1e-9*max(1.0,abs(o[1]),abs(o[2]),abs(o[3]))
     mid=((pa[1]+pb[1])/2,(pa[2]+pb[2])/2,(pa[3]+pb[3])/2)
-    for (lo,ld,a,b,gap) in c.lines
+    for i in _box_index_at(c.lines_at,mid)
+        lo,ld,a,b,gap=c.lines[i]
         x=_b3cross(d,ld)
         (_dot3(x,x)<=1e-24 && _dot3(d,ld)>0 && _model_occ_on_line(o,lo,ld,tol)) ||
             continue
@@ -187,7 +246,8 @@ function _model_occ_boolean_line_carrier(pub::_ModelOCCBooleanPub,g,pa,pb)
     end
     first=second=0
     nfirst=nsecond=0
-    for (i,(l,n)) in enumerate(c.planes)
+    for i in _box_index_at(c.planes_at,mid)
+        l,n=c.planes[i]
         (abs(_dot3(n,d))<=1e-12 && abs(_dot3(_arc_sub(o,l),n))<=tol) || continue
         lo,hi=c.boxes[i]
         (lo[1]-tol<=mid[1]<=hi[1]+tol && lo[2]-tol<=mid[2]<=hi[2]+tol &&
@@ -265,10 +325,7 @@ function _model_occ_boolean_id!(pub::_ModelOCCBooleanPub)
     return id
 end
 
-# Fresh-tag allocation draws on `cursor` alone: staging runs before any
-# kernel mutation, so live `kernel.maxima` still holds pre-operation
-# values — mixing it in would defeat the surviving-maximum seed the
-# caller installs for volumes (index 6).
+# A tag for the records of the staged shapes, above every one in use.
 function _model_occ_boolean_tag!(pub::_ModelOCCBooleanPub,dim::Int)
     index=dim+3
     tag=pub.cursor[index]=pub.cursor[index]+1
@@ -277,223 +334,22 @@ function _model_occ_boolean_tag!(pub::_ModelOCCBooleanPub,dim::Int)
     return tag
 end
 
-# Per-dimension tag maxima once the removed operands `ids` are unbound.
-# Upstream unbinds the removed inputs recursively — an entity a bound parent
-# still uses stays — and recomputes every dimension's `maxTag` before it
-# binds the result, so fresh tags continue from what is left: a difference
-# that deletes both boxes numbers its faces, curves and points from 1 again,
-# and t16's fragments are Surfaces 15–23, not 27–35. `kept` are the existing
-# shapes the staged result re-binds; the simulation runs on a copy of the
-# binding table. Live GModel entities the kernel has not bound (lazily bound
-# `.geo` records) count as well.
-function _model_occ_boolean_free_maxima(m::GeoModel,kernel,ids,
-                                        kept::Set{UInt64})
-    bindings=copy(kernel.bindings)
-    gone=Set{Tuple{Int,Int}}()
-    function drop(id)
-        entry=get(kernel.shape_tags,id,nothing)
-        (entry===nothing || entry in gone || id in kept) && return nothing
-        _model_occ_shape_is_owned(kernel,id,bindings) && return nothing
-        push!(gone,entry);delete!(bindings,entry)
-        foreach(drop,kernel.shapes[id].children)
-        return nothing
-    end
-    foreach(drop,ids)
-    maxima=zeros(Int,6)
-    for (d,t) in keys(bindings)
-        maxima[d+3]=max(maxima[d+3],t)
-    end
-    for (d,store) in ((0,m.points),(1,m.curves),(2,m.surfaces),
-                      (3,m.volumes),(-1,m.loops),(-2,m.surface_loops))
-        for t in keys(store)
-            ((d,t) in gone || (d,t) in kernel.removed) && continue
-            maxima[d+3]=max(maxima[d+3],t)
-        end
-    end
-    return maxima
+function _model_occ_boolean_stage!(pub::_ModelOCCBooleanPub,dim::Int,geometry,
+                                   children::Vector{UInt64})
+    id=_model_occ_boolean_id!(pub)
+    tag=_model_occ_boolean_tag!(pub,dim)
+    pub.staged[id]=_ModelOCCShape(dim,geometry,children)
+    push!(pub.planned,(dim,tag,id))
+    return id,tag
 end
 
-# Existing kernel shapes a staged publication re-binds.
-_model_occ_boolean_kept(pub)=Set{UInt64}(id for (_,_,id) in pub.planned
-                                         if haskey(pub.kernel.shapes,id))
-
-# Reuse rule mirroring upstream: an sm entity materialized from a kernel
-# sub-shape that is still bound reuses the binding outright; anything else
-# (modified source, engine-created) gets a fresh tag — modified operands'
-# sub-shapes do not keep their tags under preserve-numbering.
-function _model_occ_boolean_reuse(pub::_ModelOCCBooleanPub,dim::Int,s::Int)
-    t=_model_occ_boolean_alias(pub,dim,s)
-    kid=get(pub.matmap,(dim,t),UInt64(0))
-    kid==0 && return UInt64(0)
-    get(pub.kernel.shape_tags,kid,nothing)==(dim,t) || return UInt64(0)
+# The kernel shape a scratch entity was made from, if the engine left it alone.
+function _model_occ_boolean_reuse!(pub::_ModelOCCBooleanPub,dim::Int,s::Int)
+    kid=get(pub.matmap,(dim,s),UInt64(0))
+    entry=get(pub.kernel.shape_tags,kid,nothing)
+    entry===nothing && return UInt64(0)
+    pub.ids[(dim,s)]=kid;pub.ktags[(dim,s)]=last(entry)
     return kid
-end
-
-# A scratch curve's shape for matching an engine copy against the operand
-# curve it reproduces: kind, end points and midpoint, rounded.
-struct _OCCCurveSig
-    kind::Symbol
-    a::NTuple{3,Float64}
-    b::NTuple{3,Float64}
-    m::NTuple{3,Float64}
-end
-
-# A scratch face's curves (aligned with their signatures) and the sorted
-# signatures that identify it.
-struct _OCCFaceSig
-    tag::Int
-    kind::Symbol
-    curves::Vector{Int}
-    sigs::Vector{_OCCCurveSig}
-    key::Vector{_OCCCurveSig}
-    points::Vector{Int}
-    coords::Vector{NTuple{3,Float64}}
-end
-
-_occ_r9(p)=(round(p[1];digits=9)+0.0,round(p[2];digits=9)+0.0,
-            round(p[3];digits=9)+0.0)
-
-function _occ_curve_sig(sm::GeoModel,c::Int)
-    a,b=sm.curves[c]
-    pa=_occ_r9(sm.points[a]);pb=_occ_r9(sm.points[b])
-    kind=get(sm.curve_types,c,:line)
-    crv,t0,t1=_brep_edge_curve(sm,c)
-    pm=crv.kind===:degenerate ? pa : _occ_r9(_brep_curve_eval(crv,(t0+t1)/2))
-    pa>pb && ((pa,pb)=(pb,pa))
-    return _OCCCurveSig(kind,pa,pb,pm)
-end
-
-_occ_sig_less(x::_OCCCurveSig,y::_OCCCurveSig)=
-    (x.kind,x.a,x.b,x.m)<(y.kind,y.a,y.b,y.m)
-
-function _occ_face_sig(sm::GeoModel,s::Int)
-    curves=Int[]
-    for l in sm.surfaces[s], c in sm.loops[l]
-        abs(c) in curves || push!(curves,abs(c))
-    end
-    sigs=_OCCCurveSig[_occ_curve_sig(sm,c) for c in curves]
-    points=Int[]
-    for c in curves, p in sm.curves[c]
-        p in points || push!(points,p)
-    end
-    coords=NTuple{3,Float64}[_occ_r9(sm.points[p]) for p in points]
-    return _OCCFaceSig(s,get(sm.surface_types,s,:plane),curves,sigs,
-                       sort(sigs;lt=_occ_sig_less),points,coords)
-end
-
-function _occ_volume_face_sigs(sm::GeoModel,v::Int)
-    out=_OCCFaceSig[]
-    haskey(sm.volumes,v) || return out
-    for sl in sm.volumes[v], f in sm.surface_loops[sl]
-        any(x->x.tag==abs(f),out) || push!(out,_occ_face_sig(sm,abs(f)))
-    end
-    return out
-end
-
-# Whether a vertex of operand j's face coincides with another operand's own: the
-# two become a new vertex, and the face around it a new face.
-_occ_face_shares_vertices(o,j,osigs)=any(enumerate(osigs)) do (i,faces)
-    i!=j && any(faces) do other
-        any(enumerate(other.coords)) do (q,p)
-            r=findfirst(==(p),o.coords)
-            r!==nothing && o.points[r]!=other.points[q]
-        end
-    end
-end
-
-# Operand faces OpenCASCADE hands to the result unchanged and Gmsh never
-# unbinds. booleanOperator walks the operands in order: one replaced by a
-# single solid is unbound and that solid bound at its tag at once, so a
-# later operand's face the solid holds survives that operand's unbinding,
-# its edges and points with it (a box cut by a sphere inside it keeps the
-# sphere's Surface 7, Curves 13-15 and Points 9-10, while the box's own
-# faces, unbound first, number 8-13). An operand that is not removed keeps
-# its shapes too. Returns `pub.desired` aliases (dim, scratch tag) => -tag.
-function _occ_kept_operand_faces(sm::GeoModel,op::Symbol,in_tags::Vector{Int},
-                                 osigs::Vector{Vector{_OCCFaceSig}},
-                                 nobj::Int,removeObject::Bool,
-                                 removeTool::Bool)
-    alias=Dict{Tuple{Int,Int},Int}()
-    union_kept=op===:union && !(removeObject && removeTool)
-    (op===:difference || op===:fragments || union_kept) || return alias
-    # A union can be published above both inputs. Only retained operands
-    # contribute existing shapes, regardless of the result's volume tag.
-    for (i,ti) in enumerate(union_kept ? keys(sm.booleans) : in_tags)
-        (haskey(sm.volumes,ti) && haskey(sm.booleans,ti)) || continue
-        for sl in sm.volumes[ti], f in sm.surface_loops[sl]
-            s=abs(f)
-            haskey(alias,(2,s)) && continue
-            fs=_occ_face_sig(sm,s)
-            for (j,_) in enumerate(in_tags)
-                removed=j<=nobj ? removeObject : removeTool
-                if union_kept
-                    removed && continue
-                else
-                    j==i && continue
-                    j>i || !removed || continue
-                end
-                k=findfirst(o->o.kind===fs.kind && o.key==fs.key,osigs[j])
-                k===nothing && continue
-                o=osigs[j][k]
-                op===:fragments && _occ_face_shares_vertices(o,j,osigs) && continue
-                if union_kept
-                    # Rounded signatures alone can merge distinct nearby
-                    # walls. Require a planar polygon with the same actual
-                    # vertices and consistent bindings along shared edges.
-                    fs.kind===:plane && all(c->c.kind===:line,fs.sigs) || continue
-                    all(eachindex(fs.points)) do q
-                        r=findfirst(==(fs.coords[q]),o.coords)
-                        r===nothing && return false
-                        p=fs.points[q];v=o.points[r]
-                        sm.points[p]==sm.points[v] && get(alias,(0,p),-v)==-v
-                    end || continue
-                    all(eachindex(fs.curves)) do q
-                        v=o.curves[findfirst(==(fs.sigs[q]),o.sigs)]
-                        get(alias,(1,fs.curves[q]),-v)==-v
-                    end || continue
-                end
-                alias[(2,s)]=-o.tag
-                for (q,c) in enumerate(fs.curves)
-                    r=findfirst(==(fs.sigs[q]),o.sigs)
-                    r===nothing && continue
-                    alias[(1,c)]=-o.curves[r]
-                end
-                for (q,p) in enumerate(fs.points)
-                    r=findfirst(==(fs.coords[q]),o.coords)
-                    r===nothing || (alias[(0,p)]=-o.points[r])
-                end
-                break
-            end
-        end
-    end
-    return alias
-end
-
-# The operand entity a fresh scratch entity stands for when OpenCASCADE
-# keeps the operand's shape itself (`pub.desired[(dim,s)] == -t`, set by
-# `_occ_kept_operand_faces`), else `s`.
-function _model_occ_boolean_alias(pub::_ModelOCCBooleanPub,dim::Int,s::Int)
-    d=get(pub.desired,(dim,s),0)
-    return d<0 ? -d : s
-end
-
-# A reused shape keeps its existing kernel binding — but staging runs
-# before the unbind phase, so a reused sub-shape of an operand that is
-# about to be unbound still looks bound here. Plan an idempotent re-bind
-# of its existing record so the bind phase restores whatever the operand
-# unbind cleared (a no-op when the binding survived).
-function _model_occ_boolean_keep!(pub::_ModelOCCBooleanPub,dim::Int,s::Int,
-                                  kid::UInt64)
-    haskey(pub.staged,kid) && return nothing
-    pub.staged[kid]=pub.kernel.shapes[kid]
-    # Recursive operand removal can unbind a reused face's entire subtree.
-    # Restore every existing descendant binding before restoring its parent.
-    for child in pub.kernel.shapes[kid].children
-        dimension,tag=pub.kernel.shape_tags[child]
-        _model_occ_boolean_keep!(pub,dimension,tag,child)
-    end
-    push!(pub.planned,(dim,s,kid))
-    return nothing
 end
 
 # The engine can emit a split corner a few ulps off the position its
@@ -513,154 +369,30 @@ function _model_occ_boolean_snap_vertex(pub::_ModelOCCBooleanPub,
     # bound vertices are already committed registry geometry — a dusty
     # staged candidate must never win over them, or both coordinates end
     # up referenced by one face and exact coplanarity checks fail
-    best=nothing
-    for ((d,_),bid) in pub.kernel.bindings
-        d==0 || continue
-        c=pub.kernel.shapes[bid].geometry.point
-        (abs(p[1]-c[1])<=atol && abs(p[2]-c[2])<=atol &&
-         abs(p[3]-c[3])<=atol) || continue
-        (best===nothing || c<best) && (best=c)
-    end
-    best===nothing || return best
-    for sh in values(pub.staged)
-        sh.dimension==0 || continue
-        c=sh.geometry.point
-        (abs(p[1]-c[1])<=atol && abs(p[2]-c[2])<=atol &&
-         abs(p[3]-c[3])<=atol) || continue
-        (best===nothing || c<best) && (best=c)
-    end
-    return best===nothing ? p : best
-end
-
-# The mesh size of bound OpenCASCADE vertices (`MeshSize` of a `.geo` file):
-# a Boolean keeps an operand's vertex, and with it the size, where the vertex
-# survives.
-function _model_occ_set_vertex_sizes!(m::GeoModel,points::Vector{Int},
-                                      size::Float64)
-    kernel=m.occ_kernel
-    for t in points
-        id=get(kernel.bindings,(0,t),nothing)
-        id===nothing && continue
-        shape=kernel.shapes[id]
-        kernel.shapes[id]=_ModelOCCShape(0,merge(shape.geometry,
-            (mesh_size=size,)),shape.children)
-    end
-    return nothing
-end
-
-# The bound operand vertex at `p` that a curve outside the operands holds
-# (it survives their removal), or 0.
-function _model_occ_boolean_kept_vertex(pub::_ModelOCCBooleanPub,
-                                        p::NTuple{3,Float64})
-    tol3=1e-12*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
-    kernel=pub.kernel
-    for ((d,_),okid) in pub.matmap
-        d==0 || continue
-        q=kernel.shapes[okid].geometry.point
-        max(abs(q[1]-p[1]),abs(q[2]-p[2]),abs(q[3]-p[3]))<=tol3 || continue
-        haskey(kernel.shape_tags,okid) || continue
-        for ((cd,ct),cid) in kernel.bindings
-            cd==1 || continue
-            get(pub.matmap,(1,ct),UInt64(0))==cid && continue
-            okid in kernel.shapes[cid].children && return okid
+    places=_model_occ_boolean_places(pub)
+    for index in (places.bound,places.staged)
+        best=Ref(p);found=Ref(false)
+        _point_index_near(index,p,atol) do c,_
+            (!found[] || c<best[]) && (best[]=c;found[]=true)
         end
+        found[] && return best[]
     end
-    return UInt64(0)
-end
-
-# A rebound curve reserves the endpoints before their tags are assigned.
-# Project them onto the same carriers used by the later vertex sweep.
-_model_occ_boolean_fresh_point(pub,s)=_model_occ_boolean_snap_vertex(pub,
-    _model_occ_boolean_exact_point(pub,pub.sm.points[s]))
-function _model_occ_boolean_point_of(pub::_ModelOCCBooleanPub,id::UInt64,s::Int)
-    haskey(pub.staged,id) && return pub.staged[id].geometry.point
-    haskey(pub.kernel.shapes,id) && return pub.kernel.shapes[id].geometry.point
-    return _model_occ_boolean_fresh_point(pub,s)
+    return p
 end
 
 function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
     skey=(0,s)
     haskey(pub.ids,skey) && return pub.ids[skey]
-    kid=_model_occ_boolean_reuse(pub,0,s)
-    if kid!=0
-        _model_occ_boolean_keep!(pub,0,_model_occ_boolean_alias(pub,0,s),kid)
-        pub.ids[skey]=kid
-        return kid
-    end
-    kept=_model_occ_boolean_kept_vertex(pub,pub.sm.points[s])
-    if kept!=0
-        # an operand vertex that another shape still holds stays that
-        # vertex (OpenCASCADE keeps the TShape): a loft's corners shared
-        # with its section wires keep their tags through a fragment
-        _model_occ_boolean_keep!(pub,0,pub.kernel.shape_tags[kept][2],kept)
-        pub.ids[skey]=kept
-        return kept
-    end
-    id=_model_occ_boolean_id!(pub)
-    _model_occ_boolean_vertex_stage!(pub,s,id)
+    kid=_model_occ_boolean_reuse!(pub,0,s)
+    kid!=0 && return kid
+    point=_model_occ_boolean_snap_vertex(pub,_model_occ_boolean_exact_point(pub,pub.sm.points[s]))
+    id,tag=_model_occ_boolean_stage!(pub,0,(point=point,mesh_size=0.0),UInt64[])
+    _point_index_add!(_model_occ_boolean_places(pub).staged,point,nothing)
+    pub.ids[skey]=id;pub.ktags[skey]=tag
     return id
 end
-
-# A vertex whose shape id is handed out before its tag: Gmsh binds the
-# vertices of an edge rebound 1:1 (`_bind(..., recursive=false)`) and the
-# isolated internal vertices of a face or solid only in `_multiBind`'s last
-# (vertex) sweep, after every fresh edge. Such an id sits in `pub.ids` with
-# no staged record; an edge staged recursively stages it on the spot.
-_model_occ_boolean_vertex_reserved(pub::_ModelOCCBooleanPub,id::UInt64)=
-    !haskey(pub.staged,id) && !haskey(pub.kernel.shapes,id)
-
-function _model_occ_boolean_vertex_reserve!(pub::_ModelOCCBooleanPub,s::Int)
-    skey=(0,s)
-    haskey(pub.ids,skey) && return pub.ids[skey]
-    kid=_model_occ_boolean_reuse(pub,0,s)
-    if kid!=0
-        _model_occ_boolean_keep!(pub,0,s,kid)
-        pub.ids[skey]=kid
-        return kid
-    end
-    id=_model_occ_boolean_id!(pub)
-    pub.ids[skey]=id
-    return id
-end
-
-function _model_occ_boolean_vertex_stage!(pub::_ModelOCCBooleanPub,s::Int,
-                                          id::UInt64)
-    skey=(0,s)
-    tag=_model_occ_boolean_tag!(pub,0)
-    kid=get(pub.matmap,skey,UInt64(0))
-    mesh_size=kid==0 ? get(pub.sm.point_size,s,0.0) :
-        pub.kernel.shapes[kid].geometry.mesh_size
-    if mesh_size<=0.0 && kid==0
-        # a fresh vertex at an operand vertex is that vertex in OpenCASCADE
-        # (the same shape), and keeps its mesh size: baffles.geo's box
-        # corners stay at 0.2 through the fragment
-        p=pub.sm.points[s]
-        tol3=1e-12*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
-        for ((d,_),okid) in pub.matmap
-            d==0 || continue
-            g=pub.kernel.shapes[okid].geometry
-            g.mesh_size>0.0 || continue
-            q=g.point
-            max(abs(q[1]-p[1]),abs(q[2]-p[2]),abs(q[3]-p[3]))<=tol3 &&
-                (mesh_size=g.mesh_size;break)
-        end
-    end
-    pub.staged[id]=_ModelOCCShape(0,
-        (point=_model_occ_boolean_fresh_point(pub,s),
-        mesh_size=mesh_size),UInt64[])
-    push!(pub.planned,(0,tag,id))
-    pub.ids[skey]=id
-    return id
-end
-
-# Stage a reserved vertex now (no-op for a staged or kept one).
-function _model_occ_boolean_vertex_finalize!(pub::_ModelOCCBooleanPub,s::Int)
-    id=get(pub.ids,(0,s),UInt64(0))
-    id==0 && return _model_occ_boolean_vertex!(pub,s,pub.caller)
-    _model_occ_boolean_vertex_reserved(pub,id) &&
-        _model_occ_boolean_vertex_stage!(pub,s,id)
-    return id
-end
+_model_occ_boolean_point(pub::_ModelOCCBooleanPub,id::UInt64)=
+    get(()->pub.kernel.shapes[id],pub.staged,id).geometry.point
 
 # Remap a face record's `pcurves` keys from scratch curve tags to kernel
 # edge tags (degenerate edges embed the record in their `face` field).
@@ -675,101 +407,24 @@ function _model_occ_boolean_remap_face(pub::_ModelOCCBooleanPub,face,caller)
     return merge(face,(pcurves=pcs,))
 end
 
-# Whether the edge from scratch Point `a` to `b` is an operand box's edge kept
-# whole — a `primitive=:box` kernel line with the same two end points — and
-# traversed in the box's own direction; the engine rebuilds every result edge,
-# so the match is by the end points. An end point that two operands' vertices
-# share is a new vertex, and the edge a new one (Gmsh 4.15.2: the points of the
-# wall between two touching boxes are numbered 5 at its bottom, 6 at its top).
-function _model_occ_boolean_box_edge(pub::_ModelOCCBooleanPub,a::Int,b::Int)
-    pa=pub.sm.points[a];pb=pub.sm.points[b]
-    for ((d,_),kid) in pub.matmap
-        d==1 || continue
-        shape=pub.kernel.shapes[kid]
-        hasproperty(shape.geometry,:geometry) && length(shape.children)==2 ||
-            continue
-        g=shape.geometry.geometry
-        # a sphere's seam (a half meridian from pole to pole) is a
-        # BRepPrim edge as well: compsolid2.geo numbers the north pole of
-        # the sphere's piece before its south pole
-        seam=get(g,:occ,nothing)===:circle && hasproperty(g,:t0) &&
-            hasproperty(g,:t1) && abs(abs(g.t1-g.t0)-pi)<=1e-12
-        (get(g,:primitive,nothing)===:box || seam) || continue
-        p1=pub.kernel.shapes[shape.children[1]].geometry.point
-        p2=pub.kernel.shapes[shape.children[2]].geometry.point
-        p1==pa && p2==pb || continue
-        return !any(pub.matmap) do ((d0,_),vertex)
-            d0==0 && !(vertex in shape.children) &&
-                any(q->_b3dist(pub.kernel.shapes[vertex].geometry.point,q)<=_occ_confusion(),(pa,pb))
-        end
-    end
-    return false
-end
-
-# `rebind` > 0 stages the edge at that tag without binding its vertices
-# (upstream's 1:1 `_bind(shape, dim, tag, false)`): they are reserved for the
-# vertex sweep.
-function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller;
-                                  rebind::Int=0,rev::Bool=false)
+function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
     skey=(1,s)
     haskey(pub.ids,skey) && return pub.ids[skey]
-    kid=rebind==0 ? _model_occ_boolean_reuse(pub,1,s) : UInt64(0)
-    if kid!=0
-        t=_model_occ_boolean_alias(pub,1,s)
-        _model_occ_boolean_keep!(pub,1,t,kid)
-        pub.ids[skey]=kid
-        pub.ktags[skey]=t
-        return kid
-    end
+    kid=_model_occ_boolean_reuse!(pub,1,s)
+    kid!=0 && return kid
     a,b=pub.sm.curves[s]
-    # Untyped-default materialization leaves :line records empty; the
-    # kernel edge they came from carries the verbatim record to publish.
+    aid=_model_occ_boolean_vertex!(pub,a,caller)
+    bid=_model_occ_boolean_vertex!(pub,b,caller)
     g=get(pub.sm.curve_geometry,s,nothing)
-    # Gmsh binds an edge's vertices in the order its TShape lists them. A
-    # Boolean keeps an untouched edge of a box, and `BRepPrim_GWedge` lists
-    # the end vertex first (the box's own Point 1 is its zmax corner):
-    # box_cut_cyl numbers (0,0,2) Point 1. A split edge lists its start, and
-    # so does one the operation rebuilt because a vertex of it is shared with
-    # another operand; the mixed-operand materializer decides that (`vrev`),
-    # otherwise the edge is matched to a box edge by its end points.
-    vrev=if g!==nothing && haskey(g,:vrev)
-        v=g.vrev
-        g=Base.structdiff(g,(vrev=true,))
-        v
-    else
-        _model_occ_boolean_box_edge(pub,a,b)
-    end
-    # the low-dimensional fragment republishes kernel faces: an edge bound
-    # from a wire that uses it reversed numbers its end vertex first (the
-    # use's start); an edge rebound 1:1 leaves its vertices to the vertex
-    # sweep
-    haskey(pub.desired,_LD_USE_ORDER) && (vrev=rev)
-    if rebind!=0
-        aid=_model_occ_boolean_vertex_reserve!(pub,a)
-        bid=_model_occ_boolean_vertex_reserve!(pub,b)
-    elseif vrev
-        bid=_model_occ_boolean_vertex_finalize!(pub,b)
-        aid=_model_occ_boolean_vertex_finalize!(pub,a)
-    else
-        aid=_model_occ_boolean_vertex_finalize!(pub,a)
-        bid=_model_occ_boolean_vertex_finalize!(pub,b)
-    end
     if g===nothing
-        kid=get(pub.matmap,(1,s),UInt64(0))
-        if kid==0
-            pa=pub.sm.points[a];pb=pub.sm.points[b]
-            dl=sqrt((pb[1]-pa[1])^2+(pb[2]-pa[2])^2+(pb[3]-pa[3])^2)
-            g=(occ=:line,origin=pa,
-               dir=((pb[1]-pa[1])/dl,(pb[2]-pa[2])/dl,
-                    (pb[3]-pa[3])/dl),t0=0.0,t1=dl)
-        else
-            g=pub.kernel.shapes[kid].geometry.geometry
-        end
+        pa=pub.sm.points[a];pb=pub.sm.points[b]
+        dl=sqrt((pb[1]-pa[1])^2+(pb[2]-pa[2])^2+(pb[3]-pa[3])^2)
+        g=(occ=:line,origin=pa,
+           dir=((pb[1]-pa[1])/dl,(pb[2]-pa[2])/dl,(pb[3]-pa[3])/dl),t0=0.0,t1=dl)
     end
     if get(g,:occ,nothing)===:line && hasproperty(g,:origin)
-        pa=_model_occ_boolean_point_of(pub,aid,a)
-        pb=_model_occ_boolean_point_of(pub,bid,b)
-        carrier=_model_occ_boolean_line_carrier(pub,g,pa,pb)
+        carrier=_model_occ_boolean_line_carrier(pub,g,_model_occ_boolean_point(pub,aid),
+            _model_occ_boolean_point(pub,bid))
         if carrier!==nothing
             lo,ld,t0,t1,gap=carrier
             if t0<t1
@@ -779,21 +434,14 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller;
             end
         end
     end
-    id=_model_occ_boolean_id!(pub)
-    tag=rebind==0 ? _model_occ_boolean_tag!(pub,1) : rebind
-    # publish the id BEFORE the face remap descends: a degenerate edge's
-    # `face` record carries the adopting face's pcurve table keyed by that
-    # face's edges — the degenerate edge itself included — so the remap's
-    # per-key `edge!` calls re-enter this function for `s`. With the id
-    # already registered the re-entry returns it verbatim and the pcurve
-    # key resolves through `ktags` below; without it the recursion never
-    # terminates.
+    id,tag=_model_occ_boolean_stage!(pub,1,(;),UInt64[aid,bid])
+    # a degenerate edge's `face` record holds that face's traces, its own
+    # among them: the edge must be known before they are renamed
     pub.ids[skey]=id;pub.ktags[skey]=tag
     haskey(g,:face) && (g=merge(g,(face=_model_occ_boolean_remap_face(
         pub,g.face,caller),)))
     pub.staged[id]=_ModelOCCShape(1,(kind=get(pub.sm.curve_types,s,:line),
         geometry=g),UInt64[aid,bid])
-    push!(pub.planned,(1,tag,id))
     return id
 end
 
@@ -801,51 +449,20 @@ end
 # negated reversal for hole wires (the materializer's hole convention — the
 # transform is an involution). Wires and shells are internal (-1/-2) shapes
 # and always bind fresh, matching upstream's `maxTag` allocation.
+#
+# Where the engine does not tell the order (`pub.stored`), OpenCASCADE stores
+# the wire of a solid's face (a box's, or one its Boolean builds) as the chain's
+# first edge, then the rest backwards (`stored_rev`), and a sheet's as its chain.
 function _model_occ_boolean_wire!(pub::_ModelOCCBooleanPub,loop_tag::Int,
-                                  hole::Bool,caller;stored_rev::Bool=false,
-                                  store::Union{Nothing,Vector{Int}}=nothing)
+                                  hole::Bool,caller;stored_rev::Bool=false)
     signed=pub.sm.loops[loop_tag]
     seq=hole ? Int[-s for s in Iterators.reverse(signed)] : signed
-    # a wire the face builder collected anew binds in its stored order
-    # (`_brep_regular_store`)
-    if store!==nothing
-        for c in store
-            _model_occ_boolean_edge!(pub,c,caller)
-        end
+    uses=Tuple{UInt64,Bool}[(_model_occ_boolean_edge!(pub,abs(c),caller),c<0) for c in seq]
+    id,_=_model_occ_boolean_stage!(pub,-1,(uses=uses,),UInt64[first(u) for u in uses])
+    met=get(pub.stored,loop_tag) do
+        stored_rev && length(seq)>2 ? abs.(vcat(seq[1:1],reverse(seq[2:end]))) : abs.(seq)
     end
-    # OpenCASCADE stores the wire of a solid's face (a box's, or one its
-    # Boolean builds) as the chain's first edge, then the rest backwards;
-    # Gmsh lists the chain (ShapeFix_Wire reorders it) but numbers fresh
-    # edges in stored order: a box face reads -1,4,3,-2 over edges bound
-    # 1,2,3,4. A sheet's wire is stored as its chain.
-    # (the low-dimensional fragment republishes kernel faces, whose edges
-    # number their vertices from the use's start: `_LD_USE_ORDER`)
-    userev=haskey(pub.desired,_LD_USE_ORDER)
-    if stored_rev && length(seq)>2
-        _model_occ_boolean_edge!(pub,abs(seq[1]),caller;
-                                 rev=userev && seq[1]<0)
-        for k in length(seq):-1:2
-            _model_occ_boolean_edge!(pub,abs(seq[k]),caller;
-                                     rev=userev && seq[k]<0)
-        end
-    end
-    uses=Tuple{UInt64,Bool}[]
-    for sc in seq
-        eid=_model_occ_boolean_edge!(pub,abs(sc),caller;rev=userev && sc<0)
-        rev=sc<0
-        kept=_model_occ_boolean_alias(pub,1,abs(sc))
-        if kept!=abs(sc) && haskey(pub.sm.curves,kept)
-            a,b=pub.sm.curves[kept]
-            start=first(pub.sm.curves[abs(sc)])
-            a!=b && _model_occ_boolean_alias(pub,0,start)==b && (rev=!rev)
-        end
-        push!(uses,(eid,rev))
-    end
-    id=_model_occ_boolean_id!(pub)
-    tag=_model_occ_boolean_tag!(pub,-1)
-    pub.staged[id]=_ModelOCCShape(-1,(uses=uses,),
-        UInt64[u[1] for u in uses])
-    push!(pub.planned,(-1,tag,id))
+    pub.explorer[id]=unique!(UInt64[pub.ids[(1,c)] for c in met])
     return id
 end
 
@@ -971,36 +588,31 @@ function _model_occ_boolean_rim_trace(g,eg)
     return _brep_pc_circ_on_plane(g,eg.center,_b3cross(eg.X,eg.Y),eg.X,eg.r)
 end
 
+# The parameters of a patch's corners (`vertex_uv`) go to the vertices that are
+# at those corners now.
+function _model_occ_boolean_corners(pub::_ModelOCCBooleanPub,s::Int,g)
+    hasproperty(g,:vertex_uv) || return g
+    sm=pub.sm;corners=empty(g.vertex_uv)
+    for l in sm.surfaces[s], c in sm.loops[l], x in sm.curves[abs(c)], (p,uv) in g.vertex_uv
+        haskey(sm.points,p) && _b3dist(sm.points[p],sm.points[x])<=
+            1e-9*max(1.0,maximum(abs,sm.points[x])) && (corners[get(pub.ktags,(0,x),x)]=uv)
+    end
+    return merge(g,(vertex_uv=corners,))
+end
+
 function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
                                   stored_rev::Bool=false)
     skey=(2,s)
     haskey(pub.ids,skey) && return pub.ids[skey]
-    desired=get(pub.desired,skey,0)
-    kid=desired<=0 ? _model_occ_boolean_reuse(pub,2,s) : UInt64(0)
-    if kid!=0
-        t=_model_occ_boolean_alias(pub,2,s)
-        _model_occ_boolean_keep!(pub,2,t,kid)
-        pub.ids[skey]=kid
-        pub.ktags[skey]=t
-        return kid
-    end
-    desired<0 && (desired=0)
+    kid=_model_occ_boolean_reuse!(pub,2,s)
+    kid!=0 && return kid
     children=UInt64[]
     g=get(pub.sm.surface_geometry,s,nothing)
-    wstore=g!==nothing && haskey(g,:wstore) ? g.wstore : nothing
-    wstore===nothing || (g=Base.structdiff(g,(wstore=0,)))
     for (index,loop_tag) in enumerate(pub.sm.surfaces[s])
-        push!(children,_model_occ_boolean_wire!(pub,loop_tag,index>1,caller;
-            stored_rev=stored_rev,store=index==1 ? wstore : nothing))
+        push!(children,_model_occ_boolean_wire!(pub,loop_tag,index>1,caller;stored_rev))
     end
-    # Untyped-default materialization leaves :plane records empty; the
-    # kernel face they came from carries the verbatim record to publish.
-    if g===nothing
-        kid=get(pub.matmap,(2,s),UInt64(0))
-        kid==0 && throw(ErrorException(
-            "$caller: boolean result face lacks a geometry record"))
-        g=pub.kernel.shapes[kid].geometry.geometry
-    end
+    g===nothing && throw(ErrorException(
+        "$caller: boolean result face lacks a geometry record"))
     source_plane=haskey(g,:src_face)
     if source_plane
         # a rebuilt plane face keeps its source's frame
@@ -1069,9 +681,7 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
         _dot3(nw,g.axis)<0 &&
             (g=merge(g,(axis=(.-g.axis),reversed=!get(g,:reversed,false))))
     end
-    id=_model_occ_boolean_id!(pub)
-    tag=desired==0 ? _model_occ_boolean_tag!(pub,2) : desired
-    record=(kind=get(pub.sm.surface_types,s,:plane),geometry=g)
+    record=(kind=kind,geometry=_model_occ_boolean_corners(pub,s,g))
     # Internal vertices of the face (OpenCASCADE's `TopAbs_INTERNAL`): the
     # points where another shape's vertex touches it. They are no children
     # of the face; `synchronize` embeds the ones that are still bound.
@@ -1095,8 +705,8 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
         end
     end
     isempty(internal) || (record=merge(record,(internal=internal,)))
-    pub.staged[id]=_ModelOCCShape(2,record,children)
-    push!(pub.planned,(2,tag,id))
+    id,tag=_model_occ_boolean_stage!(pub,2,record,children)
+    pub.explorer[id]=UInt64[e for w in children for e in pub.explorer[w]]
     pub.ids[skey]=id;pub.ktags[skey]=tag
     return id
 end
@@ -1143,94 +753,41 @@ function _model_occ_boolean_face_rev(pub::_ModelOCCBooleanPub,stag::Int,
     return sm_rev
 end
 
-# Set a freshly staged face's `reversed` so its normal points out of the solid
-# whose shell uses it. On a plane (normal X×Y, negated when reversed) `axis` is
-# the wire's winding normal and `rev` this use's reversal against it; the axis,
-# and with it every measure, is untouched. On a curved face `rev` refers to the
-# natural normal, such as the one of a drilled hole's wall into the material.
-function _model_occ_boolean_orient_face!(pub::_ModelOCCBooleanPub,fid,
-                                         rev::Bool)
-    shape=pub.staged[fid]
-    rec=shape.geometry
-    g=rec.geometry
-    kind=get(g,:occ,nothing)
-    want=if kind===:plane
-        hasproperty(g,:axis) && hasproperty(g,:X) && hasproperty(g,:Y) || return nothing
-        out=rev ? (.-g.axis) : g.axis
-        _dot3(_occ_cross(g.X,g.Y),out)<0
-    elseif kind===nothing
-        return nothing
-    else
-        rev
-    end
-    get(g,:reversed,false)==want && return nothing
-    pub.staged[fid]=_ModelOCCShape(shape.dimension,
-        merge(rec,(geometry=merge(g,(reversed=want,)),)),shape.children)
-    return nothing
-end
-
-# `whole` is given for a solid that is an operand's only image, and collects the
-# faces such solids have oriented: they go before the solids published earlier
-# (Gmsh 4.15.2: a ball fragmented with the box around it keeps its normal).
 function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,
-                                   sv::NamedTuple,diag::Float64,caller;whole=nothing)
+                                   sv::NamedTuple,diag::Float64,caller)
     uses=Tuple{UInt64,Bool}[]
     for sf in pub.sm.surface_loops[sl]
         stag=abs(sf)
-        fresh=!haskey(pub.ids,(2,stag))
-        fid=_model_occ_boolean_face!(pub,stag,caller;stored_rev=true)
-        # A retained face may have a wire wound opposite to the scratch
-        # copy. Orient the shell against the wire that will be published.
-        kept=_model_occ_boolean_alias(pub,2,stag)
-        wire_face=haskey(pub.sm.surfaces,kept) ? kept : stag
-        rev=_model_occ_boolean_face_rev(pub,wire_face,sv,diag,sf<0,caller)
-        # A new face takes its orientation from the first solid using it
-        # (Gmsh 4.15.2: frag_boxes' inner wall, box 2's x = 0.5 face,
-        # points out of the left region, +x)
-        # A face that existed before is its operand's, normal included.
-        settles=!haskey(pub.kernel.shapes,fid) &&
-            (fresh || (whole!==nothing && !(fid in whole)))
-        settles && kept==stag && haskey(pub.staged,fid) &&
-            _model_occ_boolean_orient_face!(pub,fid,rev)
-        whole===nothing || push!(whole,fid)
-        push!(uses,(fid,rev))
+        push!(uses,(_model_occ_boolean_face!(pub,stag,caller;stored_rev=true),
+                    _model_occ_boolean_face_rev(pub,stag,sv,diag,sf<0,caller)))
     end
-    id=_model_occ_boolean_id!(pub)
-    tag=_model_occ_boolean_tag!(pub,-2)
-    pub.staged[id]=_ModelOCCShape(-2,(uses=uses,),
-        UInt64[u[1] for u in uses])
-    push!(pub.planned,(-2,tag,id))
-    return id
+    return first(_model_occ_boolean_stage!(pub,-2,(uses=uses,),UInt64[first(u) for u in uses]))
 end
 
-# Publish one scratch volume's shape tree at kernel tag `ktag`.
-function _model_occ_boolean_solid!(pub::_ModelOCCBooleanPub,v::Int,
-                                   ktag::Int,caller;whole=nothing)
-    children=UInt64[]
+# The closed form of a scratch solid, if it is one.
+function _model_occ_boolean_primitive(sm::GeoModel,v::Int)
+    for (kind,records) in ((:cylinder,sm.cylinders),(:sphere,sm.spheres),(:cone,sm.cones))
+        haskey(records,v) && return (kind=:solid,primitive=(occ=kind,record=records[v]))
+    end
+    return (kind=:solid,)
+end
+
+function _model_occ_boolean_solid!(pub::_ModelOCCBooleanPub,v::Int,caller)
+    skey=(3,v)
+    haskey(pub.ids,skey) && return pub.ids[skey]
     sv=_brep_extract(pub.sm,v,caller)
     lo=ntuple(i->minimum(p[i] for p in sv.pts),3)
     hi=ntuple(i->maximum(p[i] for p in sv.pts),3)
     diag=sqrt((hi[1]-lo[1])^2+(hi[2]-lo[2])^2+(hi[3]-lo[3])^2)
     diag==0.0 && (diag=1.0)
-    for sl in pub.sm.volumes[v]
-        push!(children,_model_occ_boolean_shell!(pub,sl,sv,diag,caller;whole))
-    end
-    prim=nothing
-    rec=get(pub.sm.cylinders,v,nothing)
-    rec!==nothing && (prim=(occ=:cylinder,record=rec))
-    rec===nothing && (rec=get(pub.sm.spheres,v,nothing))
-    rec!==nothing && prim===nothing && (prim=(occ=:sphere,record=rec))
-    rec===nothing && (rec=get(pub.sm.cones,v,nothing))
-    rec!==nothing && prim===nothing && (prim=(occ=:cone,record=rec))
-    geometry=prim===nothing ? (kind=:solid,) : (kind=:solid,primitive=prim)
+    children=UInt64[_model_occ_boolean_shell!(pub,sl,sv,diag,caller) for sl in pub.sm.volumes[v]]
+    geometry=_model_occ_boolean_primitive(pub.sm,v)
     # internal faces: no children of the solid; `synchronize` embeds them
     internal=UInt64[_model_occ_boolean_face!(pub,s,caller)
-        for (d,s) in get(pub.sm.embeds,(3,v),()) if d==2]
+        for (d,s) in get(pub.sm.embeds,skey,()) if d==2]
     isempty(internal) || (geometry=merge(geometry,(internal=internal,)))
-    id=_model_occ_boolean_id!(pub)
-    pub.staged[id]=_ModelOCCShape(3,geometry,children)
-    push!(pub.planned,(3,ktag,id))
-    pub.ids[(3,v)]=id
+    id,tag=_model_occ_boolean_stage!(pub,3,geometry,children)
+    pub.ids[skey]=id;pub.ktags[skey]=tag
     return id
 end
 
@@ -1589,13 +1146,15 @@ function _occ_in_boolean_frame(f,m::GeoModel,in_dt)
     finally
         m.occ_kernel=kernel
     end
-    # `f` may have put another kernel in place of the copy's records
+    # Shapes that `f` left alone get their records back, those it made or changed
+    # are taken out of the frame. One that was never in it can only have got new
+    # names for its curves (a face of another body on an edge of an operand).
     fresh=UInt64[];known=Dict{UInt64,Float64}()
     for (id,sh) in work.shapes
         if get(framed,id,nothing)===sh
             work.shapes[id]=kernel.shapes[id]
             haskey(changes,id) && (known[id]=1/changes[id])
-        elseif get(kernel.shapes,id,nothing)!==sh
+        elseif haskey(framed,id) || !haskey(kernel.shapes,id)
             push!(fresh,id)
         end
     end
@@ -1658,15 +1217,24 @@ end
 
 # one span layout table (`_brep_with_span_layouts`) for the whole operation:
 # sections, imprints and materialization project onto the same section traces
+#
+# `simplify` is `Geometry.OCCBooleanSimplify`: 1 joins the faces and edges of a
+# union that go on in one another, 2 those of every result, 0 none. `preserve` is
+# `Geometry.OCCBooleanPreserveNumbering`: whether operands that stay as they
+# are, or become one shape, keep their tags.
 _model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,tag,removeObject,
                    removeTool,caller;
-                   msg_out::Union{Nothing,AbstractVector{String}}=nothing)=
+                   msg_out::Union{Nothing,AbstractVector{String}}=nothing,
+                   warn_out::Union{Nothing,AbstractVector{String}}=nothing,
+                   simplify::Int=1,preserve::Bool=true)=
     _brep_with_span_layouts(()->_model_occ_boolean_impl(
-        m,op,objects,tools,tag,removeObject,removeTool,caller;msg_out=msg_out))
+        m,op,objects,tools,tag,removeObject,removeTool,caller;msg_out,warn_out,
+        rules=(;join=simplify>=(op===:union ? 1 : 2),preserve)))
 function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
                                  tag,removeObject,removeTool,caller;
                                  msg_out::Union{Nothing,AbstractVector{String}}=
-                                 nothing)
+                                 nothing,warn_out=nothing,
+                                 rules=(join=op===:union,preserve=true))
     caller=String(caller)
     kernel=m.occ_kernel
     removeObject isa Bool || throw(ArgumentError(
@@ -1681,75 +1249,78 @@ function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
     # upstream treats a nonpositive tag as automatic numbering
     explicit=requested>0 ? requested : 0
     # an empty object list is a no-op returning success upstream
-    isempty(objects) && return Tuple{Int,Int}[],Vector{Tuple{Int,Int}}[]
+    nothing_done=Tuple{Int,Int}[],Vector{Tuple{Int,Int}}[]
+    isempty(objects) && return nothing_done
     odt=_model_occ_boolean_dim_tags(objects,caller)
     tdt=_model_occ_boolean_dim_tags(tools,caller)
     explicit!=0 && haskey(kernel.bindings,(first(odt[1]),explicit)) &&
         throw(ArgumentError("$caller: OpenCASCADE entity with tag " *
                             "$explicit already exists"))
     for (d,t) in Iterators.flatten((odt,tdt))
-        (d in (2,3) || (op===:fragments && d in (0,1))) || throw(ArgumentError(
-            "$caller: OCC Boolean operands of dimension $d are not yet " *
-            "supported (volumes and surfaces only)"))
+        d in 0:3 || throw(ArgumentError(
+            "$caller: OCC Boolean operands of dimension $d are not supported"))
         haskey(kernel.bindings,(d,t)) || throw(ArgumentError(
             "$caller: Unknown OpenCASCADE entity of dimension $d with " *
             "tag $t"))
     end
+    # what OpenCASCADE takes: two operands, a union of one dimension, a
+    # difference by tools of the objects' dimension or above
     in_dt=vcat(odt,tdt)
-    length(unique(in_dt))==length(in_dt) || throw(ArgumentError(
-        "$caller: Boolean operands must be distinct entities"))
+    if op===:fragments
+        if length(unique(in_dt))<2
+            warn_out===nothing || push!(warn_out,"Boolean fragments skipped - too few arguments")
+            return nothing_done
+        end
+    else
+        name=op===:union ? "Union" : op===:difference ? "Difference" : "Intersection"
+        isempty(tdt) && throw(ErrorException("$name failed - BOPAlgo_AlertTooFewArguments"))
+        (op===:union && length(unique(first.(in_dt)))>1 ||
+         op===:difference && maximum(first,odt)>minimum(first,tdt)) &&
+            throw(ErrorException("$name failed - BOPAlgo_AlertBOPNotAllowed"))
+    end
     return _occ_in_boolean_frame(m,in_dt) do
         _model_occ_boolean_framed(m,op,odt,tdt,requested,removeObject,
-                                  removeTool,caller;msg_out=msg_out)
+                                  removeTool,caller;msg_out=msg_out,rules)
     end
 end
 
 function _model_occ_boolean_framed(m::GeoModel,op::Symbol,odt,tdt,
                                    requested::Int,removeObject,removeTool,
-                                   caller;msg_out=nothing)
+                                   caller;msg_out=nothing,
+                                   rules=(join=op===:union,preserve=true))
     kernel=m.occ_kernel
-    explicit=requested>0 ? requested : 0
-    obj_dt=odt;tool_dt=tdt
-    in_dt=vcat(obj_dt,tool_dt)
+    # Each operand takes part once, as an object, a tool or both. The tags go by
+    # the lists as they are.
+    listed=vcat(odt,tdt);in_dt=unique(listed)
+    spot=Dict(e=>i for (i,e) in enumerate(in_dt))
+    objects=unique!(Int[spot[e] for e in odt]);tools=unique!(Int[spot[e] for e in tdt])
+    finish(shapes,tags,explorer,tops,images;stays=(),itself=(),merged=false)=_occ_finish_boolean!(
+        m,shapes,tags,explorer,tops,images,in_dt,Int[spot[e] for e in listed],length(odt),
+        requested,(removeObject,removeTool),caller;stays,itself,fused=op===:union,merged,
+        rules.preserve,msg_out)
     # curves and points: `ModelOCCBooleanLowDim.jl`
     if any(e->first(e)<=1,in_dt)
-        # The host solids can be split before a curve is found to be
-        # unsupported. Keep the original kernel live until both steps
-        # succeed. GEO also holds a reference to this kernel.
-        staged=deepcopy(kernel)
-        m.occ_kernel=staged
-        result=try
-            Base.inferencebarrier(_model_occ_boolean_lowdim)(m,op,odt,tdt,
-                requested,removeObject,removeTool,caller;msg_out=msg_out)
+        # the solids and faces may be cut before a curve is found to be
+        # unsupported: on a copy of the kernel
+        m.occ_kernel=_model_occ_kernel_copy(kernel)
+        plan=try
+            Base.inferencebarrier(_model_occ_boolean_lowdim)(m,op,in_dt,objects,tools,caller;
+                msg_out,rules.join)
         finally
             m.occ_kernel=kernel
         end
-        for name in fieldnames(_ModelNativeOCCKernel)
-            setfield!(kernel,name,getfield(staged,name))
-        end
-        return result
+        return finish(plan.shapes,plan.tags,plan.explorer,plan.tops,plan.images;
+            plan.stays,plan.itself)
     end
-    # a lone operand under union/fragments/difference maps to itself
-    # upstream (A∪∅, fragments of one arg, A−∅ all return A); skipping
-    # materialization keeps operands the engine cannot yet
-    # re-materialize — e.g. curved boolean results — valid in that
-    # degenerate call. Intersection's empty-tool result is not the
-    # operand, and explicit tags run through the engine's phantom-tag
-    # path, so both stay off this shortcut.
-    if length(in_dt)==1 && explicit==0 && op!==:intersection
-        dt=Tuple{Int,Int}[only(in_dt)]
-        return dt,Vector{Tuple{Int,Int}}[dt]
-    end
-    if any(d->d!=3,first.(in_dt))
-        return _model_occ_boolean_mixed(m,op,obj_dt,tool_dt,requested,
-                                        removeObject,removeTool,caller;
-                                        msg_out=msg_out)
-    end
-    obj_tags=Int[t for (_,t) in odt]
-    tool_tags=Int[t for (_,t) in tdt]
-    in_tags=vcat(obj_tags,tool_tags)
+    # an operand and itself
+    length(in_dt)==1 && return finish(Dict{UInt64,_ModelOCCShape}(),
+        Dict{UInt64,Tuple{Int,Int}}(),Dict{UInt64,Vector{UInt64}}(),
+        op===:difference ? UInt64[] : UInt64[kernel.bindings[in_dt[1]]],
+        [op===:difference ? UInt64[] : UInt64[kernel.bindings[in_dt[1]]]])
+    any(d->d!=3,first.(in_dt)) &&
+        return _model_occ_boolean_mixed(m,op,in_dt,objects,tools,finish,caller;rules.join)
+    in_tags=Int[t for (_,t) in in_dt]
     in_set=Set(in_tags)
-    n=length(in_tags)
     # materialize operands into the scratch model — kernel tags carry over
     # verbatim and shared sub-shapes dedup through `seen`
     sm=GeoModel()
@@ -1770,124 +1341,36 @@ function _model_occ_boolean_framed(m::GeoModel,op::Symbol,odt,tdt,
     sm.next_tag[4]=max(sm.next_tag[4],maximum(keys(sm.volumes);init=0))
     # operand bounds, for the sanity check of the result
     obounds=[_model_volume_bounds(sm,t,caller) for t in in_tags]
-    # the operands' faces, as the engine is about to replace them
-    osigs=[_occ_volume_face_sigs(sm,t) for t in in_tags]
-    image=Vector{Int}[]
-    out=boolean_volumes_multi!(sm,op,obj_tags,tool_tags;
-        tag=explicit,remove_object=removeObject,remove_tool=removeTool,
-        caller=caller,image_out=image,msg_out=msg_out,natural=true,
-        fresh_floor=op===:union ? 0 : max(maximum(in_tags),explicit))
-    # explicit-tag corner: the sole result is an unmodified operand kept in
-    # place — upstream's `_multiBind` reports its own tag rather than the
-    # requested one; the owning operand is the one mapping to itself
-    phantom_t=0
-    if explicit!=0 && !haskey(sm.volumes,explicit) && explicit in out
-        owners=Int[t for (i,t) in enumerate(in_tags) if t in image[i]]
-        length(owners)==1 || throw(ErrorException(
-            "$caller: cannot resolve the explicit-tag result operand"))
-        phantom_t=only(owners)
-    end
-    resolve(v)=v==explicit && phantom_t!=0 ? phantom_t : v
-    rvmap=Dict{Int,Int}()
-    for v in Iterators.flatten((out,Iterators.flatten(image)))
-        rvmap[v]=resolve(v)
-    end
-    needs_publish(sv)=haskey(sm.booleans,sv) ||
-        (sv==explicit && explicit!=0 && !(sv in in_set))
-    desired(sv)=sv in in_set || sv==explicit ? sv : 0
-    # stage every result volume's shape tree before the first kernel
-    # mutation — publication order follows `out` (upstream's exploration
-    # order), so fresh tags land in `outDimTags` order. Fresh volume tags
-    # start after the surviving maximum like upstream's post-removal
-    # `maxTag`: surviving volumes are the non-operand bindings plus the
-    # operand tags that stay bound (kept or rebound), since a volume's
-    # binding has no owning parent to protect it. Sub-entity fresh tags
-    # stay on the pre-op maximum — shared sub-shapes can survive an
-    # operand unbind through ownership, so that bound is conservative.
-    surviving3=0
-    for (d,t) in keys(kernel.bindings)
-        d==3 && !(t in in_set) && (surviving3=max(surviving3,t))
-    end
-    for t in in_tags
-        haskey(sm.volumes,t) && (surviving3=max(surviving3,t))
-    end
-    cursor=collect(kernel.maxima);cursor[6]=surviving3
-    keepers=_occ_kept_operand_faces(sm,op,in_tags,osigs,length(obj_tags),
-                                     removeObject,removeTool)
-    function stage(cursor)
-        pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap,
-            cursor,kernel.next_shape,
-            Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
-            Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-            Dict{Tuple{Int,Int},Int}(),nothing)
-        merge!(pub.desired,keepers)
-        ktagmap=Dict{Int,Int}()
-        for v in out
-            sv=rvmap[v]
-            (haskey(sm.volumes,sv) && needs_publish(sv)) || continue
-            haskey(ktagmap,sv) && continue
-            ktag=desired(sv)
-            ktag==0 && (ktag=_model_occ_boolean_tag!(pub,3))
-            ktagmap[sv]=ktag
-            _model_occ_boolean_solid!(pub,sv,ktag,caller)
-        end
-        return pub,ktagmap
-    end
-    pub,ktagmap=stage(copy(cursor))
-    # Which tags the removal frees depends on what the result re-binds, and
-    # that is only known once it is staged: stage again from the surviving
-    # maxima when they differ.
-    base=_model_occ_boolean_free_maxima(m,kernel,
-        UInt64[kernel.bindings[(3,t)] for t in in_tags
-               if !(haskey(sm.volumes,t) && !haskey(sm.booleans,t)) &&
-                  haskey(kernel.bindings,(3,t))],
-        _model_occ_boolean_kept(pub))
-    base[6]=max(base[6],surviving3)
-    base==cursor || ((pub,ktagmap)=stage(base))
-    # kernel mutation phase: unbind deleted/rebound operands recursively,
-    # then bind the staged shapes — upstream's remove-then-bind order
-    # operand volumes, for the sanity check of the result below
-    omass=Float64[]
-    for t in in_tags
-        push!(omass,_model_occ_boolean_measure(kernel,kernel.bindings[(3,t)]))
-    end
-    # the sanity check runs on the staged result, before the kernel changes:
-    # a raise leaves the model as it was, as Gmsh does on a failed Boolean
-    out_ids=UInt64[]
-    for v in out
-        push!(out_ids,_model_occ_boolean_result_id(kernel,pub,ktagmap,rvmap[v]))
-    end
-    img_ids=Vector{UInt64}[]
-    for im in image
-        ids=UInt64[]
-        for v in im
-            push!(ids,_model_occ_boolean_result_id(kernel,pub,ktagmap,rvmap[v]))
-        end
-        push!(img_ids,ids)
-    end
+    image=Vector{Int}[];stored=Dict{Int,Vector{Int}}();merged=Ref(false)
+    out=boolean_volumes_multi!(sm,op,in_tags,Int[];
+        sides=_brep_sides(objects,tools),merged_out=merged,remove_object=true,remove_tool=true,caller=caller,image_out=image,msg_out=msg_out,
+        listing=_model_occ_boolean_listing(kernel,matmap),stored_out=stored,rules.join,
+        fresh_floor=op===:union ? 0 : maximum(in_tags))
+    pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap;stored)
+    solid(v)=v in in_set && !haskey(sm.booleans,v) ? kernel.bindings[(3,v)] :
+        _model_occ_boolean_solid!(pub,v,caller)
+    tops=UInt64[solid(v) for v in out]
+    images=Vector{UInt64}[UInt64[solid(v) for v in im] for im in image]
+    # checked on the staged result, before the kernel changes: a raise leaves
+    # the model as it was, as Gmsh does on a failed Boolean
+    omass=Float64[_model_occ_boolean_measure(kernel,kernel.bindings[(3,t)]) for t in in_tags]
     added=_model_occ_boolean_show_staged!(kernel,pub)
     try
-        _model_occ_boolean_sanity(kernel,op,omass,length(obj_tags),out_ids,
-                                  img_ids,caller;obounds=obounds)
+        _model_occ_boolean_sanity(kernel,op,omass,objects,tools,tops,images,caller;obounds=obounds)
     finally
         _model_occ_boolean_hide_staged!(kernel,added)
     end
-    for t in in_tags
-        (haskey(sm.volumes,t) && !haskey(sm.booleans,t)) && continue
-        id=get(kernel.bindings,(3,t),nothing)
-        id===nothing || _model_occ_unbind!(kernel,id,true)
+    return finish(pub.staged,_model_occ_boolean_tags(kernel,pub),pub.explorer,tops,images;
+        merged=merged[])
+end
+
+# The tags the records of the staged shapes use.
+function _model_occ_boolean_tags(kernel,pub::_ModelOCCBooleanPub)
+    tags=copy(kernel.shape_tags)
+    for (d,t,id) in pub.planned
+        tags[id]=(d,t)
     end
-    for (dim,ktag,id) in pub.planned
-        _model_occ_bind_shape!(kernel,dim,ktag,id,pub.staged[id])
-    end
-    isempty(pub.planned) ||
-        (kernel.next_shape=max(kernel.next_shape,pub.next_id))
-    _model_occ_collect_shapes!(kernel)
-    out_dt=Tuple{Int,Int}[(3,get(ktagmap,rvmap[v],rvmap[v])) for v in out]
-    out_map=Vector{Tuple{Int,Int}}[
-        Tuple{Int,Int}[(3,get(ktagmap,rvmap[v],rvmap[v])) for v in im]
-        for im in image]
-    return out_dt,out_map
+    return tags
 end
 
 # Volume of a kernel solid, NaN for one the kernel does not hold (id 0).
@@ -1932,10 +1415,11 @@ end
 # fragmented operand is the sum of its pieces. A fuse of two crossed cylinders
 # once returned one of them unchanged; this raises instead. A solid outside the
 # kernel has no volume to check.
-function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
+function _model_occ_boolean_sanity(kernel,op,omass,objects,tools,out_ids,img_ids,
                                    caller;obounds=NTuple{6,Float64}[])
     all(isfinite,omass) || return nothing
-    vol(id)=_model_occ_boolean_measure(kernel,id)
+    measured=Dict{UInt64,Float64}()
+    vol(id)=get!(()->_model_occ_boolean_measure(kernel,id),measured,id)
     rmass=Float64[]
     for id in unique(out_ids)
         push!(rmass,vol(id))
@@ -1946,13 +1430,13 @@ function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
     scale=max(floatmin(Float64),maximum(abs,omass;init=0.0))
     tol=1e-6*scale
     M=sum(rmass;init=0.0)
-    mo=sum(omass[1:nobj]);mt=sum(omass[nobj+1:end];init=0.0)
+    mo=sum(omass[objects]);mt=sum(omass[tools];init=0.0)
     ok=if op===:union
         maximum(omass)-tol<=M<=sum(omass)+tol
     elseif op===:intersection
         M<=min(mo,mt)+tol
     elseif op===:difference
-        maximum(omass[1:nobj])-mt-tol<=M<=mo+tol
+        maximum(omass[objects])-mt-tol<=M<=mo+tol
     else
         good=true
         for (i,im) in enumerate(img_ids)
@@ -1972,14 +1456,13 @@ function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
     inbox(a,b)=all(a[k]>=b[k]-btol && a[k+3]<=b[k+3]+btol for k in 1:3)
     if ok && length(obounds)==length(omass) &&
             (op===:union || op===:intersection)
-        objects=1:nobj;tools=nobj+1:length(omass)
         for i in eachindex(omass)
             abs(M-omass[i])<=tol || continue
             if op===:union
                 ok&=all(b->inbox(b,obounds[i]),obounds)
             else
-                own,other=i<=nobj ? (objects,tools) : (tools,objects)
-                length(own)==1 || continue
+                own,other=i in objects ? (objects,tools) : (tools,objects)
+                (length(own)==1 && !(i in other)) || continue
                 hull=ntuple(k->(k<=3 ? minimum : maximum)(
                     obounds[j][k] for j in other),6)
                 ok&=inbox(obounds[i],hull)
@@ -2092,7 +1575,7 @@ function _occ_sheet_rep(m::GeoModel,tag::Int,caller)
     isempty(wires) && throw(ArgumentError(
         "$caller: Surface[$stag] has no boundary wires"))
     return (pts=pts,ptags=ptags,edges=edges,ctags=ctags,
-            faces=[(sg=sg,stag=stag,orev=orev,wires=wires)])
+            faces=[(sg=sg,stag=stag,orev=orev,wires=wires)],sheet=true)
 end
 
 # `uses` entry of a kept spec: (membership mask of the adjacent cell, sign).
@@ -2197,6 +1680,17 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
     # canonical arc's record, so a relabeled arc whose own record runs
     # opposite must flip `fwd` to keep `fwd⊻neg` signed against the
     # canonical direction.
+    # Arcs of one segment have the same two ends and the same middle.
+    arcs=[specs[s].wires[w][a] for (s,w,a) in locs]
+    ends=map(arcs) do ar
+        ar.crv.kind===:degenerate ? nothing : (_brep_vertex_eval(ar.crv,ar.vt0),
+            _brep_vertex_eval(ar.crv,ar.vt1),_brep_vertex_eval(ar.crv,(ar.vt0+ar.vt1)/2))
+    end
+    scale=maximum(e->e===nothing ? 0.0 : maximum(abs,e[3]),ends;init=1.0)
+    middles=_PointIndex{Int}(_point_index_cell(scale))
+    for (x,e) in enumerate(ends)
+        e===nothing || _point_index_add!(middles,e[3],x)
+    end
     uf=collect(eachindex(locs));par=zeros(Int,length(locs))
     function findr(x)
         if uf[x]!=x
@@ -2205,12 +1699,16 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         end
         return uf[x],par[x]
     end
-    for x in eachindex(locs), y in x+1:length(locs)
-        sx,wx,ax=locs[x];sy,wy,ay=locs[y]
+    beside=Int[]
+    for x in eachindex(locs)
+      ends[x]===nothing && continue
+      empty!(beside)
+      _point_index_near((_,y)->y>x && push!(beside,y),middles,ends[x][3],
+        1e-6*max(1.0,_b3norm(ends[x][3])))
+      for y in sort!(beside)
+        sx=locs[x][1];sy=locs[y][1]
         sx==sy && continue
-        a1=specs[sx].wires[wx][ax];a2=specs[sy].wires[wy][ay]
-        a1.crv.kind===:degenerate && continue
-        a2.crv.kind===:degenerate && continue
+        a1=arcs[x];a2=arcs[y]
         a1.key==a2.key && continue
         if cross
             get(specs[sx],:oi,0)!=get(specs[sy],:oi,0) || continue
@@ -2218,10 +1716,7 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
             (get(counts,a1.key,0)==1 || get(counts,a2.key,0)==1) || continue
         end
         _brep_same_curve3d(a1.crv,a2.crv,tol) || continue
-        p1a=_brep_vertex_eval(a1.crv,a1.vt0)
-        p1b=_brep_vertex_eval(a1.crv,a1.vt1)
-        p2a=_brep_vertex_eval(a2.crv,a2.vt0)
-        p2b=_brep_vertex_eval(a2.crv,a2.vt1)
+        p1a,p1b,pm1=ends[x];p2a,p2b,pm2=ends[y]
         d=if _b3dist(p1a,p2a)<tol && _b3dist(p1b,p2b)<tol
             0
         elseif _b3dist(p1a,p2b)<tol && _b3dist(p1b,p2a)<tol
@@ -2232,11 +1727,10 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         # two arcs of one closed conic can share both endpoints and still be
         # different edges — the two halves of a great circle between a
         # sphere's poles; the same segment also shares its midpoint
-        pm1=_brep_vertex_eval(a1.crv,(a1.vt0+a1.vt1)/2)
-        pm2=_brep_vertex_eval(a2.crv,(a2.vt0+a2.vt1)/2)
         _b3dist(pm1,pm2)<1e-6*max(1.0,_b3norm(pm1)) || continue
         ra,pa=findr(x);rb,pb=findr(y)
         ra!=rb && (uf[ra]=rb;par[ra]=pa⊻pb⊻d)
+      end
     end
     canon=Dict{Int,Any}();canon_par=Dict{Int,Int}()
     canon_arc=Dict{Int,Any}()
@@ -2365,7 +1859,7 @@ end
 # volume-membership mask — a cell emits a solid only when its mask passes
 # the op's keep rule, so dropped regions emit no solid while their boundary
 # faces may still materialize.
-function _occ_mixed_cells(kept,op::Symbol,nobj::Int,caller)
+function _occ_mixed_cells(kept,caller)
     tol=_BREP_TOL
     # result-edge incidence table (one fan entry per spec per edge)
     emap=Dict{Any,Int}();inc=Vector{Tuple{Int,NamedTuple}}[]
@@ -2484,7 +1978,7 @@ function _occ_mixed_cells(kept,op::Symbol,nobj::Int,caller)
     end
     cells=NamedTuple[]
     for members in values(classes)
-        mask=UInt64(0)
+        mask=_BrepMask(0)
         for k in members
             fi,ui=uflat[k];mask|=kept[fi].uses[ui][1]
         end
@@ -2518,7 +2012,7 @@ end
 # Sheet-operand credit mask of an emitted face: every sheet operand whose
 # original domain covers any of the face's sampled points.
 function _occ_face_credits(reps,isvol,spec,tol)
-    credit=UInt64(0)
+    credit=_BrepMask(0)
     pts=NTuple{3,Float64}[]
     # a region's interior sample decides alone: an edge midpoint can sit on
     # a partner sheet's rim (two abutting rectangles) without the face
@@ -2724,44 +2218,6 @@ function _occ_sheet_spec_canon(spec,rep,split::Bool=false,brank=nothing)
     return merge(spec,(wires=wires,))
 end
 
-# The operand edge (other than operand `i`'s) a section arc lies on:
-# (operand, position in its stored edge order, parameter), or `nothing`.
-function _occ_arc_operand_edge(reps,i::Int,ar)
-    ar.crv.kind===:degenerate && return nothing
-    pm=_brep_vertex_eval(ar.crv,(ar.vt0+ar.vt1)/2)
-    scale=max(1.0,abs(pm[1]),abs(pm[2]),abs(pm[3]))
-    for (j,r) in enumerate(reps)
-        j==i && continue
-        pos=0
-        for face in r.faces, w in face.wires, (e,_,_) in w
-            pos+=1
-            ed=r.edges[e]
-            ed.curve.kind===:degenerate && continue
-            t=_brep_curve_param(ed.curve,pm,(ed.t0+ed.t1)/2)
-            t===nothing && continue
-            lo,hi=minmax(ed.t0,ed.t1)
-            (lo-_BREP_TOL<=t<=hi+_BREP_TOL) || continue
-            _b3dist(_brep_curve_eval(ed.curve,t),pm)<=1e-9*scale || continue
-            return (j,pos,t)
-        end
-    end
-    return nothing
-end
-
-# Whether a region of face `f` lies on a face of operand rep `R` (a sheet
-# piece covered by another sheet) or inside it (a solid).
-function _occ_region_in_operand(R,f,arcs,cycles,region,tol,caller)
-    uv=_brep_region_sample(arcs,cycles,region,tol,caller)
-    P=_brep_surface_eval(f.sg,uv[1],uv[2])
-    for of in R.faces
-        uv2=_brep_surface_uv(of.sg,P)
-        _b3dist(_brep_surface_eval(of.sg,uv2[1],uv2[2]),P)<=1e-7*max(1.0,
-            abs(P[1]),abs(P[2]),abs(P[3])) || continue
-        _brep_uv_in_face(R.edges,of,uv2,tol) && return true
-    end
-    return false
-end
-
 # Record on the owner's piece covering `P` that it stands in for region `ri`
 # of sheet operand `i` (`standin`: operand => rank), so `i`'s image lists
 # its pieces in its own order.
@@ -2813,7 +2269,7 @@ end
 # material outside its shell. Attach that shell to the innermost piece of the
 # same operands around it, as the containment forest of the volume route does.
 function _occ_mixed_attach_voids!(pieces,kept,member,touched,scale,tol,caller)
-    count_of=Dict{UInt64,Int}()
+    count_of=Dict{_BrepMask,Int}()
     for p in pieces
         count_of[p.srcs]=get(count_of,p.srcs,0)+1
     end
@@ -2892,14 +2348,14 @@ end
 #                free faces first then shell-absorbed pieces
 function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         isvol::Vector{Bool},reps,kept,sheet_out,cells,uflat,touched,
-        nops::Int,nobj::Int,caller;boxedges::Set{Int}=Set{Int}())
+        nops::Int,sides,caller;stored_out=Dict{Int,Vector{Int}}(),ranks=Dict{Int,Int}[])
     tol=_BREP_TOL
     scale=1.0
     for p in values(m.points)
         scale=max(scale,abs(p[1]),abs(p[2]),abs(p[3]))
     end
     tol3=1e-9*scale
-    volmask=UInt64(0)
+    volmask=_BrepMask(0)
     for i in 1:nops
         isvol[i] && (volmask|=_brep_bit(i))
     end
@@ -2908,7 +2364,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     cellof=Dict{Tuple{Int,Int},Int}()
     for c in cells
         (c.mask&volmask)!=0 || continue
-        _brep_label_keep(op,c.mask,nobj) || continue
+        _brep_label_keep(op,c.mask,sides) || continue
         push!(emitted,c)
         ci=length(emitted)
         for k in c.members
@@ -3002,18 +2458,13 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         end
     end
     # pieces of one operand in the order its shell splitter meets them
-    # (`_brep_block_rank`, as on the volume route): slicer.geo's slabs that
+    # (`_brep_block_ranks`, as on the volume route): slicer.geo's slabs that
     # fall into two disjoint solids list both before the next slab, where
     # the lowest face index put the second one after every other slab
-    wires0=Vector{Any}(undef,length(kept))
-    for (fi,s) in enumerate(kept)
-        wires0[fi]=s.wires
-    end
-    rks=Dict{Int,Dict{Int,Int}}()
     prank=Vector{Int}(undef,length(pieces))
     for (pi,p) in enumerate(pieces)
         o=trailing_zeros(p.srcs)+1
-        rk=get!(()->_brep_block_rank(kept,wires0,o),rks,o)
+        rk=op===:union ? Dict{Int,Int}() : ranks[o]
         best=typemax(Int)
         for cf in p.comps, fi in cf
             best=min(best,get(rk,fi,typemax(Int)))
@@ -3200,19 +2651,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     for spec in sheet_out
         verbatim(spec) || scan_arcs(spec)
     end
-    ekey=Vector{Any}(nothing,length(res_edges))
     for (k,i) in emap
-        ekey[i]=k
-    end
-    # source edge spans of the volume operands (a whole edge keeps its
-    # stored vertex order)
-    srcspan=Dict{Int,Tuple{Float64,Float64}}()
-    for i in 1:nops
-        isvol[i] || continue
-        rep=reps[i]
-        for (e,ed) in enumerate(rep.edges)
-            srcspan[rep.ctags[e]]=minmax(ed.t0,ed.t1)
-        end
     end
     # result vertices: a vertex is one wiring NODE shared by every arc that
     # ends there, not an independent evaluation per curve — a numerically
@@ -3435,7 +2874,6 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         function emit_spec(spec)
             pcdict=Dict{Int,NamedTuple}()
             loop_tags=Int[]
-            wstore=Int[]
             for (wi,wire) in enumerate(spec.wires)
                 ids=Int[]
                 for ar in wire
@@ -3467,15 +2905,13 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 # as for every model face (`_model_occ_dist_materialize!`);
                 # publication reverses it back, so the kernel's hole winds
                 # against the outer wire
-                wi==1 && haskey(spec,:store) &&
-                    (wstore=Int[abs(ids[q]) for q in spec.store])
+                order=haskey(spec,:stored) ? Int[abs(ids[p]) for p in spec.stored[wi]] : nothing
                 wi>1 && (ids=_brep_hole_loop(ids))
                 lt=add_curve_loop!(m,ids)
                 push!(loops,lt);push!(loop_tags,lt)
+                order===nothing || (stored_out[lt]=order)
             end
             sg=_brep_piece_sg(spec,pcdict)
-            # the stored edge order publication binds the outer wire in
-            haskey(spec,:store) && (sg=merge(sg,(wstore=wstore,)))
             st=_add_occ_surface!(m,spec.sg.occ,loop_tags,sg)
             push!(surfaces,st)
             _brep_embed_contacts!(m,st,spec,points,
@@ -3490,63 +2926,10 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             end
             return st
         end
-        # a solid's face is stored in its source face's orientation
-        flipped=falses(length(kept))
-        natw=Any[spec.wires for spec in kept]
-        # edges two operands share (a block of coincident edges) are made
-        # anew by the operation, like split pieces
-        keyops=Dict{Any,UInt64}()
-        keycrv=Dict{Any,Any}()       # key -> one arc on it
-        vtxops=Tuple{NTuple{3,Float64},UInt64}[]
+        # each face as its wires store it (`_brep_face_orders`)
+        laid=NamedTuple[spec for spec in kept];flipped=falses(length(kept))
         for (fi,spec) in enumerate(kept)
-            emit[fi] || continue
-            bits=UInt64(0)
-            oi=get(spec,:oi,0)
-            oi>0 && (bits|=_brep_bit(oi))
-            for (j,_) in get(spec,:also,())
-                bits|=_brep_bit(j)
-            end
-            for w in spec.wires, ar in w
-                keyops[ar.key]=get(keyops,ar.key,UInt64(0))|bits
-                haskey(keycrv,ar.key) || (keycrv[ar.key]=ar)
-                key=ar.key
-                (key isa Tuple && length(key)>=4 && key[1]===:e) || continue
-                for t in (key[3],key[4])
-                    p=_brep_curve_eval(ar.crv,t)
-                    k=findfirst(q->_b3dist(q[1],p)<=tol3,vtxops)
-                    k===nothing ? push!(vtxops,(p,bits)) :
-                        (vtxops[k]=(vtxops[k][1],vtxops[k][2]|bits))
-                end
-            end
-        end
-        # a vertex two operands share is replaced by a new one, and every
-        # edge ending there is rebuilt (two boxes on a common wall: box 1's
-        # y = 0 face binds its z = 1 edge before the wall's edge pieces)
-        function vshared(ar,t)
-            p=_brep_curve_eval(ar.crv,t)
-            k=findfirst(q->_b3dist(q[1],p)<=tol3,vtxops)
-            return k!==nothing && count_ones(vtxops[k][2])>1
-        end
-        function endfirst(key)
-            (key isa Tuple && key[1]===:e && key[2] in boxedges) ||
-                return false
-            count_ones(get(keyops,key,UInt64(0)))<=1 || return false
-            crv=get(keycrv,key,nothing)
-            crv===nothing && return false
-            (vshared(crv,key[3]) || vshared(crv,key[4])) && return false
-            span=get(srcspan,key[2],nothing)
-            span===nothing && return false
-            lo,hi=minmax(key[3],key[4])
-            ptol=1e-9*max(1.0,abs(span[1]),abs(span[2]))
-            return abs(lo-span[1])<=ptol && abs(hi-span[2])<=ptol
-        end
-        for (i,e) in enumerate(res_edges)
-            key=ekey[i]
-            key===nothing && continue
-            c=ctag[i]
-            g=get(m.curve_geometry,c,nothing)
-            (g!==nothing && get(g,:occ,nothing)===:line) || continue
-            m.curve_geometry[c]=merge(g,(vrev=endfirst(key),))
+            (laid[fi],flipped[fi])=_brep_in_own_sense(spec)
         end
         for (fi,spec) in enumerate(kept)
             if reuse[fi]
@@ -3554,43 +2937,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 continue
             end
             if emit[fi]
-                oi=get(spec,:oi,0)
-                if oi>0 && isvol[oi] && spec.stag>0
-                    rep=reps[oi]
-                    k=findfirst(f->f.stag==spec.stag,rep.faces)
-                    if k!==nothing
-                        spec,fl=_brep_spec_natural(spec,rep.faces[k],rep.edges)
-                        spec=_brep_spec_start(spec,rep.faces[k],rep.edges,
-                                              rep.ctags;alias=true)
-                        flipped[fi]=fl
-                        sw=rep.faces[k].wires
-                        spos=Dict{Int,Int}()
-                        if !isempty(sw)
-                            ns=length(sw[1])
-                            for (q,(e,_,_)) in enumerate(sw[1])
-                                spos[rep.ctags[e]]=q==1 ? 1 : ns+2-q
-                            end
-                        end
-                        st=_brep_regular_store(spec,spos,endfirst,tol3,
-                            _brep_src_alias(spec,rep.faces[k],rep.edges,
-                                            rep.ctags))
-                        if st!==nothing
-                            w=spec.wires[1]
-                            j=st[1]
-                            rot=vcat(j:length(w),1:j-1)
-                            pos=invperm(rot)
-                            w2=w[rot]
-                            st2=Int[pos[q] for q in st]
-                            wires=copy(spec.wires);wires[1]=w2
-                            spec=merge(spec,(wires=wires,store=st2))
-                            nw=copy(spec.wires)
-                            nw[1]=w2[vcat(st2[1:1],reverse(st2[2:end]))]
-                            natw[fi]=nw
-                        end
-                    end
-                end
-                haskey(spec,:store) || (natw[fi]=spec.wires)
-                stag[fi]=emit_spec(spec)
+                stag[fi]=emit_spec(laid[fi])
                 # shell faces absorbed into solids still credit their sheet
                 # operands — appended after the free-face images below
                 cr=_occ_face_credits(reps,isvol,spec,tol)
@@ -3601,7 +2948,6 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         end
         # shells per piece component — the shell entry sign is the use's
         # sign recorded for this piece's cell
-        ranks=Dict{Int,Dict{Int,Int}}()
         for (pi,p) in enumerate(pieces)
             if p.pseudo!=0
                 pieces_out[pi]=(vtag=0,srcs=p.srcs,pseudo=p.pseudo,cell=p.cell)
@@ -3616,7 +2962,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 # OpenCASCADE's face order (its owner is the lowest volume
                 # operand)
                 if op===:union
-                    cf=_brep_shell_bfs(cf,natw)
+                    cf=_brep_shell_bfs(cf,laid)
                 else
                     own=trailing_zeros(p.srcs)+1
                     draft=_brep_piece_draft(p.comps,kept,own,
@@ -3632,9 +2978,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                                 (draft=false;break)
                         end
                     end
-                    rk=draft ? nothing :
-                        get!(()->_brep_block_rank(kept,natw,own),ranks,own)
-                    cf=_brep_shell_faces(cf,kept,natw,own,draft,rk)
+                    cf=_brep_shell_faces(cf,laid,own,draft,draft ? nothing : ranks[own])
                 end
                 stags=Int[]
                 for fi in cf
@@ -3651,10 +2995,9 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         # then standalone specs
         for fi in free
             spec=kept[fi]
-            stag[fi]=verbatim(fi) ? spec.stag : emit_spec(sheet_canon(spec))
+            stag[fi]=verbatim(fi) ? spec.stag : emit_spec(laid[fi])
             cr=_occ_face_credits(reps,isvol,spec,tol)
-            push!(faces_out,(stag=stag[fi],credit=cr,
-                             srev=!verbatim(fi) && sheet_split(spec)))
+            push!(faces_out,(stag=stag[fi],credit=cr,srev=false))
             for i in 1:nops
                 (cr&_brep_bit(i))!=0 || continue
                 push!(face_image[i],stag[fi])
@@ -3668,7 +3011,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 # the face's own cell carries no shell; the solid is the
                 # piece of the cell with the same operand membership
                 ci=get(cellof,(fi,1),0)
-                mask=ci==0 ? UInt64(0) : emitted[ci].mask
+                mask=ci==0 ? _BrepMask(0) : emitted[ci].mask
                 # the cell of a sheet crossing a wall between two solids
                 # joins its pieces on both sides (baffles.geo's Surface 19):
                 # the piece's own membership names its solid
@@ -3679,7 +3022,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 # (baffles.geo's Surface 21, outside the box)
                 oi=get(spec,:oi,0)
                 (oi>0 && !isvol[oi] &&
-                 all(u->(u[1]&volmask)==0,spec.uses)) && (mask=UInt64(0))
+                 all(u->(u[1]&volmask)==0,spec.uses)) && (mask=_BrepMask(0))
                 for po in pieces_out
                     (po.vtag!=0 && emitted[po.cell].mask==mask) || continue
                     inner=get!(Vector{NTuple{2,Int}},m.embeds,(3,po.vtag))
@@ -3689,10 +3032,12 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             end
         end
         for spec in sheet_out
-            st=verbatim(spec) ? spec.stag : emit_spec(sheet_canon(spec))
+            merged=!haskey(spec,:stored)
+            st=verbatim(spec) ? spec.stag :
+                emit_spec(merged ? sheet_canon(spec) : first(_brep_in_own_sense(spec)))
             cr=_occ_face_credits(reps,isvol,spec,tol)
             push!(faces_out,(stag=st,credit=cr,
-                             srev=!verbatim(spec) && sheet_split(spec)))
+                             srev=merged && !verbatim(spec) && sheet_split(spec)))
             for i in 1:nops
                 (cr&_brep_bit(i))!=0 || continue
                 push!(face_image[i],st)
@@ -3729,27 +3074,11 @@ end
 
 # The mixed-dimensional path: at least one operand is a surface. Volume
 # results materialize through the same analytic cell decomposition as the
-# volume-only engine; surface results come back as free faces. Operation
-# rules mirror the oracle: fuse never mixes solids with sheets, and
-# difference rejects a solid object minus a surface tool — OCCT's
-# BOPAlgo_AlertBOPNotAllowed for both.
-function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
-                                  removeObject,removeTool,caller;
-                                  msg_out::Union{Nothing,AbstractVector{String}}=
-                                  nothing)
+# volume-only engine; surface results come back as free faces.
+function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,in_dt,objects,tools,finish,caller;
+                                  join::Bool=op===:union)
     kernel=m.occ_kernel
-    nobj=length(odt)
-    in_dt=vcat(odt,tdt)
-    N=length(in_dt)
-    anyvol=any(d->d==3,first.(in_dt))
-    if op===:union && anyvol
-        throw(ErrorException("Union failed - BOPAlgo_AlertBOPNotAllowed"))
-    end
-    if op===:difference && anyvol &&
-            any(d->d==2,first.(tdt))
-        throw(ErrorException(
-            "Difference failed - BOPAlgo_AlertBOPNotAllowed"))
-    end
+    N=length(in_dt);sides=_brep_sides(objects,tools)
     sm=GeoModel()
     seen=Set{UInt64}()
     matmap=Dict{Tuple{Int,Int},UInt64}()
@@ -3766,269 +3095,43 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
     sm.next_tag[4]=max(sm.next_tag[4],maximum(keys(sm.volumes);init=0))
     tags=Int[t for (_,t) in in_dt]
     isvol=Bool[d==3 for (d,_) in in_dt]
-    reps=NamedTuple[]
+    reps=NamedTuple[];listing=_model_occ_boolean_listing(kernel,matmap)
     for i in 1:N
-        push!(reps,isvol[i] ? _brep_extract(sm,tags[i],caller) :
-                              _occ_sheet_rep(sm,tags[i],caller))
+        push!(reps,merge(isvol[i] ? _brep_extract(sm,tags[i],caller) :
+                                    _occ_sheet_rep(sm,tags[i],caller),listing))
     end
-    kept,sheet_out,touched=_brep_collect(op,reps,isvol,nobj,caller)
-    cells,uflat=_occ_mixed_cells(kept,op,nobj,caller)
-    # edges of OpenCASCADE boxes (BRepPrim stores their end vertex first)
-    boxedges=Set{Int}()
-    for ((d,t),id) in matmap
-        d==1 || continue
-        g=kernel.shapes[id].geometry
-        g isa NamedTuple && hasproperty(g,:geometry) || continue
-        get(g.geometry,:primitive,nothing)===:box && push!(boxedges,t)
-    end
+    (;kept,sheet_out,touched,paired,ranks)=_brep_collect(op,reps,isvol,sides,caller;join)
+    cells,uflat=_occ_mixed_cells(kept,caller)
+    stored=Dict{Int,Vector{Int}}()
     pieces,vol_image,faces,face_image,fresh_faces=_occ_mixed_materialize!(
-        sm,op,tags,isvol,reps,kept,sheet_out,cells,uflat,touched,N,nobj,
-        caller;boxedges=boxedges)
-    # ── disposition (upstream preserve-numbering) ──
-    # preserved: untouched operand whose result is itself — stays bound
-    # deleted:   image empty — unbound when its group's remove flag is set
-    # modified:  Extent>=1 — unbind+rebind at tag for a 1:1 image, else the
-    #            operand unbinds and images bind fresh (without remove, the
-    #            operand stays bound and images bind fresh beside it)
-    preserved=falses(N)
-    for i in 1:N
-        if isvol[i]
-            imgs=vol_image[i]
-            preserved[i]=!touched[i] && length(imgs)==1 &&
-                pieces[imgs[1]].pseudo==i
-        else
-            preserved[i]=!touched[i]
-        end
-    end
-    # under difference the tool is consumed, never imaged — upstream's
-    # mapModified lists it empty and `_multiBind` unbinds it on
-    # removeTool; border-touching credits must not leak object faces
-    # into the tool's map
-    if op===:difference
-        for i in nobj+1:N
-            preserved[i]=false
-            empty!(vol_image[i])
-            empty!(face_image[i])
-        end
-    end
-    rem(i)=i<=nobj ? removeObject : removeTool
-    # explicit tag — upstream `_multiBind(result, tag, …, highestDimOnly,
-    # recursive)`: the first top-dim entity binds at `tag` (sub-shapes
-    # recursively); any second one is a `Msg::Error`, not a throw, and the
-    # unbound remainder is dropped from the model.
-    if requested>0
-        top_dim=isempty(pieces) ? 2 : 3
-        members=top_dim==3 ? pieces : faces
-        isempty(members) && return Tuple{Int,Int}[],
-                                 [Tuple{Int,Int}[] for _ in 1:N]
-        # upstream `_multiBind(result, tag, …, highestDimOnly=true)` binds
-        # the FIRST top-dim piece at `tag` (recursively), then reports
-        # `Msg::Error` and drops the rest — the operator still returns true,
-        # so no `Could not apply` follows.
-        length(members)>1 && _boolean_bind_msg!(msg_out,
-            "Cannot bind multiple " *
-            (top_dim==3 ? "volumes" : "surfaces") *
-            " to single tag $requested")
-        member=members[1]
-        function stage_tagged(cursor)
-            pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap,
-                cursor,kernel.next_shape,
-                Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
-                Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-                Dict{Tuple{Int,Int},Int}(),nothing)
-            if top_dim==3
-                _model_occ_boolean_solid!(pub,member.vtag,requested,caller)
-            else
-                # the face publisher takes an explicit tag through `desired`
-                pub.desired[(2,member.stag)]=requested
-                _model_occ_boolean_face!(pub,member.stag,caller)
-            end
-            return pub
-        end
-        cursor=collect(kernel.maxima)
-        pub=stage_tagged(copy(cursor))
-        base=_model_occ_boolean_free_maxima(m,kernel,
-            UInt64[kernel.bindings[in_dt[i]] for i in 1:N
-                   if rem(i) && haskey(kernel.bindings,in_dt[i])],
-            _model_occ_boolean_kept(pub))
-        base==cursor || (pub=stage_tagged(base))
-        for (i,(d,t)) in enumerate(in_dt)
-            rem(i) || continue
-            id=get(kernel.bindings,(d,t),nothing)
-            id===nothing || _model_occ_unbind!(kernel,id,true)
-        end
-        for (dim,ktag,id) in pub.planned
-            _model_occ_bind_shape!(kernel,dim,ktag,id,pub.staged[id])
-        end
-        isempty(pub.planned) ||
-            (kernel.next_shape=max(kernel.next_shape,pub.next_id))
-        _model_occ_collect_shapes!(kernel)
-        out=Tuple{Int,Int}[(top_dim,requested)]
-        out_map=Vector{Tuple{Int,Int}}[]
-        for (i,(d,t)) in enumerate(in_dt)
-            lst=Tuple{Int,Int}[]
-            if preserved[i]
-                rem(i) || push!(lst,(d,t))
-            elseif isvol[i]
-                # only the operand(s) producing the bound piece map to the
-                # tag — dropped pieces leave no bound image
-                top_dim==3 && (1 in vol_image[i]) &&
-                    push!(lst,(3,requested))
-            else
-                top_dim==2 && (member.stag in face_image[i]) &&
-                    push!(lst,(2,requested))
-            end
-            push!(out_map,lst)
-        end
-        return out,out_map
-    end
-    # 1:1 rebind choice: an operand whose whole image is one fresh entity
-    # rebinds at its own tag (upstream mapModified with a single image).
-    # Operand order decides contention — the first sole claimant wins.
-    claim=Dict{Tuple{Int,Int},Int}()    # (dim, sm tag|piece) -> operand
-    for i in 1:N
-        preserved[i] && continue
-        if isvol[i]
-            # the Extent==1 rebind counts only fresh (modified) images —
-            # a piece reusing an existing operand is not a modification
-            # — but the solid left around an enclosed operand has that one as
-            # its second image, and takes a fresh tag (Gmsh 4.15.2: a box
-            # around a free box and a sheet, 1 and 13, comes back as 14)
-            imgs=Int[pi for pi in vol_image[i] if pieces[pi].pseudo==0]
-            length(imgs)==1 && (length(vol_image[i])==1 ||
-                    length(sm.volumes[pieces[imgs[1]].vtag])==1) &&
-                (claim[(3,pieces[imgs[1]].vtag)]=get(claim,
-                    (3,pieces[imgs[1]].vtag),i))
-        else
-            imgs=Int[st for st in face_image[i] if st in fresh_faces]
-            length(imgs)==1 &&
-                (claim[(2,imgs[1])]=get(claim,(2,imgs[1]),i))
-        end
-    end
-    # fresh-tag cursors: surviving maxima like upstream's post-removal
-    # `_recomputeMaxTag` — bound entities not among the operands plus the
-    # operand tags that stay bound (preserved or reclaimed 1:1)
-    surviving=[0,0,0,0]
-    in_set=Set(in_dt)
-    for (d,t) in keys(kernel.bindings)
-        d<0 && continue
-        (d,t) in in_set && continue
-        surviving[d+1]=max(surviving[d+1],t)
-    end
-    for (i,(d,t)) in enumerate(in_dt)
-        preserved[i] && (surviving[d+1]=max(surviving[d+1],t))
-        preserved[i] && continue
-        rem(i) || continue
-        if isvol[i]
-            imgs=Int[pi for pi in vol_image[i] if pieces[pi].pseudo==0]
-            if length(imgs)==1 &&
-                    get(claim,(3,pieces[imgs[1]].vtag),0)==i
-                surviving[4]=max(surviving[4],t)
-            end
-        else
-            imgs=Int[st for st in face_image[i] if st in fresh_faces]
-            if length(imgs)==1 && get(claim,(2,imgs[1]),0)==i
-                surviving[3]=max(surviving[3],t)
-            end
-        end
-    end
-    cursor=collect(kernel.maxima)
-    # top-level dims reseed to post-removal maxima
-    cursor[5]=surviving[3];cursor[6]=surviving[4]
-    # free faces (standalone and internal sheet pieces) in the sheets'
-    # order, each sheet's pieces in its image order
-    fpos=Dict{Int,Tuple{Int,Int}}()
-    for (i,(d,t)) in enumerate(in_dt)
-        isvol[i] && continue
-        for (k,st) in enumerate(face_image[i])
-            haskey(fpos,st) || (fpos[st]=(i,k))
-        end
-    end
-    ofaces=sort(faces;by=fe->get(fpos,fe.stag,(N+1,0)))
-    # Fresh tags in Gmsh 4.15.2's order: the solids a sheet split (each
-    # one's faces as its shell meets them), then the free faces, then the
-    # solids rebound 1:1 at an operand's tag. baffles.geo numbers the sheet
-    # pieces 21-25 and then the boxes' faces 26-36; a box split by a wall
-    # numbers its pieces' faces before the wall's outside piece. Claimed
-    # faces pick up their operand tag inside shell staging through
-    # `pub.desired`.
-    claimed_piece(p)=(i=get(claim,(3,p.vtag),0);i!=0 && rem(i))
-    function stage_mixed(cursor)
-        pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap,
-            cursor,kernel.next_shape,
-            Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
-            Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-            Dict{Tuple{Int,Int},Int}(),nothing)
-        for ((dim,st),i) in claim
-            rem(i) && (pub.desired[(dim,st)]=tags[i])
-        end
-        ktag3=Dict{Int,Int}()   # sm vtag -> kernel tag
-        for p in pieces
-            p.pseudo==0 || continue
-            claimed_piece(p) && continue
-            ktag=_model_occ_boolean_tag!(pub,3)
-            ktag3[p.vtag]=ktag
-            _model_occ_boolean_solid!(pub,p.vtag,ktag,caller)
-        end
-        ktag2=Dict{Int,Int}()   # sm stag -> kernel tag for free faces
-        for fe in ofaces
-            st=fe.stag
-            _model_occ_boolean_face!(pub,st,caller;
-                                     stored_rev=get(fe,:srev,false))
-            ktag2[st]=pub.ktags[(2,st)]
-        end
-        whole=Set{UInt64}()
-        for p in pieces
-            p.pseudo==0 || continue
-            claimed_piece(p) || continue
-            ktag=tags[claim[(3,p.vtag)]]
-            ktag3[p.vtag]=ktag
-            _model_occ_boolean_solid!(pub,p.vtag,ktag,caller;whole)
-        end
-        return pub,ktag3,ktag2
-    end
-    pub,ktag3,ktag2=stage_mixed(copy(cursor))
-    # Sub-entity tags continue from what survives the operand removal, and
-    # which shapes survive depends on what the staged result re-binds: stage
-    # again from those maxima when they differ. Operand tags that stay bound
-    # or are reclaimed 1:1 keep counting at their own dimension.
-    base=_model_occ_boolean_free_maxima(m,kernel,
-        UInt64[kernel.bindings[in_dt[i]] for i in 1:N
-               if !preserved[i] && rem(i) && haskey(kernel.bindings,in_dt[i])],
-        _model_occ_boolean_kept(pub))
-    for (i,(d,t)) in enumerate(in_dt)
-        (preserved[i] || !rem(i)) && continue
-        if isvol[i]
-            imgs=Int[pi for pi in vol_image[i] if pieces[pi].pseudo==0]
-            length(imgs)==1 && get(claim,(3,pieces[imgs[1]].vtag),0)==i &&
-                (base[6]=max(base[6],t))
-        else
-            imgs=Int[st for st in face_image[i] if st in fresh_faces]
-            length(imgs)==1 && get(claim,(2,imgs[1]),0)==i &&
-                (base[5]=max(base[5],t))
-        end
-    end
-    base==cursor || ((pub,ktag3,ktag2)=stage_mixed(base))
+        sm,op,tags,isvol,reps,kept,sheet_out,cells,uflat,touched,N,sides,
+        caller;stored_out=stored,ranks)
+    pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap;stored)
+    solid(p)=p.pseudo!=0 ? kernel.bindings[(3,tags[p.pseudo])] :
+        _model_occ_boolean_solid!(pub,p.vtag,caller)
+    srev=Dict(fe.stag=>get(fe,:srev,false) for fe in faces)
+    face(st)=_model_occ_boolean_face!(pub,st,caller;stored_rev=get(srev,st,false))
+    foreach(solid,pieces)
+    # a difference uses its tools up
+    images=Vector{UInt64}[op===:difference && i in tools ? UInt64[] :
+        isvol[i] ? UInt64[solid(pieces[k]) for k in vol_image[i]] :
+        UInt64[face(st) for st in face_image[i]] for i in 1:N]
+    # fragments list what the sheets became and then the solids, each in the
+    # operands' order; the other operations their faces and solids
+    tops=op===:fragments ?
+        UInt64[id for d in (2,3) for i in 1:N if in_dt[i][1]==d for id in images[i]] :
+        UInt64[(face(fe.stag) for fe in faces)...,(solid(p) for p in pieces)...]
     # a volume operand is the sum of its pieces (a sheet only divides it),
     # checked on the staged result before the kernel changes, so a raise
     # leaves the model as it was
     added=_model_occ_boolean_show_staged!(kernel,pub)
     try
         for (i,(d,t)) in enumerate(in_dt)
-            (d==3 && isvol[i] && !preserved[i]) || continue
-            isempty(vol_image[i]) && continue
-            om=_model_occ_boolean_measure(kernel,
-                get(kernel.bindings,(d,t),UInt64(0)))
+            (d==3 && !isempty(images[i])) || continue
+            om=_model_occ_boolean_measure(kernel,kernel.bindings[(d,t)])
             isfinite(om) || continue
-            s=0.0
-            for pi in vol_image[i]
-                p=pieces[pi]
-                id=p.pseudo!=0 ?
-                    get(kernel.bindings,(3,tags[p.pseudo]),UInt64(0)) :
-                    get(pub.ids,(3,p.vtag),UInt64(0))
-                s+=_model_occ_boolean_measure(kernel,id)
-            end
-            (isfinite(s) && abs(s-om)>1e-5*max(1.0,abs(om))) &&
+            s=sum(id->_model_occ_boolean_measure(kernel,id),images[i])
+            (isfinite(s) && abs(s-om)>1e-5*max(1.0,abs(om)) && op===:fragments) &&
                 throw(ErrorException("$caller: the pieces of Volume[$t] "*
                     "measure $(s) where it measured $(om); the operation is "*
                     "not supported for this input"))
@@ -4036,145 +3139,24 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
     finally
         _model_occ_boolean_hide_staged!(kernel,added)
     end
-    # kernel mutation: unbind removed operands recursively, then bind the
-    # staged shapes — upstream's remove-then-bind order. With
-    # remove=false modified operands stay bound beside their images.
-    for (i,(d,t)) in enumerate(in_dt)
-        preserved[i] && continue
-        rem(i) || continue
-        id=get(kernel.bindings,(d,t),nothing)
-        id===nothing || _model_occ_unbind!(kernel,id,true)
-    end
-    for (dim,ktag,id) in pub.planned
-        _model_occ_bind_shape!(kernel,dim,ktag,id,pub.staged[id])
-    end
-    isempty(pub.planned) ||
-        (kernel.next_shape=max(kernel.next_shape,pub.next_id))
-    _model_occ_collect_shapes!(kernel)
-    # `out` — upstream `_multiBind` FACE traversal: each result face lists
-    # once per compound visit while `!exists || _toPreserve`. A face bound
-    # at an operand tag (preserved or 1:1-claimed) pushes per shell
-    # occurrence plus its own top-level binding; a fresh face pushes only
-    # at its standalone visit — shell-internal fresh faces never list.
-    resolve2=st->begin
-        st===nothing && return 0
-        # verbatim faces of preserved operands keep their original binding
-        get(ktag2,st,get(pub.ktags,(2,st),
-                         get(matmap,(2,st),0)!=0 ? st : 0))
-    end
-    out=Tuple{Int,Int}[]
-    for p in pieces
-        if p.pseudo!=0
-            push!(out,(3,tags[p.pseudo]))
-        else
-            push!(out,(3,ktag3[p.vtag]))
+    # A tool of a difference that made an edge of the result by crossing its
+    # object stays in the model (Gmsh 4.15.2: OpenCASCADE's history does not
+    # list it as deleted).
+    stays=Int[]
+    if op===:difference
+        shape(id)=get(()->kernel.shapes[id],pub.staged,id)
+        cuts=UInt64[e for id in tops for w in (shape(id).dimension==2 ? shape(id).children : UInt64[])
+                    for (e,_) in shape(w).geometry.uses if !haskey(kernel.shapes,e)]
+        size=maximum(p->maximum(abs,p),values(sm.points);init=1.0)
+        for i in tools
+            isvol[i] && continue
+            any(cuts) do e
+                g=shape(e).geometry.geometry
+                q=hasproperty(g,:t0) ? _occ_record_point(g,(g.t0+g.t1)/2) : nothing
+                q!==nothing && _brep_point_inside_face(reps[i],reps[i].faces[1],q,_BREP_TOL*max(1.0,size))
+            end && push!(stays,i)
         end
     end
-    # faces kept at an operand's tag: a surface operand kept as it was or
-    # rebound 1:1 (a fresh face whose tag merely equals a removed
-    # operand's tag is no operand face)
-    operand_tags=Set{Int}()
-    for (i,(d,t)) in enumerate(in_dt)
-        d==2 || continue
-        preserved[i] && (push!(operand_tags,t);continue)
-        for ((dim,_),j) in claim
-            dim==2 && j==i && rem(i) && push!(operand_tags,t)
-        end
-    end
-    topreserve(st)=resolve2(st) in operand_tags
-    # shell visits in piece order — preserved faces push per occurrence
-    for p in pieces
-        p.pseudo==0 || continue
-        claimed_piece(p) && continue
-        for sh in sm.volumes[p.vtag], ss in sm.surface_loops[sh]
-            st=abs(ss)
-            topreserve(st) || continue
-            push!(out,(2,resolve2(st)))
-        end
-    end
-    # standalone visits: free faces once each, in the sheets' order with a
-    # sheet kept as it was in its place (baffles.geo: 17, 21-25, 20)
-    free_stags=Set{Int}(fe.stag for fe in faces)
-    listed=Set{Int}()
-    for (i,(d,t)) in enumerate(in_dt)
-        isvol[i] && continue
-        if preserved[i]
-            # a kept wall inside the shells lists with them below
-            t in free_stags && (push!(listed,t);push!(out,(2,t)))
-            continue
-        end
-        for st in face_image[i]
-            (st in free_stags && !(st in listed)) || continue
-            push!(listed,st);push!(out,(2,ktag2[st]))
-        end
-    end
-    for fe in ofaces
-        fe.stag in listed && continue
-        push!(listed,fe.stag);push!(out,(2,ktag2[fe.stag]))
-    end
-    # a solid rebound 1:1 at its operand's tag lists its faces as its shell
-    # meets them, then its internal faces: a fresh face the first time, a
-    # face kept at an operand tag at every visit (baffles.geo's Volume 1:
-    # 26-31, 17, 20; Volume 2: 32-36)
-    klisted=Set{Int}()
-    for st in listed
-        push!(klisted,get(ktag2,st,st))
-    end
-    for p in pieces
-        (p.pseudo==0 && claimed_piece(p)) || continue
-        sts=Int[]
-        for sh in sm.volumes[p.vtag], ss in sm.surface_loops[sh]
-            push!(sts,abs(ss))
-        end
-        for (dim,st) in get(sm.embeds,(3,p.vtag),())
-            dim==2 && push!(sts,st)
-        end
-        for st in sts
-            k=resolve2(st)
-            k==0 && continue
-            if topreserve(st)
-                push!(out,(2,k))
-            elseif !(k in klisted)
-                push!(klisted,k);push!(out,(2,k))
-            end
-        end
-    end
-    pushed_binding=Set{Int}()
-    for p in pieces
-        p.pseudo==0 || continue
-        claimed_piece(p) && continue
-        for sh in sm.volumes[p.vtag], ss in sm.surface_loops[sh]
-            st=abs(ss)
-            (topreserve(st) && !(st in free_stags) &&
-             !(st in pushed_binding)) || continue
-            push!(pushed_binding,st);push!(out,(2,resolve2(st)))
-        end
-    end
-    for (i,(d,t)) in enumerate(in_dt)
-        preserved[i] || continue
-        dt=(d,t)
-        dt in out || push!(out,dt)
-    end
-    # maps: volumes list volume pieces; surfaces list credited faces — free
-    # faces first then shell-absorbed pieces
-    out_map=Vector{Tuple{Int,Int}}[]
-    for (i,(d,t)) in enumerate(in_dt)
-        lst=Tuple{Int,Int}[]
-        if preserved[i]
-            push!(lst,(d,t))
-        elseif isvol[i]
-            for pi in vol_image[i]
-                p=pieces[pi]
-                push!(lst,(3,p.pseudo!=0 ? tags[p.pseudo] :
-                           ktag3[p.vtag]))
-            end
-        else
-            for st in face_image[i]
-                kt=resolve2(st)
-                kt!=0 && push!(lst,(2,kt))
-            end
-        end
-        push!(out_map,lst)
-    end
-    return out,out_map
+    return finish(pub.staged,_model_occ_boolean_tags(kernel,pub),pub.explorer,tops,images;
+        stays,itself=findall(paired))
 end

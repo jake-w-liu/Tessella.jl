@@ -1219,6 +1219,7 @@ mutable struct _MELex
     ident::String
     nodes::Int
     depth::Int
+    variables::NTuple{3,String}
 end
 
 @inline _me_ascii_digit(c::Char)=('0'<=c<='9')
@@ -1263,12 +1264,12 @@ function _me_lex!(L::_MELex)
     throw(ArgumentError("MathEval: unexpected character $(repr(c)) at position $(L.i)"))
 end
 
-function parse_matheval(expr::AbstractString)
+function parse_matheval(expr::AbstractString;variables::NTuple{3,String}=("x","y","z"))
     raw=String(strip(expr))
     isempty(raw) && throw(ArgumentError("MathEval: empty expression"))
     ncodeunits(raw)<=65536 || throw(ArgumentError(
         "MathEval: expression exceeds the 65536-byte resource limit"))
-    L=_MELex(raw,1,:eof,0.0,"",0,0)
+    L=_MELex(raw,1,:eof,0.0,"",0,0,variables)
     _me_lex!(L)
     node=_me_expr!(L)
     L.tok===:eof || throw(ArgumentError("MathEval: trailing input after expression"))
@@ -1366,9 +1367,9 @@ function _me_primary!(L)
             end
             throw(ArgumentError("MathEval: unknown function $name"))
         end
-        name=="x" && return _me_node!(L,_MEVar(UInt8(0)))
-        name=="y" && return _me_node!(L,_MEVar(UInt8(1)))
-        name=="z" && return _me_node!(L,_MEVar(UInt8(2)))
+        for (which,variable) in enumerate(L.variables)
+            name==variable && return _me_node!(L,_MEVar(UInt8(which-1)))
+        end
         name in ("Pi","pi") && return _me_node!(L,_MEVar(UInt8(3)))
         name=="e" && return _me_node!(L,_MELit(Float64(MathConstants.e)))
         if length(name)>=2 && name[1]=='F' && all(_me_ascii_digit,name[2:end])

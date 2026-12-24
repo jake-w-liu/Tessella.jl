@@ -3532,10 +3532,8 @@ end
 # boundary records resync to the model: tags that vanished drop from both
 # factories, and untracked tags join the active factory's live set.
 function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
-    # A part that a moved OpenCASCADE shape left behind has a key above all tags
-    # until it gets one.
-    tags_of(store)=Set{Int}(tag for tag in keys(store) if tag<=typemax(Int32))
-    mtags=(tags_of(m.points),tags_of(m.curves),tags_of(m.surfaces))
+    mtags=(Set{Int}(keys(m.points)),Set{Int}(keys(m.curves)),
+           Set{Int}(keys(m.surfaces)))
     live_b=(state.live_builtin_points,state.live_builtin_curves,
             state.live_builtin_surfaces)
     live_o=(state.live_occ_points,state.live_occ_curves,
@@ -3554,7 +3552,7 @@ function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
     for k in 1:3
         join!(live_b[k],live_o[k],mtags[k],k-1)
     end
-    join!(state.live_builtin_volumes,state.live_occ_volumes,tags_of(m.volumes),3)
+    join!(state.live_builtin_volumes,state.live_occ_volumes,Set{Int}(keys(m.volumes)),3)
     empty!(state.volume_boundaries)
     for (t,shells) in m.volumes
         isempty(shells) && continue
@@ -7977,7 +7975,8 @@ function _geo_assign_field_option!(context::_GeoNumericContext,tag_src,
             "of type '$reported'")
     end
     spec.options[member]=normalized
-    member in spec.option_order || push!(spec.option_order,member)
+    # Of several names for one variable, the last that was assigned counts.
+    filter!(!=(member),spec.option_order);push!(spec.option_order,member)
     return nothing
 end
 
@@ -9111,6 +9110,54 @@ const _GEO_FIELD_KINDS=Set((
     "Restrict","Constant","Min","MinAniso","IntersectAniso","Max","Laplacian",
     "Mean","Curvature","Param","ExternalProcess","MathEval","MathEvalAniso",
     "AttractorAnisoCurve","MaxEigenHessian","AutomaticMeshSizeField"))
+
+const _GEO_FIELD_BOOLEAN_OPTIONS=Set((
+    "CropNegativeValues","IncludeBoundary","IncludeEmbedded","SetOutsideValue",
+    "Sigmoid","StopAtDistMax","TextFormat","UseClosest"))
+
+# Deprecated names, each for the variable of another option.
+const _GEO_FIELD_ALIASES=Dict{String,String}(
+    "IField"=>"InField","IView"=>"ViewIndex","LcMin"=>"SizeMin","LcMax"=>"SizeMax",
+    "NodesList"=>"PointsList","VerticesList"=>"PointsList","EdgesList"=>"CurvesList",
+    "FacesList"=>"SurfacesList","RegionsList"=>"VolumesList",
+    "NNodesByEdge"=>"Sampling","NumPointsPerCurve"=>"Sampling",
+    "dMin"=>"DistMin","dMax"=>"DistMax","lMinTangent"=>"SizeMinTangent",
+    "lMaxTangent"=>"SizeMaxTangent","lMinNormal"=>"SizeMinNormal","lMaxNormal"=>"SizeMaxNormal",
+    "R1_inner"=>"InnerR1","R1_outer"=>"OuterR1","R2_inner"=>"InnerR2","R2_outer"=>"OuterR2",
+    "V1_inner"=>"InnerV1","V1_outer"=>"OuterV1","V2_inner"=>"InnerV2","V2_outer"=>"OuterV2",
+    "m11"=>"M11","m22"=>"M22","m33"=>"M33","m12"=>"M12","m13"=>"M13","m23"=>"M23",
+    "FanNodesList"=>"FanPointsList","hwall_n"=>"Size","hwall_n_nodes"=>"SizesList",
+    "ratio"=>"Ratio","hfar"=>"SizeFar","thickness"=>"Thickness",
+    "ExcludedFaceList"=>"ExcludedSurfacesList")
+_geo_field_variable(name::AbstractString)=get(_GEO_FIELD_ALIASES,name,String(name))
+
+# What the options of a new field are. Numbers without an entry are 0, strings and lists
+# are empty. `Delta` depends on the size of the model.
+const _GEO_FIELD_DEFAULTS=let far="VIn"=>1e22,none="VOut"=>1e22,input="InField"=>1.0
+    Dict{String,Dict{String,Union{Float64,String}}}(
+        "Structured"=>Dict("OutsideValue"=>1e22),
+        "Threshold"=>Dict("DistMin"=>1.0,"DistMax"=>10.0,"SizeMin"=>0.1,"SizeMax"=>1.0),
+        "BoundaryLayer"=>Dict("AnisoMax"=>1e10,"Beta"=>1.01,"NbLayers"=>10.0,"Ratio"=>1.1,
+            "Size"=>0.1,"SizeFar"=>1.0,"Thickness"=>0.01),
+        "Box"=>Dict(far,none),"Ball"=>Dict(far,none),"Cylinder"=>Dict(far,none,"ZAxis"=>1.0),
+        "Constant"=>Dict(far,none,"IncludeBoundary"=>1.0,"IncludeEmbedded"=>1.0),
+        "Frustum"=>Dict("Z1"=>1.0,"OuterR1"=>1.0,"OuterR2"=>1.0,"InnerV1"=>0.1,"OuterV1"=>1.0,
+            "InnerV2"=>0.1,"OuterV2"=>1.0),
+        "LonLat"=>Dict(input,"RadiusStereo"=>6371e3),
+        "PostView"=>Dict("ViewTag"=>-1.0,"CropNegativeValues"=>1.0,"UseClosest"=>1.0),
+        "Gradient"=>Dict(input,"Kind"=>3.0),"Octree"=>Dict(input),"Laplacian"=>Dict(input),
+        "Mean"=>Dict(input),"Curvature"=>Dict(input),"Param"=>Dict(input),
+        "MaxEigenHessian"=>Dict(input),
+        "Distance"=>Dict("Sampling"=>20.0,"FieldX"=>-1.0,"FieldY"=>-1.0,"FieldZ"=>-1.0),
+        "Extend"=>Dict("DistMax"=>1.0,"SizeMax"=>1.0,"Power"=>1.0),
+        "Restrict"=>Dict(input,"IncludeBoundary"=>1.0,"IncludeEmbedded"=>1.0),
+        "MathEval"=>Dict("F"=>"F2 + Sin(z)"),
+        "MathEvalAniso"=>Dict(name=>"F2 + Sin(z)" for name in ("M11","M22","M33","M12","M13","M23")),
+        "AttractorAnisoCurve"=>Dict("Sampling"=>20.0,"DistMin"=>0.1,"DistMax"=>0.5,
+            "SizeMinTangent"=>0.5,"SizeMaxTangent"=>0.5,"SizeMinNormal"=>0.05,"SizeMaxNormal"=>0.5),
+        "AutomaticMeshSizeField"=>Dict("features"=>1.0,"gradation"=>1.1,"hBulk"=>-1.0,
+            "hMax"=>-1.0,"hMin"=>-1.0,"nPointsPerCircle"=>20.0,"smoothing"=>1.0))
+end
 
 # Per-kind option membership — each upstream Field subclass registers its own
 # `options` map, so `Field[i].member = v` validates `member` against the

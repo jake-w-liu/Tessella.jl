@@ -116,7 +116,7 @@ _GmshRuledSurfaceBackground(chart,background)=
     _GmshRuledSurfaceBackground(chart,background,nothing)
 (background::_GmshRuledSurfaceBackground)(u,v)=
     background.background(_surface_metric_lift(background.chart,u,v)...)
-function (background::_GmshRuledSurfaceBackground{C,B,Bool})(u,v) where {C,B}
+function (background::_GmshRuledSurfaceBackground{C,B,T})(u,v) where {C,B,T<:Union{Bool,_OpenDomain}}
     _,curvature,_,_,_=_ruled_principal_curvatures(background.chart.lift,
         Float64(u),Float64(v),background.triangle)
     return _model_algorithm_size(background.background,

@@ -60,8 +60,10 @@ function _native_lookup_invalidate_locked!()
     index==0 && return nothing
     catalogue=get(NATIVE_LOOKUP_CATALOGUES,MODEL_SLOTS[index],nothing)
     catalogue===nothing && return nothing
-    empty!(catalogue.nodes);empty!(catalogue.elements)
-    empty!(catalogue.node_targets);empty!(catalogue.element_targets)
+    # Emptying a table costs its capacity, also when it is empty.
+    for table in (catalogue.nodes,catalogue.elements,catalogue.node_targets,catalogue.element_targets)
+        isempty(table) || empty!(table)
+    end
     catalogue.node_dense_max=nothing;catalogue.element_dense_max=nothing
     catalogue.nodes_primed=false;catalogue.elements_primed=false
     return nothing
@@ -285,7 +287,7 @@ end
 
 function _get_node(node_tag)
     caller="API.mesh.get_node"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         _model_locked()
         tag=_mesh_query_uid(node_tag,caller,"node_tag")
         _native_lookup_require_node_locked(tag,caller) ||
@@ -297,7 +299,7 @@ end
 
 function _get_element(element_tag)
     caller="API.mesh.get_element"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         _model_locked()
         tag=_mesh_query_uid(element_tag,caller,"element_tag")
         binding=_native_lookup_require_element_locked(tag,caller)
@@ -311,9 +313,16 @@ function _get_element(element_tag)
 end
 
 _set_order(order)=_native_lookup_set_order(order)
-_add_nodes(args...;kwargs...)=_native_lookup_mutation(_add_nodes_native_lookup_live,args...;kwargs...)
-_add_elements(args...;kwargs...)=_native_lookup_mutation(_add_elements_native_lookup_live,args...;kwargs...)
-_add_elements_by_type(args...;kwargs...)=_native_lookup_mutation(_add_elements_by_type_native_lookup_live,args...;kwargs...)
+function _native_lookup_extension(f,args...;kwargs...)
+    return _extend_session() do
+        result=f(args...;kwargs...)
+        _native_lookup_invalidate_locked!()
+        return result
+    end
+end
+_add_nodes(args...;kwargs...)=_native_lookup_extension(_add_nodes_native_lookup_live,args...;kwargs...)
+_add_elements(args...;kwargs...)=_native_lookup_extension(_add_elements_native_lookup_live,args...;kwargs...)
+_add_elements_by_type(args...;kwargs...)=_native_lookup_extension(_add_elements_by_type_native_lookup_live,args...;kwargs...)
 _reverse_mesh(args...;kwargs...)=_native_lookup_mutation(_reverse_mesh_native_lookup_live,args...;kwargs...)
 _reverse_elements(args...;kwargs...)=_native_lookup_mutation(_reverse_elements_native_lookup_live,args...;kwargs...)
 _renumber_nodes(args...;kwargs...)=_native_lookup_mutation(_renumber_nodes_native_lookup_live,args...;kwargs...)

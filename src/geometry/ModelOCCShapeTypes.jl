@@ -11,10 +11,79 @@ Base.:(==)(a::_ModelOCCShape,b::_ModelOCCShape)=
     a.dimension==b.dimension && _model_occ_geometry_equal(a.geometry,b.geometry) &&
     a.children==b.children
 
+# What a shape is made of: its children, and what a face or a solid holds inside.
+_model_occ_parts(shape)=Iterators.flatten((shape.children,get(shape.geometry,:internal,())))
+
+# The shapes of a kernel by id. `users` lists the shapes that have a shape as a
+# part, once for each use; it is made when first asked for and kept since.
+mutable struct _ModelOCCShapeTable <: AbstractDict{UInt64,_ModelOCCShape}
+    const shapes::Dict{UInt64,_ModelOCCShape}
+    users::Union{Nothing,Dict{UInt64,Vector{UInt64}}}
+end
+_ModelOCCShapeTable()=_ModelOCCShapeTable(Dict{UInt64,_ModelOCCShape}(),nothing)
+
+Base.length(table::_ModelOCCShapeTable)=length(table.shapes)
+Base.iterate(table::_ModelOCCShapeTable,state...)=iterate(table.shapes,state...)
+Base.haskey(table::_ModelOCCShapeTable,id)=haskey(table.shapes,id)
+Base.get(table::_ModelOCCShapeTable,id,default)=get(table.shapes,id,default)
+Base.getindex(table::_ModelOCCShapeTable,id)=table.shapes[id]
+Base.keys(table::_ModelOCCShapeTable)=keys(table.shapes)
+Base.values(table::_ModelOCCShapeTable)=values(table.shapes)
+Base.copy(table::_ModelOCCShapeTable)=_ModelOCCShapeTable(copy(table.shapes),nothing)
+Base.empty!(table::_ModelOCCShapeTable)=(empty!(table.shapes);table.users=nothing;table)
+Base.deepcopy_internal(table::_ModelOCCShapeTable,memory::IdDict)=
+    get!(()->_ModelOCCShapeTable(Base.deepcopy_internal(table.shapes,memory),nothing),memory,table)
+
+function Base.setindex!(table::_ModelOCCShapeTable,shape::_ModelOCCShape,id)
+    id=UInt64(id)
+    if table.users!==nothing
+        old=get(table.shapes,id,nothing)
+        if old===nothing || old.children!=shape.children ||
+                get(old.geometry,:internal,())!=get(shape.geometry,:internal,())
+            old===nothing || _model_occ_users_drop!(table.users,old,id)
+            _model_occ_users_add!(table.users,shape,id)
+        end
+    end
+    table.shapes[id]=shape
+    return table
+end
+function Base.delete!(table::_ModelOCCShapeTable,id)
+    if table.users!==nothing
+        old=get(table.shapes,id,nothing)
+        old===nothing || _model_occ_users_drop!(table.users,old,UInt64(id))
+    end
+    delete!(table.shapes,id)
+    return table
+end
+function Base.filter!(keep,table::_ModelOCCShapeTable)
+    foreach(id->delete!(table,id),UInt64[id for (id,shape) in table.shapes if !keep(id=>shape)])
+    return table
+end
+
+_model_occ_users_add!(users,shape,id)=foreach(part->push!(get!(()->UInt64[],users,part),id),_model_occ_parts(shape))
+function _model_occ_users_drop!(users,shape,id)
+    for part in _model_occ_parts(shape)
+        list=users[part]
+        deleteat!(list,findfirst(==(id),list))
+        isempty(list) && delete!(users,part)
+    end
+    return nothing
+end
+
+const _MODEL_OCC_NO_USERS=UInt64[]
+function _model_occ_users(table::_ModelOCCShapeTable,id::UInt64)
+    if table.users===nothing
+        users=Dict{UInt64,Vector{UInt64}}()
+        foreach(entry->_model_occ_users_add!(users,last(entry),first(entry)),table.shapes)
+        table.users=users
+    end
+    return get(table.users,id,_MODEL_OCC_NO_USERS)
+end
+
 mutable struct _ModelNativeOCCKernel
     bindings::Dict{Tuple{Int,Int},UInt64}
     shape_tags::Dict{UInt64,Tuple{Int,Int}}
-    shapes::Dict{UInt64,_ModelOCCShape}
+    shapes::_ModelOCCShapeTable
     entity_maps::NTuple{6,_ModelOCCEntityMap}
     maxima::Vector{Int}
     next_shape::UInt64
@@ -44,26 +113,22 @@ mutable struct _ModelNativeOCCKernel
     face_loops::Set{Int}
     # Entities that a script made with this kernel and that are not bound yet.
     unbound::Set{Tuple{Int,Int}}
-    # Parts that a moved shape left behind in other shapes. `loose` ones get their
-    # tags at the next synchronization; the model knows them by the dimension and
-    # tag given here. `kept` ones have their old tags.
-    loose::Dict{UInt64,Tuple{Int,Int}}
-    kept::Set{UInt64}
-    # What the last synchronization has seen: the shapes before `settled`, the
-    # entities that a script had drawn up to `settled_tags`, and the shapes
-    # `settled_ids` that the kernel made of these later.
-    settled::UInt64
-    settled_ids::Set{UInt64}
-    settled_tags::Vector{Int}
+    # Mesh sizes by place, each with the vertex it was set for
+    # (`_model_occ_vertex_size`).
+    sizes::_PointIndex{Tuple{UInt64,Float64}}
+    # `Geometry.OCCFastUnbind`: a transformation takes the tags of all parts of
+    # what it moves, also of those that something else still uses.
+    fast_unbind::Bool
+    # Whether it has left such parts. They get new tags in `synchronize`.
+    parts_left::Bool
 end
 
 _ModelNativeOCCKernel()=_ModelNativeOCCKernel(
     Dict{Tuple{Int,Int},UInt64}(),Dict{UInt64,Tuple{Int,Int}}(),
-    Dict{UInt64,_ModelOCCShape}(),ntuple(_->_ModelOCCEntityMap(),6),zeros(Int,6),UInt64(1),
+    _ModelOCCShapeTable(),ntuple(_->_ModelOCCEntityMap(),6),zeros(Int,6),UInt64(1),
     Set{Tuple{Int,Int}}(),false,Dict{UInt64,Int}(),
     Dict{Int,NTuple{3,Float64}}(),Dict{UInt64,Int}(),Dict{UInt64,Vector{UInt64}}(),
-    Set{Int}(),Set{Tuple{Int,Int}}(),Dict{UInt64,Tuple{Int,Int}}(),Set{UInt64}(),
-    UInt64(1),Set{UInt64}(),zeros(Int,4))
+    Set{Int}(),Set{Tuple{Int,Int}}(),_PointIndex{Tuple{UInt64,Float64}}(1e-6),true,false)
 
 Base.:(==)(a::_ModelNativeOCCKernel,b::_ModelNativeOCCKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeOCCKernel))

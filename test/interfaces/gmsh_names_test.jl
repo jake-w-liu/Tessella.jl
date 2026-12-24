@@ -809,6 +809,447 @@ end
     end
 end
 
+# Points on a sphere or a parametric surface, and what is built on them. Coordinates,
+# types and node counts are Gmsh 4.15.2's.
+@testset "Gmsh GEO geometries that points lie on" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        m = gmsh.model;geo = m.geo
+        function patch(kind,numbers,strings,places,size)
+            surface = geo.addGeometry(kind,numbers,strings)
+            p = [geo.addPointOnGeometry(surface,x,y,0,size) for (x,y) in places]
+            l = [geo.addLine(p[i],p[mod1(i+1,length(p))]) for i in eachindex(p)]
+            geo.addPlaneSurface([geo.addCurveLoop(l)]);geo.synchronize()
+        end
+        triangle = ((0.1,0.2),(0.5,0.2),(0.3,0.6))
+        counts() = [length(m.mesh.getNodes(d)[1]) for d in 1:2]
+        patch("PolarSphere",[0,0,0,2],[],triangle,0.2)
+        @test m.getValue(0,1,[]) ≈ [-8/21,-16/21,38/21]
+        @test m.getValue(1,1,[0.5]) ≈ [-1.0619469026548674,-0.7079646017699115,1.5398230088495575]
+        @test (m.getType(1,1),m.getType(2,1)) == ("Line","Parametric surface")
+        @test m.getValue(2,1,[0.2,0.3]) ≈ [-0.7079646017699116,-1.0619469026548674,1.5398230088495577]
+        @test m.reparametrizeOnSurface(1,2,[0.5],1) ≈ [0.4,0.4]
+        @test m.getParametrization(2,1,m.getValue(2,1,[0.2,0.3])) ≈ [0.2,0.3]
+        @test vcat(m.getParametrizationBounds(2,1)...) ≈ [0.1,0.2,0.5,0.6]
+        @test m.isInside(2,1,[m.getValue(2,1,[0.3,0.3]);m.getValue(2,1,[0.12,0.5])]) == 1
+        @test m.getClosestPoint(2,1,1.5*m.getValue(2,1,[0.3,0.3]))[1] ≈ m.getValue(2,1,[0.3,0.3]) rtol=1e-6
+        m.mesh.generate(2)
+        @test counts() == [20,20]
+        radii = [hypot(x...) for x in eachcol(reshape(m.mesh.getNodes()[2],3,:))]
+        @test radii ≈ fill(2,43)
+        gmsh.clear()
+        patch("ParametricSurface",[],["u","v","u*u+v^2"],triangle,0.1)
+        @test m.getValue(1,3,[0.5]) ≈ [0.2,0.4,0.2]
+        m.mesh.generate(2)
+        @test counts() == [14,10]
+        # Splines keep their kind, in the parameters.
+        gmsh.clear()
+        surface = geo.addGeometry("PolarSphere",[0,0,0,1],[],5)
+        p = [geo.addPointOnGeometry(surface,x,y) for (x,y) in
+            ((0,0),(0.4,-0.1),(0.8,0.1),(1,0.5),(0.7,0.9),(0.2,0.8))]
+        geo.addSpline(p[1:4]);geo.addBSpline(p[3:6]);geo.addBezier(p[2:5]);geo.addPolyline(p)
+        geo.addSpline([p;p[1]]);geo.addBSpline([p;p[1]]);geo.addCircleArc(p[1],p[2],p[3])
+        geo.synchronize()
+        for (curve,x) in ((1,(-0.8901757075136961,0.04541712793437223,0.45334809389991193)),
+                (2,(-0.7687484273966475,-0.6345529413174321,-0.07980238117109517)),
+                (3,(-0.920272542252898,-0.3681090169011592,0.13264312892664368)),
+                (4,(-0.9473684210526314,-0.31578947368421045,0.05263157894736852)),
+                (5,(-8/9,-4/9,-1/9)),(6,(-0.8770764119601329,-0.47840531561461797,-0.043189368770764076)))
+            @test m.getValue(1,curve,[0.5]) ≈ collect(x)
+        end
+        @test [m.getType(1,c) for c in 1:6] == ["Nurb","Nurb","Nurb","Line","Nurb","Nurb"]
+        # What moves takes its geometry along; what stays behind is straight again.
+        gmsh.clear()
+        patch("Sphere",[0,0,0,1],[],((0,0),(1,0),(1,1),(0,1)),0.3)
+        place = m.getValue(2,1,[0.5,0.4])
+        copy = only(geo.copy([(2,1)]));geo.translate([copy],3,0,0);geo.dilate([copy],3,0,0,2,2,2)
+        geo.synchronize()
+        @test m.getValue(2,1,[0.5,0.4]) == place
+        @test m.getValue(2,copy[2],[0.5,0.4]) ≈ [3,0,0]+2place
+        m.mesh.generate(2)
+        x = reshape(m.mesh.getNodes(2,copy[2])[2],3,:)
+        @test [hypot(x[1,i]-3,x[2,i],x[3,i]) for i in axes(x,2)] ≈ fill(2,size(x,2))
+        geo.translate([(0,1)],0,0,-1);geo.synchronize()
+        @test (m.getType(2,1),m.getValue(1,1,[0.5])) == ("Plane",(m.getValue(0,1,[])+m.getValue(0,2,[]))/2)
+        # A transfinite grid is laid out in the parameters.
+        gmsh.clear()
+        patch("PolarSphere",[0,0,0,1],[],((0,0),(1,0),(1,1),(0,1)),0.3)
+        for c in 1:4;m.mesh.setTransfiniteCurve(c,5);end
+        m.mesh.setTransfiniteSurface(1);m.mesh.generate(2)
+        @test counts() == [12,9]
+        # Tags, and what is refused.
+        gmsh.clear()
+        @test [geo.addGeometry("Sphere",[0,0,0,1]),geo.addGeometry("Sphere",[0,0,0,3],[],10),
+               geo.addGeometry("PolarSphere",[0,0,0,3])] == [1,10,11]
+        for (kind,numbers,strings,tag) in (("Sphere",[0,0,0,3],[],10),("Cube",[1],[],-1),("Sphere",[1,2],[],-1),
+                ("ParametricSurface",[],["u"],-1),("ParametricSurface",[],["u","v","x"],-1))
+            @test_throws ArgumentError geo.addGeometry(kind,numbers,strings,tag)
+        end
+        @test_throws ArgumentError geo.addPointOnGeometry(99,0,0)
+        @test geo.addPointOnGeometry(1,0,0,7,0.1,5) == 5
+        @test_throws ArgumentError geo.addPointOnGeometry(1,0,0,7,0.1,5)
+        # The same numbers do not make two spheres one.
+        geo.addGeometry("Sphere",[0,0,0,1],[],2)
+        geo.addPointOnGeometry(2,1,0);geo.addLine(5,6);geo.synchronize()
+        @test m.getValue(1,1,[0.5]) ≈ [(1+cos(1))/2,sin(1)/2,0]
+        m.add("other");@test geo.addPointOnGeometry(2,0,0) == 1
+        m.remove();@test_throws ArgumentError geo.addPointOnGeometry(2,0,0)
+        # Scripts define them with their own statements, and calls go on with them.
+        gmsh.clear()
+        mktempdir() do directory
+            path = joinpath(directory,"sphere.geo")
+            body = "Point(3)={0.1,0.2,0,0.2};Point(4)={0.5,0.2,0,0.2};Point(5)={0.3,0.6,0,0.2};\n"*
+                "Line(1)={3,4};Line(2)={4,5};Line(3)={5,3};Curve Loop(1)={1,2,3};Plane Surface(1)={1};\n"
+            centers = "Point(1)={0,0,0};Point(2)={0,0,2};\n"
+            for (head,x) in ((centers*"PolarSphere(1)={1,2};\n",[-8/21,-16/21,38/21]),
+                    (centers*"Sphere(1)={1,2};\n",2*[cos(0.2)*cos(0.1),cos(0.2)*sin(0.1),sin(0.2)]),
+                    ("Parametric Surface(1)=\"u\" \"v\" \"u*u+v*v\";\n",[0.1,0.2,0.05]))
+                write(path,head*body*"Euclidian Coordinates;\nPoint(9)={0.1,0.2,0};\nCoordinates Surface 1;\nPoint(10)={0.1,0.2,0};\n")
+                gmsh.open(path)
+                @test m.getValue(0,3,[]) ≈ x && m.getValue(0,10,[]) ≈ x
+                @test m.getValue(0,9,[]) == [0.1,0.2,0]
+                @test m.getType(2,1) == "Parametric surface"
+                @test geo.addPointOnGeometry(1,0.1,0.2) == 11
+                geo.synchronize();@test m.getValue(0,11,[]) ≈ x
+            end
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Groups and names can be given before `synchronize`. Members, tags and results are
+# Gmsh 4.15.2's.
+@testset "groups and names of entities to come" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        m = gmsh.model
+        groups() = [(d,t) => m.getEntitiesForPhysicalGroup(d,t) for (d,t) in m.getPhysicalGroups()]
+        function square(x)
+            p = [m.geo.addPoint(x+a,b,0) for (a,b) in ((0,0),(1,0),(1,1),(0,1))]
+            m.geo.addPlaneSurface([m.geo.addCurveLoop([m.geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+        end
+        square(0)
+        @test (@test_logs (:warn,r"Unknown entity of dimension 2 and tag 2 in physical group 3") match_mode=:any m.addPhysicalGroup(2,[1,2],3,"plate")) == 3
+        m.setEntityName(2,2,"second")
+        m.geo.synchronize()
+        @test groups() == [(2,3)=>[1]]
+        square(2);m.geo.synchronize()
+        @test groups() == [(2,3)=>[1,2]] && m.getPhysicalName(2,3) == "plate"
+        @test (m.getEntityName(2,2),m.getEntityName(2,1)) == ("second","")
+        @test_throws ArgumentError m.addPhysicalGroup(2,[2],3)
+        @test m.addPhysicalGroup(2,[2]) == 4
+        @test m.getPhysicalGroupsForEntity(2,2) == [3,4]
+        # OpenCASCADE's synchronization leaves the groups alone.
+        gmsh.clear();m.occ.addBox(0,0,0,1,1,1)
+        m.addPhysicalGroup(3,[1],3,"body");m.setEntityName(3,1,"box");m.occ.synchronize()
+        @test isempty(groups()) && m.getEntityName(3,1) == "box"
+        m.occ.translate([(3,1)],1,0,0);m.occ.synchronize()
+        @test m.getEntityName(3,1) == "box"
+        m.geo.synchronize()
+        @test groups() == [(3,3)=>[1]] && m.getPhysicalName(3,3) == "body"
+        # Empty groups take a tag, unknown and repeated members are left out.
+        gmsh.clear();m.occ.addBox(0,0,0,1,1,1);m.occ.synchronize()
+        @test [m.addPhysicalGroup(2,members) for members in ([],[99],[1,1,2],[1,99,3])] == 1:4
+        @test groups() == [(2,3)=>[1,2],(2,4)=>[1,3]]
+        @test_throws ArgumentError m.addPhysicalGroup(2,[4],1)
+        m.removePhysicalGroups([(2,1)])
+        @test m.addPhysicalGroup(2,[4],1) == 1
+        @test m.addPhysicalGroup(3,[1]) == 5
+        gmsh.clear();square(0)
+        @test m.geo.addPhysicalGroup(1,[1,99]) == 1
+        @test m.geo.addPhysicalGroup(1,[]) == 2
+        m.geo.synchronize()
+        @test groups() == [(1,1)=>[1]]
+    finally
+        gmsh.finalize()
+    end
+end
+
+# The functions of gmsh.model.mesh.field: types, tags, options and what they are before
+# they are set. Values are Gmsh 4.15.2's.
+@testset "field types, tags, options and defaults" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        F = gmsh.model.mesh.field
+        @test_throws ArgumentError F.add("Foo")
+        @test [F.add("Box"),F.add("Attractor",5),F.add("Ball"),F.add("Threshold",0)] == [1,5,2,0]
+        @test F.list() == [0,1,2,5] && F.getType(5) == "Distance"
+        F.remove(1);@test F.add("MathEval") == 1
+        for (tag,option,value) in ((2,"VIn",1e22),(2,"Radius",0),(5,"Sampling",20),(0,"DistMin",1),
+                (0,"LcMax",1),(0,"Sigmoid",0))
+            @test F.getNumber(tag,option) == value
+        end
+        @test F.getString(1,"F") == "F2 + Sin(z)" && isempty(F.getNumbers(5,"PointsList"))
+        for call in (()->F.getNumber(2,"Foo"),()->F.setNumber(2,"Foo",1),()->F.setNumbers(2,"PointsList",[1]),
+                ()->F.setString(1,"G","x"),()->F.getNumber(9,"VIn"))
+            @test_throws ArgumentError call()
+        end
+        # Several names for one variable, whole numbers and flags.
+        F.setNumber(5,"Sampling",10.7);@test F.getNumber(5,"NumPointsPerCurve") == 10
+        F.setNumber(5,"NNodesByEdge",50);F.setNumber(5,"Sampling",30)
+        @test F.getNumber(5,"NNodesByEdge") == 30
+        F.setNumbers(5,"NodesList",[4,2]);@test F.getNumbers(5,"PointsList") == [4,2]
+        F.setNumber(0,"Sigmoid",5);@test F.getNumber(0,"Sigmoid") == 1
+        # A value of another kind is reported and not stored.
+        @test_logs (:warn,r"'F' is not a number") match_mode=:any F.setNumber(1,"F",3)
+        @test F.getString(1,"F") == "F2 + Sin(z)"
+        @test_logs (:warn,r"'VIn' is not a string") match_mode=:any F.setString(2,"VIn","3")
+        @test F.getNumber(2,"VIn") == 1e22
+        # The option that was set last counts for the mesh as well.
+        mesh = gmsh.model.mesh
+        gmsh.clear();gmsh.model.occ.addRectangle(0,0,0,1,1);gmsh.model.occ.synchronize()
+        F.add("MathEval",1);F.setString(1,"F","5");F.add("Threshold",2)
+        F.setNumber(2,"InField",1);F.setNumber(2,"DistMin",10);F.setNumber(2,"DistMax",20)
+        F.setAsBackgroundMesh(2)
+        for (option,value,nodes) in (("SizeMin",0.1,9),("LcMin",0.05,19),("SizeMin",0.1,9),("LcMin",0.05,19))
+            F.setNumber(2,option,value);mesh.clear();mesh.generate(1)
+            @test length(mesh.getNodes(1,1)[1]) == nodes
+        end
+        mktempdir() do directory
+            path = joinpath(directory,"alias.geo")
+            write(path,"SetFactory(\"OpenCASCADE\");Rectangle(1)={0,0,0,1,1};Field[1]=MathEval;Field[1].F=\"5\";\n"*
+                "Field[2]=Threshold;Field[2].InField=1;Field[2].DistMin=10;Field[2].DistMax=20;Background Field=2;\n"*
+                "Field[2].SizeMin=0.1;Field[2].LcMin=0.05;Field[2].SizeMin=0.1;\n")
+            gmsh.open(path);mesh.generate(1);@test length(mesh.getNodes(1,1)[1]) == 9
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Results are Gmsh 4.15.2's.
+@testset "parser and ONELAB state" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        P = gmsh.parser;L = gmsh.onelab
+        mktempdir() do directory
+            script(name,text) = (path = joinpath(directory,name);write(path,text*"\n");path)
+            gmsh.open(script("a.geo","q=7;s=\"t\";Point(1)={q,0,0};"))
+            @test P.getNames() == ["q","s"] && P.getNumber("q") == [7]
+            # The variables go with the models.
+            gmsh.clear();@test isempty(P.getNames()) && isempty(P.getNumber("q"))
+            @test_throws ArgumentError gmsh.merge(script("b.geo","Point(1)={q,0,0};"))
+            # A file with an error raises, with its first error, and leaves nothing behind.
+            for (text,message) in (("Point(3)={1,1,1};Point(3)={2,2,2};","GEO point with tag 3 already exists"),
+                    ("x=1/0;","Division by zero"),("Point(3)={zz,0,0};","Unknown variable 'zz'"),("Error(\"mine\");","mine"))
+                error = try P.parse(script("c.geo",text));"" catch e;sprint(showerror,e) end
+                @test occursin(message,error) && occursin(message,gmsh.logger.getLastError())
+                gmsh.model.geo.synchronize();@test isempty(gmsh.model.getEntities())
+            end
+            P.parse(script("d.geo","r=3;Point(3)={r,0,0};"))
+            @test P.getNumber("r") == [3]
+        end
+        L.setNumber("A/x",[1,2]);L.setString("A/s",["a\"b\\c"])
+        database = L.get()
+        @test startswith(database,"{ \"onelab\":{") && occursin("\"parameters\":[",database)
+        @test startswith(L.get("A/x"),"{") && occursin("\"values\": [1, 2]",L.get("A/x")) && L.get("nope") == ""
+        L.clear();@test isempty(L.getNames())
+        L.set(database)
+        @test (L.getNames(),L.getNumber("A/x"),L.getString("A/s")) == (["A/x","A/s"],[1,2],["a\"b\\c"])
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Delaunay triangulations without a model. Tetrahedra are those of Gmsh 4.15.2 with
+# Mesh.Algorithm3D = 10; its other results leave out thin cells at the hull.
+@testset "gmsh.algorithm" begin
+    A = gmsh.algorithm
+    cells(list,n) = [Int.(list[i:i+n-1]) for i in 1:n:length(list)]
+    points = [0.0,0, 3,0.1, 3.1,3, 0.05,3.2, 1,1, 2,1.1, 2.1,2, 1.05,2.2]   # a hull of area 9.23
+    area(t) = let (a,b,c) = [points[2i-1:2i] for i in t];((b[1]-a[1])*(c[2]-a[2])-(c[1]-a[1])*(b[2]-a[2]))/2 end
+    hole = [5,6,6,7,7,8,8,5];cut = [1,7]
+    for edges in (Int[],hole,cut)
+        triangles = cells(A.triangulate(points,edges),3)
+        @test all(t->area(t) > 0,triangles) && sum(area,triangles) ≈ 9.23
+        sides = Set(minmax(t[k],t[mod1(k+1,3)]) for t in triangles for k in 1:3)
+        @test all(minmax(edges[i],edges[i+1]) in sides for i in 1:2:length(edges))
+    end
+    @test sort.(cells(A.triangulate([0.0,0,1,0,1,1,0,1.1]),3)) == [[1,2,3],[1,3,4]] ||
+          sort(sort.(cells(A.triangulate([0.0,0,1,0,1,1,0,1.1]),3))) == [[1,2,4],[2,3,4]]
+    @test isempty(A.triangulate([0,0,1,0,2,0])) && isempty(A.triangulate([]))
+    @test maximum(A.triangulate([0,0,1,0,0,1,0,0])) == 3
+    for (coordinates,edges) in (([0,0,1],[]),([0,0,1,0,0,1],[1]),([0,0,1,0,0,1],[1,4]),([0,0,1,0,0,NaN],[]))
+        @test_throws ArgumentError A.triangulate(coordinates,edges)
+    end
+    # Schönhardt's prism needs a point inside.
+    prism = Float64[]
+    for (shift,z) in ((0,0),(pi/6,1)),k in 0:2
+        append!(prism,(cos(2pi*k/3+shift),sin(2pi*k/3+shift),z))
+    end
+    walls = [1,3,2,4,5,6]
+    for a in 1:3;b = a%3+1;append!(walls,(a,b,b+3,a,b+3,a+3));end
+    volume(list,x) = sum(cells(list,4)) do t
+        a,b,c,d = [x[3i-2:3i] for i in t];u,v,w = b-a,c-a,d-a
+        (u[1]*(v[2]*w[3]-v[3]*w[2])-u[2]*(v[1]*w[3]-v[3]*w[1])+u[3]*(v[1]*w[2]-v[2]*w[1]))/6
+    end
+    hull = 1.6160254037844386
+    tetrahedra,steiner = A.tetrahedralize(prism)
+    @test isempty(steiner) && volume(tetrahedra,prism) ≈ hull
+    tetrahedra,steiner = A.tetrahedralize(prism,walls)
+    @test length(tetrahedra) == 44 && length(steiner) == 3 && volume(tetrahedra,[prism;steiner]) ≈ hull
+    @test A.tetrahedralize([0,0,0,1,0,0,0,1,0,1,1,0]) == (UInt[],Float64[])
+    @test_throws ArgumentError A.tetrahedralize(prism,[1,2,9])
+end
+
+# What `geo.synchronize`, a script and `removeConstraints` make of the attributes that
+# `geo.mesh` declares and `mesh` sets. Element types are Gmsh 4.15.2's.
+@testset "meshing attributes and synchronization" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        geo = gmsh.model.geo;mesh = gmsh.model.mesh
+        function square()
+            gmsh.clear()
+            p = [geo.addPoint(x,y,0,0.3) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+            geo.addPlaneSurface([geo.addCurveLoop([geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+        end
+        types() = (mesh.generate(2);result = Int.(mesh.getElementTypes(2));mesh.clear();result)
+        # Set on the mesh, they last until the next synchronization.
+        square();geo.synchronize();mesh.setRecombine(2,1);@test types() == [3]
+        geo.synchronize();@test types() == [2]
+        mesh.setTransfiniteSurface(1);mesh.setTransfiniteCurve(1,9);geo.synchronize()
+        mesh.generate(2);@test length(mesh.getNodes(2)[1]) == 14
+        # Declared, they come with it and come back.
+        square();geo.mesh.setRecombine(2,1);geo.synchronize();@test types() == [3]
+        mesh.removeConstraints();@test types() == [3]
+        mesh.removeConstraints([(2,1)]);geo.synchronize();@test types() == [3]
+        gmsh.model.setTag(2,1,7);mesh.removeConstraints();@test types() == [3]
+        square();geo.synchronize();mesh.setRecombine(2,1);geo.mesh.setAlgorithm(2,1,8)
+        @test types() == [3];geo.synchronize();@test types() == [2]
+        # Copies take what is declared, with Geometry.CopyMeshingMethod.
+        for (option,expected) in ((0,[2,3]),(1,[3]))
+            square();gmsh.option.setNumber("Geometry.CopyMeshingMethod",option)
+            geo.mesh.setRecombine(2,1);geo.translate(geo.copy([(2,1)]),3,0,0);geo.synchronize()
+            @test types() == expected
+        end
+        # Every script synchronizes, and what it declares stays.
+        mktempdir() do directory
+            path = joinpath(directory,"a.geo");write(path,"a = 1;\n")
+            square();geo.synchronize();mesh.setRecombine(2,1);gmsh.merge(path);@test types() == [2]
+            write(path,"Recombine Surface{1};\n");gmsh.merge(path);@test types() == [3]
+            geo.addPoint(5,5,5);geo.synchronize();@test types() == [3]
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
+# `clear` leaves an entity marked as meshed. A Volume with a hole in its boundary stays
+# empty. Counts are Gmsh 4.15.2's.
+@testset "generate after parts of the mesh are cleared" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        mesh = gmsh.model.mesh
+        gmsh.model.occ.addBox(0,0,0,1,1,1);gmsh.model.occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax",0.6)
+        counts() = [length(mesh.getNodes(d)[1]) for d in 0:3]
+        for algorithm in (1,4,10)
+            gmsh.option.setNumber("Mesh.Algorithm3D",algorithm)
+            mesh.clear();mesh.generate(2);full = counts();@test full == [8,60,204,0]
+            mesh.clear([(2,1)])
+            gmsh.logger.start();mesh.generate(3)
+            @test any(contains("No elements in volume 1"),gmsh.logger.get());gmsh.logger.stop()
+            @test counts() == [8,60,170,0]
+            mesh.generate(2);@test counts() == full
+            mesh.generate(3);@test counts()[1:3] == full[1:3] && counts()[4] > 0
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Unknown views and types of data are refused, as in Gmsh.
+@testset "views that do not exist and unknown types of data" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.occ.addPoint(0,0,0);gmsh.model.occ.synchronize();gmsh.model.mesh.generate(0)
+        v = gmsh.view.add("v")
+        @test gmsh.view.getIndex(v) == 0
+        @test_throws ArgumentError gmsh.view.getIndex(99)
+        for type in ("FooData","nodedata","")
+            @test_throws ArgumentError gmsh.view.addModelData(v,0,"",type,[1],[[1.0]])
+        end
+        gmsh.view.addModelData(v,0,"","NodeData",[1],[[1.0]])
+        @test gmsh.view.getModelData(v,0)[1:3] == ("NodeData",[1],[[1.0]])
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Gmsh lists what it made, also when that is one solid.
+@testset "occ.addThickSolid returns (dimension, tag) pairs" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.occ.addBox(0,0,0,1,1,1)
+        @test gmsh.model.occ.addThickSolid(1,[1],-0.1) == [(3,2)]
+        @test gmsh.model.occ.getMass(3,2) ≈ 1-0.9*0.8^2
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Elements that repeat have one centroid, which no octree can part. Gmsh 4.15.2
+# finds tetrahedra 1 and n+1 for up to 100 of them and never ends for more.
+@testset "search among $n equal tetrahedra" for n in (60, 100, 101, 350)
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.addDiscreteEntity(3, 1);mesh = gmsh.model.mesh
+        mesh.addNodes(3, 1, 1:5, [0.,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1,1])
+        mesh.addElementsByType(1, 4, 1:n+1, [repeat([1,2,3,4], n);[2,3,4,5]])
+        @test mesh.getElementByCoordinates(.1,.1,.1)[1] in 1:n
+        @test mesh.getElementByCoordinates(.6,.6,.6)[1] == n+1
+        @test sort(mesh.getElementsByCoordinates(.1,.1,.1)) == 1:n
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Curves of a compound are not joined yet, which a mesh must not hide.
+@testset "a compound of curves is reported" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        geo = gmsh.model.geo;mesh = gmsh.model.mesh
+        p = [geo.addPoint(x,0,0,0.3) for x in 0:2];geo.addLine(p[1],p[2]);geo.addLine(p[2],p[3]);geo.synchronize()
+        warned() = (gmsh.logger.start();mesh.generate(1);l = gmsh.logger.get();gmsh.logger.stop();any(contains("compound"),l))
+        mesh.setCompound(1,[1]);@test !warned()
+        mesh.setCompound(1,[1,2]);@test warned()
+    finally
+        gmsh.finalize()
+    end
+end
+
+# The view that a plugin made, or else changed: values of Gmsh 4.15.2.
+@testset "plugin.run returns the tag of its view" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        V = gmsh.view;P = gmsh.plugin
+        v = V.add("v");V.addListData(v,"ST",1,[0,1,0, 0,0,1, 0,0,0, 1,2,3])
+        run(name;options...) = (foreach(((k,x),)->P.setNumber(name,String(k),x),pairs(options));P.run(name))
+        P.setString("MathEval","Expression0","v0*2")
+        made = run("MathEval";View=0)
+        @test V.getTags() == [v,made] && V.getListData(made)[3] == [[0,1,0, 0,0,1, 0,0,0, 2,4,6]]
+        @test run("Transform";View=0,A11=2) == v
+        @test run("Isosurface";View=0,Value=99) == maximum(V.getTags())
+        @test run("MinMax";View=0) == 0 && length(V.getTags()) == 5
+        gmsh.model.occ.addRectangle(0,0,0,1,1);gmsh.model.occ.synchronize();gmsh.model.mesh.generate(2)
+        @test run("AnalyseMeshQuality") == 0
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try
@@ -853,7 +1294,7 @@ end
         @test_throws ArgumentError occ.addBSplineFilling(wire,14,"Coons")
         @test occ.addTrimmedSurface(10,[wire],true,12) == 12
         @test occ.getMass(2,12) ≈ 1.
-        @test_throws ArgumentError occ.addSurfaceFilling(wire,13,[1])
+        @test_throws ArgumentError occ.addSurfaceFilling(wire,13,[999])
         @test occ.addTrimmedSurface(10,[wire],false,16) == 16
         @test occ.getMass(2,16) ≈ 1.
         @test_throws ArgumentError occ.addTrimmedSurface(10,[wire,wire],false,17)

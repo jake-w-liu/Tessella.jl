@@ -47,38 +47,51 @@ end
 end
 
 # Moving a corner of a box dragged the corner. Gmsh moves a copy: Point 1 is a
-# free vertex at the new place and the corner is bound again as Point 9.
+# free vertex at the new place and the corner is bound again as Point 9. If the
+# model has a Point 1 already, that one stays the corner and Point 9 is free.
 @testset "translate: a vertex owned by a solid, synchronized before: $first" for first in (false, true)
     fresh()
     occ.add_box(0, 0, 0, 1, 1, 1)
     first && occ.synchronize()
     occ.translate([(0, 1)], 0, 0, 1); occ.synchronize()
     @test counts() == [9, 12, 6, 1]
-    @test (xyz(1), xyz(9)) == ([0, 0, 2], [0, 0, 1])
-    @test isempty(A.model.get_adjacencies(0, 1)[1])
-    @test sort(A.model.get_adjacencies(0, 9)[1]) == [1, 2, 10]
-    @test ends.((1, 2, 10)) == ([2, 9], [9, 3], [9, 5])
+    @test (xyz(1), xyz(9)) == ([0, 0, first ? 1 : 2], [0, 0, 1])
+    corner, free = first ? (1, 9) : (9, 1)
+    @test isempty(A.model.get_adjacencies(0, free)[1])
+    @test sort(A.model.get_adjacencies(0, corner)[1]) == [1, 2, 10]
+    @test ends.((1, 2, 10)) == ([2, corner], [corner, 3], [corner, 5])
     @test mass(3, 1) ≈ 1 rtol = 1e-12
     @test box(3, 1) ≈ [0, 0, 0, 1, 1, 1] atol = 1e-6
 end
 
-# The box's own face, which the box still uses, gets its new tag when the shapes
-# are synchronized. The moved face was lost.
-@testset "translate: a face of a box" begin
+# Gmsh takes the tags of a part and of what bounds it even if a solid uses them
+# (`Geometry.OCCFastUnbind`), and `synchronize` tags what the solid keeps: points
+# and curves with the next free numbers, a face with Surface 7. The solid stays whole.
+@testset "translate: $name of a box, solid moved: $solid" for (name, part, points, curves, faces) in
+        (("a point", (0, 1), 1:9, 1:12, 1:6), ("an edge", (1, 1), 3:12, 1:13, 1:6), ("a face", (2, 1), 5:16, 5:20, 1:7)), solid in (false, true)
     fresh()
     occ.add_box(0, 0, 0, 1, 1, 1)
-    occ.translate([(2, 1)], 0, 0, 3)
-    @test mass(3, 1) ≈ 1 atol = 1e-12
-    @test [occ.get_max_tag(d) for d in 0:2] == [12, 16, 6]
-    @test occ.get_entities(2) == [(2, t) for t in 1:6]
-    @test occ.add_point(9, 9, 9) == 13
-    @test occ.get_surface_loops(1)[2] == [[7, 2, 3, 4, 5, 6]]
+    occ.translate([part], 0, 0, 0.7)
+    @test [length(occ.get_entities(d)) for d in 0:3] == [8, 12, 6, 1]
+    solid && occ.translate([(3, 1)], 0.3, 0, 0.1)
     occ.synchronize()
-    @test (tags(0), tags(1), tags(2)) == (5:17, 5:20, 1:7)
-    @test (center(2, 1), center(2, 7)) == ([0, 0.5, 3.5], [0, 0.5, 0.5])
-    @test last.(A.model.get_boundary([(3, 1)], false, false)) == [7, 2, 3, 4, 5, 6]
-    A.mesh.generate(2)
-    @test all(t -> !isempty(only(A.mesh.get_elements(2, t)[2])), 1:7)
+    @test solid || (tags(0), tags(1), tags(2)) == (points, curves, faces)
+    @test counts() == [length(points), length(curves), length(faces), 1]
+    @test mass(3, 1) ≈ 1 && length(A.model.get_boundary([(3, 1)])) == 6
+    @test box(3, 1) ≈ (solid ? [0.3, 0, 0.1, 1.3, 1, 1.1] : [0, 0, 0, 1, 1, 1]) atol = 1e-12
+    @test all(length(A.model.get_boundary([(2, abs(f))], false)) == 4 for (_, f) in A.model.get_boundary([(3, 1)]))
+    @test box(part...)[3] ≈ (part == (0, 1) ? 1.7 : 0.7) atol = 1e-12
+end
+
+# One of many shapes moves at the cost of its own parts.
+@testset "translate: the cost of one box among $n" for n in (3, 60)
+    fresh()
+    foreach(i -> occ.add_box(2i, 0, 0, 1, 1, 1), 1:n)
+    move() = occ.translate([(3, 2)], 0, 0, 0.1)
+    move(); move()
+    @test (@allocated move()) < 400_000
+    occ.synchronize()
+    @test mass(3, 2) ≈ 1 && box(3, 2) ≈ [4, 0, 0.3, 5, 1, 1.3]
 end
 
 @testset "rotate" begin

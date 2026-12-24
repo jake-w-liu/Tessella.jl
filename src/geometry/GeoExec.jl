@@ -1299,12 +1299,16 @@ _geo_with_messages(run,context::_GeoNumericContext)=
 
 # All statements of a file or a string, from the first to the last. The built-in
 # kernel starts with its own declarations in the model and ends with those that
-# the statements left there.
+# the statements left there. Reading a script synchronizes, which takes away what the
+# API set on the mesh of built-in entities.
 _geo_run_statements!(model,statements,locations,context,allocator_state,executed=Ref(0))=
     _geo_with_messages(context) do
-        Model._native_geo_kernel_pending(model) && Model._native_geo_kernel_synchronize!(model;
-            context_lc=context.native_context_lc,geometry_tolerance=something(
-                _geo_option_number(context,"Geometry",0,"Tolerance"),1.0e-8))
+        if Model._native_geo_kernel_pending(model)
+            Model._native_geo_kernel_synchronize!(model;context_lc=context.native_context_lc,
+                geometry_tolerance=something(_geo_option_number(context,"Geometry",0,"Tolerance"),1.0e-8))
+        else
+            foreach(entity->Model._geo_reset_attributes!(model,entity...),Model._geo_attributed(model))
+        end
         result=Base.inferencebarrier(_exec_geo_statements!)(model,statements,locations,
             firstindex(statements),lastindex(statements),context,allocator_state,executed)
         _geo_mark_unbound_occ!(model,allocator_state)
@@ -1618,18 +1622,6 @@ function _geo_stmt_error_text(err)
         r"^(?:ArgumentError:\s*)?execute_geo:\s*"=>"";count=1))
 end
 
-# The statements and values at which Gmsh's parser synchronizes the OpenCASCADE
-# shapes with the model, but those that change shapes themselves (`Delete`,
-# `SetFactory`, `Mesh`, `Merge`): lists of all entities, groups, boxes, boundaries,
-# mesh constraints, visibility and colours.
-const _GEO_SYNCHRONIZING=r"""
-    \{\s*:\s*\} | "(?:\*|all)" |
-    \b(?:TransfQuadTri|Periodic|BoundingBox|Boundary|CombinedBoundary|PointsOf|
-         Parent|Parametric|Normal|ReverseMesh|RelocateMesh|ReorientMesh)\b |
-    \b(?:Transfinite|Recombine|Smoother|MeshAlgorithm|MeshSizeFromBoundary)\s+[CLSV] |
-    \bPhysical\s+\w+\s*\{ | \bIn\s+(?:Curve|Line|Surface|Volume)\b |
-    ^\s*(?:Recursive\s+)?(?:Hide|Show|Color)\b | ^\s*Delete\s+Embedded\b"""x
-
 # Execute statements[lo:hi]; returns the last Mesh.TransfiniteTri assignment, if
 # any. Control constructs recurse into their block ranges; If evaluates
 # constant-expression conditions, For iterates `name In {a:b[:c]}` evaluated
@@ -1723,9 +1715,6 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
                 allocator_state.factory===:opencascade ?
                 (m.occ_kernel.next_shape,length(m.occ_kernel.bindings),
                  copy(m.occ_kernel.maxima)) : nothing
-            !plain && allocator_state!==nothing && allocator_state.occ_active &&
-                occursin(_GEO_SYNCHRONIZING,line) &&
-                Base.inferencebarrier(Model._model_occ_synchronize_script!)(m)
             assigned=try
                 Base.inferencebarrier(_exec_line!)(m,line,context,allocator_state)
             catch err
@@ -2196,9 +2185,6 @@ function _geo_occ_forget!(kernel,id)
     return nothing
 end
 
-include("GeoOrthogonalFragments.jl")
-
-# Apply the operands left after the standalone orthogonal fragment pass.
 # OCC solids and lower-dimensional operands use the OCC kernel like the API's
 # `model.occ` Booleans, whose publication numbers the result as Gmsh does
 # (compsolid2, transform and t18 get Gmsh's tags). Volumes with untyped
@@ -2254,14 +2240,16 @@ function _geo_boolean_apply!(m::GeoModel,op::Symbol,objects,tools;
         _geo_yyerror!(context,"Could not apply boolean operator")
         return NTuple{2,Int}[]
     end
-    msgs=String[]
+    msgs=String[];warnings=String[]
     out_dt=try
         Base.inferencebarrier(_geo_occ_bind_entities!)(
             m,NTuple{2,Int}[e for e in Iterators.flatten((obj,tool))],
             kernel,caller)
         out=first(Base.inferencebarrier(Model._model_occ_boolean)(
-            m,op,obj,tool,tag,objects.delete,tools.delete,caller;
-            msg_out=msgs))
+            m,op,obj,tool,tag,objects.delete,tools.delete,caller;msg_out=msgs,warn_out=warnings,
+            simplify=Int(something(_geo_option_number(context,"Geometry",0,"OCCBooleanSimplify"),1)),
+            preserve=!iszero(something(_geo_option_number(context,"Geometry",0,
+                "OCCBooleanPreserveNumbering"),1))))
         Base.inferencebarrier(_geo_occ_finish!)(m,context)
         # OCC recomputes its maxima after deleting the operands. Lazy .geo
         # primitives allocate their boundary directly from m.next_tag, so
@@ -2283,12 +2271,8 @@ function _geo_boolean_apply!(m::GeoModel,op::Symbol,objects,tools;
         # `OCC_Internals::booleanOperator` wraps the whole apply-and-bind
         # sequence in `try/catch(Standard_Failure)` and turns a failure into
         # `Msg::Error` + `false`; the grammar then emits the recoverable
-        # `Could not apply boolean operator` yymsg(0). `KeyError` is the
-        # bounded engine's degenerate-operand lookup miss (e.g. a volume
-        # fragmented by its own face) — classified with the endpoint's
-        # recoverable diagnostics instead of escaping the statement.
-        (err isa ArgumentError || err isa ErrorException ||
-         err isa KeyError) || rethrow()
+        # `Could not apply boolean operator` yymsg(0).
+        (err isa ArgumentError || err isa ErrorException) || rethrow()
         _geo_occ_fail!(context,err,"Could not apply boolean operator")
         return NTuple{2,Int}[]
     end
@@ -2296,6 +2280,9 @@ function _geo_boolean_apply!(m::GeoModel,op::Symbol,objects,tools;
     # reported but the operation still succeeded — no `Could not apply`.
     for msg in msgs
         _geo_msg_error!(context,msg)
+    end
+    for text in warnings
+        _geo_msg_warn!(context,text)
     end
     return NTuple{2,Int}[e for e in out_dt]
 end
@@ -2305,7 +2292,7 @@ end
 # Boolean term (the `(t) =` tagged form is a statement, not a term).
 function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
                                 context::_GeoNumericContext,
-                                allocator_state=nothing,standalone::Bool=false)
+                                allocator_state=nothing)
     source=String(strip(raw))
     mm=match(r"^Boolean(Difference|Union|Intersection|Fragments|Section|Fuse|Coherence|Common|Cut)\b(.*)$",source)
     mm===nothing && return nothing
@@ -2330,47 +2317,16 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     op=get(_GEO_BOOLEAN_OPS,opname,nothing)
     op===nothing && throw(ArgumentError(
         "execute_geo: Boolean$opname is not implemented"))
-    return _geo_boolean_operate!(m,op,operands,context,allocator_state,caller,standalone)
+    return _geo_boolean_operate!(m,op,operands,context,allocator_state,caller)
 end
 
 # The Boolean `op` on operands that are already evaluated, with automatic tags.
-# A `standalone` statement does not use the list of result tags.
 function _geo_boolean_operate!(m::GeoModel,op::Symbol,operands,
                                context::_GeoNumericContext,allocator_state,
-                               caller::AbstractString,standalone::Bool)
+                               caller::AbstractString)
     # Operand expressions have run, but an empty object list performs no
     # geometric edit, including when the tools are points or curves.
     isempty(operands.objects.dimtags) && return Float64[]
-    # A captured Boolean result requires the upstream ordered image list.
-    # The orthogonal arrangement keeps input tags like Gmsh's preserved
-    # numbering; it rebuilds the model destructively, so it applies only when
-    # both operands are deleted and no mesh size Field exists. Captures,
-    # diagonal lines and every other model use the BREP kernel.
-    mixed=op===:fragments && any(e->e[1]<2,
-        Iterators.flatten((operands.objects.dimtags,operands.tools.dimtags)))
-    # A single fragment list uses an empty tool block. There is no
-    # tool to preserve in that form, even when Delete is omitted.
-    if mixed && operands.objects.delete &&
-            (isempty(operands.tools.dimtags) || operands.tools.delete) &&
-            (context.fields===nothing || isempty(context.fields))
-        plan=try
-            Base.inferencebarrier(_geo_orthogonal_fragments)(
-                m,operands.objects.dimtags,operands.tools.dimtags;capture=!standalone)
-        catch err
-            err isa ArgumentError || rethrow()
-            _geo_occ_fail!(context,err,"Could not apply boolean operator")
-            return Float64[]
-        end
-        if plan isa GeoModel
-            _geo_occ_prepare_kernel!(plan,allocator_state)
-            for name in fieldnames(GeoModel)
-                setfield!(m,name,getfield(plan,name))
-            end
-            _geo_occ_allocator_resync!(allocator_state,m)
-            context.geo_changed=true
-            return Float64[]
-        end
-    end
     out=Base.inferencebarrier(_geo_boolean_apply!)(m,op,operands.objects,operands.tools;
         context=context,allocator_state=allocator_state,caller=caller)
     context.geo_changed=true
@@ -2401,7 +2357,7 @@ function _geo_occ_coherence!(m::GeoModel,points,context::_GeoNumericContext,
     end
     _geo_boolean_operate!(m,:fragments,
         (objects=(dimtags=entities,delete=true),tools=(dimtags=NTuple{2,Int}[],delete=true)),
-        context,allocator_state,caller,true)
+        context,allocator_state,caller)
     return nothing
 end
 
@@ -3261,12 +3217,26 @@ function _geo_exec_point_sphere!(m::GeoModel,tag::Int,values,
     # `gmshSphere::New*` registers the surface in `allGmshSurfaces` and the
     # grammar installs it as `myGmshSurface` (`$$.Type = 0`). A repeated tag
     # reports through `Msg::Error`, then the registry entry is replaced.
-    surface=(kind=kind,tag=itag,center=c,radius=r)
-    haskey(context.parametric_surfaces,itag) &&
-        _geo_msg_error!(context,"Surface $itag already exists")
-    context.parametric_surfaces[itag]=surface
+    _geo_register_geometry!(context,itag,kind=="sphere" ? Model._geometry_sphere(c,r) :
+        Model._geometry_polar_sphere(c,r))
+    return nothing
+end
+
+# A repeated tag reports, then replaces the geometry; the following Points lie on it.
+function _geo_register_geometry!(context::_GeoNumericContext,tag::Int,surface)
+    haskey(context.parametric_surfaces,tag) &&
+        _geo_msg_error!(context,"Surface $tag already exists")
+    context.parametric_surfaces[tag]=surface
     context.parametric_surface=surface
     return nothing
+end
+
+# `Parametric Surface(n) = "x" "y" "z";`, expressions of u and v.
+function _geo_exec_parametric_surface!(captures,context::_GeoNumericContext)
+    caller="execute_geo: Parametric Surface"
+    tag=_geo_signed_gmsh_int_value(_geo_eval_numeric(captures[1],context,"$caller tag"),"$caller tag")
+    return _geo_register_geometry!(context,tag,
+        Model._geometry_parametric((String(captures[2]),String(captures[3]),String(captures[4])),caller))
 end
 
 # `GEO_Internals::addX` emits `GEO <type> with tag <n> already exists`
@@ -3327,6 +3297,7 @@ function _geo_store_curve!(m::GeoModel,tag,found::Vector{Int};
     control_points && (m.curve_control_points[itag]=copy(found))
     kind!==nothing && (m.curve_types[itag]=kind)
     geometry!==nothing && (m.curve_geometry[itag]=geometry)
+    native_geo && Model._geometry_bind_curve!(m,itag)
     native_geo && Model._native_geo_kernel_admit_curve!(m,itag)
     return nothing
 end
@@ -3889,7 +3860,7 @@ function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
     # `SetFactory`, mesh and end-of-parse syncs): lazily bound kernel
     # entities materialize into the model first, so a `(dim, tag)` OCC
     # binding counts as an existing physical member.
-    Base.inferencebarrier(Model._model_occ_synchronize_script!)(m)
+    m.occ_kernel.changed && Base.inferencebarrier(Model._model_occ_synchronize!)(m)
     Base.inferencebarrier(_geo_drop_removed_mesh!)(m,context)
     Base.inferencebarrier(_geo_restore_orientation_constraints!)(m)
     raw=m.raw_physicals
@@ -3955,7 +3926,7 @@ end
 # re-emitted).
 function _geo_sync_physical_view_if_changed!(m::GeoModel,
                                              context::_GeoNumericContext)
-    Base.inferencebarrier(Model._model_occ_synchronize_script!)(m)
+    m.occ_kernel.changed && Base.inferencebarrier(Model._model_occ_synchronize!)(m)
     context.geo_changed || return _geo_drop_removed_mesh!(m,context)
     Base.inferencebarrier(_geo_sync_physical_view!)(m,context)
     return nothing
@@ -5894,26 +5865,17 @@ end
 # (the statement parses first, matching upstream's action-order gates).
 
 # Bind a `.geo` point into the OCC kernel as a vertex at its own tag.
-# Bind a shape that a script has drawn before. The last synchronization has seen
-# it if it was drawn by then.
-function _geo_occ_bind_drawn!(kernel,dim,tag,id,shape)
-    Model._model_occ_bind_shape!(kernel,dim,tag,id,shape)
-    kernel.next_shape=id+UInt64(1)
-    return _geo_occ_note_drawn!(kernel,dim,tag,id)
-end
-
-function _geo_occ_note_drawn!(kernel,dim,tag,id)
-    tag<=kernel.settled_tags[dim+1] && push!(kernel.settled_ids,id)
-    return id
-end
-
 function _geo_occ_pipe_vertex!(m::GeoModel,ptag::Int,kernel,caller)
     haskey(kernel.bindings,(0,ptag)) && return kernel.bindings[(0,ptag)]
     haskey(m.points,ptag) || throw(ArgumentError(
         "$caller: unknown Point[$ptag]"))
     vid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
-    return _geo_occ_bind_drawn!(kernel,0,ptag,vid,Model._ModelOCCShape(0,
-        (point=m.points[ptag],mesh_size=get(m.point_size,ptag,0.0)),UInt64[]))
+    Model._model_occ_bind_shape!(kernel,0,ptag,vid,
+        Model._ModelOCCShape(0,
+            (point=m.points[ptag],mesh_size=get(m.point_size,ptag,0.0)),
+            UInt64[]))
+    kernel.next_shape=vid+UInt64(1)
+    return vid
 end
 
 # Bind a `.geo` curve into the OCC kernel as an edge. Curves that already
@@ -5944,7 +5906,7 @@ function _geo_occ_pipe_edge!(m::GeoModel,tag::Int,kernel,caller)
             else
                 Model._model_occ_add_curve!(m,copy(control),:bezier;tag=tag)
             end
-            return _geo_occ_note_drawn!(kernel,1,tag,kernel.bindings[(1,tag)])
+            return kernel.bindings[(1,tag)]
         end
         kind===:line || throw(ArgumentError(
             "$caller: Curve[$tag] kind $(kind) has no OCC geometry " *
@@ -5959,9 +5921,10 @@ function _geo_occ_pipe_edge!(m::GeoModel,tag::Int,kernel,caller)
         push!(vertex_ids,_geo_occ_pipe_vertex!(m,ptag,kernel,caller))
     end
     eid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
-    _geo_occ_bind_drawn!(kernel,1,tag,eid,
+    Model._model_occ_bind_shape!(kernel,1,tag,eid,
         Model._ModelOCCShape(1,(kind=kind,geometry=g),vertex_ids))
     haskey(g,:primitive) && Model._occ_explorer_wedge!(kernel,eid)
+    kernel.next_shape=eid+UInt64(1)
     return eid
 end
 
@@ -6065,7 +6028,7 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
             for (c,entry) in g.pcurves),))
     end
     fid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
-    _geo_occ_bind_drawn!(kernel,2,tag,fid,
+    Model._model_occ_bind_shape!(kernel,2,tag,fid,
         Model._ModelOCCShape(2,length(wire_ids)>1 ?
             (kind=kind,geometry=g,holes_reversed=true) :
             (kind=kind,geometry=g),wire_ids))
@@ -6073,6 +6036,7 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
     whole(id)=get(kernel.shapes[id].geometry.geometry,:primitive,nothing)===:box
     length(wire_ids)==1 && whole(fid) && length(kernel.shapes[wire_ids[1]].children)==4 &&
         all(whole,kernel.shapes[wire_ids[1]].children) && Model._occ_explorer_wedge!(kernel,fid)
+    kernel.next_shape=fid+UInt64(1)
     return fid
 end
 
@@ -6129,7 +6093,7 @@ function _geo_exec_extrude_pipe_run!(m::GeoModel,entities,wire_group,
                     "$caller: cannot pipe-extrude $(_entity_label(dim))[$tag]"))
             end
         end
-        Model._model_occ_synchronize!(m;early=true)
+        Model._model_occ_synchronize!(m)
     catch err
         err isa InterruptException && rethrow()
         err isa _GeoSyntaxAbort && rethrow()
@@ -6272,8 +6236,12 @@ function _geo_occ_bind_volume!(m::GeoModel,tag::Int,kernel,caller)
     isempty(shell_ids) && throw(ArgumentError(
         "$caller: Volume[$tag] is empty"))
     vid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
-    return _geo_occ_bind_drawn!(kernel,3,tag,vid,
+    Model._model_occ_bind_shape!(kernel,3,tag,vid,
         Model._ModelOCCShape(3,(kind=:solid,),shell_ids))
+    any(x->haskey(x,tag),(m.cylinders,m.cones,m.spheres)) &&
+        foreach(shell->Model._occ_store_backwards!(kernel,shell),shell_ids)
+    kernel.next_shape=vid+UInt64(1)
+    return vid
 end
 
 # Lazily bind one `(dim, tag)` entity into the kernel, dim -1 resolving a
@@ -6323,7 +6291,7 @@ end
 # GEO records and mark the internals changed (the enclosing statement loop
 # resynchronizes the allocator from the synced model).
 function _geo_occ_finish!(m::GeoModel,context::_GeoNumericContext)
-    Base.inferencebarrier(Model._model_occ_synchronize!)(m;early=true)
+    Base.inferencebarrier(Model._model_occ_synchronize!)(m)
     context.geo_changed=true
     return nothing
 end
@@ -6411,26 +6379,35 @@ function _geo_occ_allocator_resync!(allocator_state,m::GeoModel)
     return nothing
 end
 
-# The not yet bound Volumes, Surfaces and Curves that use a part of `entities`:
-# a transform leaves these parts behind in them.
-function _geo_occ_lazy_users(m::GeoModel,entities,kernel)
-    points,curves,surfaces,volumes=ntuple(_->Set{Int}(),4)
+# The not yet bound entities that own a requested Point, Curve or Surface:
+# every Volume whose boundary contains it; failing a Volume, every Surface;
+# failing that, every Curve.
+function _geo_occ_lazy_owners(m::GeoModel,entities,kernel)
+    owners=Tuple{Int,Int}[]
     for (dim,tag) in entities
-        push!((points,curves,surfaces,volumes)[Int(dim)+1],Int(tag))
+        d=Int(dim);t=Int(tag)
+        0<=d<=2 || continue
+        has_curve(c)=d==1 ? c==t :
+            d==0 && haskey(m.curves,c) && t in m.curves[c]
+        has_surface(s)=d==2 ? s==t : haskey(m.surfaces,s) &&
+            any(loop->any(c->has_curve(abs(c)),get(m.loops,loop,Int[])),m.surfaces[s])
+        has_volume(v)=any(shell->any(s->has_surface(abs(s)),
+            get(m.surface_loops,shell,Int[])),m.volumes[v])
+        found=false
+        for (od,candidates,has) in ((3,keys(m.volumes),has_volume),
+                                    (2,keys(m.surfaces),has_surface),
+                                    (1,keys(m.curves),has_curve))
+            od>d || continue
+            for o in sort!(collect(candidates))
+                has(o) || continue
+                found=true
+                haskey(kernel.bindings,(od,o)) || (od,o) in owners ||
+                    push!(owners,(od,o))
+            end
+            found && break
+        end
     end
-    for volume in volumes,shell in get(m.volumes,volume,()),surface in get(m.surface_loops,abs(shell),())
-        push!(surfaces,abs(surface))
-    end
-    for surface in surfaces,loop in get(m.surfaces,surface,()),curve in get(m.loops,loop,())
-        push!(curves,abs(curve))
-    end
-    foreach(curve->union!(points,get(m.curves,curve,())),curves)
-    users(table,parts)=Set{Int}(tag for (tag,members) in table if any(part->abs(part) in parts,members))
-    union!(curves,users(m.curves,points))
-    union!(surfaces,users(m.surfaces,users(m.loops,curves)))
-    union!(volumes,users(m.volumes,users(m.surface_loops,surfaces)))
-    return Tuple{Int,Int}[(dim,tag) for (dim,tags) in ((3,volumes),(2,surfaces),(1,curves))
-        for tag in sort!(collect(tags)) if !haskey(kernel.bindings,(dim,tag))]
+    return owners
 end
 
 # Run a kernel transform endpoint (`translate`/`rotate`/`dilate`/`symmetry`)
@@ -6441,14 +6418,18 @@ function _geo_occ_apply_transform!(m::GeoModel,entities,t::Model._AffineTransfor
                                    caller::AbstractString,what::AbstractString)
     kernel=_geo_occ_prepare_kernel!(m)
     try
-        # Upstream every shape is in the kernel, so a transform sees what else
-        # uses the parts that it moves. Bind these users first.
-        _geo_occ_bind_entities!(m,_geo_occ_lazy_users(m,entities,kernel),
+        # Upstream every shape is in the kernel, so a sub-entity transform
+        # sees the solid, face or edge that owns it. Bind those owners first:
+        # alone, the sub-entity would enter the kernel as a free copy that
+        # nothing uses.
+        _geo_occ_bind_entities!(m,_geo_occ_lazy_owners(m,entities,kernel),
                                 kernel,caller)
         _geo_occ_bind_entities!(m,entities,kernel,caller)
+        kernel.fast_unbind=!iszero(something(_geo_option_number(context,"Geometry",0,"OCCFastUnbind"),1.0))
         # `Dilate` and `Symmetry` are `BRepBuilderAPI_GTransform`s upstream
         Model._model_occ_transform!(m,entities,t,caller;
             gtransform=what in ("dilate","apply symmetry to"))
+        kernel.parts_left && Model._model_occ_bind_parts!(m,kernel,caller;renew=true)
     catch err
         err isa InterruptException && rethrow()
         err isa ArgumentError || rethrow()
@@ -6642,15 +6623,13 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
     end
     if (mm=match(r"^Surface\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",s))!==nothing
         # `OCC_Internals::addSurfaceFilling` with the first loop and the points
-        # that the filling passes through.
+        # that the filling passes through, `Using Point {..}` or `In Sphere {p}`.
         caller="execute_geo: Surface"
         (tag,zero_literal)=_geo_exec_def_tag(mm.captures[1],context,"$caller tag")
         (group,rest)=_geo_balanced_group(String(strip(mm.captures[2])),caller)
         wires=_geo_exec_entity_tags(group,context,"$caller loops";
                                     signed=true,allow_empty=true)
-        isempty(strip(rest)) || throw(ArgumentError(
-            "$caller: the constraint $(repr(String(strip(rest)))) of an OpenCASCADE " *
-            "filling is not supported"))
+        points=_geo_occ_filling_points(rest,context,caller)
         _geo_dup_entity!(context,
             haskey(m.surfaces,tag)||haskey(kernel.bindings,(2,tag)),
             :surface,"surface",tag,zero_literal,allocator_state) && return
@@ -6667,8 +6646,9 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
         end
         try
             wire_tag=Base.inferencebarrier(_geo_occ_wire_tag!)(m,wire,kernel,caller)
+            foreach(p->_geo_occ_pipe_vertex!(m,p,kernel,caller),points)
             Base.inferencebarrier(Model._model_occ_surface_filling)(m,
-                _geo_occ_requested_tag(tag,zero_literal),wire_tag)
+                _geo_occ_requested_tag(tag,zero_literal),wire_tag;points)
         catch err
             err isa InterruptException && rethrow()
             err isa ArgumentError || rethrow()
@@ -7052,6 +7032,26 @@ function _geo_occ_center_params(raw::AbstractString,
     length(parts) in allowed || return (nothing,rest)
     values=Float64[_geo_eval_numeric(p,context,caller) for p in parts]
     return (values,rest)
+end
+
+# The Points of a constraint of an OpenCASCADE filling. `Using GeoEntity
+# {type, tag, ..}` also names Surfaces to be tangent to.
+function _geo_occ_filling_points(rest::AbstractString,context::_GeoNumericContext,
+                                 caller::AbstractString)
+    s=String(strip(rest))
+    isempty(s) && return Int[]
+    mm=match(r"^(In\s+Sphere|Using\s+Point|Using\s+GeoEntity)\b",s)
+    mm===nothing && throw(ArgumentError("$caller: unsupported surface constraint $(repr(s))"))
+    (group,left)=_geo_balanced_group(
+        String(strip(s[nextind(s,firstindex(s),ncodeunits(mm.match)):end])),caller)
+    isempty(left) || throw(ArgumentError("$caller: unexpected text after $(mm.match) constraint"))
+    values=isempty(strip(group)) ? Int[] : Int[_geo_signed_gmsh_int_value(v,"$caller $(mm.match)")
+        for v in _geo_numeric_list_values("{"*group*"}",context,"$caller $(mm.match)")]
+    endswith(mm.match,"GeoEntity") || return values
+    kinds=values[1:2:end-1]
+    all(==(0),kinds) || throw(ArgumentError(
+        "$caller: a filling tangent to other Surfaces is not supported"))
+    return values[2:2:end]
 end
 
 # Parse the optional `Surface`/`Ruled Surface` trailing constraint
@@ -8618,15 +8618,20 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         _geo_dup_entity!(context,haskey(m.points,trunc(Int,tag)),
                          :point,"point",tag,zero_literal,allocator_state) &&
             return
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
+        # On a geometry the first two components are its parameters.
+        surface=occ ? nothing : context.parametric_surface
+        uv=(x,y)
+        surface===nothing || ((x,y,z)=surface(x,y))
         t=Base.inferencebarrier(add_point!)(m,x,y,z;
                    tag=tag,mesh_size=lc>0 ? lc : 1.0,
                    _zero_literal=zero_literal)
         # `gmshVertex` keeps the `lc` component verbatim — `lc <= 0` is the
         # unset default (`point_size` reads fall back to 0).
         lc<=0 && (m.point_size[t]=lc)
-        if allocator_state===nothing || allocator_state.factory!==:opencascade
-            Base.inferencebarrier(Model._native_geo_kernel_admit_point!)(m,t)
-        end
+        surface===nothing ||
+            (m.meshing.native_geo_kernel.point_geometry[t]=(geometry=surface,uv=uv))
+        occ || Base.inferencebarrier(Model._native_geo_kernel_admit_point!)(m,t)
         return
     elseif (mm=match(
             r"^(?:Line|Curve)\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",
@@ -9032,6 +9037,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             geometry=Base.inferencebarrier(_geo_occ_axis_plane_geometry)(m,loops)
             geometry===nothing || (m.surface_geometry[t]=geometry)
         end
+        ok && !occ && Model._geometry_bind_surface!(m,t)
         ok || _geo_yyerror!(context,"Could not add plane surface")
         return
     elseif (mm=match(
@@ -9096,6 +9102,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         (sphere_center!==nothing && sphere_center>=0 &&
          haskey(m.points,sphere_center)) &&
             (m.surface_geometry[t]=(sphere_center=sphere_center,))
+        ok && Model._geometry_bind_surface!(m,t)
         ok || _geo_yyerror!(context,"Could not add surface")
         return
     elseif (mm=match(
@@ -9417,11 +9424,10 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             "Surface $surface_tag does not exist")
         context.parametric_surface=surface
         return
-    elseif match(r"^Parametric\s+Surface\s*\(",line)!==nothing
-        # `Parametric Surface` belongs to Gmsh's expression-driven
-        # `myGmshSurface` subsystem, which Tessella does not implement.
-        throw(ArgumentError(
-            "execute_geo: parametric surfaces are not supported: $line"))
+    elseif (mm=match(r"^Parametric\s+Surface\s*\(\s*(.*?)\s*\)\s*=\s*\"([^\"]*)\"\s*\"([^\"]*)\"\s*\"([^\"]*)\"\s*;$",
+            line))!==nothing
+        _geo_exec_parametric_surface!(mm.captures,context)
+        return
     elseif match(r"^(Curve|Surface)\s+\"",line)!==nothing
         # `Curve "name"(n)` / `Surface "name"(n)` are not grammar forms —
         # upstream aborts at the string token.
@@ -9524,7 +9530,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         body=String(strip(line))
         endswith(body,";") &&
             (body=String(strip(body[firstindex(body):prevind(body,lastindex(body))])))
-        Base.inferencebarrier(_geo_exec_boolean_term)(m,body,context,allocator_state,true)
+        Base.inferencebarrier(_geo_exec_boolean_term)(m,body,context,allocator_state)
         return
     elseif (mm=match(r"^OnelabRun\s*\(\s*(.*?)\s*\)\s*;?\s*$",line)) !== nothing
         nargs=_geo_eval_string_list(mm.captures[1],context,
@@ -9695,15 +9701,14 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                 m.point_size[point]=stored
                 Base.inferencebarrier(Model._native_geo_kernel_update_point!)(m,point)
             end
-            Base.inferencebarrier(Model._model_occ_set_vertex_sizes!)(m,point_tags,stored)
+            foreach(t->Model._model_occ_set_vertex_size!(m.occ_kernel,t,stored),point_tags)
             return
         end
         Base.inferencebarrier(set_point_mesh_size!)(m,point_tags,mesh_size)
         # Gmsh also sets the size on the OpenCASCADE vertex, so it stays
         # with the vertex through later Booleans (baffles.geo sizes its
         # boxes' corners 0.2 before the fragment)
-        Base.inferencebarrier(Model._model_occ_set_vertex_sizes!)(
-            m,point_tags,Float64(mesh_size))
+        foreach(t->Model._model_occ_set_vertex_size!(m.occ_kernel,t,Float64(mesh_size)),point_tags)
         return
     elseif (mm=match(
             r"^Transfinite\s+(?:Curve|Line)\s*(.*?)\s*=\s*(.*?)\s*;$",

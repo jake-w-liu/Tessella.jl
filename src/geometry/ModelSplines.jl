@@ -22,7 +22,10 @@
 # `:polyline` is a `Line` of more than two control points (`MSH_SEGM_LINE`;
 # geomType "Line"), derived by `_curve_type` and never stored in `curve_types`.
 
-const _SPLINE_CURVE_TYPES = (:spline, :bspline, :bezier, :nurbs, :polyline)
+# `:on_geometry` is any of them, or a Line, in the parameters of a geometry
+# (ModelGeometryEntities.jl).
+
+const _SPLINE_CURVE_TYPES = (:spline, :bspline, :bezier, :nurbs, :polyline, :on_geometry)
 
 # `CreateCurve(tag, Typ, Order, Liste, Knots, -1, -1, 0., 1.)` — beg/end are the
 # first/last control-point vertices, and unknown tags are construction errors.
@@ -173,6 +176,9 @@ function _spline_geometry(m::GeoModel, tag::Int, caller::AbstractString)
         push!(cps,m.points[p])
     end
     record=get(m.curve_geometry,tag,nothing)
+    kind===:on_geometry && return (kind=kind,
+        cps=NTuple{3,Float64}[(u,v,0.0) for (u,v) in record.uv],closed=record.closed,
+        knots=nothing,deg=0,ubeg=0.0,uend=1.0,base=record.kind,surface=record.geometry::_ModelGeometry)
     if kind===:nurbs
         (record===nothing || !hasproperty(record,:knots)) && throw(
             ErrorException(
@@ -415,6 +421,8 @@ function _spline_point(g,u::Float64)
         return _bezier_point(g.cps,u)
     elseif kind===:bspline
         return _ubs_point(g.cps,g.closed,u)
+    elseif kind===:on_geometry
+        return g.surface(_geometry_curve_parameters(g,u)...)
     end
     return _nurbs_point(g,u)
 end
@@ -622,6 +630,8 @@ function _spline_d1(g,u::Float64)
         return _bezier_d1(g.cps,u)
     elseif kind===:bspline
         return _ubs_d1(g.cps,g.closed,u)
+    elseif kind===:on_geometry
+        return _geometry_curve_d1(g,u)
     end
     return _nurbs_d1(g,u)
 end
@@ -636,6 +646,8 @@ function _spline_d2(g,u::Float64)
         return _bezier_d2(g.cps,u)
     elseif kind===:bspline
         return _ubs_d2(g.cps,g.closed,u)
+    elseif kind===:on_geometry
+        return _geometry_curve_d2(g,u)
     end
     return _nurbs_d2(g,u)
 end
@@ -655,7 +667,8 @@ end
 # bound checks (`eps1 = u<eps ? 0 : eps`), which apply verbatim even when a
 # Nurbs parameter range is not [0,1].
 # `InterpolateCurve`'s derivative step: 1e-5 for `MSH_SEGM_LINE`, `fd_eps` else.
-@inline _interpolate_curve_step(g)=g.kind===:polyline ? 1e-5 : 1e-8
+@inline _interpolate_curve_step(g)=
+    g.kind===:polyline || g.kind===:on_geometry && g.base===:line ? 1e-5 : 1e-8
 
 function _spline_first_derivative_fd(g,u::Float64)
     eps=_interpolate_curve_step(g)

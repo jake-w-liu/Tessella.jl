@@ -352,32 +352,40 @@ function model_adjacencies(m::GeoModel,dim,tag)
     downward=Int[abs(boundary_tag) for (_,boundary_tag) in
         _model_direct_boundary(
             m,dimension,entity_tag,caller;canonical_orientation=true)]
-    upward=Int[]
+    kept=_model_kept(m)
+    table=kept===nothing ? _model_upward(m,dimension,caller,entity_tag) :
+        get!(()->_model_upward(m,dimension,caller),kept.upward,dimension)
+    return copy(get(table,entity_tag,Int[])),downward
+end
+
+# The entities of the next dimension that each entity of `dimension` bounds, in
+# order, or only those of the entity `wanted`.
+function _model_upward(m::GeoModel,dimension::Int,caller,wanted=nothing)
+    table=Dict{Int,Vector{Int}}()
+    note(part,whole)=(wanted===nothing || abs(part)==wanted) && push!(get!(()->Int[],table,abs(part)),whole)
     if dimension==0
         for (curve,endpoints) in m.curves
-            entity_tag in endpoints && push!(upward,curve)
+            foreach(point->note(point,curve),endpoints)
         end
     elseif dimension==1
         for surface in keys(m.surfaces)
-            curves=_model_surface_boundary_curves(
-                m,surface,caller;orient_holes=false)
-            any(curve->abs(curve)==entity_tag,curves) && push!(upward,surface)
+            foreach(curve->note(curve,surface),_model_surface_boundary_curves(
+                m,surface,caller;orient_holes=false))
         end
     elseif dimension==2
         for (volume,shells) in m.volumes
             isempty(shells) && continue
-            surfaces=_model_volume_boundary_surfaces(
-                m,volume,caller;orient_cavities=false)
-            any(surface->abs(surface)==entity_tag,surfaces) && push!(upward,volume)
+            foreach(surface->note(surface,volume),_model_volume_boundary_surfaces(
+                m,volume,caller;orient_cavities=false))
         end
     end
     # Discrete entities declare their boundary explicitly — any declared
     # (dim, tag) entry makes the holder an upward parent.
     for ((bdim,btag),entity) in m.discrete
         bdim==dimension+1 || continue
-        any(pair->pair[1]==dimension && abs(pair[2])==entity_tag,
-            entity.boundary) && push!(upward,btag)
+        foreach(pair->pair[1]==dimension && note(pair[2],btag),entity.boundary)
     end
-    return sort!(unique!(upward)),downward
+    foreach(list->sort!(unique!(list)),values(table))
+    return table
 end
 

@@ -1,8 +1,7 @@
 # Build a detached view from explicit raw identity rows. Query readers receive
 # its classification directly; they do not publish a generated mesh or alter
 # node/element high-water marks, stored owners or original parameter records.
-function _mesh_query_pair_locked(caller::AbstractString)
-    model=_model_locked()
+function _mesh_query_pair_now(model,caller::AbstractString)
     cached=LAST_MESH[]
     if cached!==nothing
         class=_cached_classification_locked(cached)
@@ -34,8 +33,7 @@ end
 
 # Whether the table has a slot for every tag: a range check when it is the
 # identity (tags 1..count), as the per-tag lookup reduces to there, which
-# vectorizes; a lookup per tag otherwise. Single-element queries make this
-# check over every record (together the whole mesh) on each call.
+# vectorizes; a lookup per tag otherwise.
 function _cache_publishes_all(index::_CacheTagIndex,tags::AbstractVector{UInt64})
     if index.count>=0
         # Branch-free so that it vectorizes: tag 0 wraps past the count.
@@ -218,7 +216,7 @@ function _mesh_query_composed_metadata(source,public,element_tags,caller)
     return sections,partition
 end
 
-_mesh_query_detached_public(mesh,class)=mesh!==LAST_MESH[] && mesh isa MixedMesh &&
+_mesh_query_detached_public(mesh,class)=!_query_rows_cached(mesh) && mesh isa MixedMesh &&
     mesh.entity_data===nothing && class!==nothing ? class.public_tags : nothing
 
 # Global edge/face identifiers refer to the published cache's row space. Rebind
@@ -226,37 +224,20 @@ _mesh_query_detached_public(mesh,class)=mesh!==LAST_MESH[] && mesh isa MixedMesh
 # hierarchical-key catalogue; queries never replace the published catalogues.
 function _mesh_query_key_catalogs(mesh,class)
     edges=LAST_MESH_EDGES[];faces=LAST_MESH_FACES[]
-    mesh===LAST_MESH[] && return edges,faces
+    _query_rows_cached(mesh) && return edges,faces
     (edges===nothing && faces===nothing) && return nothing,nothing
+    view=STATE_LOCK.view;kept=view===nothing || view.mesh!==mesh ? nothing : view.catalogs
+    kept===nothing || kept[1]!==edges || kept[2]!==faces || return kept[3],kept[4]
     source=LAST_MESH[]
     source===nothing && return nothing,nothing
     public=class===nothing ? nothing : class.public_tags
     public===nothing && throw(ArgumentError("API.mesh key query: detached view has no public node identities"))
     original=_mesh_query_cache_tags(source,_cached_classification_locked(source))
     rows=Int32[public.node_indices[tag] for tag in original.node_tags]
-    count=nnodes(mesh)
-    edge_copy=if edges===nothing
-        nothing
-    else
-        nodes=NTuple{2,Int32}[ntuple(slot->rows[node[slot]],2) for node in edges.nodes]
-        tags=Dict(MeshEntityTopology._edge_key(node...)=>identifier
-            for (node,identifier) in zip(nodes,edges.identifiers))
-        MeshEntityTopology.MeshEdgeTopology(count,nodes,copy(edges.identifiers),tags,copy(edges.used_tags))
-    end
-    face_copy=if faces===nothing
-        nothing
-    else
-        triangles=NTuple{3,Int32}[ntuple(slot->rows[node[slot]],3) for node in faces.triangle_nodes]
-        quadrangles=NTuple{4,Int32}[ntuple(slot->rows[node[slot]],4) for node in faces.quadrangle_nodes]
-        triangle_tags=Dict(MeshEntityTopology._triangle_key(node...)=>identifier
-            for (node,identifier) in zip(triangles,faces.triangle_identifiers))
-        quadrangle_tags=Dict(MeshEntityTopology._quadrangle_key(node...)=>identifier
-            for (node,identifier) in zip(quadrangles,faces.quadrangle_identifiers))
-        MeshEntityTopology.MeshFaceTopology(count,triangles,copy(faces.triangle_identifiers),
-            triangle_tags,quadrangles,copy(faces.quadrangle_identifiers),quadrangle_tags,
-            copy(faces.used_tags))
-    end
-    return edge_copy,face_copy
+    count=nnodes(mesh);row(node)=rows[node]
+    moved=(_mesh_topology_with_nodes(edges,row,count),_mesh_topology_with_nodes(faces,row,count))
+    view===nothing || view.mesh!==mesh || (view.catalogs=(edges,faces,moved...))
+    return moved
 end
 
 # Adding independent records must not replace a legacy cell's numerical

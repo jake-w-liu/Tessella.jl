@@ -241,14 +241,19 @@ function _plugin_current_mesh(caller::AbstractString;required::Bool=true)
     return slot,mesh,class
 end
 
+# Returns the view that the plugin made, or else the one it changed. It is 0 for a plugin
+# that makes several views or works on the mesh.
 function _plugin_run(name)
     caller="API.plugin.run"
     pname=_plugin_check_name(name,caller)
     entry=_plugin_entry(pname,caller)
     return lock(STATE_LOCK) do
         spec=_plugin_state_locked(pname)
+        before=Set(SESSION_VIEWS.order)
+        input=haskey(spec.numbers,"View") ? first(_plugin_view_index_tag(spec.numbers["View"])) : nothing
         _plugin_run_fn(pname,entry,spec,caller)
-        return nothing
+        made=[tag for tag in SESSION_VIEWS.order if !(tag in before)]
+        return Int32(length(made)==1 ? only(made) : isempty(made) ? something(input,0) : 0)
     end
 end
 

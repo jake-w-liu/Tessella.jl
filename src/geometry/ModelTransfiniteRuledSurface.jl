@@ -116,6 +116,7 @@ function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;
     length(curves)==4 || return nothing
     gens=m.loops[only(m.surfaces[t])]
     length(gens)==4 && allunique(abs.(gens)) || return nothing
+    geometry=_surface_on_geometry(m,t)
     keys=_model_transfinite_side_keys(m,curves,frame,caller)
     sides=ntuple(4) do side
         signed=keys[side];curve=abs(signed)
@@ -145,6 +146,11 @@ function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;
         all(isfinite,params) || throw(ArgumentError(
             "$caller: ruled Surface[$t] boundary has non-finite Curve parameters"))
         uv=NTuple{2,Float64}[]
+        if geometry!==nothing
+            append!(uv,_geometry_curve_uv(m,curve,raw,caller) for raw in params)
+            signed<0 && reverse!(uv)
+            return uv
+        end
         for raw in params
             p=gens[natural]>0 ? raw : 1.0-raw
             push!(uv,natural==1 ? (p,0.0) : natural==2 ? (1.0,p) :

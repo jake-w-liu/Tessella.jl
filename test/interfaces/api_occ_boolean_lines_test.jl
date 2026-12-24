@@ -23,11 +23,6 @@ function fragment(objects, tools=[])
     out, images = occ.fragment(objects, tools); occ.synchronize()
     return unique(out), images
 end
-function unchanged(message, call)
-    before = deepcopy(A._with_model(m -> m.occ_kernel))
-    @test_throws message call()
-    @test A._with_model(m -> m.occ_kernel) == before
-end
 # The numbers of nodes and of elements of some dimensions are Gmsh's on x86.
 function mesh_counts(dims, expected, slack)
     A.mesh.generate(maximum(dims))
@@ -55,8 +50,7 @@ const SIDES = [3, 3.029193265, 3.001197183, 3.028616796]
     @test value(102) == [0, 0, 1] && value(103) == [0, 0, 0]
     @test bnds(1, (100, 101, 112)) == [[100, 101], [103, 102], [104, 108]]
     @test bnds(2, (1, 6)) == [[-101, 104, 103, -102], [-102, 110, 106, -112]] && bnd(3, 1) == [-1, 2, -3, 4, -5, 6]
-    # Gmsh lists the line's points as embedded as well; here they stay on it
-    @test embedded(3, 1) == C(100) && A.model.get_entities_for_physical_group(1, 2) == [100]
+    @test embedded(3, 1) == [P(100, 101); C(100)] && A.model.get_entities_for_physical_group(1, 2) == [100]
     @test mesh_counts(1:3, [304, 78, 540, 892], [15, 0, 30, 60])
 end
 
@@ -72,8 +66,7 @@ end
     @test tags(0) == 1:15 && tags(1)[end-1:end] == [21, 22] && bnds(1, 21:22) == [[13, 14], [14, 15]] && value(14) == [1, 0.5, 0.5]
     @test C(21) ⊆ embedded(3, 1) && C(22) ⊆ embedded(3, 2) && embedded(2, 2) == P(14)
     @test masses(1:2, 3) ≈ [1, 1] rtol = 1e-12
-    # A rectangle cut by three lines. Where Gmsh starts piece 1's wire, and so
-    # the numbers of its new edges, is not reproduced.
+    # a rectangle cut by three lines
     fresh(); occ.add_rectangle(0, 0, 0, 4, 1)
     for k in 1:3
         occ.add_line(point(k, 0; tag=8 + 2k), point(k, 1; tag=9 + 2k); tag=9 + k)
@@ -82,9 +75,8 @@ end
     @test tags(0) == 1:10
     @test tags(1) == 10:22
     @test masses(1:4, 2) ≈ ones(4) rtol = 1e-12
-    same_loop(a, b) = any(circshift(a, k) == b for k in eachindex(a))
-    @test same_loop(bnd(2, 2), [-10, 17, 11, 16]) && same_loop(bnd(2, 3), [-11, 19, 12, 18])
-    @test bnds(2, (1, 4)) == [[13, 15, 14, 10], [20, 22, 21, -12]]
+    @test bnds(2) == [[13, 15, 10, 14], [-10, 17, 11, 16], [-11, 19, 12, 18], [-12, 22, 21, 20]]
+    @test bnds(1) == [[4, 3], [6, 5], [8, 7], [1, 2], [3, 1], [2, 4], [5, 3], [4, 6], [7, 5], [6, 8], [9, 7], [10, 9], [8, 10]]
     # a radial line across a ring, and a chord of a disk
     fresh(); occ.add_disk(0, 0, 0, 2, 2); occ.add_disk(0, 0, 0, 1, 1); occ.cut(S(1), S(2))
     occ.add_line(point(2, 0; tag=100), point(1, 0; tag=101); tag=100)
@@ -98,7 +90,7 @@ end
 @testset "a second fragment splits an embedded line" begin
     fresh(); occ.add_box(0, 0, 0, 1, 1, 1); c = line((0.5, 0.5, 0.2), (0.5, 0.5, 0.8)); fragment(V(1), C(c))
     a, b = bnd(1, c)
-    @test embedded(3, 1) == C(c)
+    @test embedded(3, 1) == [P(a, b); C(c)]
     p = point(0.5, 0.5, 0.5)
     out, images = fragment(V(1), P(p))
     @test images == [V(1), P(p)] && filter(e -> e[1] == 1, out) == C(26, 27)
@@ -127,23 +119,27 @@ end
     @test bnds(1) == [[100, 101], [100, 102]] && tags(0) == 100:102
 end
 
-@testset "what is refused changes nothing" begin
-    # overlaps are not supported (Gmsh shares the common part), also when a
-    # solid would be split before them
+# Curves that run along one another share the common part, and a closed chain
+# cuts a face.
+@testset "overlapping lines, arcs and chains" begin
     fresh(); occ.add_box(0, 0, 0, 1, 1, 1); occ.add_box(0.5, 0, 0, 1, 1, 1)
     a, b = line((0.15, 0.5, 0.5), (0.75, 0.5, 0.5)), line((0.25, 0.5, 0.5), (0.6, 0.5, 0.5))
-    unchanged("overlapping", () -> occ.fragment(V(1, 2), C(a, b)))
-    a, b = line((0, 0, 5), (1, 0, 5)), line((0.002, 0, 5), (0.004, 0, 5))
-    unchanged("overlapping", () -> occ.fragment(C(a), C(b)))
-    a, b = occ.add_circle(0, 0, 9, 1; angle1=0.0, angle2=1.5), occ.add_circle(0, 0, 9, 1; angle1=1.0, angle2=2.5)
-    unchanged("overlapping", () -> occ.fragment(C(a), C(b)))
+    @test fragment(V(1, 2), C(a, b)) == ([V(1, 2, 3); C(29:32...)], [V(1, 2), V(2, 3), C(29:32...), C(31, 32)])
+    # the wall at x = 0.5 cuts the common part last
+    @test masses(29:32) ≈ [0.1, 0.15, 0.25, 0.1] && bnds(1, 29:32) == [[17, 18], [19, 20], [18, 21], [21, 19]]
+    fresh(); a, b = line((0, 0, 5), (1, 0, 5)), line((0.002, 0, 5), (0.004, 0, 5))
+    @test fragment(C(a), C(b)) == (C(3, 2, 4), [C(3, 2, 4), C(2)]) && bnds(1) == [[2, 3], [1, 2], [3, 4]]
+    fresh(); a, b = occ.add_circle(0, 0, 9, 1; angle1=0.0, angle2=1.5), occ.add_circle(0, 0, 9, 1; angle1=1.0, angle2=2.5)
+    @test fragment(C(a), C(b)) == (C(1:3...), [C(1, 2), C(2, 3)]) && masses(1:3) ≈ [1, 0.5, 1]
     fresh(); f = occ.add_rectangle(0, 0, 0, 1, 1)
     p = [point(x, y) for (x, y) in ((0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8))]
     edges = C([occ.add_line(p[i], p[mod1(i + 1, 4)]) for i in 1:4]...)
-    unchanged("closed chain", () -> occ.fragment(S(f), edges))
-    # Gmsh splits a flat B-spline patch in two
+    @test fragment(S(f), edges) == ([S(1, 2); C(5:8...)], [S(1, 2), C(5), C(6), C(7), C(8)])
+    @test bnds(2) == [[9, 11, 12, 10, -5, -8, -7, -6], [8, 5, 6, 7]] && masses(1:2, 2) ≈ [0.64, 0.36]
+    # a flat B-spline patch
     fresh(); f = patch((i, j) -> 0.0); l = line((1, -1), (1, 4))
-    unchanged("non-planar", () -> occ.fragment(S(f), C(l)))
+    @test fragment(S(f), C(l)) == ([S(1, 2); C(8, 9)], [S(1, 2), C(8, 3, 9)])
+    @test bnds(2) == [[-1, 4, 3, -2], [-3, 7, 6, -5]] && masses(1:2, 2) ≈ [3, 6]
 end
 
 # Piercing points were found on analytic faces only.
@@ -192,7 +188,7 @@ end
     shape == "cylinder" ? occ.add_cylinder(0, 0, 0, 0, 0, 2, 1) : occ.add_sphere(0, 0, 0, 1)
     occ.convert_to_nurbs(V(1)); line((-2, y, z), (2, y, z); tag=100)
     @test fragment(V(1), C(100)) == ([V(1); S(1:faces...); C(4, 5, 6)], [V(1), C(4, 5, 6)])
-    @test embedded(2, 1) == P(4, 5) && embedded(3, 1) == C(5)
+    @test embedded(2, 1) == P(4, 5) && embedded(3, 1) == [P(4, 5); C(5)]
     @test bnds(1, 4:6) == [[bnd(1, 4)[1], 4], [4, 5], [5, bnd(1, 6)[2]]]
     x = sqrt(1 - y^2 - (shape == "sphere") * z^2)
     tol = shape == "sphere" ? 1e-9 : 1e-12

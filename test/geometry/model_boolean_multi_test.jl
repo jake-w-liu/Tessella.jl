@@ -210,13 +210,18 @@ end
     @test out==[10]
     @test sort!(collect(keys(m.volumes)))==[10]
 
-    # operand cap — UInt64 membership masks support at most 62 operands
-    m=GeoModel()
-    for i in 1:63
-        add_box!(m,10.0*i,0,0,1,1,1;tag=i)
+    # more operands than a machine word has bits, apart and in a row
+    for (step,volumes) in ((10.0,70),(1.0,1))
+        m=GeoModel()
+        for i in 1:70
+            add_box!(m,step*i,0,0,1,1,1;tag=i)
+        end
+        boolean_volumes_multi!(m,:union,collect(1:70),Int[];
+                               remove_object=true,remove_tool=true)
+        @test length(m.volumes)==volumes
+        @test (length(m.points),length(m.curves),length(m.surfaces))==
+            volumes.*(8,12,6)
     end
-    @test_throws ArgumentError boolean_volumes_multi!(
-        m,:union,collect(1:63),Int[];remove_object=true,remove_tool=true)
 
     # unsupported operand kind fails explicitly
     m=GeoModel()
@@ -263,17 +268,17 @@ end
     @test sort!(collect(keys(parsed.model.volumes)))==[1,2,3]
     @test parsed.model.physical[(3,51)]==[1,2,3]
 
-    # tagged form with a multi-operand list — single fused piece
+    # tagged form — single fused piece
     parsed=_exec_geo("""
     SetFactory("OpenCASCADE");
     Box(1) = {0,0,0, 1,1,1};
     Box(2) = {0.5,0,0, 1,1,1};
-    BooleanUnion(7) = { Volume{1,2}; Delete; }{ };
+    BooleanUnion(7) = { Volume{1}; Delete; }{ Volume{2}; Delete; };
     """)
     @test sort!(collect(keys(parsed.model.volumes)))==[7]
     @test _xbounds(parsed.model,7)==(0.0,1.5)
 
-    # an empty tool group is legal for fragments/union (union of the objects)
+    # an empty tool group is legal for fragments
     parsed=_exec_geo("""
     SetFactory("OpenCASCADE");
     Box(1) = {0,0,0, 1,1,1};

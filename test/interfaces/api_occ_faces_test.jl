@@ -105,9 +105,13 @@ end
             ("zero width or height", () -> occ.add_rectangle(0, 0, 0, 1, 0)),
             ("must be finite", () -> occ.add_rectangle(0, 0, 0, NaN, 1)),
             ("must be finite", () -> occ.add_rectangle(0, 0, 0, 1, 1; roundedRadius=NaN)),
+            # Gmsh 4.15.2 refuses 0.5 on a side of 1 as well.
+            ("no straight sides", () -> occ.add_rectangle(0, 0, 0, 1, 2; roundedRadius=0.5)),
+            ("no straight sides", () -> occ.add_rectangle(0, 0, 0, -2, 1; roundedRadius=0.6)),
+            ("no straight sides", () -> occ.add_rectangle(0, 0, 0, 1, 2; roundedRadius=1e-8)),
             ("already exists", () -> occ.add_rectangle(0, 0, 0, 1, 1; tag=1)),
             ("unknown", () -> occ.add_surface_filling(99999)),
-            ("at least 3", () -> occ.add_surface_filling(open)),
+            ("Could not create surface", () -> occ.add_surface_filling(open)),
             ("already exists", () -> occ.add_surface_filling(square; tag=1)),
             ("unknown", () -> occ.add_trimmed_surface(99999)),
             ("unknown", () -> occ.add_trimmed_surface(square, 99999)))
@@ -187,6 +191,42 @@ end
     @test value(1, c, 0) ≈ [8, 0, 0] rtol = 1e-12
 end
 
+# Smooth surfaces through a wire of any number of curves, and through points.
+# Areas, middles and node counts are Gmsh 4.15.2's.
+@testset "surface filling by a plate" begin
+    quad() = (p = points(((0, 0, 0), (1, 0, 0), (1, 1, 0.3), (0, 1, 0), (0.5, -0.3, 0.2)));
+        [occ.add_spline(p[[1, 5, 2]]), occ.add_line(p[2], p[3]), occ.add_line(p[3], p[4]), occ.add_line(p[4], p[1])])
+    tri() = (p = points(((0, 0, 0), (1, 0, 0), (0, 1, 0), (0.6, 0.7, 0.4), (-0.2, 0.5, 0.1)));
+        [occ.add_line(p[1], p[2]), occ.add_spline(p[[2, 4, 3]]), occ.add_spline(p[[3, 5, 1]])])
+    penta() = (p = points([(cospi(2i / 5), sinpi(2i / 5), 0.2 * (-1)^i + 0.05i) for i in 0:4]);
+        [occ.add_line(p[i], p[mod1(i + 1, 5)]) for i in 1:5])
+    for (sides, inner, degree, area, nodes) in ((quad, (), 2, 1.2537368, 88), (tri, (), 2, 0.95222, 75),
+            (penta, (), 3, 2.4706374, 0), (quad, ((0.5, 0.4, 0.35),), 3, 1.3952641, 0),
+            (quad, ((0.5, 0.4, 0.35), (0.3, 0.7, -0.1)), 2, 1.4329875, 0))
+        fresh()
+        through = points(inner)
+        s = occ.add_surface_filling(occ.add_curve_loop(sides()); points=through, degree)
+        occ.synchronize()
+        @test A.model.get_type(2, s) == "BSpline surface"
+        @test mass(2, s) ≈ area rtol = 1.2e-4
+        # it holds its border and the points, and follows the direction of the loop
+        @test all(p -> A.model.get_closest_point(2, s, collect(Float64, p))[1] ≈ collect(p), inner) ||
+            maximum(p -> norm(A.model.get_closest_point(2, s, collect(Float64, p))[1] .- p), inner) < 1e-4
+        @test A.model.get_normal(s, [0., 0.])[3] > 0.5
+        nodes == 0 && continue
+        A.option("Mesh.MeshSizeMax", 0.15)
+        A.mesh.generate(2)
+        @test length(A.mesh.get_nodes()[1]) == nodes
+    end
+    fresh()
+    w = occ.add_curve_loop(quad())
+    @test_throws "degree" occ.add_surface_filling(w; degree=1)
+    @test_throws "unknown OCC Point[99]" occ.add_surface_filling(w; points=[99])
+    @test mass(2, occ.add_surface_filling(w; points=[2])) ≈ 1.2525182 rtol = 1e-4    # a corner of the wire
+    p = points(((0, 0, 0), (1, 1, 0.3), (0, 1, 0), (1, 0, 0)))
+    @test_throws "meets itself" occ.add_surface_filling(occ.add_wire([occ.add_line(p[i], p[mod1(i + 1, 4)]) for i in 1:4]))
+end
+
 @testset "surface filling" begin
     fresh()
     flat = occ.add_surface_filling(wire(box_corners(-1, -1, 2)...))
@@ -197,7 +237,8 @@ end
     wall, spline = occ.add_surface_filling(w), occ.add_bspline_filling(w; tag=990)
     @test spline == 990
     @test [mass(2, s) for s in (flat, tilted)] ≈ [4, 4sqrt(2)] atol = 1e-12
-    @test [mass(2, s) for s in (wall, spline)] ≈ [π, π] atol = 1e-8
+    @test mass(2, spline) ≈ π atol = 1e-8
+    @test mass(2, wall) ≈ 4.95275 rtol = 5e-3                  # over the plane of the lines, as in Gmsh
     @test collect(occ.get_bounding_box(2, flat)) ≈ [-1, -1, 0, 1, 1, 0] atol = 1e-9
     @test collect(occ.get_bounding_box(2, wall))[[1, 3, 4, 6]] ≈ [-1, 0, 1, 1] atol = 1e-6
 end

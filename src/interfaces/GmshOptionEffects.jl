@@ -11,8 +11,6 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Geometry.ExactExtrusion"=>"extruded entities follow the extrusion",
     "Geometry.OCCAutoEmbed"=>"internal entities are always embedded",
     "Geometry.OCCAutoFix"=>"new entities are always oriented",
-    "Geometry.OCCBooleanPreserveNumbering"=>"Booleans always keep the tags of unchanged entities",
-    "Geometry.OCCBooleanSimplify"=>"unions are always simplified, other results never",
     "Geometry.OCCBoundsUseStl"=>"bounds come from the exact geometry",
     "Geometry.OCCBrepFormatVersion"=>"there is no BREP or XAO writer",
     "Geometry.OCCExportOnlyVisible"=>"STEP files get all shapes",
@@ -86,7 +84,7 @@ const _SILENT_OPTIONS=Dict{String,Vector{String}}(
         Surfaces Tangents Transform TransformXX TransformXY TransformXZ TransformYX TransformYY
         TransformYZ TransformZX TransformZY TransformZZ VolumeLabels VolumeType Volumes
         OCCBooleanCheckInverted OCCBooleanGlue OCCBooleanNonDestructive OCCDisableStl
-        OCCFastUnbind OCCParallel SnapPoints"""),
+        OCCParallel SnapPoints"""),
     "Mesh"=>split("""
         AngleSmoothNormals Clip ColorCarousel DrawSkinOnly Dual Explode Hexahedra LabelSampling
         LabelType Light LightLines LightTwoSide LineLabels LineWidth Lines NodeLabels NodeSize

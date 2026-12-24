@@ -15,9 +15,9 @@ end
 """
     set_entity_name!(model, dim, tag, name) -> String
 
-Set or replace the name of an existing positive-tag entity. Names need not be
-unique. An empty name removes the current name, and a missing entity is a no-op.
-Return the resulting name.
+Set or replace the name of the entity with a positive tag. Names need not be
+unique. An empty name removes the current name. An entity can be named before it
+is synchronized. Return the resulting name.
 """
 function set_entity_name!(m::GeoModel,dim,tag,name)
     caller="set_entity_name!"
@@ -25,7 +25,6 @@ function set_entity_name!(m::GeoModel,dim,tag,name)
     entity_tag=_model_identity_tag(tag,dimension,caller,"entity tag")
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
-    _model_entity_known(m,dimension,entity_tag) || return ""
     entity_name=String(name)
     key=(dimension,entity_tag)
     if isempty(entity_name)
@@ -39,14 +38,12 @@ end
 """
     model_entity_name(model, dim, tag) -> String
 
-Return the name of an existing positive-tag entity, or an empty string when the
-entity is missing or unnamed.
+Return the name given to a positive tag, or an empty string when it has none.
 """
 function model_entity_name(m::GeoModel,dim,tag)
     caller="model_entity_name"
     dimension=_dimension(dim,caller)
     entity_tag=_model_identity_tag(tag,dimension,caller,"entity tag")
-    _model_entity_known(m,dimension,entity_tag) || return ""
     return get(m.entity_names,(dimension,entity_tag),"")
 end
 
@@ -96,8 +93,6 @@ function _model_identity_names(
     caller::AbstractString)
     result=copy(m.entity_names)
     old_key=(dimension,old_tag);new_key=(dimension,new_tag)
-    haskey(result,new_key) && throw(ArgumentError(
-        "$caller: the target entity name slot $(new_key) is already occupied"))
     if haskey(result,old_key)
         result[new_key]=pop!(result,old_key)
     end
@@ -179,13 +174,39 @@ function _model_identity_periodic(
     return result
 end
 
+# A table of a record by tag, with the tags of `names` renamed.
+function _model_identity_table(table,names)
+    any(tag->haskey(names,tag),keys(table)) || return table
+    result=filter(pair->!haskey(names,first(pair)),table)
+    for (tag,entry) in table
+        haskey(names,tag) && (result[names[tag]]=entry)
+    end
+    return result
+end
+
+# The record of a face or an edge after renaming curves and points: its tables of
+# parameter curves and vertex parameters, also those of the plane that a patch was
+# made from and of the face that a degenerate edge lies on.
+function _model_identity_record(record,curves,points)
+    record isa NamedTuple || return record
+    haskey(record,:pcurves) && (record=merge(record,
+        (pcurves=_model_identity_table(record.pcurves,curves),)))
+    haskey(record,:vertex_uv) && (record=merge(record,
+        (vertex_uv=_model_identity_table(record.vertex_uv,points),)))
+    for name in (:plane_rec,:face)
+        haskey(record,name) && (record=merge(record,NamedTuple{(name,)}(
+            (_model_identity_record(record[name],curves,points),))))
+    end
+    return record
+end
+
 # The records by tag after renaming one curve or point in their tables.
 function _model_identity_records(records,dimension::Int,old_tag::Int,new_tag::Int)
     names=Dict(old_tag=>new_tag);none=Dict{Int,Int}()
     result=copy(records)
     for (tag,record) in records
-        renamed=dimension==0 ? _model_occ_rekey_record(record,none,names) :
-            _model_occ_rekey_record(record,names,none)
+        renamed=dimension==0 ? _model_identity_record(record,none,names) :
+            _model_identity_record(record,names,none)
         renamed===record || (result[tag]=renamed)
     end
     return result
@@ -328,11 +349,6 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
     (haskey(entities,new_entity_tag) ||
      haskey(m.discrete,(dimension,new_entity_tag))) && throw(ArgumentError(
         "$caller: entity ($dimension,$new_entity_tag) already exists"))
-    return _model_move_tag!(m,dimension,old_entity_tag,new_entity_tag,caller)
-end
-
-function _model_move_tag!(m::GeoModel,dimension::Int,old_entity_tag::Int,
-                          new_entity_tag::Int,caller)
     old_is_discrete=haskey(m.discrete,(dimension,old_entity_tag))
 
     entity_names=_model_identity_names(
@@ -361,8 +377,7 @@ function _model_move_tag!(m::GeoModel,dimension::Int,old_entity_tag::Int,
     discrete=_model_identity_discrete(
         m,dimension,old_entity_tag,new_entity_tag)
     next_tag=copy(m.next_tag)
-    _model_occ_provisional(new_entity_tag) ||
-        (next_tag[dimension+1]=max(next_tag[dimension+1],new_entity_tag))
+    next_tag[dimension+1]=max(next_tag[dimension+1],new_entity_tag)
 
     if old_is_discrete
         curve_geometry=dimension==1 ? _model_identity_rekey(

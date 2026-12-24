@@ -504,8 +504,7 @@ function _model_occ_sew_surface_loop!(m::GeoModel,face_ids,allocated,caller)
                     vg=shapes[g].geometry
                     vnew[g]=(take!(),c0)
                     push!(pending,(0,c0,vnew[g][1],_ModelOCCShape(0,
-                        (point=vg.point,
-                         mesh_size=get(vg,:mesh_size,0.0)),UInt64[])))
+                        (point=vg.point,mesh_size=0.0),UInt64[])))
                 end
             end
             for cv in shapes[r].children
