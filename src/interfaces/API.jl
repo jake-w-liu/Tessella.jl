@@ -44,7 +44,7 @@ using ..Recombine: recombine_triangles, _recombine_triangles
 using ..Elements: ElementBlock, msh_family, msh_dimension, msh_spec, NodeParameter, NodeParameterColumn
 using ..Model: GeoModel, add_point!, add_line!, add_curve_loop!, add_plane_surface!
 using ..Mesh3D: _gopt_gamma
-import ..MeshTypes, ..Mesh3D
+import ..MeshTypes, ..Mesh3D, ..Recombine
 using ..Model: add_bezier_surface!, add_bspline_surface!
 using ..Model: add_surface_loop!, add_volume!
 using ..Model: add_box!, add_cylinder!, add_sphere!, add_cone!, boolean_volumes!
@@ -2299,85 +2299,59 @@ function _api_remap_support_entities(class,mesh,primary_map=nothing)
     !edges_unbuilt && isempty(class.edge_entities) && isempty(class.face_entities) &&
         isempty(class.quad_entities) &&
         return class.edge_entities,class.face_entities,class.quad_entities
-    face_keys=Set{NTuple{3,Int32}}()
-    quad_keys=Set{NTuple{4,Int32}}()
-    face_capacity=0;quad_capacity=0
-    for (msh,cells,_) in _cache_native_blocks(mesh)
-        family=msh_family(msh)
-        face_capacity+=length(_api_support_faces(family))*size(cells,2)
-        quad_capacity+=length(_api_support_quads(family))*size(cells,2)
-    end
-    sizehint!(face_keys,face_capacity)
-    sizehint!(quad_keys,quad_capacity)
-    for (msh,cells,_) in _cache_native_blocks(mesh)
-        family=msh_family(msh)
-        for column in axes(cells,2)
-            for (i,j,k) in _api_support_faces(family)
-                push!(face_keys,_api_support_face(cells[i,column],cells[j,column],cells[k,column]))
-            end
-            for (i,j,k,l) in _api_support_quads(family)
-                push!(quad_keys,_api_support_quad(cells[i,column],cells[j,column],cells[k,column],cells[l,column]))
-            end
-        end
-    end
-    faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
-    quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
-    sizehint!(faces,min(length(face_keys),length(class.face_entities)))
-    sizehint!(quads,min(length(quad_keys),length(class.quad_entities)))
     # An edge table not yet built stays unbuilt: its remap runs when it is read.
     edges=edges_unbuilt ?
         _LazySupportTable(_RemapEdgeBuild(class.edge_entities,mesh,primary_map)) :
         _api_remap_edge_supports(class.edge_entities,mesh,primary_map)
-    for (key,owner) in class.face_entities
-        a,b,c=primary_map===nothing ? key :
-            (primary_map[key[1]],primary_map[key[2]],primary_map[key[3]])
-        (a==0 || b==0 || c==0 || a==b || a==c || b==c) && continue
-        mapped=_api_support_face(Int32(a),Int32(b),Int32(c))
-        mapped in face_keys || continue
-        _api_support_insert!(faces,face_conflicts,mapped,owner)
-    end
-    for (key,owner) in class.quad_entities
-        a,b,c,d=primary_map===nothing ? key :
-            (primary_map[key[1]],primary_map[key[2]],primary_map[key[3]],primary_map[key[4]])
-        (a==0 || b==0 || c==0 || d==0) && continue
-        mapped=_api_support_quad(Int32(a),Int32(b),Int32(c),Int32(d))
-        (mapped[1]==mapped[2] || mapped[2]==mapped[3] || mapped[3]==mapped[4]) && continue
-        mapped in quad_keys || continue
-        _api_support_insert!(quads,quad_conflicts,mapped,owner)
-    end
+    faces,face_conflicts=_api_remap_supports(class.face_entities,mesh,primary_map,_api_support_faces,_api_support_face)
+    quads,quad_conflicts=_api_remap_supports(class.quad_entities,mesh,primary_map,_api_support_quads,_api_support_quad)
     _api_check_support_conflicts(Set{NTuple{2,Int32}}(),face_conflicts,quad_conflicts)
     return edges,faces,quads
 end
 
-# The edge part of `_api_remap_support_entities`.
-function _api_remap_edge_supports(table,mesh,primary_map)
-    edge_keys=Set{NTuple{2,Int32}}()
-    edge_capacity=0
-    for (msh,cells,_) in _cache_native_blocks(mesh)
-        edge_capacity+=length(_api_support_edges(msh_family(msh)))*size(cells,2)
+# The supports of `table` on the new rows of their nodes, as far as a cell of the
+# mesh has them. Only cells with all nodes of a side on supports are looked up:
+# those of the boundary, not of the inside.
+function _api_remap_supports(table::Dict{NTuple{N,Int32},Tuple{Int,Int32}},mesh,primary_map,
+                             sides::S,canonical::C) where {N,S,C}
+    moved=Tuple{NTuple{N,Int32},Tuple{Int,Int32}}[];sizehint!(moved,length(table))
+    on_support=falses(nnodes(mesh))
+    for (key,owner) in table
+        rows=primary_map===nothing ? key : map(node->Int32(primary_map[node]),key)
+        any(==(0),rows) && continue
+        side=canonical(rows...)
+        allunique(side) || continue
+        push!(moved,(side,owner))
+        foreach(row->on_support[row]=true,side)
     end
-    sizehint!(edge_keys,edge_capacity)
-    for (msh,cells,_) in _cache_native_blocks(mesh)
-        family=msh_family(msh)
-        for column in axes(cells,2)
-            for (i,j) in _api_support_edges(family)
-                push!(edge_keys,minmax(cells[i+1,column],cells[j+1,column]))
-            end
+    wanted=Set{NTuple{N,Int32}}(first.(moved));present=Set{NTuple{N,Int32}}()
+    if !isempty(wanted)
+        for (msh,cells,_) in _cache_native_blocks(mesh)
+            _api_supports_present!(present,wanted,on_support,cells,sides(msh_family(msh)),canonical)
         end
     end
-    edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    sizehint!(edges,min(length(edge_keys),length(table)))
-    for (key,owner) in table
-        a,b=primary_map===nothing ? key : (primary_map[key[1]],primary_map[key[2]])
-        (a==0 || b==0 || a==b) && continue
-        mapped=minmax(Int32(a),Int32(b))
-        mapped in edge_keys || continue
-        _api_support_insert!(edges,edge_conflicts,mapped,owner)
+    result=Dict{NTuple{N,Int32},Tuple{Int,Int32}}();conflicts=Set{NTuple{N,Int32}}()
+    sizehint!(result,length(present))
+    for (side,owner) in moved
+        side in present && _api_support_insert!(result,conflicts,side,owner)
     end
-    _api_check_support_conflicts(edge_conflicts,(),())
+    return result,conflicts
+end
+function _api_supports_present!(present,wanted,on_support,cells,sides,canonical::C) where {C}
+    for column in axes(cells,2),slots in sides
+        nodes=map(slot->cells[slot,column],slots)
+        all(node->on_support[node],nodes) || continue
+        side=canonical(nodes...)
+        side in wanted && push!(present,side)
+    end
+    return present
+end
+
+# The edge part of `_api_remap_support_entities`.
+function _api_remap_edge_supports(table,mesh,primary_map)
+    edges,conflicts=_api_remap_supports(table isa _LazySupportTable ? _support_table(table) : table,
+        mesh,primary_map,family->map(((i,j),)->(i+1,j+1),_api_support_edges(family)),minmax)
+    _api_check_support_conflicts(conflicts,(),())
     return edges
 end
 
@@ -8500,41 +8474,76 @@ function _remove_constraints(dim_tags=())
     end
 end
 
-# Reverse Cuthill-McKee over the graph of nodes sharing a selected element.
-# Components are processed from the minimum-degree unvisited node and each
-# breadth-first frontier enqueues neighbors in increasing degree order; the
-# reversed traversal assigns the new dense tags.
-function _mesh_rcm_node_order(adjacency)
-    count=length(adjacency)
-    degree=[length(neighbors) for neighbors in adjacency]
-    visited=falses(count)
-    order=Int[]
-    queue=Int[]
-    while length(order)<count
-        root=0
-        best=typemax(Int)
-        for node in 1:count
-            if !visited[node] && degree[node]<best
-                best=degree[node];root=node
-            end
+# Reverse Cuthill-McKee as in Gmsh's meshRenumber.cpp: nodes count in the order
+# in which the elements meet them, each hands on its neighbours by degree, and
+# equal degrees stay as `std::sort` leaves them.
+struct _DegreeNode
+    degree::Int32
+    node::Int32
+end
+Recombine._gmsh_pair_less(a::_DegreeNode,b::_DegreeNode)=a.degree<b.degree
+
+# `visit(add)` calls `add(cells,columns)` for the elements in order. Gives the
+# rows of the nodes met and the new number of each.
+function _mesh_rcmk_numbers(visit,node_count::Int)
+    local_number=zeros(Int32,node_count);met=Int32[];pairs=UInt64[]
+    visit((cells,columns)->_mesh_rcmk_pairs!(local_number,met,pairs,cells,columns))
+    unique!(sort!(pairs))
+    nodes=length(met);start=zeros(Int,nodes+1)
+    neighbours=Vector{_DegreeNode}(undef,length(pairs))
+    foreach(pair->start[Int(pair>>32)+1]+=1,pairs)
+    start[1]=1;cumsum!(start,start)
+    degree(node)=Int32(start[node+1]-start[node])
+    for (position,pair) in enumerate(pairs)
+        node=Int32(pair&0xffffffff);neighbours[position]=_DegreeNode(degree(node),node)
+    end
+    for node in 1:nodes
+        degree(node)>1 && Recombine._gmsh_pair_sort!(@view neighbours[start[node]:start[node+1]-1])
+    end
+    number=zeros(Int,nodes);left=nodes;queue=Int32[];head=1
+    # Every part of the graph starts at its first node of least degree.
+    starts=sort!(collect(Int32,1:nodes);by=degree,alg=Base.Sort.DEFAULT_STABLE);next=1
+    while left>0
+        if head>length(queue)
+            while number[starts[next]]!=0;next+=1;end
+            push!(queue,starts[next])
         end
-        visited[root]=true
-        push!(order,root)
-        empty!(queue);push!(queue,root)
-        head=1
-        while head<=length(queue)
-            node=queue[head];head+=1
-            pending=sort!(Int[neighbor for neighbor in adjacency[node]
-                              if !visited[neighbor]];
-                          by=neighbor->degree[neighbor])
-            for neighbor in pending
-                visited[neighbor]=true
-                push!(order,neighbor)
-                push!(queue,neighbor)
+        node=queue[head];head+=1
+        number[node]==0 || continue
+        number[node]=left;left-=1
+        foreach(position->push!(queue,neighbours[position].node),start[node]:start[node+1]-1)
+    end
+    return met,number
+end
+function _mesh_rcmk_pairs!(local_number,met,pairs,cells,columns)
+    sizehint!(pairs,length(pairs)+length(columns)*size(cells,1)*(size(cells,1)-1);shrink=false)
+    for column in columns
+        for slot in axes(cells,1)
+            node=cells[slot,column]
+            local_number[node]==0 && (push!(met,node);local_number[node]=Int32(length(met)))
+        end
+        for i in axes(cells,1),j in axes(cells,1)
+            i==j || push!(pairs,UInt64(local_number[cells[i,column]])<<32|UInt64(local_number[cells[j,column]]))
+        end
+    end
+    return nothing
+end
+
+function _mesh_rcmk_renumbering(cached,listed)
+    class=_cached_classification_locked(cached)
+    met,number=_mesh_rcmk_numbers(nnodes(cached)) do add
+        if isempty(listed)
+            # All elements but points, entity by entity.
+            catalog,keys=_entity_element_order(cached,class)
+            _entity_order_runs((block,columns)->catalog[block][2]>0 && add(catalog[block][4],columns),keys)
+        else
+            for index in listed,(_,_,offset,cells,_) in _cache_catalog(cached)
+                offset<index<=offset+size(cells,2) && add(cells,index-offset:index-offset)
             end
         end
     end
-    return reverse!(order)
+    tags=_cache_node_tags(_mesh_public_tags(cached),met);order=sortperm(tags)
+    return tags[order],UInt64.(number[order])
 end
 
 function _compute_renumbering(method="RCMK",element_tags=())
@@ -8549,13 +8558,15 @@ function _compute_renumbering(method="RCMK",element_tags=())
     return _joined_mesh_change(caller) do
         cached=_cached_mesh_locked(caller)
         _,_,total=_mesh_element_offsets(cached)
-        selected=Set{Int}()
+        listed=Int[]
         for value in element_tags
             tag=_mesh_public_element_index(cached,value,caller)
             (1<=tag<=total) || throw(ArgumentError(
                 "$caller: unknown element $tag"))
-            push!(selected,tag)
+            push!(listed,tag)
         end
+        method=="RCMK" && return _mesh_rcmk_renumbering(cached,listed)
+        selected=Set{Int}(listed)
         isempty(element_tags) &&
             (selected=Set{Int}(1:total))
         cells=Tuple{Int,Matrix{Int32}}[(offset,cells)
@@ -8595,11 +8606,8 @@ function _compute_renumbering(method="RCMK",element_tags=())
                     end
                 end
             end
-            if method=="RCMK"
-                order=_mesh_rcm_node_order(adjacency)
-            else  # "Metis": native nested dissection on the same node graph
-                order=_mesh_node_nd_order(adjacency)
-            end
+            # "Metis": native nested dissection on the node graph
+            order=_mesh_node_nd_order(adjacency)
         end
         position=Vector{Int}(undef,length(old_tags))
         for (rank,node) in enumerate(order)
