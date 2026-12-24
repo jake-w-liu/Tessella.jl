@@ -12,7 +12,7 @@ The session path (`-refine`, `-reclassify`, `-reparam`, `-part`, `-save`,
 `API.open`/`API.merge` import the files, `API.mesh.generate`/`refine`/
 `classify_surfaces`/`create_geometry`/`partition` perform the batch action, and
 `API.write` exports the current model mesh. Use `-o` or `-format` to select
-the writer. Geometry output supports `.step` and `.stp` for planar solids
+the writer. Geometry output supports `.step`, `.stp`, `.brep` and `.xao`
 and `.geo_unrolled` for the unrolled model script. `-convert` rewrites each listed
 file into its `_new` counterpart: binary MSH 4.1 for mesh inputs (`.msh`
 and the foreign formats the import layer reads), binary `.pos` 1.3 for
@@ -100,7 +100,7 @@ model-dimension simplices around their barycenter (triangles on 2-D models,
 tetrahedra on 3-D models), matching Gmsh 4.15.2. -0 writes the executed
 model's unrolled .geo script to <stem>.geo_unrolled (or -o), matching Gmsh
 4.15.2 — periodic constraints and non-built-in entity kinds are dropped.
-Use -0 -o solid.step for closed, straight-edged planar solids in millimetres.
+Use -0 -o shape.step (.brep, .xao) for the OpenCASCADE shapes of the model.
 -aniso_max sets Mesh.AnisoMax, the largest ratio of the sizes of a face mesh
 under a tensor field; -rand and -smooth_ratio set Mesh.RandomFactor and
 Mesh.SmoothRatio, the growth of the size along a Curve; -clcurviso sets
@@ -236,7 +236,8 @@ const _FORMAT_EXTENSIONS=Dict{String,String}(
     "dat"=>".dat","m"=>".m","wrl"=>".wrl","vrml"=>".wrl",
     "key"=>".key","rad"=>".rad","x3d"=>".x3d","celum"=>".celum",
     "med"=>".med","cgns"=>".cgns","geo_unrolled"=>".geo_unrolled",
-    "step"=>".step","stp"=>".stp","pos"=>".pos","opt"=>".opt")
+    "step"=>".step","stp"=>".stp","brep"=>".brep","xao"=>".xao",
+    "pos"=>".pos","opt"=>".opt")
 
 # Mesh output extensions. Geometry writers have their own dispatch.
 const _MESH_OUTPUT_EXTENSIONS=(".msh",".msh2",".msh22",".msh4",".msh41")
@@ -299,8 +300,6 @@ const _UNIMPLEMENTED_EXTENSIONS=Dict{String,String}(
     ".tikz"=>"TikZ plot output",
     ".ppm"=>"image capture",
     ".yuv"=>"video capture",
-    ".brep"=>"BREP geometry output",
-    ".xao"=>"XAO geometry output",
     ".iges"=>"IGES geometry output",
     ".igs"=>"IGES geometry output",
     ".xmt_txt"=>"Parasolid geometry output")
@@ -315,7 +314,7 @@ function _check_output_format(ext,geometry_only)
     ext in _MESH_OUTPUT_EXTENSIONS || ext in _FOREIGN_OUTPUT_EXTENSIONS ||
         throw(ArgumentError("tessella: unknown output file format '$ext'"))
     geometry_only && throw(ArgumentError(
-        "tessella: -0 requires .geo_unrolled, .step or .stp " *
+        "tessella: -0 requires .geo_unrolled, .step, .stp, .brep or .xao " *
         "(entity-only $ext output is not implemented)"))
     return nothing
 end
@@ -1401,14 +1400,14 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
     # format flag the output name decides.
     effective_format=output_format===nothing ? out_extension : output_format
     geo_unrolled_output=effective_format==".geo_unrolled"
-    step_output=effective_format in StepExport.EXTENSIONS
+    shape_output=effective_format in StepExport.EXTENSIONS
     foreign_output=effective_format!==nothing &&
         effective_format in _FOREIGN_OUTPUT_EXTENSIONS
     session_input=extension!=".geo" && extension in IO._IMPORT_EXTENSIONS
     session=_reuse_session || session_input || length(files)>1 || refine_seen || combine_seen ||
         adapt_seen || barycentric_seen ||
         save_seen || reclassify!==nothing || reparam!==nothing ||
-        part!==nothing || foreign_output || step_output ||
+        part!==nothing || foreign_output || shape_output ||
         (geo_unrolled_output && extension!=".geo") ||
         get(numeric_options,"Mesh.HighOrderOptimize",0.0)!=0.0
     if !session
@@ -1430,7 +1429,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # `-0` writes the model's unrolled `.geo` script — the geometry
             # executes without meshing, and the default destination is the
             # input stem with a `.geo_unrolled` suffix (upstream convention).
-            # STEP requests already selected the API session.
+            # Requests for shapes already selected the API session.
             destination=outfile===nothing ?
                 splitext(first(inputs))[1]*".geo_unrolled" : outfile
             _prepare_cli_outputs(protected_inputs,log_path,nothing,destination)
@@ -2147,7 +2146,7 @@ function _session_main(files,preludes,numeric_options;
     !first_is_geo && !isempty(lines) && throw(ArgumentError(
         "tessella: -setstring/-setlist/-string/-option inject .geo parser " *
         "input and require a .geo input file"))
-    # A STEP format request selects geometry output even without a filename.
+    # A format of shapes selects geometry output even without a filename.
     destination=outfile===nothing ?
         (unroll && !(output_format in StepExport.EXTENSIONS) ?
          splitext(files[1][1])[1]*".geo_unrolled" :
@@ -2277,10 +2276,7 @@ function _session_main(files,preludes,numeric_options;
             _check_output_format(effective_format,unroll)
             if effective_format in StepExport.EXTENSIONS
                 isempty(input_errors) || throw(ArgumentError(join(input_errors,"\n")))
-                lock(API.STATE_LOCK) do
-                    StepExport.write_step(destination,API._model_locked();
-                        header=member->API._session_text_option("Geometry",member))
-                end
+                API._model_export_write(destination;extension=effective_format)
             elseif effective_format==".geo_unrolled"
                 # `FORMAT_GEO` output writes the model script on a `.geo`
                 # input and the discrete-entity record on a mesh input —

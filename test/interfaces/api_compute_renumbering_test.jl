@@ -90,6 +90,22 @@ end
     end
 end
 
+# The numbers of Gmsh 4.15.2, which start at a node of least degree and go on by
+# degree, equal ones in the order in which the elements meet them.
+@testset "RCMK as in Gmsh" begin
+    A.finalize();A.initialize();A.option("General.Terminal",0)
+    try
+        A.model.add_discrete_entity(2,1)
+        tag=[3,14,7,1,10,16,5,12,2,9,15,6,11,4,8,13]     # of the nodes of a 4 by 4 grid, row by row
+        A.mesh.add_nodes(2,1,tag,reduce(vcat,[Float64[k%4,k÷4,0] for k in 0:15]))
+        A.mesh.add_elements_by_type(1,2,Int[],reduce(vcat,[(q=tag[[k,k+1,k+4,k+5]];q[[1,2,4,1,4,3]]) for k in 1:11 if k%4!=0]))
+        @test A.mesh.compute_renumbering("RCMK")==(1:16,[16,3,10,2,12,11,15,4,5,6,1,14,7,13,8,9])
+        @test A.mesh.compute_renumbering("RCMK",[7,2,3])==([3,5,7,9,10,14,16],[4,1,2,7,6,3,5])
+    finally
+        A.finalize()
+    end
+end
+
 @testset "renumber_nodes applies a computed permutation" begin
     A.finalize();A.initialize();A.model.add("renumber apply")
     A.option("General.Terminal",0);A.option("Mesh.Renumber",0)

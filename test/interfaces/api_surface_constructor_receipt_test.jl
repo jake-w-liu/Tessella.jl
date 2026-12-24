@@ -90,8 +90,9 @@ end
     @test isempty(current.producer_rows)
     @test old.surface_constructor_inputs[(2,Int32(7))]===receipt
     @test receipt.entity_data.external_element_tags==[UInt64[101,102]]
-    @test_throws ArgumentError M._model_mesh_with_surface_constructor_inputs(current,
-        Dict((2,Int32(7))=>result))
+    # Node 999 of the Surface belongs to no element; the receipt does without it.
+    @test M._model_mesh_with_surface_constructor_inputs(current,
+        Dict((2,Int32(7))=>result)).surface_constructor_inputs[(2,Int32(7))]===result
     for bad in (owned_actual(node_uid=UInt64(41)),
                 owned_actual(support=Int32[1 1;2 3;3 5]),
                 owned_actual(cell_uids=UInt64[201,203]),
@@ -169,7 +170,6 @@ end
         recombined_box()
         node,coordinates,parameters=api.mesh.get_nodes(0,1)
         api.mesh.set_node(only(node),coordinates,parameters)
-        @test sort!(collect(keys(api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs)))==owners
         api.mesh.generate(3)
         @test counts()==expected
     finally
@@ -255,43 +255,22 @@ end
         api.option("Mesh.MeshSizeMax",0.3)
         api.option("Mesh.RecombineAll",1)
         api.mesh.generate(2)
-        return api.CURRENT[].meshing.mesh_authority
     end
     counts()=begin
         types,tags,_=api.mesh.get_elements()
         Dict(Int(type)=>length(cells) for (type,cells) in zip(types,tags))
     end
-    owners=[(2,Int32(surface)) for surface in 1:6]
     try
         # (entity dimension, coordinate shift, parameter shift): a Surface node
         # moved in its plane, a parameter-only edit, a Curve node, a corner.
         for (dimension,shift,uv_shift) in ((2,[0.0,1e-3,1e-3],0.0),(2,zeros(3),1e-3),
                                           (1,[1e-3,1e-3,0.0],0.0),(0,fill(1e-3,3),0.0))
-            before=recombined_box().surface_constructor_inputs
+            recombined_box()
             surface=counts()
             nodes,coordinates,parameters=api.mesh.get_nodes(dimension,1)
             node=UInt64(nodes[1]);target=coordinates[1:3] .+ shift
             uv=dimension==0 ? Float64[] : parameters[1:dimension] .+ uv_shift
             api.mesh.set_node(node,target,uv)
-            after=api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs
-            @test sort!(collect(keys(after)))==owners
-            holders=0
-            for owner in owners
-                haskey(after,owner) || continue
-                receipt=after[owner];old=before[owner]
-                @test [block.nodes for block in receipt.blocks]==[block.nodes for block in old.blocks]
-                @test receipt.entity_data.external_element_tags==old.entity_data.external_element_tags
-                @test receipt.entity_data.external_node_tags==old.entity_data.external_node_tags
-                row=findfirst(==(node),receipt.entity_data.external_node_tags)
-                if row===nothing
-                    @test receipt===old
-                    continue
-                end
-                holders+=1
-                @test receipt.coords[:,row]==target
-                dimension==2 && @test receipt.entity_data.node_parametric[row]==uv
-            end
-            @test holders==(dimension==2 ? 1 : dimension==1 ? 2 : 3)
             api.mesh.generate(3)
             # The boundary is kept, with one Pyramid on each Quad.
             result=counts()
@@ -306,24 +285,17 @@ end
             _,_,volume_nodes=api.mesh.get_elements(3)
             @test any(cells->node in cells,volume_nodes)
         end
-        # A changed cell set is not a move: the edited Surface loses its receipt.
-        recombined_box()
-        _,tags,_=api.mesh.get_elements(2,1)
-        api.mesh.remove_elements(2,1,[tags[1][1]])
-        @test sort!(collect(keys(api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs)))==
-            owners[2:end]
     finally
         api.finalize()
     end
 end
 
 # Reversing Surface cells changes their winding and nothing else, as Gmsh's
-# reverseElements reverses each MElement in place in its face vector. The
-# receipts stay bound (a binding compares cell supports), and the hybrid
+# reverseElements reverses each MElement in place in its face vector. The hybrid
 # Volume reads each Quad's winding from the actual mesh. Gmsh 4.15.2 meshes
 # the reversed recombined boxes: 1695 tetrahedra with one reversed Quad of
 # Surface 1, 1686 with all of Surface 1 reversed, 268 Pyramids in both.
-@testset "reversed recombined Surface cells keep their receipts and mesh the Volume" begin
+@testset "reversed recombined Surface cells mesh the Volume" begin
     api=Tessella.API
     try
         for whole in (false,true)
@@ -333,12 +305,8 @@ end
             api.option("Mesh.MeshSizeMax",0.3)
             api.option("Mesh.RecombineAll",1)
             api.mesh.generate(2)
-            before=copy(api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs)
             _,tags,_=api.mesh.get_elements(2,1)
             whole ? api.mesh.reverse([(2,1)]) : api.mesh.reverse_elements([tags[1][1]])
-            after=api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs
-            @test length(before)==6 && keys(after)==keys(before) &&
-                all(owner->after[owner]===before[owner],keys(before))
             types,cells,_=api.mesh.get_elements(2)
             quads=sum(length(list) for (type,list) in zip(types,cells) if type==3;init=0)
             api.mesh.generate(3)

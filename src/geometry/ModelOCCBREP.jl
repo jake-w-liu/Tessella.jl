@@ -293,7 +293,7 @@ function _occ_brep_parse(source::String,caller)
         uv=_occ_brep_flag!(c); normals=c.version==3 ? _occ_brep_flag!(c) : false
         _occ_brep_number!(c)
         for _ in 1:n; _occ_brep_point!(c); end
-        uv && c.version>=2 && foreach(_->_occ_brep_point!(c,2),1:n)
+        uv && foreach(_->_occ_brep_point!(c,2),1:n)
         for _ in 1:nt,_ in 1:3
             node=_occ_brep_number!(c,Int)
             1<=node<=n || throw(ArgumentError("$caller: invalid BREP triangle node"))
@@ -335,7 +335,7 @@ function _occ_brep_parse(source::String,caller)
                     representation==3 && _occ_brep_token!(c)
                     surface=_occ_brep_number!(c,Int); location=_occ_brep_number!(c,Int)
                     lo=_occ_brep_number!(c); hi=_occ_brep_number!(c)
-                    c.version>=2 && _occ_brep_point!(c,4)
+                    c.version==2 && _occ_brep_point!(c,4)     # its ends on the surface
                     push!(representations,(kind=representation,curve=curve,
                         curve2=curve2,surface=surface,location=location,lo=lo,hi=hi))
                 elseif representation==4
@@ -497,6 +497,10 @@ function _occ_brep_pcurve_map(pc,alpha,beta,scale,shift)
         o,d=pc.lin2d
         return (lin2d=(ntuple(i->scale[i]*(o[i]+beta*d[i])+shift[i],2),
                        ntuple(i->scale[i]*alpha*d[i],2)),)
+    elseif keys(pc)==(:spl2d,) && alpha>0
+        knots,degree,poles=pc.spl2d
+        return (spl2d=((knots.-beta)./alpha,degree,
+            [ntuple(i->scale[i]*p[i]+shift[i],2) for p in poles]),)
     end
     return (brep_map2d=(pc,alpha,beta,scale,shift),)
 end
@@ -741,6 +745,7 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
     # Bound expanded work/output independently of recursion depth and avoid
     # merging distinct source instances to enforce the bound.
     remaining=Ref(capacity)
+    loose=Ref(false);held=UInt64[]      # shapes without a tag yet
     consume()=begin
         remaining[]>0 || throw(ArgumentError(
             "$caller: expanded BREP topology exceeds import capacity ($capacity occurrences)"))
@@ -755,11 +760,47 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
     end
     placed(key,index)=matrix_of(located(key,index))
     function bind(d,geometry,children)
-        tag=_model_occ_next_tag(kernel,d,-1,caller)
         id=only(_model_occ_reserve_shapes(kernel,1,caller))
-        _model_occ_bind_shape!(kernel,d,tag,id,_ModelOCCShape(d,geometry,children))
+        shape=_ModelOCCShape(d,geometry,children)
+        if loose[]
+            kernel.shapes[id]=shape;push!(held,id)
+        else
+            _model_occ_bind_shape!(kernel,d,_model_occ_next_tag(kernel,d,-1,caller),id,shape)
+        end
         kernel.next_shape=id+UInt64(1)
         return id
+    end
+    # Give a shape that was met inside another one its tag, after its parts.
+    function tagged(id)
+        haskey(kernel.shape_tags,id) && return id
+        shape=kernel.shapes[id];foreach(tagged,shape.children)
+        _model_occ_bind_shape!(kernel,shape.dimension,
+            _model_occ_next_tag(kernel,shape.dimension,-1,caller),id,shape)
+        return id
+    end
+    # The wires of a face, or the shells of a solid, that bound it, and the shapes
+    # of the parts inside: internal edges of its wires (faces of its shells) and
+    # parts that it holds itself.
+    # Gmsh tags the latter only once all others have their tags.
+    function split_inner(shape,location_key,depth,holder,single,message;turned=false)
+        bounds=UInt64[];inner=UInt64[]
+        for ref in shape.children
+            part=parsed.shapes[ref.shape];at=located(location_key,ref.location)
+            if part.kind in single
+                before=loose[];loose[]=true
+                push!(inner,realize(ref.shape,matrix_of(at),at,false,depth+1))
+                loose[]=before
+                continue
+            end
+            part.kind==holder || throw(ArgumentError("$caller: BREP $message"))
+            any(sub->sub.orientation in ('+','-'),part.children) && push!(bounds,
+                realize(ref.shape,matrix_of(at),at,xor(ref.orientation=='-',turned),depth+1))
+            for sub in part.children
+                sub.orientation=='i' && push!(inner,realize(sub.shape,placed(at,sub.location),
+                    located(at,sub.location),false,depth+2))
+            end
+        end
+        return bounds,inner
     end
     function realize(index,matrix,location_key=(),reversed=false,depth=0)
         depth<256 || throw(ArgumentError("$caller: BREP topology nesting exceeds 256"))
@@ -768,7 +809,7 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
         # and shells store oriented use lists themselves.
         oriented=shape.kind in ("Wi","Sh") && reversed
         key=(index,location_key,oriented)
-        haskey(cache,key) && return cache[key]
+        haskey(cache,key) && return loose[] ? cache[key] : tagged(cache[key])
         consume()
         child(ref)=realize(ref.shape,placed(location_key,ref.location),
             located(location_key,ref.location),ref.orientation=='-',depth+1)
@@ -828,15 +869,14 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
             for ref in shape.children
                 parsed.shapes[ref.shape].kind=="Ed" || throw(ArgumentError(
                     "$caller: BREP wire child is not an edge"))
-                push!(uses,(child(ref),ref.orientation=='-'))
+                ref.orientation in ('+','-') && push!(uses,(child(ref),ref.orientation=='-'))
             end
             uses=_occ_brep_chain_uses(kernel,uses,caller)
             oriented && (uses=[(eid,!rev) for (eid,rev) in reverse(uses)])
             bind(-1,(uses=uses,),UInt64[first(use) for use in uses])
         elseif shape.kind=="Fa"
-            wire_ids=UInt64[child(ref) for ref in shape.children]
-            all(id->kernel.shapes[id].dimension==-1,wire_ids) || throw(ArgumentError(
-                "$caller: BREP face child is not a wire"))
+            # A curve inside the face is an internal edge of some wire.
+            wire_ids,inner=split_inner(shape,location_key,depth,"Wi",("Ve",),"face child is not a wire")
             surface=_occ_brep_lookup(parsed.surfaces,data.surface,caller,"surface")
             pcurves=Dict{Int,NamedTuple}(); ranges=Dict{Int,Tuple{Float64,Float64}}()
             for wid in wire_ids,(eid,rev) in kernel.shapes[wid].geometry.uses
@@ -939,7 +979,8 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
                 bounds[1][1]<=canonical[1][1]+1e-9 && bounds[2][1]>=canonical[2][1]-1e-9
             full_v=vperiod>0 ? bounds[2][2]-bounds[1][2]>=vperiod-1e-9 :
                 bounds[1][2]<=canonical[1][2]+1e-9 && bounds[2][2]>=canonical[2][2]-1e-9
-            trimmed=length(wire_ids)>1 || !(full_u && full_v)
+            trimmed=length(wire_ids)>1 || !(full_u && full_v) ||
+                !_occ_traces_on_box(actual_pc,ranges,bounds...)
             geometry=merge(geometry,(trimmed=trimmed,))
             # OCCFace reports the box of a face's pcurves
             # (ShapeAnalysis::GetFaceUVBounds) as its parameter bounds and
@@ -967,10 +1008,12 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
                 end
             end
             _model_nurbs_surface(geometry) && (geometry=merge(geometry,(vertex_uv=vuv,)))
-            bind(2,(kind=geometry.occ,geometry=geometry),wire_ids)
+            bind(2,(kind=geometry.occ,geometry=geometry,
+                (isempty(inner) ? (;) : (internal=inner,))...),wire_ids)
         elseif shape.kind=="Sh"
             uses=Tuple{UInt64,Bool}[]
             for ref in shape.children
+                ref.orientation in ('+','-') || continue
                 use_reversed=xor(ref.orientation=='-',oriented)
                 fid=realize(ref.shape,placed(location_key,ref.location),
                     located(location_key,ref.location),use_reversed,depth+1)
@@ -980,15 +1023,27 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
             end
             bind(-2,(uses=uses,),UInt64[first(use) for use in uses])
         elseif shape.kind=="So"
-            children=UInt64[realize(ref.shape,placed(location_key,ref.location),
-                located(location_key,ref.location),xor(ref.orientation=='-',reversed),
-                depth+1) for ref in shape.children]
-            all(id->kernel.shapes[id].dimension==-2,children) || throw(ArgumentError(
-                "$caller: BREP solid child is not a shell"))
-            bind(3,(kind=:solid,),children)
+            children,inner=split_inner(shape,location_key,depth,"Sh",("Ed","Ve"),
+                "solid child is not a shell";turned=reversed)
+            bind(3,(kind=:solid,(isempty(inner) ? (;) : (internal=inner,))...),children)
         else
             throw(ArgumentError("$caller: internal BREP compound was realized as an entity"))
         end
+        # Gmsh numbers the parts of a copy in the order of the file, which need not
+        # be that of the chained wires, nor from the start of an edge to its end.
+        order=if shape.kind=="Fa"
+            unique!(UInt64[cache[(sub.shape,located(located(location_key,ref.location),sub.location),false)]
+                for ref in shape.children if parsed.shapes[ref.shape].kind=="Wi"
+                for sub in parsed.shapes[ref.shape].children if sub.orientation in ('+','-')])
+        elseif shape.kind=="Ed"
+            UInt64[cache[(ref.shape,located(location_key,ref.location),false)]
+                for ref in shape.children if ref.orientation in ('+','-')]
+        else
+            UInt64[]
+        end
+        stored=shape.kind=="Fa" ? unique!(UInt64[first(use) for wire in kernel.shapes[id].children
+            for use in kernel.shapes[wire].geometry.uses]) : kernel.shapes[id].children
+        isempty(order) || order==stored || (kernel.explorer[id]=order)
         sources[id]=(index,matrix,location_key)
         cache[key]=id
         return id
@@ -1027,6 +1082,12 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
         end
     end
     visit(parsed.root,identity)
+    # Curves and points that a face or a solid holds itself get their tags last, and
+    # only in `synchronize` if nothing but the highest dimension was asked for.
+    if topology_receipt!==nothing || !highest_dim_only
+        foreach(dimension->foreach(id->kernel.shapes[id].dimension==dimension && tagged(id),held),(1,0))
+    end
+    kernel.parts_left|=any(id->!haskey(kernel.shape_tags,id),held)
     isempty(roots) && throw(ArgumentError("$caller: BREP has no transferable native geometry"))
     if !highest_dim_only
         counts=Dict{UInt64,Int}()
@@ -1051,7 +1112,20 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
             returned_count+=root_count
         end
     end
-    result=_occ_import_results(scratch,roots,highest_dim_only,caller)
+    result=if highest_dim_only
+        _occ_import_results(scratch,roots,true,caller)
+    else
+        # Every shape as often as it occurs, volumes first.
+        tiers=ntuple(_->Tuple{Int,Int}[],4)
+        function list(ref,location_key=())
+            location_key=located(location_key,ref.location);shape=parsed.shapes[ref.shape]
+            dimension=get(leaf_dimension,shape.kind,-1)
+            dimension<0 || push!(tiers[dimension+1],kernel.shape_tags[cache[(ref.shape,location_key,false)]])
+            foreach(sub->list(sub,location_key),shape.children)
+        end
+        list(parsed.root)
+        reduce(vcat,reverse(tiers))
+    end
     references=Dict{Int,Tuple{Int,Int}}()
     if topology_receipt!==nothing
         # XAO uses TopExp_MapShapes indices: first-visit preorder over all
@@ -1119,3 +1193,4 @@ include("ModelOCCBREPTrace.jl")
 include("ModelOCCBREPNatural.jl")
 include("ModelOCCBREPEdge.jl")
 include("ModelOCCBREPHyperbola.jl")
+include("ModelOCCBREPWrite.jl")

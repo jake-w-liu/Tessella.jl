@@ -1165,6 +1165,86 @@ end
     end
 end
 
+# An edit of one quadrangle of Surface 1, and the Volume meshed right after it. The numbers
+# of tetrahedra and pyramids are Gmsh 4.15.2's.
+@testset "generate(3) after an edit: $edit" for (edit, cells) in (:reversed => (1695, 268),
+        :replaced => (1695, 268), :spare_node => (1695, 268), :removed => (0, 0))
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        mesh = gmsh.model.mesh
+        gmsh.model.occ.addBox(0,0,0,1,1,1);gmsh.model.occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax",0.3);gmsh.option.setNumber("Mesh.RecombineAll",1)
+        mesh.generate(2)
+        _,((tag,_),),((a,b,c,d),) = mesh.getElements(2,1)
+        edit === :reversed && mesh.reverseElements([tag])
+        edit === :spare_node && mesh.addNodes(2,1,[9001],[0,0.2,0.2],[0.2,0.2])
+        edit in (:removed,:replaced) && mesh.removeElements(2,1,[tag])
+        edit === :replaced && mesh.addElementsByType(1,3,[tag],[a,b,c,d])
+        gmsh.logger.start();mesh.generate(3)
+        @test any(contains("No elements in volume 1"),gmsh.logger.get()) == (edit === :removed)
+        gmsh.logger.stop()
+        counts = [length(mesh.getElementsByType(type)[1]) for type in (4,7)]
+        if edit === :removed || Sys.iswindows() && Sys.ARCH === :x86_64
+            @test counts == collect(cells)
+        else
+            @test counts[2] == cells[2] && counts[1] > 0
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Queries by element type list the elements of one entity after the other, also those
+# that were added last.
+@testset "order of the elements of a type after a change" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        mesh = gmsh.model.mesh
+        gmsh.model.occ.addBox(0,0,0,1,1,1);gmsh.model.occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax",1);mesh.generate(2)
+        _,(tags,),(nodes,) = mesh.getElements(2,1)
+        mesh.removeElements(2,1,tags[1:1]);mesh.addElementsByType(1,2,tags[1:1],nodes[1:3])
+        mesh.addNodes(2,1,[9001],[0,0.2,0.2],[0.2,0.2])
+        all_tags,all_nodes = mesh.getElementsByType(2)
+        @test all_tags[length(tags)] == tags[1] && all_tags == only(mesh.getElements(2)[2])
+        corners = reshape(all_nodes,3,:)
+        @test mesh.getElementEdgeNodes(2) == vec(corners[[1,2,2,3,3,1],:])
+        @test mesh.getElementFaceNodes(2,3) == all_nodes
+        node_tags,places,_ = mesh.getNodes()
+        @test findfirst(==(9001),node_tags) == length(mesh.getNodes(0)[1]) + length(mesh.getNodes(1)[1]) + length(mesh.getNodes(2,1)[1])
+        @test mesh.getNodes(2)[1] == node_tags[end-length(mesh.getNodes(2)[1])+1:end]
+        place = Dict(zip(node_tags,eachcol(reshape(places,3,:))))
+        centres = reduce(vcat,[sum(place[n] for n in column) ./ 3 for column in eachcol(corners)])
+        @test mesh.getBarycenters(2,-1,false,true) ≈ centres && mesh.getJacobians(2,[1/3,1/3,0])[3] ≈ centres
+        by_type = mesh.getNodesByElementType(2)
+        @test by_type[1] == all_nodes && reshape(by_type[2],3,:) == reduce(hcat,[place[n] for n in all_nodes])
+        for task in 0:2     # tasks take parts of the same list
+            @test mesh.getElementsByType(2,-1,task,3)[1] == all_tags[task*length(all_tags)÷3+1:(task+1)*length(all_tags)÷3]
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Each Surface has elements of its own, also on the same three nodes of the boundary.
+@testset "two Surfaces with one boundary, recombined $quads" for (quads, elements, nodes) in ((false,14,16),(true,6,14))
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0);gmsh.option.setNumber("Mesh.RecombineAll", Int(quads))
+        geo = gmsh.model.geo;mesh = gmsh.model.mesh
+        p = [geo.addPoint(x,y,0,0.5) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+        geo.addCurveLoop([geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4],1)
+        geo.addPlaneSurface([1],1);geo.addPlaneSurface([1],2);geo.synchronize()
+        mesh.generate(2)
+        @test [sum(length,mesh.getElements(2,s)[2]) for s in 1:2] == [elements,elements]
+        @test length(mesh.getNodes()[1]) == nodes
+    finally
+        gmsh.finalize()
+    end
+end
+
 # Unknown views and types of data are refused, as in Gmsh.
 @testset "views that do not exist and unknown types of data" begin
     gmsh.initialize()

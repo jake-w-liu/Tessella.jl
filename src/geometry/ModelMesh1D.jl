@@ -636,13 +636,28 @@ function _model_curve_param_bounds(m::GeoModel,curve::Integer,
     return Float64(lo[1]),Float64(hi[1])
 end
 
+# The sizes along a curve: those set for it or, with
+# `Mesh.MeshSizeFromParametricPoints`, those of its control points, which lie at
+# equal steps of the parameter (gmshEdge.cpp, `setMeshSizeFromCurvePoints`).
+function _model_curve_parametric_sizes(m::GeoModel,curve::Integer)
+    entries=get(m.meshing.size_at_params,(1,curve),nothing)
+    (entries!==nothing || !m.meshing.rules.control_point_sizes) && return entries
+    _curve_type(m,Int(curve)) in (:line,:polyline,:spline,:bspline,:nurbs,:bezier) || return nothing
+    occ=get(m.curve_geometry,curve,nothing)
+    occ!==nothing && hasproperty(occ,:occ) && return nothing
+    points=get(m.curve_control_points,curve,nothing)
+    points===nothing && (points=collect(_model_curve_ends(m,Int(curve))))
+    n=length(points)
+    return [([(i-1)/(n-1)],_model_vertex_lc(m,p)) for (i,p) in enumerate(points)]
+end
+
 # `prescribedMeshSizeAtParam`: linear interpolation over the sorted stored
 # (u, lc) pairs; clamps to the first entry below the range and linearly
 # extrapolates past the last like upstream. The API stores normalized [0,1]
 # positions, so the native `u` is mapped into the same frame first.
 function _model_curve_l5(m::GeoModel,curve::Integer,u::Float64,
                         caller::AbstractString)
-    entries=get(m.meshing.size_at_params,(1,curve),nothing)
+    entries=_model_curve_parametric_sizes(m,curve)
     (entries===nothing || isempty(entries)) && return GMSH_MAX_SIZE
     pairs=sort!(Tuple{Float64,Float64}[(u,lc) for (plist,lc) in entries
                                        for u in plist]; by=first)
@@ -751,7 +766,7 @@ end
 
 function _model_curve_size_context(m::GeoModel,curve::Integer)
     a,b=_model_curve_ends(m,Int(curve))
-    entries=get(m.meshing.size_at_params,(1,curve),nothing)
+    entries=_model_curve_parametric_sizes(m,curve)
     return _ModelCurveSizeContext(_model_vertex_lc(m,a),_model_vertex_lc(m,b),
         entries!==nothing && !isempty(entries),_ModelFieldQuery())
 end

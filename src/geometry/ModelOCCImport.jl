@@ -393,6 +393,59 @@ function _occ_import_check_chain(kernel,uses,caller)
     return nothing
 end
 
+# Whether every trace of a face runs along a side of the box from `lo` to `hi`.
+# Only then the face has the whole box: a disk inside it touches all sides too.
+function _occ_traces_on_box(pcurves,ranges,lo,hi)
+    on(pc,(t0,t1))=any(((1,lo[1]),(1,hi[1]),(2,lo[2]),(2,hi[2]))) do (axis,side)
+        near=1e-9*max(hi[axis]-lo[axis],abs(side))
+        all(i->abs(_occ_pcurve_d0(pc,t0+(t1-t0)*i/8)[axis]-side)<=near,0:8)
+    end
+    return all(((tag,entry),)->all(pc->pc===nothing || on(pc,ranges[abs(tag)]),(entry.fwd,entry.rev)),pcurves)
+end
+
+# On which side of its range of v a sphere or a cone runs together in the point
+# `P`: -1 at the lower end, 1 at the upper end, 0 when it does not.
+function _occ_pole_side(face_g,P)
+    get(face_g,:occ,nothing) in (:sphere,:cone) || return 0
+    rel=P.-face_g.center;h=_dot3(rel,face_g.axis)
+    size=face_g.occ===:sphere ? face_g.radius : max(face_g.r1,face_g.r2)
+    hypot(_dot3(rel,face_g.X),_dot3(rel,face_g.Y))<=1e-7size || return 0
+    face_g.occ===:sphere && return h<0 ? -1 : 1
+    return face_g.r1<=1e-7size ? -1 : face_g.r2<=1e-7size ? 1 : 0
+end
+# The angle at which an edge leaves a pole at its parameter `t`, in the
+# direction of its parameter or, with `away=-1.0`, against it.
+function _occ_pole_angle(face_g,edge,t,away)
+    direction=away.*_occ_brep_edge_d2(edge,t)[2]
+    return atan(_dot3(direction,face_g.Y),_dot3(direction,face_g.X))
+end
+
+# STEP leaves out the edge into which the parameters of a surface stretch a pole.
+# This puts one between the edges that meet there, and notes the side of the pole.
+function _occ_import_pole_edges!(m,kernel,face_g,uses,sides,caller)
+    get(face_g,:occ,nothing) in (:sphere,:cone) || return uses
+    out=Tuple{UInt64,Bool}[]
+    for (i,(eid,rev)) in enumerate(uses)
+        push!(out,(eid,rev))
+        next,turned=uses[mod1(i+1,length(uses))]
+        g,h=(kernel.shapes[id].geometry.geometry for id in (eid,next))
+        (g.occ===:degenerate || h.occ===:degenerate) && continue
+        vertex=kernel.shapes[eid].children[rev ? 1 : 2]
+        side=_occ_pole_side(face_g,_occ_import_vertex_pos(kernel,vertex))
+        side==0 && continue
+        came=_occ_pole_angle(face_g,g,rev ? g.t0 : g.t1,rev ? 1.0 : -1.0)
+        goes=_occ_pole_angle(face_g,h,turned ? h.t1 : h.t0,turned ? -1.0 : 1.0)
+        next==eid || abs(rem2pi(goes-came,RoundNearest))>1e-9 || continue
+        tag=_model_occ_next_tag(kernel,1,-1,caller)
+        id=only(_model_occ_reserve_shapes(kernel,1,caller))
+        _model_occ_bind_shape!(kernel,1,tag,id,_ModelOCCShape(1,(kind=:degenerate,
+            geometry=(occ=:degenerate,t0=0.0,t1=_OCC_TWO_PI)),UInt64[vertex,vertex]))
+        kernel.next_shape=id+UInt64(1)
+        push!(out,(id,false));sides[id]=side
+    end
+    return out
+end
+
 # Shift a pcurve record by (du,dv) — the seam-side copies of an edge
 # used twice on a periodic face are the same trace translated by one
 # period.
@@ -702,6 +755,8 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         base_g=merge(base_g,(uvb=([umin-pad,vmin-pad],
                                   [umax+pad,vmax+pad]),))
     end
+    poles=Dict{UInt64,Int}()
+    wire_uses=[_occ_import_pole_edges!(m,kernel,base_g,uses,poles,caller) for uses in wire_uses]
     # pcurves — each non-degenerate edge projects once (canonical uv);
     # the chain pass then shifts every use's copy into the wire's
     # unwrapped window, and degenerate edges become straight connectors.
@@ -784,8 +839,18 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
                         pc0,eg.t0,eg.t1,caller))
                     s0=rev ? _occ_pcurve_d0(pc0,eg.t1) :
                         _occ_pcurve_d0(pc0,eg.t0)
-                    du=period_u>0.0 && uprev!==nothing ?
-                        period_u*round((uprev[1]-s0[1])/period_u) : 0.0
+                    side=isempty(pending) ? 0 : get(poles,uses[pending[end]][1],0)
+                    du=if period_u>0.0 && uprev!==nothing && side!=0
+                        # Along a pole the wire turns so that the face stays on
+                        # its left, by a whole turn if it goes back on the seam.
+                        turn=(side<0)==sense ? 1.0 : -1.0
+                        angle=mod(turn*(s0[1]-uprev[1]),period_u)
+                        uprev[1]+turn*(angle<1e-9 ? period_u : angle)-s0[1]
+                    elseif period_u>0.0 && uprev!==nothing
+                        period_u*round((uprev[1]-s0[1])/period_u)
+                    else
+                        0.0
+                    end
                     dv=period_v>0.0 && uprev!==nothing ?
                         period_v*round((uprev[2]-s0[2])/period_v) : 0.0
                     _occ_import_pc_shift(pc0,du,dv)
@@ -1018,7 +1083,8 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         if !covers && period_u>0.0 && umax-umin>=period_u-1e-9
             covers=vmin<=lo_b[2]+1e-9 && vmax>=hi_b[2]-1e-9
         end
-        trimmed=length(wire_uses)>1 || !covers
+        trimmed=length(wire_uses)>1 || !covers ||
+            !_occ_traces_on_box(pcurves,trange,(umin,vmin),(umax,vmax))
         trimmed && (extra=merge(extra,(trimmed=true,)))
         # OCCFace reports the box of a face's pcurves (ShapeAnalysis::
         # GetFaceUVBounds) as its parameter bounds and projects onto it: a
@@ -1683,7 +1749,7 @@ function _occ_import_results(m,roots,highest_dim_only,caller)
         id=pop!(stack)
         shape=kernel.shapes[id]
         shape.dimension>=0 && push!(tiers[shape.dimension+1],kernel.shape_tags[id])
-        append!(stack,Iterators.reverse(shape.children))
+        append!(stack,reverse!(collect(_model_occ_parts(shape))))
     end
     return reduce(vcat,reverse(tiers))
 end

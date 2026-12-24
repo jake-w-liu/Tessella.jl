@@ -652,6 +652,7 @@ function _model_identity_meshing(
     migrated.reverse=reverse
     migrated.algorithm=algorithm
     migrated.size_at_params=size_at_params
+    migrated.rules=attributes.rules
     migrated.size_from_boundary=size_from_boundary
     migrated.size_callback=attributes.size_callback
     migrated.compounds=compounds

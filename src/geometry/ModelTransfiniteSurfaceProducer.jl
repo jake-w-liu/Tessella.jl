@@ -20,8 +20,7 @@ function _model_transfinite_source_admitted(m,t,input,caller)
     # and the surface is meshed by the unstructured algorithm instead.
     loops=m.surfaces[t]
     length(loops)==1 || return true # The regular TF dispatcher owns this diagnostic.
-    curves=Int[signed for signed in m.loops[only(loops)]
-        if !(abs(signed) in m.meshing.degenerated)]
+    curves=_transfinite_boundary(m,t)
     cells=Int[]
     for signed in curves
         curve=abs(signed)
@@ -80,7 +79,7 @@ end
 function _model_transfinite_geometry_moved(m,t,input,geometry_points,caller)
     for signed in m.loops[only(m.surfaces[t])]
         curve=abs(signed)
-        curve in m.meshing.degenerated && continue
+        _transfinite_skips(m,curve) && continue
         source=_model_mesh_curve_births(input,m,curve,caller)
         source===nothing && continue
         data=source.mesh.entity_data;coords=source.mesh.coords

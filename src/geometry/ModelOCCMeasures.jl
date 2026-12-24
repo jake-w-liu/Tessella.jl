@@ -538,7 +538,8 @@ end
 
 # Push onto `cuts` the edge parameters in (lo,hi) where the trace `pc` is
 # not smooth — `to` maps a parameter of `pc` to the edge's — through its
-# wrappers: `neg2d` runs its inner trace at -t; `brep_analytic2d` (a
+# wrappers: `neg2d` runs its inner trace at -t; `brep_map2d` (a trace of a BREP
+# file) runs its base at a*t+b; `brep_analytic2d` (a
 # converted face's trace taken back to its analytic chart) runs its base
 # at t; `brep_conversion2d` runs its base through the edge's span-wise
 # rational reparametrization, smooth only between its breakpoints (a
@@ -550,6 +551,25 @@ function _model_occ_pcurve_breaks!(cuts,pc,lo,hi,to)
         return _model_occ_pcurve_breaks!(cuts,pc.neg2d[1],lo,hi,t->to(-t))
     elseif hasproperty(pc,:brep_analytic2d)
         return _model_occ_pcurve_breaks!(cuts,pc.brep_analytic2d[1],lo,hi,to)
+    elseif hasproperty(pc,:brep_map2d)
+        base,a,b,_,_=pc.brep_map2d
+        return _model_occ_pcurve_breaks!(cuts,base,lo,hi,s->to((s-b)/a))
+    elseif hasproperty(pc,:brep_nurbs2d)
+        curve=pc.brep_nurbs2d.curve
+        for knot in curve.knots
+            t=to(knot)
+            lo<t<hi && push!(cuts,t)
+        end
+        return 1+cld(3curve.degree,15)      # a rational trace is no polynomial
+    elseif hasproperty(pc,:brep_inverse2d)
+        # The trace of the edge itself, as smooth as the edge.
+        edge=pc.brep_inverse2d[1]
+        edge.occ===:copied_curve && hasproperty(edge.curve,:curve) || return 1
+        for knot in edge.curve.curve.knots
+            t=to(knot)
+            lo<t<hi && push!(cuts,t)
+        end
+        return cld(3edge.curve.curve.degree,15)
     elseif hasproperty(pc,:brep_conversion2d)
         base,input,_=pc.brep_conversion2d
         input===nothing &&
@@ -952,7 +972,9 @@ function _occ_sphere_conic_chart(rec,eg,t)
     x=_dot3(p,rec.X);y=_dot3(p,Ys);z=_dot3(p,rec.axis)
     dx=_dot3(dp,rec.X);dy=_dot3(dp,Ys)
     ρ2=x*x+y*y;ρ=sqrt(ρ2);R=sqrt(ρ2+z*z)
-    return y/ρ,x/ρ,z/R,ρ/R,atan(z,ρ),(x*dy-y*dx)/ρ2
+    # The last value is the du of an edge that runs across the meridians at this
+    # speed: du itself is a difference that a meridian through a pole cancels.
+    return y/ρ,x/ρ,z/R,ρ/R,atan(z,ρ),(x*dy-y*dx)/ρ2,hypot(dx,dy)/ρ
 end
 
 function _model_occ_sphere_face_integrals(kernel,fid)
@@ -982,10 +1004,10 @@ function _model_occ_sphere_face_integrals(kernel,fid)
                 for i in 1:4, sgn in (-1,1)
                     t=mid+sgn*h*_OCC_GL_T[i]
                     if exact
-                        su,cu,sv,cv,v,du=_occ_sphere_conic_chart(rec,eg,t)
+                        su,cu,sv,cv,v,du,across=_occ_sphere_conic_chart(rec,eg,t)
                     else
                         (u,v),(du,_)=_occ_pcurve_d1(pc,t)
-                        su,cu=_gm_sincos(u); sv,cv=_gm_sincos(v)
+                        su,cu=_gm_sincos(u); sv,cv=_gm_sincos(v);across=abs(du)
                     end
                     w=_OCC_GL_W[i]*h*du
                     q=v/2+sv*cv/2          # ∫cos²v dv
@@ -1001,7 +1023,7 @@ function _model_occ_sphere_face_integrals(kernel,fid)
                     out[9]+=w*(su*cv*cv*cv/3)
                     out[10]+=w*(-sv*sv*sv/3)
                     out[11]+=w
-                    noise+=16eps()*abs(w)/cv
+                    noise+=16eps()*_OCC_GL_W[i]*abs(h)*across/cv
                 end
                 return out,noise
             end

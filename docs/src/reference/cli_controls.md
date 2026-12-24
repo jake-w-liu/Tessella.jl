@@ -52,9 +52,8 @@ on success and raises an exception on failure.
 
 ## Geometry output
 
-Run `tessella part.geo -0` to write `part.geo_unrolled`. For a solid with
-straight edges and planar faces, Tessella 0.3 also supports
-[STEP output](model_export.md) without generating a mesh.
+Run `tessella part.geo -0` to write `part.geo_unrolled`. The geometry can also
+be saved as [STEP, BREP or XAO](model_export.md) without generating a mesh.
 
 ```sh
 tessella part.geo -0 -o part.step
@@ -62,8 +61,8 @@ tessella part.geo -0 -format stp
 ```
 
 The second command writes `part.stp`. Inside a GEO file, `Save "part.step";`
-writes the current solid geometry relative to the script. Coordinates use
-millimetres. STEP output excludes physical groups and free entities.
+writes the current geometry relative to the script. STEP coordinates are in
+millimetres. Only XAO files have physical groups.
 
 ## Mesh generation
 

@@ -8,7 +8,7 @@ without a Gmsh, Netgen or MMG executable or library.
 
 | If you need to… | Use | Constraint |
 | --- | --- | --- |
-| Export solid geometry before meshing | [STEP output](reference/model_export.md) via `API.write`, GEO `Save` or CLI `-0` | One shell per volume with planar faces and straight edges. Coordinates use millimetres |
+| Export the geometry before meshing | [STEP, BREP or XAO](reference/model_export.md) via `API.write`, GEO `Save` or CLI `-0` | OpenCASCADE shapes. The built-in kernel saves volumes with planar faces and straight edges as STEP |
 | Adapt a mesh to a scalar field | [GEO `AdaptMesh`](reference/cli_controls.md) | `meshAll` zero adapts existing coplanar linear triangles or linear tetrahedra. A nonzero `meshAll` regenerates every dimension from the CAD model with algorithm 7, as Gmsh does |
 | Split solids with sheets, lines and points | [GEO `BooleanFragments`](reference/cli_controls.md) or `model.occ.fragment` | Set `Delete` on each nonempty operand for mixed point and curve operations. The session API returns the pieces belonging to each input |
 | Sweep a round wire along an open path | [GEO `BooleanUnion`](reference/cli_controls.md) or `model.occ.fuse` | Join equal-radius cylinders with spheres at the endpoints and bends. Leave room for each miter and avoid self-contact. |
@@ -76,7 +76,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   full-quad recombination (`Mesh.RecombinationAlgorithm` 2 and 3).
 - Faces with a period or a seam refuse embedded points and curves and
   full-quad recombination.
-- `Mesh.Algorithm` 9 (packing of parallelograms) is refused.
+- `Mesh.Algorithm` 9 (packing of parallelograms, on which Gmsh 4.15.2 mostly
+  crashes) and 11 (quasi-structured quadrangles) are refused.
 - Volume algorithms 4 and 7 are not Netgen and MMG3D. Compare sizes and
   quality with Gmsh's meshes, not counts.
 - An option that has an effect in Gmsh and none here prints a warning with
