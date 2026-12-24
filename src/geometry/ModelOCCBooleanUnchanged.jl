@@ -316,23 +316,22 @@ function _occ_record_place(g,q)
     return _b3dist(_occ_record_point(g,t),q)<=tol ? Float64(t) : nothing
 end
 
-# The end of every Boolean: `staged` are the shapes the engine made, `tags` the
-# tags their records use, `tops` the shapes of the result and `images` what
-# each operand of `in_dt` turned into, both by the engine's ids. `places` are the
-# operands in the order of the lists, the first `nobj` of them the objects.
+# The end of every Boolean. In its plan, `shapes` are the shapes the engine made,
+# `tags` the tags their records use, `tops` the shapes of the result and `images`
+# what each operand of `in_dt` turned into, both by the engine's ids. `places` are
+# the operands in the order of the lists, the first `nobj` of them the objects.
 #
 # `stays` are the operands that are neither changed nor used up. An operand in
 # `itself` counts as replaced although its shape is the same: OpenCASCADE lists as
 # the image of an edge that touches another shape, or of a face that coincides
 # with another one, the shape itself, and Gmsh then releases the tags below it
 # that nothing bound holds.
-function _occ_finish_boolean!(m::GeoModel,staged,tags,explorer,tops::Vector{UInt64},
-                              images::Vector{Vector{UInt64}},in_dt,places::Vector{Int},nobj::Int,
-                              requested::Int,removes::NTuple{2,Bool},caller;stays=(),itself=(),
-                              fused::Bool=false,merged::Bool=false,preserve::Bool=true,
-                              msg_out=nothing)
+function _occ_finish_boolean!(m::GeoModel,plan,in_dt,places::Vector{Int},nobj::Int,
+                              requested::Int,removes::NTuple{2,Bool},caller;
+                              fused::Bool=false,preserve::Bool=true,msg_out=nothing)
+    (;shapes,tags,explorer,tops,images,stays,itself,merged)=plan
     kernel=m.occ_kernel
-    made=Dict{UInt64,_ModelOCCShape}(id=>sh for (id,sh) in staged if !haskey(kernel.shapes,id))
+    made=Dict{UInt64,_ModelOCCShape}(id=>sh for (id,sh) in shapes if !haskey(kernel.shapes,id))
     orders=Dict{UInt64,Vector{UInt64}}(id=>o for (id,o) in explorer if haskey(made,id))
     operands=UInt64[kernel.bindings[e] for e in in_dt]
     same=_occ_unchanged!(kernel,made,tags,orders,operands;solids=!fused)

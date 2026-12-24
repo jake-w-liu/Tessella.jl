@@ -344,5 +344,6 @@ function _brep_in_own_sense(spec)
         push!(stored,mod1.(places.-start.+1,n))
         return circshift(w,1-start)
     end
-    return merge(spec,(wires=wires,stored=stored,against=false)),turned && spec.sg.occ===:plane
+    return merge(spec,(wires=wires,stored=stored,against=false)),
+        turned && spec.sg.occ===:plane && !hasproperty(spec.sg,:patched)
 end

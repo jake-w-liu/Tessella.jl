@@ -1,7 +1,8 @@
 # The tags after a Boolean: what bounds every volume, surface and curve, and
-# where every point is, in Gmsh 4.15.2 (`mktable` cases of solids, sheets and
-# curves). Then what decides over tags and mesh sizes: the two options, the order
-# of the operands, and what takes no part.
+# where every point is, in Gmsh 4.15.2, for solids, sheets and curves, for several
+# operations in a row, for bodies that share curved surfaces and for unions. Then
+# what decides over tags and mesh sizes: the two options, the order of the operands,
+# what lies inside them, and what takes no part.
 using TOML
 const A = Tessella.API
 const occ = A.model.occ
@@ -87,4 +88,32 @@ end
     end
     after = shapes()
     @test all(haskey(after, id) && M._model_occ_geometry_equal(shape.geometry, after[id].geometry) for (id, shape) in before)
+end
+
+# What lies inside a face or a solid is copied, moved and cut along with it. The
+# tags are Gmsh 4.15.2's: a curve or a point directly in a solid gets a new one only
+# in `synchronize`, and stays in the model when the solid is removed.
+@testset "parts inside a solid and a face (OCCFastUnbind $fast)" for fast in (0, 1)
+    line(p, q) = (1, occ.add_line(occ.add_point(p...), occ.add_point(q...)))
+    function model()
+        fresh(); A.option("Geometry.OCCFastUnbind", fast)
+        occ.add_box(0, 0, 0, 1, 1, 1)
+        occ.fragment([(3, 1)], [line((0.2, 0.5, 0.5), (0.8, 0.5, 0.5)), (0, occ.add_point(0.3, 0.4, 0.2)),
+            line((0.2, 0.5, 1), (0.8, 0.5, 1)), (0, occ.add_point(0.3, 0.2, 1)), (2, occ.add_disk(0.5, 0.5, 0.8, 0.1, 0.1))])
+    end
+    inside(d, t) = [(Int(x), Int(y)) for (x, y) in A.mesh.get_embedded(d, t)]
+    place(t) = round.(A.model.get_value(0, t, Float64[]); digits=6)
+    # Volume 1 holds two ends, a point, a line and a disk, its top a point and a line
+    model(); occ.synchronize()
+    @test sort(inside(3, 1)) == [(0, 9), (0, 10), (0, 11), (1, 13), (2, 7)] && sort(inside(2, 10)) == [(0, 14), (1, 14)]
+    model(); occ.translate([(3, 1)], 3, 0, 0); occ.synchronize()
+    points, in_solid, face, in_face = fast == 1 ? (15, [(0, 13), (0, 14), (0, 15), (1, 15), (2, 7)], 3, [(0, 12), (1, 10)]) :
+        (19, [(0, 27), (0, 28), (0, 29), (1, 28), (2, 7)], 3, [(0, 26), (1, 23)])
+    @test length(tags(0)) == points && sort(inside(3, 1)) == in_solid && sort(inside(2, face)) == in_face
+    @test place.(t for (d, t) in in_solid if d == 0) == [[3.2, 0.5, 0.5], [3.8, 0.5, 0.5], [3.3, 0.4, 0.2]]
+    model(); @test occ.copy([(3, 1)]) == [(3, 2)]
+    occ.synchronize()
+    @test counts() == [30, 30, 14, 2] && sort(inside(3, 2)) == [(0, 38), (0, 39), (0, 40), (1, 42), (2, 20)]
+    model(); occ.remove([(3, 1)], true); occ.synchronize()
+    @test (tags(0), tags(1), tags(2), tags(3)) == ([9, 10, 11, 14], [13], [], [])
 end

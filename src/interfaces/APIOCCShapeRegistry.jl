@@ -21,7 +21,7 @@ function _based(m)
     base>0 && replace!(m.occ_kernel.maxima,0=>base)
     # A script leaves shapes to bind that none of its own operations needed.
     isempty(m.occ_kernel.unbound) || GeoExec._geo_occ_bind_unbound!(m,"API.model.occ")
-    m.occ_kernel.fast_unbind=!iszero(OPTIONS["Geometry.OCCFastUnbind"])
+    m.occ_kernel.fast_unbind=Int(OPTIONS["Geometry.OCCFastUnbind"])
     return m
 end
 
