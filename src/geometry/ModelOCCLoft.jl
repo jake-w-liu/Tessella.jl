@@ -3180,7 +3180,7 @@ function _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,frev_of,
                 wt=_occ_wire_from_uses!(m,nuses,caller)
                 push!(new_wtags,wt); push!(new_wids,kernel.bindings[(-1,wt)])
             else
-                push!(new_wtags,_model_occ_shape_tag(kernel,wid,caller))
+                push!(new_wtags,_occ_wire_number!(kernel,wid,caller))
                 push!(new_wids,wid)
             end
         end
@@ -4780,7 +4780,7 @@ function _occ_fillet_apply!(m::GeoModel,kernel,plan,caller)
         for wid in wires_of[fid]
             uses=kernel.shapes[wid].geometry.uses
             if !wire_dirty(fid,uses)
-                push!(face_wires,_model_occ_shape_tag(kernel,wid,caller))
+                push!(face_wires,_occ_wire_number!(kernel,wid,caller))
                 continue
             end
             segs=Any[]

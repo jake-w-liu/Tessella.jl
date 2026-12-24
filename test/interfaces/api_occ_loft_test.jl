@@ -113,6 +113,45 @@ end
     @test sum(A.mesh.get_element_qualities(Int.(A.mesh.get_elements_by_type(4)[1]), "volume")) ≈ mass(3, 1) rtol = 0.06
 end
 
+# A face made of an end's wire keeps the wire, but turns it where it runs clockwise about
+# the normal that BRepBuilderAPI_FindPlane sets: that of a circle, or through the first
+# point, the farthest one and the first farthest from their line (Gmsh 4.15.2).
+@testset "the ends of a loft" begin
+    corners(z, h=0, w=1) = [(h, h, z), (h + w, h, z), (h + w, h + w, z), (h, h + w, z)]
+    curves(t) = Int.(last.(A.model.get_boundary([(2, t)], false, true)))
+    fresh(); w = [loop(corners(0)), loop(corners(1, 0.2, 0.5))]
+    occ.add_thru_sections(w); occ.synchronize()
+    @test occ.get_max_tag(-1) == 6                       # two loops and four walls: the ends add none
+    @test curves(5) == [-4, -3, -2, -1] && curves(6) == [-8, -7, -6, -5]
+    @test [Int.(occ.get_curve_loops(t)[2][1]) for t in 5:6] == [[1, 4, 3, 2], [5, 6, 7, 8]]
+    @test all(isapprox.(A.model.get_parametrization_bounds(2, 5), ([0, -sqrt(0.5)], [sqrt(2), sqrt(0.5)]); atol=1e-12))
+    @test Int.(last.(A.model.get_boundary([(3, 1)], false, true))) == [1, 2, 3, 4, 5, -6]
+    fresh(); occ.add_thru_sections([loop(corners(0)), loop(corners(1, 0.2, 0.5)), loop(corners(2))]); occ.synchronize()
+    @test curves(5) == [-13, -23, -20, -17] && curves(6) == [-24, -22, -19, -15]
+    fresh(); occ.add_thru_sections([occ.add_curve_loop([-occ.add_circle(0, 0, z, r)]) for (z, r) in ((0, 0.5), (1, 0.3))]); occ.synchronize()
+    @test curves(2) == [1] && curves(3) == [2]
+end
+
+# Closed sections with different numbers of edges are cut where the corners of the
+# others are seen from the centre; Gmsh pairs the first edges and leaves the solid open.
+# From a square of half side h to a circle of radius R, the areas and the mixed area
+# 8√2hR/π count a third each.
+@testset "$name" for (name, sections, options, walls, volume) in (
+        ("square to circle", () -> [square(0.4, 0), circle(0.5, 1)], (;), 4, (0.64 + 1.6sqrt(2) / π + 0.25π) / 3),
+        ("circle to square", () -> [circle(0.5, 0), square(0.4, 1)], (;), 4, (0.64 + 1.6sqrt(2) / π + 0.25π) / 3),
+        ("triangle to square, turned the other way",
+            () -> [loop([(0.4, -0.4, 0), (-0.4, -0.4, 0), (0, 0.5, 0)]), square(0.4, 1)], (;), 5, nothing),
+        ("square, circle, square", () -> [square(0.4, 0), circle(0.5, 1), square(0.4, 2)], (; makeRuled=true), 8,
+            2 * (0.64 + 1.6sqrt(2) / π + 0.25π) / 3),
+        ("square, circle, square, smooth", () -> [square(0.4, 0), circle(0.5, 1), square(0.4, 2)], (;), 4, nothing))
+    fresh()
+    v = only(occ.add_thru_sections(sections(); options...)); occ.synchronize()
+    @test length(A.model.get_boundary([v], false, false)) == walls + 2
+    volume === nothing || @test mass(v...) ≈ volume rtol = 1e-10
+    A.option("Mesh.MeshSizeMax", 0.1); A.mesh.generate(3)
+    @test sum(A.mesh.get_element_qualities(Int.(A.mesh.get_elements_by_type(4)[1]), "volume")) ≈ mass(v...) rtol = 5e-3
+end
+
 # OpenCASCADE's conics are 1e-7 off whatever their size: Gmsh's loft of circles of one
 # micrometre is 5 % too small. A stretched line keeps its parameter range; its traces
 # in the plane it bounds went a part of their way only. A wire keeps the curves it was
