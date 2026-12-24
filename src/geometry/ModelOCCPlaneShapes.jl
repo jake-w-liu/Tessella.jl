@@ -866,11 +866,12 @@ function _model_occ_add_rectangle!(m::GeoModel,x,y,z,dx,dy;
                  dir=_occ_dir(difference),t0=0.0,t1=length)),
                 UInt64[]))
             push!(edge_children,(a,b))
-            geometry,error=_model_occ_circle_arc_geometry(pb,centers[i],
-                                                          points[nxt])
-            error===nothing || throw(ArgumentError("$caller: $error"))
+            # `Geom_TrimmedCurve` on a circle about +z from +x on
+            start=(1.5,0.0,0.5,1.0)[i]*Float64(π)
             push!(edge_shapes,_ModelOCCShape(1,
-                (kind=:circle,geometry=geometry),UInt64[]))
+                (kind=:circle,geometry=(occ=:circle,center=centers[i],
+                 n=(0.0,0.0,1.0),X=(1.0,0.0,0.0),Y=(0.0,1.0,0.0),r=r,
+                 t0=start,t1=start+Float64(π)/2)),UInt64[]))
             push!(edge_children,(b,nxt))
         end
     else

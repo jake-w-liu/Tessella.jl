@@ -155,10 +155,11 @@ end
     occ.synchronize()
     @test A.model.get_type(1, only(curves(s))) == "Ellipse"
     @test [A.model.get_normal(t, [0.0, 0.0]) for t in (s, turned, ring)] == [[0, 0, 1], [1, 0, 0], [0, 0, 1]]
-    @test vcat(bounds(s)...) == [-4, -2, 4, 2]
+    # the plane starts at a mean of points of the ellipse (Gmsh 4.15.2)
+    @test vcat(bounds(s)...) ≈ [-4.348612181134002, -2, 3.651387818865998, 2] rtol = 1e-14
     @test vcat(bounds(ring)...) ≈ [-2, -2, 2, 2] atol = 1e-12
-    @test value(2, turned, 3, 0) ≈ [0, 3, 5] rtol = 1e-12
-    @test value(2, turned, 0, 1.5) ≈ [0, 0, 6.5] rtol = 1e-12
+    @test value(2, turned, 3, 0) ≈ [0, 0.2614591358505019, 8] rtol = 1e-12
+    @test value(2, turned, 0, 1.5) ≈ [0, -1.2385408641494982, 5] rtol = 1e-12
     @test [mass(2, t) for t in (s, turned, ring, square)] ≈ [8π, 4.5π, 3π, 25 - 2π] rtol = 1e-9
     inside(t, x, y) = A.model.is_inside(2, t, [x, y, 0.0]) == 1
     @test [inside(s, x, y) for (x, y) in ((1, 2), (4.9, 2), (5.01, 2), (1, 4.5))] == [true, true, false, false]

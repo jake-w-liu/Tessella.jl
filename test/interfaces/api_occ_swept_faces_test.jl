@@ -33,6 +33,55 @@ const CASES = [
     ("Sphere", (0, FULL, -pi / 2, 1), FULL * .81 * (1 + sin(1)), () -> revolve(arc(0, .3, .9, -pi / 2, 1), FULL)),
 ]
 
+# A side of a prism or of a turned face winds about sweep x edge, on whatever side
+# of it the solid lies, and its parameters begin at the start of the edge. The copy of
+# the face keeps the wire and the parameters. Two edges run against the wire here.
+function quad()
+    p = [occ.addPoint(x...) for x in ((0, 0, 0), (1, 0, 0), (1.2, 1, 0), (0, 1, 0))]
+    lines = [occ.addLine(p[a], p[b]) for (a, b) in ((1, 2), (3, 2), (3, 4), (1, 4))]
+    return [(2, occ.addPlaneSurface([occ.addCurveLoop(lines)]))]
+end
+box() = [(2, (occ.addBox(0, 0, 0, 1, 2, 3); 1))]
+turn(face, angle) = occ.revolve(face, -3, 0, 0, 0, 1, 0, angle)
+
+# Surface, boundary, parameter bounds (u0, u1, v0, v1), point at (u0, v0), normal
+# in the middle
+const SIDES = [
+    (() -> occ.extrude(quad(), 0, 0, 2), [
+        (2, [5, 7, -6, -1], (0, 1, -2, 0), (0, 0, 2), (0, -1, 0)),
+        (3, [8, 9, -6, -2], (0, sqrt(1.04), -2, 0), (1.2, 1, 2), (1, -.2, 0) ./ sqrt(1.04)),
+        (6, [7, -9, 11, -12], (-.554951, .645049, -.523698, .476302), (0, 0, 2), (0, 0, 1))]),
+    (() -> occ.extrude(quad(), 0, 0, -2), [
+        (4, [8, 11, -10, -3], (0, 1.2, -2, 0), (1.2, 1, -2), (0, 1, 0)),
+        (6, [7, -9, 11, -12], (-.554951, .645049, -.523698, .476302), (0, 0, -2), (0, 0, -1))]),
+    (() -> turn(quad(), pi / 3), [
+        (2, [5, 7, -6, -1], (-4, -1.5, 0, 2sqrt(3)), (1, 0, 0), (0, -1, 0)),
+        (3, [8, 9, -6, -2], (0, pi / 3, 0, sqrt(1.04)), (1.2, 1, 0), (.849208, -.196116, -.490290)),
+        (6, [7, -9, 11, -12], (-.554951, .645049, -.523698, .476302), (-1.5, 0, -1.5sqrt(3)), (-sqrt(.75), 0, -.5))]),
+    (() -> occ.extrude([(2, occ.addDisk(0, 0, 0, 1, 1))], 0, 0, -2), [(2, [2, 3, -2, -1], nothing, nothing, nothing)]),
+    (() -> occ.extrude(box(), -1, .1, .2), [
+        (7, [-13, -1, 14, 15], (0, 3.2, -sqrt(1.01), 0), (-1, .1, 0), (-.1, -1, 0) ./ sqrt(1.01)),
+        (11, [-15, 20, 19, -17], (0, 3, -2, 0), (-1, 2.1, .2), (-1, 0, 0))]),
+]
+
+@testset "sides and ends of swept faces, case $case" for (case, (build, faces)) in enumerate(SIDES)
+    g.initialize()
+    try
+        g.option.setNumber("General.Terminal", 0)
+        build(); occ.synchronize()
+        for (face, boundary, bounds, corner, normal) in faces
+            @test last.(g.model.getBoundary([(2, face)], false, true)) == boundary
+            bounds === nothing && continue
+            low, high = g.model.getParametrizationBounds(2, face)
+            @test [low[1], high[1], low[2], high[2]] ≈ collect(bounds) atol = 1e-6
+            @test g.model.getValue(2, face, low) ≈ collect(corner) atol = 1e-9
+            @test g.model.getNormal(face, (low + high) / 2) ≈ collect(normal) atol = 1e-6
+        end
+    finally
+        g.finalize()
+    end
+end
+
 @testset "OpenCASCADE's parameters of swept faces" begin
     g.initialize()
     try
