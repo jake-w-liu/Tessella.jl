@@ -343,4 +343,56 @@ end
     @test attributed == plain && all(>(0), attributed_volumes)
 end
 
-end # module
+# Faces of an OpenCASCADE box: the grid of each begins at the start of its first curve.
+# The nodes are those of Gmsh 4.15.2.
+@testset "grids of recombined OpenCASCADE faces" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal",0)
+        mesh = gmsh.model.mesh
+        gmsh.model.occ.addBox(0,0,0,1,1,1);gmsh.model.occ.synchronize()
+        foreach(i->mesh.setTransfiniteCurve(i,3),1:12)
+        foreach(i->(mesh.setTransfiniteSurface(i);mesh.setRecombine(2,i)),1:6)
+        mesh.setTransfiniteVolume(1);mesh.generate(3)
+        first_nodes(dim,tag) = only(mesh.getElements(dim,tag)[3])
+        @test [first_nodes(2,i)[1:4] for i in 1:6] ==
+            [[2,9,21,12],[6,16,22,13],[2,17,23,9],[4,11,24,19],[2,12,25,17],[1,18,26,10]]
+        @test first_nodes(3,1)[1:16] == [21,9,2,12,27,23,17,25,27,23,17,25,22,13,6,16]
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Three sides on a sphere and on a cone. The pole is the second corner, where the
+# parameters of the sides differ. Sums over the nodes inside, from Gmsh 4.15.2.
+@testset "triangular grids on curved OpenCASCADE faces" begin
+    gmsh = Tessella.gmsh
+    octant(occ) = occ.addSphere(0,0,0,1,1,0,pi/2,pi/2)
+    cone(occ) = occ.addCone(0,0,0,0,0,1,1,0,1,1.3)
+    @testset "$shape, recombined $quads, compact $compact" for (shape,quads,compact,uv,xyz,cells) in (
+            (octant,false,0,[7.068583,3.534292],[5.571562,5.295494,3.335601],(28,0)),
+            (octant,true,0,[7.068583,3.534292],[5.571562,5.295494,3.335601],(4,12)),
+            (octant,false,1,[3.141593,1.570796],[1.277433,2.160116,1.472474],(16,0)),
+            (octant,true,1,[3.141593,1.570796],[1.277433,2.160116,1.472474],(4,6)),
+            (cone,false,0,[5.85,3.181981],[5.330962,3.751796,2.25],(28,0)),
+            (cone,true,1,[2.6,1.414214],[1.298523,1.488517,1.0],(4,6)))
+        gmsh.initialize()
+        try
+            gmsh.option.setNumber("General.Terminal",0);gmsh.option.setNumber("Mesh.TransfiniteTri",compact)
+            mesh = gmsh.model.mesh
+            shape(gmsh.model.occ);gmsh.model.occ.synchronize()
+            foreach(c->mesh.setTransfiniteCurve(c[2],5),gmsh.model.getEntities(1))
+            mesh.setTransfiniteSurface(1,"Left",[3,1,2]);quads && mesh.setRecombine(2,1)
+            mesh.generate(2)
+            _,places,parameters = mesh.getNodes(2,1)
+            @test vec(sum(reshape(parameters,2,:);dims=2)) ≈ uv rtol=1e-6
+            @test vec(sum(reshape(places,3,:);dims=2)) ≈ xyz rtol=1e-6
+            @test (length(mesh.getElementsByType(2,1)[1]),length(mesh.getElementsByType(3,1)[1])) == cells
+        finally
+            gmsh.finalize()
+        end
+    end
+end
+
+end

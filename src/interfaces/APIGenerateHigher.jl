@@ -339,15 +339,6 @@ function _higher_transfinite_surface_frame(m,surface,caller)
     length(curves)==4 || return nothing
     specification=Model._transfinite_surface_spec(m,surface)
     corners=if isempty(specification.corners)
-        geometry=get(m.surface_geometry,surface,nothing)
-        # Materialized OCC Box planes retain their trimmed-plane pcurves and
-        # bounds through affine transforms. Their native wire begins one edge
-        # before the declared CAD cycle; signs still own CAD orientation.
-        factory_plane=geometry!==nothing && (get(geometry,:primitive,nothing)===:box ||
-            (get(geometry,:occ,nothing)===:plane && haskey(geometry,:pcurves) && haskey(geometry,:uvb)))
-        if factory_plane
-            curves=vcat(curves[end:end],curves[1:end-1])
-        end
         pending=collect(2:length(curves));a,b=m.curves[abs(first(curves))]
         frame=Int[a];endpoint=b
         while !isempty(pending)

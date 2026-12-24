@@ -9069,11 +9069,20 @@ end
 _transfinite_junctions(m::GeoModel,signed_curves)=
     Int[signed>0 ? m.curves[signed][1] : m.curves[-signed][2] for signed in signed_curves]
 
+# A curve without length, like the pole of a sphere: a transfinite surface has no side there.
+function _transfinite_skips(m::GeoModel,curve::Int)
+    curve in m.meshing.degenerated && return true
+    geometry=get(m.curve_geometry,curve,nothing)
+    return geometry!==nothing && get(geometry,:occ,nothing)===:degenerate
+end
+_transfinite_boundary(m::GeoModel,t::Int)=
+    Int[signed for signed in m.loops[only(m.surfaces[t])] if !_transfinite_skips(m,abs(signed))]
+
 # The record of a transfinite surface with its corners in walking order.
 function _transfinite_surface_spec(m::GeoModel,t::Int)
     spec=m.meshing.transfinite_surfaces[t]
     (isempty(spec.corners) || length(m.surfaces[t])!=1) && return spec
-    curves=Int[s for s in m.loops[only(m.surfaces[t])] if !(abs(s) in m.meshing.degenerated)]
+    curves=_transfinite_boundary(m,t)
     return (arrangement=spec.arrangement,
             corners=_transfinite_walk_corners(_transfinite_junctions(m,curves),spec.corners))
 end
@@ -9199,11 +9208,7 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
     loops=m.surfaces[t]
     length(loops)==1 || throw(ArgumentError(
         "$caller: transfinite Surface[$t] requires exactly one curve loop"))
-    # `findVertices` skips `degenerate(0)` curves entirely — a `Degenerated`
-    # boundary curve drops out of the side chain, so the surface meshes as
-    # `nboundary - ndegenerated`-sided.
-    signed_curves=[s for s in m.loops[only(loops)]
-                   if !(abs(s) in m.meshing.degenerated)]
+    signed_curves=_transfinite_boundary(m,t)
     nside=length(signed_curves)
     # Upstream `MeshTransfiniteSurface` walks the boundary vertices and cuts
     # the loop at the 3 or 4 explicit corners, so a side may chain several
@@ -9276,9 +9281,6 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
     (nside!=4 || kind in (:plane,:ruled) || occ_curved) || throw(ArgumentError(
         "$caller: transfinite Surface[$t] requires a planar or ruled " *
         "surface-filling kind"))
-    nside==3 && occ_curved && throw(ArgumentError(
-        "$caller: a three-sided transfinite grid on the curved OpenCASCADE " *
-        "Surface[$t] is not yet supported"))
     # A three-sided `Surface` (Gmsh `MSH_SURF_TRIC` — geomType RuledSurface)
     # interpolates its interior in real space (`TRAN_TRI` on the boundary
     # nodes) and projects the result back through `XYZtoUV -> point(Up,Vp)`
@@ -9571,9 +9573,11 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
                 m,signed_curves,curve_points,t,caller)
         end
         s1,s2,s3=curve_points
-        project=ruled_tri ? _transfinite_ruled_tri_project(m,t,caller) :
-            nothing
         recombined=_model_surface_recombined(m,t)
+        project=ruled_tri ? _transfinite_ruled_tri_project(m,t,caller) :
+            _model_transfinite_occ_record(m,t)===nothing ? nothing :
+            _model_transfinite_occ_triangle(m,t,signed_curves,junctions,curve_points,composite,_mesh_input,
+                isempty(spec.corners),caller)
         kernel=if m.meshing.transfinite_tri==1 && length(s1)==length(s2)==length(s3)
             # `Recombine Surface` selects the `_patch` variant, which emits
             # quadrangle blocks where the arrangement pairs base triangles.
