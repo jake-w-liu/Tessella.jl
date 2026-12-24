@@ -207,9 +207,9 @@ end
     @test Tessella.Model.model_adjacencies(primitive,3,1)==
           (Int[],[1,2,3,4,5,6])
     @test Tessella.Model.model_boundary(primitive,[(3,3)],false,true,false)==
-          [(2,-13),(2,14),(2,-15),(2,16),(2,-17),(2,18)]
+          [(2,-13),(2,-14),(2,15),(2,16),(2,-17),(2,18)]
     @test Tessella.Model.model_boundary(primitive,[(3,4)],false,true,false)==
-          [(2,-19),(2,20),(2,-21),(2,22),(2,-23),(2,24)]
+          [(2,-19),(2,-20),(2,21),(2,22),(2,-23),(2,24)]
     @test Tessella.Model.model_boundary(primitive,[(3,3)],false,false,true)==
           Tuple{Int,Int}[(0,point) for point in 17:24]
     @test Tessella.Model.model_adjacencies(primitive,3,3)==

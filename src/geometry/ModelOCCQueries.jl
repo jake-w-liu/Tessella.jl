@@ -340,10 +340,11 @@ function _model_occ_get_curve_loops(m::GeoModel,surface_tag)
     plane=get(face.geometry,:kind,nothing)===:plane
     outer_area=nothing; origin=(0.0,0.0,0.0)
     for (k,wire_id) in enumerate(face.children)
-        haskey(kernel.shape_tags,wire_id) || throw(ErrorException(
-            "$caller: unbound wire inside Surface[$tag]"))
-        push!(loop_tags,kernel.shape_tags[wire_id][2])
         rec=kernel.shapes[wire_id].geometry
+        named=get(rec,:held,wire_id)                   # a wire that this face holds backwards
+        haskey(kernel.shape_tags,named) || throw(ErrorException(
+            "$caller: unbound wire inside Surface[$tag]"))
+        push!(loop_tags,kernel.shape_tags[named][2])
         uses=rec.uses
         held=if k==1
             if plane && !isempty(uses)

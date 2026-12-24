@@ -8285,6 +8285,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
                     "Unknown OpenCASCADE entity of dimension $d with tag $t")
             end
         end
+        _geo_mark_unbound_occ!(m,allocator_state)         # the kernel of each curve matters
         removed=Base.inferencebarrier(_geo_delete_entities!)(m,entities;recursive=recursive)
         # `GModel::remove` unbinds every OCC-resident entity it deletes —
         # leaving the binding would resurrect the tag at the next

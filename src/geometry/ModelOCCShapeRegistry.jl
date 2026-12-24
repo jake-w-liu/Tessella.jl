@@ -431,6 +431,13 @@ function _model_occ_transaction(f,m::GeoModel)
     end
 end
 
+# The number of a wire; one that only its face knew (`held`) gets the next.
+function _occ_wire_number!(kernel,wire,caller)
+    haskey(kernel.shape_tags,wire) || _model_occ_bind_shape!(kernel,-1,
+        _model_occ_next_tag(kernel,-1,-1,caller),wire,kernel.shapes[wire])
+    return _model_occ_shape_tag(kernel,wire,caller)
+end
+
 # `make()`, which makes faces of wires, once every curve and point of the wires has a
 # number again: one that was moved or removed after the wire was made is still a part of
 # it, and Gmsh numbers it when it binds the face. Nothing stays if `make` throws.

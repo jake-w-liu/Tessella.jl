@@ -2688,10 +2688,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
     if arranged===nothing
         # empty result — OCC binds nothing; operands still get removed per
         # their group's Delete flag (nothing of them remains in the result)
-        for i in 1:N
-            rem=i<=nobj ? remove_object : remove_tool
-            rem && _remove_volume_entity!(m,tags[i])
-        end
+        _remove_volume_entities!(m,Int[tags[i] for i in 1:N if (i<=nobj ? remove_object : remove_tool)])
         if image_out!==nothing
             resize!(image_out,N)
             for i in 1:N
@@ -2747,10 +2744,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         end
         if requested!=0
             p=pieces[1]
-            for i in 1:N
-                (unbind[i] && i!=p.pseudo) || continue
-                _remove_volume_entity!(m,tags[i])
-            end
+            _remove_volume_entities!(m,Int[tags[i] for i in 1:N if unbind[i] && i!=p.pseudo])
             if p.pseudo!=0
                 # the sole result is an unmodified operand — it moves to the
                 # requested tag when removed; when kept, OCC returns the
@@ -2829,10 +2823,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
             end
             return [requested]
         end
-        for i in 1:N
-            unbind[i] || continue
-            _remove_volume_entity!(m,tags[i])
-        end
+        _remove_volume_entities!(m,tags[unbind])
         # rebound pieces bind during the operand pass; fresh pieces take
         # sequential tags after the surviving maximum (OCC _multiBind order)
         for (pi,p) in enumerate(pieces)

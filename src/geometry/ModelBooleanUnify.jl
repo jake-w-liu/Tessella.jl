@@ -156,7 +156,7 @@ function _brep_edge_runs(T::_BrepEdgeTable,faces,tol)
                                 along ? d : _b3mul(d,-1.0))
     function goes_on(x,y)                              # x ends where y starts
         a,b=T.curves[x[1]],T.curves[y[1]]
-        length(around[stop(x)])==2 && a.kind in (:line,:circle,:bspline) &&
+        length(around[stop(x)])==2 && a.kind in (:line,:circle,:bspline) && !_brep_is_disk_rim(a) &&
             _brep_same_curve3d(a,b,tol) || return false
         if a.kind===:bspline
             # its own start and end stay a vertex
