@@ -798,6 +798,34 @@ end
 @inline _brep_plane_uv(sg,p) =
     (d=_b3(p,sg.center); (_b3dot(d,sg.X),_b3dot(d,sg.Y)))
 
+# Add an edge of a Boolean result between the Points a and b.
+function _brep_add_result_curve!(m::GeoModel,curve,a,b,t0,t1,caller)
+    curve.kind===:degenerate && return _add_occ_degenerate!(m,a,t0,t1)
+    if curve.kind===:circle
+        c=_add_occ_circle!(m,a,b,curve.c,curve.n,curve.x,curve.y,curve.r,t0,t1)
+        haskey(curve,:named) && (m.curve_geometry[c]=merge(m.curve_geometry[c],
+            (native_type=curve.named,)))
+        return c
+    end
+    c=_alloc_tag!(m,1,0,caller)
+    m.curves[c]=(a,b)
+    if curve.kind===:line
+        m.curve_geometry[c]=(occ=:line,origin=curve.o,dir=curve.d,t0=t0,t1=t1)
+    elseif curve.kind===:ellipse
+        m.curve_types[c]=:ellipse
+        m.curve_geometry[c]=(occ=:ellipse,center=curve.c,n=curve.n,X=curve.x,Y=curve.y,
+            rx=curve.rx,ry=curve.ry,t0=t0,t1=t1)
+    elseif curve.kind===:bspline
+        # the evaluator's record over the edge's span; `ctype` is the kind of the
+        # source curve (:copied_curve, :tensor_bspline, :tensor_bezier)
+        m.curve_types[c]=curve.ctype
+        m.curve_geometry[c]=merge(curve.g,(t0=t0,t1=t1))
+    else
+        throw(ArgumentError("$caller: unsupported result curve kind $(curve.kind)"))
+    end
+    return c
+end
+
 function _brep_edge_curve(m::GeoModel,ctag::Int)
     rec=get(m.curve_geometry,ctag,nothing)
     a,b=m.curves[ctag]
@@ -814,7 +842,8 @@ function _brep_edge_curve(m::GeoModel,ctag::Int)
     elseif rec.occ===:circle ||
             (rec.occ===:copied_curve && rec.curve isa _ModelOCCReparamCurve &&
              get(rec,:converted_from,nothing)===:circle)
-        return (kind=:circle,c=rec.center,n=rec.n,x=rec.X,y=rec.Y,r=rec.r),
+        curve=(kind=:circle,c=rec.center,n=rec.n,x=rec.X,y=rec.Y,r=rec.r)
+        return haskey(rec,:native_type) ? merge(curve,(named=rec.native_type,)) : curve,
                rec.t0,rec.t1
     elseif rec.occ===:ellipse ||
             (rec.occ===:copied_curve && rec.curve isa _ModelOCCReparamCurve &&
@@ -822,6 +851,9 @@ function _brep_edge_curve(m::GeoModel,ctag::Int)
         # like the converted line/circle shadows above: a NURBS-converted
         # ellipse keeps its analytic record as inert metadata — the same
         # evaluator `_occ_ellipse_point` serves both forms bitwise.
+        # An ellipse of equal radii, as addDisk's, is a circle with Gmsh's name.
+        abs(rec.rx-rec.ry)<=_OCC_ANGULAR*rec.rx && return (kind=:circle,c=rec.center,
+            n=rec.n,x=rec.X,y=rec.Y,r=rec.rx,named="Ellipse"),rec.t0,rec.t1
         return (kind=:ellipse,c=rec.center,n=rec.n,x=rec.X,y=rec.Y,
                 rx=rec.rx,ry=rec.ry,g=rec),rec.t0,rec.t1
     elseif rec.occ===:copied_curve && hasproperty(rec,:curve)
@@ -8758,35 +8790,7 @@ function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
         for (i,e) in enumerate(res_edges)
             va,vb=edge_verts[i]
             crv=e.curve
-            local c
-            if crv.kind===:degenerate
-                c=_add_occ_degenerate!(m,ptag[va],e.t0,e.t1)
-            elseif crv.kind===:line
-                c=_alloc_tag!(m,1,0,caller)
-                m.curves[c]=(ptag[va],ptag[vb])
-                m.curve_geometry[c]=(occ=:line,origin=crv.o,dir=crv.d,
-                                     t0=e.t0,t1=e.t1)
-            elseif crv.kind===:circle
-                c=_add_occ_circle!(m,ptag[va],ptag[vb],crv.c,crv.n,
-                                   crv.x,crv.y,crv.r,e.t0,e.t1)
-            elseif crv.kind===:ellipse
-                c=_alloc_tag!(m,1,0,caller)
-                m.curves[c]=(ptag[va],ptag[vb])
-                m.curve_types[c]=:ellipse
-                m.curve_geometry[c]=(occ=:ellipse,center=crv.c,n=crv.n,
-                                     X=crv.x,Y=crv.y,rx=crv.rx,ry=crv.ry,
-                                     t0=e.t0,t1=e.t1)
-            else
-                # :bspline — re-emit the evaluator record restamped to the
-                # result span; `crv.ctype` preserves the source curve kind
-                # (:copied_curve/:tensor_bspline/:tensor_bezier)
-                crv.kind===:bspline || throw(ArgumentError(
-                    "$caller: unsupported result curve kind $(crv.kind)"))
-                c=_alloc_tag!(m,1,0,caller)
-                m.curves[c]=(ptag[va],ptag[vb])
-                m.curve_types[c]=crv.ctype
-                m.curve_geometry[c]=merge(crv.g,(t0=e.t0,t1=e.t1))
-            end
+            c=_brep_add_result_curve!(m,crv,ptag[va],ptag[vb],e.t0,e.t1,caller)
             ctag[i]=c;push!(curves,c)
         end
         for (gi,group) in enumerate(groups)
@@ -9193,32 +9197,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
         for (i,e) in enumerate(res_edges)
             va,vb=edge_verts[i]
             crv=e.curve
-            local c
-            if crv.kind===:degenerate
-                c=_add_occ_degenerate!(m,ptag[va],e.t0,e.t1)
-            elseif crv.kind===:line
-                c=_alloc_tag!(m,1,0,caller)
-                m.curves[c]=(ptag[va],ptag[vb])
-                m.curve_geometry[c]=(occ=:line,origin=crv.o,dir=crv.d,
-                                     t0=e.t0,t1=e.t1)
-            elseif crv.kind===:circle
-                c=_add_occ_circle!(m,ptag[va],ptag[vb],crv.c,crv.n,
-                                   crv.x,crv.y,crv.r,e.t0,e.t1)
-            elseif crv.kind===:ellipse
-                c=_alloc_tag!(m,1,0,caller)
-                m.curves[c]=(ptag[va],ptag[vb])
-                m.curve_types[c]=:ellipse
-                m.curve_geometry[c]=(occ=:ellipse,center=crv.c,n=crv.n,
-                                     X=crv.x,Y=crv.y,rx=crv.rx,ry=crv.ry,
-                                     t0=e.t0,t1=e.t1)
-            else
-                crv.kind===:bspline || throw(ArgumentError(
-                    "$caller: unsupported result curve kind $(crv.kind)"))
-                c=_alloc_tag!(m,1,0,caller)
-                m.curves[c]=(ptag[va],ptag[vb])
-                m.curve_types[c]=crv.ctype
-                m.curve_geometry[c]=merge(crv.g,(t0=e.t0,t1=e.t1))
-            end
+            c=_brep_add_result_curve!(m,crv,ptag[va],ptag[vb],e.t0,e.t1,caller)
             ctag[i]=c;push!(curves,c)
         end
         # one surface per emitted spec — a face shared by two cells is a

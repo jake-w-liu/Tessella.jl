@@ -231,6 +231,22 @@ end
     @test !haskey(model.embeds,(3,40))
 end
 
+# The face of a cylinder keeps its parameter curves by curve tag: meshing it after
+# renaming a curve was a KeyError. Counts are Gmsh 4.15.2's.
+@testset "a curved face follows the tags of its curves and points" begin
+    A=Tessella.API
+    for (dim,tag) in ((1,1),(1,2),(0,1))
+        A.initialize()
+        A.option("General.Terminal",0);A.option("Mesh.MeshSizeMax",0.4)
+        A.model.occ.add_cylinder(0,0,0,0,0,2,1);A.model.occ.synchronize()
+        A.model.set_tag(dim,tag,100)
+        A.mesh.generate(2)
+        @test length(A.mesh.get_nodes()[1])==223
+        @test sum(length,A.mesh.get_elements(2)[2])==442
+        A.finalize()
+    end
+end
+
 @testset "periodic identity follows curve and surface tags" begin
     curves=_identity_curve_chain()
     add_physical_group!(curves,1,[1,2,3];tag=10,name="periodic curves")

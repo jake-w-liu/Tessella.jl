@@ -180,7 +180,7 @@ end
             ("extrusion direction is parallel to the curve", (1, 1), (1, 0, 0), (;)),
             ("coplanar with the surface", (2, f), (1, 1, 0), (;)),
             ("coplanar with the surface", (2, disk), (1, 0, 0), (;)),
-            ("extrusion of a circle or an ellipse within its own plane is not yet supported", (1, c), (1, 1, 0), (;)),
+            ("the curve folds over itself along the extrusion direction", (1, c), (1, 1, 0), (;)),
             ("heights requires numElements", (2, f), (0, 0, 1), (; heights=[0.5, 1])),
             ("numElements entries must be positive integers", (2, f), (0, 0, 1), (; numElements=[0])),
             ("one cumulative entry per numElements layer", (2, f), (0, 0, 1), (; numElements=[2, 2], heights=[0.5])),
