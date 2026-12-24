@@ -15,7 +15,8 @@ const _MODEL_EXPORT_OPTIONS=Dict{String,Float64}(
     "Mesh.StlOneSolidPerSurface"=>0.0,
     "Mesh.SaveElementTagType"=>1.0,"Mesh.SaveGroupsOfElements"=>1.0,
     "Mesh.SaveGroupsOfNodes"=>0.0,"Mesh.BdfFieldFormat"=>1.0,
-    "Geometry.OldRuledSurface"=>0.0,"Print.X3dSurfaces"=>1.0,
+    "Geometry.OldRuledSurface"=>0.0,"Geometry.OCCBrepFormatVersion"=>1.0,
+    "Geometry.OCCExportOnlyVisible"=>0.0,"Print.X3dSurfaces"=>1.0,
     "Print.X3dEdges"=>0.0,"Print.X3dVertices"=>0.0,
     "Print.PostElementary"=>1.0,"Print.PostElement"=>0.0,"Print.PostSICN"=>0.0,
     "Print.PostSIGE"=>0.0,"Print.PostGamma"=>0.0,"Print.PostDisto"=>0.0)
@@ -294,7 +295,7 @@ function _model_export_group_lists(model)
     return (;memberships,names)
 end
 
-# Extensions `_model_export_file` writes besides MSH, HDF5 and STEP: the
+# Extensions `_model_export_file` writes besides MSH, HDF5 and CAD files: the
 # foreign mesh writers, Gmsh's mesh statistics view (`.pos`), the unrolled
 # script and the changed options.
 const _MODEL_EXPORT_EXTENSIONS=(".unv",".mesh",".meshb",".stl",".su2",".bdf",".nas",
@@ -305,23 +306,23 @@ _model_export_known(extension)=haskey(_MSH_EXTENSION_VERSIONS,extension) ||
     extension in IO._HDF_MESH_EXTENSIONS || extension in StepExport.EXTENSIONS ||
     extension in _MODEL_EXPORT_EXTENSIONS
 
-function _model_export_write(filename)
+function _model_export_write(filename;extension=nothing)
     caller="API.write"
     filename isa AbstractString && !isempty(filename) && !occursin('\0',filename) ||
         throw(ArgumentError("$caller: filename must be a nonempty NUL-free string"))
-    extension=lowercase(splitext(filename)[2])
+    extension===nothing && (extension=lowercase(splitext(filename)[2]))
     _model_export_reject_msh(extension,caller)
     _model_export_known(extension) || throw(ArgumentError(
         "$caller: current-model export supports .msh, .msh2/.msh22, " *
         ".msh4/.msh41, .unv, .mesh, .meshb, .stl, .su2, .bdf, .nas, .inp, " *
         ".neu, .p3d, .mail, .ir3, .diff, .vtk, .off, .obj, .ply2, .dat, .m, " *
         ".wrl/.vrml, .key, .rad, .x3d, .celum, .med, .cgns, .pos, " *
-        ".geo_unrolled, .opt and .step/.stp"))
+        ".geo_unrolled, .opt, .brep, .xao and .step/.stp"))
     return _session_call() do
         model=_model_locked()
         _model_export_file(filename,_ModelExportState(model,LAST_MESH[],LAST_MESH_CLASS[],
             OPTIONS,MODEL_NAME[],_session_unrolled_options,_session_option_lines,
-            _session_text_option),caller)
+            _session_text_option),caller;extension)
     end
 end
 
@@ -422,8 +423,10 @@ end
 function _model_export_file(filename,state::_ModelExportState,caller;
                             extension=lowercase(splitext(filename)[2]))
     model=state.model
-    extension in StepExport.EXTENSIONS && return StepExport.write_step(filename,model;
-        header=member->state.text("Geometry",member))
+    extension in StepExport.EXTENSIONS && return StepExport.write_shapes(filename,model,extension;
+        name=state.name,header=member->state.text("Geometry",member),
+        version=_model_export_int(state,"Geometry.OCCBrepFormatVersion"),
+        only_visible=_model_export_flag(state,"Geometry.OCCExportOnlyVisible"))
     save_all=_model_export_flag(state,"Mesh.SaveAll")
     binary=_model_export_flag(state,"Mesh.Binary")
     if haskey(_MSH_EXTENSION_VERSIONS,extension)
@@ -556,10 +559,14 @@ end
 Export the current mesh or solid geometry without changing the model, associated filename,
 tags or views. Use `API.view.write(tag, filename)` to save a selected view.
 
-`.step` and `.stp` write synchronized solids as faceted STEP geometry in
-millimetres. Each solid needs one closed shell of planar faces bounded by
-straight edges. Face holes are supported. Free entities and physical groups
-are not exported. Mesh generation and mesh output options are unnecessary.
+`.brep`, `.xao`, `.step` and `.stp` write the OpenCASCADE shapes of the model
+with their exact curves and surfaces: the volumes, and the faces, curves and
+points that belong to nothing else. `Geometry.OCCBrepFormatVersion` selects
+the BREP format 1, 2 or 3, and an XAO file also has the names, mesh sizes and
+physical groups of the entities. With `Geometry.OCCExportOnlyVisible = 1`
+hidden entities stay out. STEP files are in millimetres. A model of the
+built-in kernel can be written as STEP if its volumes have planar faces and
+straight edges.
 
 The extension is case insensitive. `.msh` uses `Mesh.MshFileVersion` (default
 4.1). Use `.msh2` or `.msh22` to force 2.2, and `.msh4` or `.msh41` to force
@@ -594,6 +601,8 @@ of extensions select additional formats.
 - MED (`.med`, `.mmed`, `.omm`) and CGNS (`.cgns`) with HDF5.jl loaded.
 - `.pos` for Gmsh's mesh statistics view, `.geo_unrolled` for the model as an
   unrolled script, and `.opt` for the options that differ from their defaults.
+  The script of a model with OpenCASCADE shapes only loads them from an XAO
+  file, `<filename>.xao`, that is written beside it.
 
 GEO `Save` and `Print` and the command line use the same writers.
 

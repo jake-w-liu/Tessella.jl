@@ -293,7 +293,7 @@ function _occ_brep_parse(source::String,caller)
         uv=_occ_brep_flag!(c); normals=c.version==3 ? _occ_brep_flag!(c) : false
         _occ_brep_number!(c)
         for _ in 1:n; _occ_brep_point!(c); end
-        uv && c.version>=2 && foreach(_->_occ_brep_point!(c,2),1:n)
+        uv && foreach(_->_occ_brep_point!(c,2),1:n)
         for _ in 1:nt,_ in 1:3
             node=_occ_brep_number!(c,Int)
             1<=node<=n || throw(ArgumentError("$caller: invalid BREP triangle node"))
@@ -335,7 +335,7 @@ function _occ_brep_parse(source::String,caller)
                     representation==3 && _occ_brep_token!(c)
                     surface=_occ_brep_number!(c,Int); location=_occ_brep_number!(c,Int)
                     lo=_occ_brep_number!(c); hi=_occ_brep_number!(c)
-                    c.version>=2 && _occ_brep_point!(c,4)
+                    c.version==2 && _occ_brep_point!(c,4)     # its ends on the surface
                     push!(representations,(kind=representation,curve=curve,
                         curve2=curve2,surface=surface,location=location,lo=lo,hi=hi))
                 elseif representation==4
@@ -497,6 +497,10 @@ function _occ_brep_pcurve_map(pc,alpha,beta,scale,shift)
         o,d=pc.lin2d
         return (lin2d=(ntuple(i->scale[i]*(o[i]+beta*d[i])+shift[i],2),
                        ntuple(i->scale[i]*alpha*d[i],2)),)
+    elseif keys(pc)==(:spl2d,) && alpha>0
+        knots,degree,poles=pc.spl2d
+        return (spl2d=((knots.-beta)./alpha,degree,
+            [ntuple(i->scale[i]*p[i]+shift[i],2) for p in poles]),)
     end
     return (brep_map2d=(pc,alpha,beta,scale,shift),)
 end
@@ -939,7 +943,8 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
                 bounds[1][1]<=canonical[1][1]+1e-9 && bounds[2][1]>=canonical[2][1]-1e-9
             full_v=vperiod>0 ? bounds[2][2]-bounds[1][2]>=vperiod-1e-9 :
                 bounds[1][2]<=canonical[1][2]+1e-9 && bounds[2][2]>=canonical[2][2]-1e-9
-            trimmed=length(wire_ids)>1 || !(full_u && full_v)
+            trimmed=length(wire_ids)>1 || !(full_u && full_v) ||
+                !_occ_traces_on_box(actual_pc,ranges,bounds...)
             geometry=merge(geometry,(trimmed=trimmed,))
             # OCCFace reports the box of a face's pcurves
             # (ShapeAnalysis::GetFaceUVBounds) as its parameter bounds and
@@ -1119,3 +1124,4 @@ include("ModelOCCBREPTrace.jl")
 include("ModelOCCBREPNatural.jl")
 include("ModelOCCBREPEdge.jl")
 include("ModelOCCBREPHyperbola.jl")
+include("ModelOCCBREPWrite.jl")

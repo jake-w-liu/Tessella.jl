@@ -14468,9 +14468,9 @@ end
 # by number (GmshDefines.h); 10, the default, takes the file name's extension.
 const _GEO_OUTPUT_FORMATS=Dict{Int,String}(1=>".msh",2=>".unv",8=>".geo_unrolled",
     15=>".opt",16=>".vtk",19=>".wrl",21=>".mail",26=>".pos",27=>".stl",28=>".p3d",
-    30=>".mesh",31=>".bdf",32=>".cgns",33=>".med",34=>".diff",36=>".step",38=>".ir3",
+    30=>".mesh",31=>".bdf",32=>".cgns",33=>".med",34=>".diff",35=>".brep",36=>".step",38=>".ir3",
     39=>".inp",40=>".ply2",41=>".celum",42=>".su2",46=>".x3d",47=>".dat",49=>".neu",
-    50=>".m",51=>".key",53=>".off",55=>".rad",57=>".obj")
+    50=>".m",51=>".key",53=>".off",55=>".rad",56=>".xao",57=>".obj")
 
 # The actual mesh a GEO statement works on, with its classification: the
 # authority behind the running script's carrier, or its recorded parts.

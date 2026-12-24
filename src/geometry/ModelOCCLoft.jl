@@ -2023,6 +2023,12 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
         lo=min.(lo,P);hi=max.(hi,P)
         prev=uv; uvs[i]=uv
     end
+    # A pole has no angle of its own: the trace has that of its next points.
+    for (i,next,away) in ((1,2,1.0),(ns,ns-1,-1.0))
+        _occ_pole_side(face_g,_pipe_edge_point(m,g,etag,ts[i]))==0 && continue
+        angle=_occ_pole_angle(face_g,g,ts[i],away)
+        uvs[i]=(angle+_OCC_TWO_PI*round((uvs[next][1]-angle)/_OCC_TWO_PI),uvs[i][2])
+    end
     tolerance=max(1e-7*_b3dist(lo,hi),64eps(max(maximum(abs,lo),maximum(abs,hi))))
     # The distance of the lifted pcurve value `uv` from the edge's trace at `t`.
     function deviation(t,uv)

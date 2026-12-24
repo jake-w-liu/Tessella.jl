@@ -550,7 +550,7 @@ end
         value(field) = field=="Author" ? "it's \\ Author" : "x"*field
         session() do
             API.model.occ.add_box(0,0,0,1,1,1);API.model.occ.synchronize();API.write(file)
-            @test occursin("('Tessella')",header(file)) && occursin("FILE_DESCRIPTION(('Faceted solids'),'2;1')",header(file))
+            @test occursin("('Tessella')",header(file)) && occursin("FILE_DESCRIPTION(('Tessella geometry'),'2;1')",header(file))
             foreach(field->API.option_string("Geometry.OCCSTEP"*field,value(field)),fields)
             API.write(file)
             @test endswith(header(file),expected)

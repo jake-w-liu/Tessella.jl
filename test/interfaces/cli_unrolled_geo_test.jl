@@ -232,9 +232,9 @@ Curve Loop(1) = {1,2,3,4}; Plane Surface(1) = {1};
         @test main([geo,"-2","-clmax","0.5","-o",options])==options
         @test "Mesh.MeshSizeMax = 0.5;" in readlines(options)
         err=try
-            main([geo,"-2","-o",joinpath(dir,"x.brep")]); ""
+            main([geo,"-2","-o",joinpath(dir,"x.iges")]); ""
         catch e;sprint(showerror,e);end
-        @test occursin("BREP geometry output",err)
+        @test occursin("IGES geometry output",err)
         err=try
             main([geo,"-2","-o",joinpath(dir,"x.bogus")]); ""
         catch e;sprint(showerror,e);end
