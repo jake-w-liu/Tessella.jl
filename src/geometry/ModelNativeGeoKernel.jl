@@ -611,7 +611,7 @@ function _native_geo_kernel_add_control_curve!(m::GeoModel,controls,kind::Symbol
         n=_arc_stored_normal(normal,caller)
         points=NTuple{3,Float64}[(kernel.points[id][1],kernel.points[id][2],kernel.points[id][3])
             for id in ids]
-        _arc_geometry(points,kind,n,assigned,caller)
+        _arc_geometry(points,kind,n,assigned,caller,m.meshing.rules)
         geometry=(n=n,)
     end
     place=_geometry_curve_record(kernel,ids,kind)
@@ -758,6 +758,7 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
     stage.next_tag .= (k.point_max,k.curve_max,max(k.surface_max,m.next_tag[3]),m.next_tag[4])
     # With `Geometry.CopyMeshingMethod` the copies take what is declared.
     stage.meshing.copy_method=m.meshing.copy_method
+    stage.meshing.rules=m.meshing.rules
     stage.meshing.transfinite_curves=k.transfinite_curves
     for (dim,tag) in entities,name in (dim==2 ? _GEO_ATTRIBUTES[2] : ())
         _geo_attribute!(stage,name,2,tag,get(k.attributes,(name,2,tag),nothing))

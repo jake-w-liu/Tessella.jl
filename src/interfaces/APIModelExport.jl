@@ -79,6 +79,21 @@ function _model_export_periodic(source,node_map,caller)
     return links
 end
 
+# `Mesh.HighOrderSavePeriodic` = 0 leaves out the pairs of middle nodes. A relation
+# that came with a file keeps all pairs.
+function _model_export_corner_pairs!(links,model,blocks,count)
+    isempty(links) && return links
+    iszero(OPTIONS["Mesh.HighOrderSavePeriodic"]) || return links
+    corner=_mesh_primary_node_mask(blocks,count)
+    all(corner) && return links
+    return map!(links,links) do link
+        haskey(model.periodic,(Int(link.dim),Int(link.slave_entity))) || return link
+        keep=corner[link.slave_nodes]
+        Elements.MixedPeriodicLink(link.dim,link.slave_entity,link.master_entity,
+            link.slave_nodes[keep],link.master_nodes[keep];affine=link.affine)
+    end
+end
+
 # `setPeriodic` between discrete Surfaces leaves only its node-pair history
 # (no CAD relation in `model.periodic`); Gmsh writes it as a `$Periodic` link.
 function _model_export_discrete_periodic!(links,model,node_tags)
@@ -227,6 +242,7 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller;geo
         cell_map=Int32[get(cell_positions,uid,0) for uid in source_tags.cells]
     end
     links=_model_export_periodic(source,node_map,caller)
+    _model_export_corner_pairs!(links,model,blocks,length(rows))
     _model_export_discrete_periodic!(links,model,metadata.external_node_tags)
     declared=Set((Int(link.dim),Int(link.slave_entity)) for link in links)
     for ((dim,slave),_) in model.periodic

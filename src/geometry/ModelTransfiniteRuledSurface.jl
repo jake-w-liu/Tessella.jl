@@ -50,6 +50,18 @@ function _model_transfinite_occ_record(m,t)
     return record!==nothing && hasproperty(record,:occ) ? record : nothing
 end
 
+# The chord parameters of the grid. A side with fewer nodes than the opposite one
+# repeats its first node (`Mesh.QuasiTransfinite`).
+function _model_transfinite_ruled_sides!(sides,points,caller)
+    counts=ntuple(k->max(length(points[k]),length(points[mod1(k+2,4)])),4)
+    for k in 1:4
+        prepend!(sides[k],fill(sides[k][1],counts[k]-length(sides[k])))
+    end
+    whole=ntuple(k->Transfinite._repeat_first(points[k],counts[k]),4)
+    return _model_transfinite_ruled_chords(whole[1],reverse(whole[3]),caller),
+        _model_transfinite_ruled_chords(whole[2],reverse(whole[4]),caller)
+end
+
 # (u,v) of a boundary Curve's nodes on an OpenCASCADE face, in the Curve's
 # direction: its parameter curve on the face at the nodes' own parameters.
 function _model_transfinite_occ_side(m,t,record,curve,input,caller)
@@ -95,8 +107,7 @@ function _model_transfinite_occ_grid(m,t,record,side_curves,points,input,caller)
             "$caller: the boundary of transfinite Surface[$t] is not closed in the " *
             "parameters of its OpenCASCADE surface"))
     end
-    u=_model_transfinite_ruled_chords(points[1],reverse(points[3]),caller)
-    v=_model_transfinite_ruled_chords(points[2],reverse(points[4]),caller)
+    u,v=_model_transfinite_ruled_sides!(sides,points,caller)
     return _ModelTransfiniteRuledGrid(m,t,record,sides,
         Dict{Tuple{Int,Int},NTuple{2,Float64}}(),Dict{Tuple{Int,Int},NTuple{3,Float64}}(),
         u,v,String(caller))
@@ -159,8 +170,7 @@ function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;
         signed<0 && reverse!(uv)
         uv
     end
-    u=_model_transfinite_ruled_chords(points[1],reverse(points[3]),caller)
-    v=_model_transfinite_ruled_chords(points[2],reverse(points[4]),caller)
+    u,v=_model_transfinite_ruled_sides!(sides,points,caller)
     return _ModelTransfiniteRuledGrid(m,t,nothing,sides,
         Dict{Tuple{Int,Int},NTuple{2,Float64}}(),Dict{Tuple{Int,Int},NTuple{3,Float64}}(),
         u,v,String(caller))
@@ -209,14 +219,14 @@ function Transfinite._smooth_interpolated!(grid::_ModelTransfiniteRuledGrid,coor
     return true
 end
 
-_model_transfinite_ruled_parameters(grid,mesh,L,H,caller)=nothing
-function _model_transfinite_ruled_parameters(grid::_ModelTransfiniteRuledGrid,mesh,L,H,caller)
+_model_transfinite_ruled_parameters(grid,mesh,L,H,rows,caller)=nothing
+function _model_transfinite_ruled_parameters(grid::_ModelTransfiniteRuledGrid,mesh,L,H,rows,caller)
     length(grid.parameters)==(L-1)*(H-1) || throw(ArgumentError(
         "$caller: ruled Surface[$(grid.surface)] lacks its emitted UV rows"))
     parameters=Dict{Int32,Vector{Float64}}()
     for ((i,j),uv) in grid.parameters
         0<i<L && 0<j<H || throw(ArgumentError("$caller: ruled Surface UV row is outside its interior"))
-        row=Int32(i+1+j*(L+1))
+        row=Int32(rows[i+1+j*(L+1)])
         point=grid.points[(i,j)]
         all(axis->isequal(point[axis],mesh.coords[axis,row]),1:3) || throw(ArgumentError(
             "$caller: ruled Surface[$(grid.surface)] emitted UV no longer binds its actual coordinate"))

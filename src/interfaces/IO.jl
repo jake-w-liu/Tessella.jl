@@ -1993,6 +1993,25 @@ _GeoViewOptions()=_GeoViewOptions(Dict{String,Float64}(),Dict{String,String}())
 Base.copy(options::_GeoViewOptions)=
     _GeoViewOptions(copy(options.numbers),copy(options.strings))
 
+# Options that decide what a geometry is, not how it is meshed. A script and its
+# model share one record, so that an option holds from the next statement on.
+Base.@kwdef mutable struct ModelRules
+    long_arcs::Bool=false               # General.ExpertMode: arcs of more than Pi
+    old_circle::Bool=false              # Geometry.OldCircle
+    exact_extrusion::Bool=true          # Geometry.ExactExtrusion
+    control_point_sizes::Bool=false     # Mesh.MeshSizeFromParametricPoints
+    quasi_transfinite::Bool=false       # Mesh.QuasiTransfinite
+end
+Base.:(==)(a::ModelRules,b::ModelRules)=all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelRules))
+const _MODEL_RULES=Dict("General.ExpertMode"=>:long_arcs,"Geometry.OldCircle"=>:old_circle,
+    "Geometry.ExactExtrusion"=>:exact_extrusion,"Mesh.MeshSizeFromParametricPoints"=>:control_point_sizes,
+    "Mesh.QuasiTransfinite"=>:quasi_transfinite)
+# Take the value of an option, if it is one of these.
+function _set_model_rule!(rules::ModelRules,name,value)
+    haskey(_MODEL_RULES,name) && setfield!(rules,_MODEL_RULES[name],!iszero(value))
+    return nothing
+end
+
 mutable struct _GeoNumericContext
     values::Dict{String,Float64}
     lists::Dict{String,Vector{Float64}}
@@ -2196,6 +2215,7 @@ mutable struct _GeoNumericContext
     # The options without effect that have had their warning. The scripts of a
     # session share one set.
     option_warnings::Set{String}
+    rules::ModelRules
 end
 _GeoNumericContext()=_GeoNumericContext(
     Dict{String,Float64}(),Dict{String,Vector{Float64}}(),Set{String}(),
@@ -2216,7 +2236,8 @@ _GeoNumericContext()=_GeoNumericContext(
     Union{Nothing,NodeParameter}[],UInt64(0),UInt64(0),
     true,true,nothing,
     Dict{Int,Any}(),nothing,false,1.0,false,nothing,nothing,nothing,nothing,
-    nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}(),false,Set{String}())
+    nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}(),false,Set{String}(),
+    ModelRules())
 
 # Thrown where the upstream grammar fails to reduce — a bison syntax error.
 # `execute_geo` catches it per statement, records `syntax error (<token>)`
@@ -8256,6 +8277,7 @@ function _geo_store_option_number!(context::_GeoNumericContext,
         return nothing
     _geo_warn_option!(context,family,member,v)
     context.option_numbers[(family,0,member)]=v
+    _set_model_rule!(context.rules,name,v)
     if context.scan_options!==nothing &&
             ((family=="Mesh" && member in _GEO_SCAN_MESH_OPTIONS) || name=="Geometry.Tolerance")
         context.scan_options[name]=v

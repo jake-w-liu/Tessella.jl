@@ -159,8 +159,125 @@ end
     end
 end
 
+# Every value below is one of Gmsh 4.15.2's.
+@testset "options of the geometry" begin
+    geo, model, mesh = gmsh.model.geo, gmsh.model, gmsh.model.mesh
+    arc(expert, old, from, to) = begin
+        geo.addPoint(0,0,0,.3,1);geo.addPoint(from...,0,.3,2);geo.addPoint(to...,0,.3,3)
+        gmsh.option.setNumber("General.ExpertMode",expert);gmsh.option.setNumber("Geometry.OldCircle",old)
+        geo.addCircleArc(2,1,3,1);geo.synchronize()
+        return model.getValue(1,1,[0,.25,1])
+    end
+    up, right, d = (0,1), (1,0), sqrt(.5)
+    session(()->@test arc(0,0,up,right) ≈ [0,1,0,sin(pi/8),cos(pi/8),0,1,0,0] atol=1e-14)
+    # The old description turns counterclockwise, whichever way is shorter.
+    session(()->@test_throws "greater than Pi" arc(0,1,up,right))
+    session(()->@test arc(1,1,up,right) ≈ [0,1,0,-cos(pi/8),sin(pi/8),0,1,0,0] atol=1e-14)
+    @test run_script("General.ExpertMode=1;Point(1)={0,0,0};Point(2)={1,0,0};Circle(1)={2,1,2};").errors == []
+    for (exact, value) in ((1,[1.0888353435569702,0.6084518013952913,0.2]),(0,[1.0736937151343176,0.5688480826339207,0.2]))
+        session() do
+            gmsh.option.setNumber("Geometry.ExactExtrusion",exact)
+            geo.addSpline([geo.addPoint(x...) for x in ((1,0,0),(1.5,.3,.5),(1.2,0,1))],1)
+            geo.revolve([(1,1)],0,0,0,0,0,1,1.3);geo.synchronize()
+            @test model.getValue(2,only(model.getEntities(2))[2],[.2,.3]) ≈ value
+        end
+    end
+end
+
+@testset "options of meshes" begin
+    geo, model, mesh = gmsh.model.geo, gmsh.model, gmsh.model.mesh
+    square() = (p=[geo.addPoint(x,y,0,.4) for (x,y) in ((0,0),(1,0),(1,1),(0,1))];
+        for i in 1:4 geo.addLine(p[i],p[mod1(i+1,4)]) end;
+        geo.addCurveLoop(1:4,1);geo.addPlaneSurface([1],1);geo.synchronize())
+    # Sizes of the control points of a curve.
+    for (add, value, count) in ((geo.addSpline,1,31),(geo.addBSpline,1,27),(geo.addBezier,1,27),(geo.addSpline,0,24))
+        session() do
+            gmsh.option.setNumber("Mesh.MeshSizeFromParametricPoints",value)
+            add([geo.addPoint(x,y,0,s) for (x,y,s) in ((0,0,.5),(1,.5,.05),(2,-.5,.4),(3,0,.02))],1);geo.synchronize()
+            mesh.generate(1);@test length(mesh.getNodes(1,1)[1]) == count
+        end
+    end
+    # Opposite sides with different numbers of nodes: triangles, quadrangles, sums of x and y inside.
+    for (sides, cells, x, y) in (((3,3,5,3),(2,6),1,1.5),((5,3,3,3),(2,6),2,1.5),((3,3,3,5),(2,6),1.5,1),
+            ((3,5,3,3),(2,6),1.5,2),((3,3,5,4),(3,9),1.75,2.5),((5,4,3,3),(3,9),4.25,3.5),((3,5,5,3),(4,12),3.5,6.5)), quads in (true,false)
+        session() do
+            square();gmsh.option.setNumber("Mesh.QuasiTransfinite",1)
+            foreach(i->mesh.setTransfiniteCurve(i,sides[i]),1:4);mesh.setTransfiniteSurface(1)
+            quads && mesh.setRecombine(2,1)
+            mesh.generate(2)
+            @test (length(mesh.getElementsByType(2)[1]),length(mesh.getElementsByType(3)[1])) == (quads ? cells : (cells[1]+2cells[2],0))
+            inside = reshape(mesh.getNodes(2,1)[2],3,:)
+            @test sum(inside;dims=2) ≈ [x,y,0]
+        end
+    end
+    # How far beside an element a point may lie.
+    for (tolerance, found) in ((1e-6,false),(1e-1,true))
+        session() do
+            model.occ.addBox(0,0,0,1,1,1);model.occ.synchronize();gmsh.option.setNumber("Mesh.MeshSizeMax",.6)
+            gmsh.option.setNumber("Mesh.ToleranceReferenceElement",tolerance);mesh.generate(3)
+            locate() = mesh.getElementByCoordinates(.5,.5,1.001,3,true)
+            found ? (@test locate()[2] == 4) : @test_throws "no element found" locate()
+        end
+    end
+    # Middle nodes of a curve that repeats another one with other parameters.
+    for (value, first) in ((0,3.083683),(1,3.090082),(2,3.090082))
+        session() do
+            gmsh.option.setNumber("Mesh.HighOrderPeriodic",value)
+            for x in (0,3), (k,(a,b)) in enumerate(((0,0),(1,0),(.5,.6),(.2,.5)))
+                geo.addPoint(x+a,b,0,.5,10x+k)
+            end
+            geo.addSpline([1,4,3,2],1);geo.addBSpline([31,34,33,32],2);geo.synchronize()
+            mesh.setPeriodic(1,[2],[1],[1,0,0,3,0,1,0,0,0,0,1,0,0,0,0,1]);mesh.generate(1);mesh.setOrder(2)
+            @test mesh.getNodes(1,2)[2][10] ≈ first atol=1e-6
+        end
+    end
+end
+
+@testset "options of files" begin
+    geo, model, mesh = gmsh.model.geo, gmsh.model, gmsh.model.mesh
+    mktempdir() do dir
+        file = joinpath(dir,"a.msh")
+        pairs() = length(mesh.getPeriodicNodes(1,2,true)[2])
+        for (value, stored) in ((0,4),(1,7))
+            session() do
+                p = [geo.addPoint(x,y,0,.4) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+                geo.addCurveLoop([geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4],1);geo.addPlaneSurface([1],1);geo.synchronize()
+                mesh.setPeriodic(1,[2],[4],[1,0,0,1,0,1,0,0,0,0,1,0,0,0,0,1]);mesh.generate(2);mesh.setOrder(2)
+                gmsh.option.setNumber("Mesh.HighOrderSavePeriodic",value);gmsh.write(file)
+                lines = readlines(file)
+                @test lines[findlast(startswith("16 "),lines)+1] == string(stored) && pairs() == 7
+                # Reading finds the pairs that the file leaves out.
+                gmsh.open(file);@test pairs() == 7
+            end
+        end
+        # Two triangles with surfaces of their own and no other entity.
+        write(file,"\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n\$Nodes\n4\n1 0 0 0\n2 1 0 0\n3 1 1 0\n4 0 1 0\n\$EndNodes\n" *
+            "\$Elements\n2\n1 2 2 1 1 1 2 3\n2 2 2 2 2 1 3 4\n\$EndElements\n")
+        entities() = [length(model.getEntities(d)) for d in 0:2]
+        for (value, expected) in ((0,[0,0,2]),(1,[2,3,2]))
+            session() do
+                gmsh.option.setNumber("Mesh.CreateTopologyMsh2",value);gmsh.open(file)
+                @test entities() == expected && length(mesh.getNodes()[1]) == 4
+            end
+            read = run_script("Mesh.CreateTopologyMsh2=$value;Merge \"$(replace(file,'\\'=>'/'))\";")
+            @test length(read.model.discrete) == sum(expected)
+        end
+        # The saved type of a view with a value per node of an element.
+        for (option, section, data) in (("ForceNodeData","NodeData",["1 1","2 4","3 6","4 5"]),
+                ("ForceElementData","ElementData",["1 1","2 4"]),("SaveMesh","ElementNodeData",["1 3 1 2 3","2 3 4 5 6"]))
+            session() do
+                view = gmsh.view.add("a")
+                gmsh.view.addListData(view,"ST",2,[0,1,0, 0,0,1, 0,0,0, 1,2,3,  1,1,0, 0,1,1, 0,0,0, 4,5,6])
+                gmsh.option.setNumber("PostProcessing."*option,1);gmsh.view.write(view,file)
+                lines = readlines(file);at = findfirst(==("\$"*section),lines)
+                @test at !== nothing && lines[at+9:at+8+length(data)] == data
+            end
+        end
+    end
+end
+
 @testset "an option without effect warns once" begin
-    name = "Mesh.QuasiTransfinite"
+    name = "Geometry.OCCUseGenericClosestPoint"
     @test haskey(Tables._OPTIONS_WITHOUT_EFFECT,name)
     session() do
         warned(f) = count(contains("$name has no effect"),messages(f))

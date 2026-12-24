@@ -5,8 +5,7 @@
 # sweep. The standalone locators of `MeshPointLocation` keep their own
 # residual-based contract and do not use this file.
 
-# `Mesh.ToleranceReferenceElement` default and the `MElementOctree` bucket size.
-const _LOCATION_TOLERANCE=1.0e-6
+# The `MElementOctree` bucket size.
 const _LOCATION_BUCKET_SIZE=100
 
 # --- element table ----------------------------------------------------------
@@ -385,6 +384,7 @@ mutable struct _LocationOctree
     next::Vector{Int}
     inserted::Vector{Int}
     previous::Int
+    tolerance::Float64                  # `Mesh.ToleranceReferenceElement` of the query
 end
 
 function _location_add_children!(tree::_LocationOctree,bucket::Int,half::NTuple{3,Float64})
@@ -524,7 +524,7 @@ function _LocationOctree(model::GeoModel,mesh::Union{Mesh,MixedMesh},class,calle
         NTuple{3,Float64}[(lower[1]-margin[1],lower[2]-margin[2],lower[3]-margin[3])],
         NTuple{3,Float64}[(size[1]+lower[1]+margin[1],size[2]+lower[2]+margin[2],
             size[3]+lower[3]+margin[3])],
-        Int[0],Int[0],Int[0],Vector{Int}[Int[]],zeros(Int,count),Int[],0)
+        Int[0],Int[0],Int[0],Vector{Int}[Int[]],zeros(Int,count),Int[],0,1.0e-6)
     _location_add_children!(tree,1,((size[1]+2*margin[1])/2,(size[2]+2*margin[2])/2,
         (size[3]+2*margin[3])/2))
     for element in 1:count
@@ -549,7 +549,7 @@ end
 @inline _location_hit(tree::_LocationOctree,element::Int,p::NTuple{3,Float64},
                       caller::AbstractString)=
     _location_in_box(tree,element,p) &&
-    _location_contains(tree.elements,element,p,_LOCATION_TOLERANCE,caller)
+    _location_contains(tree.elements,element,p,tree.tolerance,caller)
 
 # `searchElement`: the last element found is tried first, then the leaf's
 # centroid list and its box list; the first hit is returned and remembered.
@@ -593,10 +593,9 @@ end
 
 # The tolerances of the relaxed sweep: the reference tolerance times ten until
 # it reaches one, in the floating-point values that loop produces.
-function _location_relaxed_tolerances()
+function _location_relaxed_tolerances(tolerance)
     tolerances=Float64[]
-    tolerance=_LOCATION_TOLERANCE
-    while tolerance<1.0
+    while 0.0<tolerance<1.0
         tolerance*=10
         push!(tolerances,tolerance)
     end
@@ -616,7 +615,7 @@ function _location_find(tree::_LocationOctree,p::NTuple{3,Float64},dim::Int,stri
         end
     end
     strict && return 0
-    for tolerance in _location_relaxed_tolerances(), candidate in eachindex(elements.msh)
+    for tolerance in _location_relaxed_tolerances(tree.tolerance), candidate in eachindex(elements.msh)
         (dim==-1 || elements.dim[candidate]==dim) || continue
         _location_contains(elements,candidate,p,tolerance,caller) && return candidate
     end
@@ -630,7 +629,7 @@ function _location_find_all(tree::_LocationOctree,p::NTuple{3,Float64},dim::Int,
     found=Int[candidate for candidate in _location_search_all(tree,p,caller)
               if dim==-1 || elements.dim[candidate]==dim]
     (isempty(found) && !strict) || return found
-    for tolerance in _location_relaxed_tolerances()
+    for tolerance in _location_relaxed_tolerances(tree.tolerance)
         for candidate in eachindex(elements.msh)
             (dim==-1 || elements.dim[candidate]==dim) || continue
             _location_contains(elements,candidate,p,tolerance,caller) && push!(found,candidate)
@@ -647,6 +646,11 @@ end
 const LAST_LOCATION_OCTREE=Ref{Union{Nothing,_LocationOctree}}(nothing)
 
 function _location_octree_locked(mesh::Union{Mesh,MixedMesh},class,caller::AbstractString)
+    tree=_kept_location_octree_locked(mesh,class,caller)
+    tree.tolerance=OPTIONS["Mesh.ToleranceReferenceElement"]
+    return tree
+end
+function _kept_location_octree_locked(mesh,class,caller)
     tree=LAST_LOCATION_OCTREE[]
     tree===nothing || tree.source!==mesh || return tree
     # A mesh that only the queries see keeps its tree with it.

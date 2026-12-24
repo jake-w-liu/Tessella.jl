@@ -793,10 +793,14 @@ end
 # when the view binds family matrices, and one $ElementNodeData section per
 # step (the section's component count comes from the first populated type in
 # canonical order; rows emit the element's flat per-step value prefix).
+#
+# `PostProcessing.ForceNodeData` writes $NodeData instead, with the value that
+# the last element at a node has there, and `ForceElementData` $ElementData,
+# with the value at the first node of an element; neither has a scheme.
 function _native_list_view_msh_payload(view,elements,times,caller;
-        name=view.name,scheme::Bool=true,save_mesh::Bool=true)
+        name=view.name,scheme::Bool=true,save_mesh::Bool=true,force::Symbol=:none)
     view=_view_data_owner(view)
-    interp=scheme ? view.interp : Dict{Int32,Vector{Matrix{Float64}}}()
+    interp=scheme && force===:none ? view.interp : Dict{Int32,Vector{Matrix{Float64}}}()
     io=IOBuffer()
     println(io,"\$MeshFormat");println(io,"2.2 0 8");println(io,"\$EndMeshFormat")
     tags=Dict{NTuple{3,Float64},Int32}();nodes=NTuple{3,Float64}[]
@@ -865,14 +869,33 @@ function _native_list_view_msh_payload(view,elements,times,caller;
             "$caller: unsupported list data type $type_key"))
         components=layout.ncomp;break
     end
+    section=force===:node ? "NodeData" : force===:element ? "ElementData" : "ElementNodeData"
+    holder=Vector{Tuple{Int,Int}}(undef,force===:node ? length(nodes) : 0)
+    force===:node && for (e,ids) in enumerate(connectivity),(slot,node) in enumerate(ids)
+        holder[node]=(e,slot)
+    end
     for (index,time) in enumerate(times)
-        println(io,"\$ElementNodeData")
+        println(io,"\$",section)
         strings=String["\""*name*"\""]
         isempty(interp) || push!(strings,"\"INTERPOLATION_SCHEME\"")
         println(io,length(strings));foreach(line->println(io,line),strings)
         println(io,1);@printf(io,"%.16g\n",time)
         println(io,3);println(io,index-1);println(io,components)
-        println(io,length(elements))
+        println(io,force===:node ? length(nodes) : length(elements))
+        if force!==:none
+            for row in 1:(force===:node ? length(nodes) : length(elements))
+                e,slot=force===:node ? holder[row] : (row,1)
+                print(io,row)
+                values=elements[e].values
+                first=components*size(values,2)*(index-1)+components*(slot-1)
+                for j in 1:components
+                    @printf(io," %.16g",get(values,first+j,0.0))
+                end
+                println(io)
+            end
+            println(io,"\$End",section)
+            continue
+        end
         for (tag,element) in enumerate(elements)
             nval=size(element.values,2)
             print(io,tag,' ',nval)
@@ -902,8 +925,9 @@ function _native_list_view_payload(view,extension,caller;name=view.name)
     extension==".msh" || throw(ArgumentError("$caller: unsupported list export format"))
     scheme=!iszero(get(OPTIONS,"PostProcessing.SaveInterpolationMatrices",1.0))
     save_mesh=!iszero(get(OPTIONS,"PostProcessing.SaveMesh",1.0))
-    return _native_list_view_msh_payload(view,elements,times,caller;
-        name,scheme,save_mesh)
+    return _native_list_view_msh_payload(view,elements,times,caller;name,scheme,save_mesh,
+        force=!iszero(OPTIONS["PostProcessing.ForceNodeData"]) ? :node :
+            !iszero(OPTIONS["PostProcessing.ForceElementData"]) ? :element : :none)
 end
 
 include("APINativeModelViewFormats.jl")
@@ -965,6 +989,11 @@ function _view_write(tag,filename,append=false)
         binary=!iszero(get(OPTIONS,"PostProcessing.Binary",0.0))
         save_mesh=!iszero(get(OPTIONS,"PostProcessing.SaveMesh",1.0))
         scheme=!iszero(get(OPTIONS,"PostProcessing.SaveInterpolationMatrices",1.0))
+        for kind in ("NodeData","ElementData")
+            model_msh && !iszero(OPTIONS["PostProcessing.Force"*kind]) && view.model_kind!=kind &&
+                _native_diagnostic_emit_locked(:warning,
+                    "Cannot force $kind for this dataset: saving native data")
+        end
         groups=_native_view_writer_groups(view,filename)
         # A generator asks Julia to infer its element type before iteration.
         # Inferring the full model-to-mesh assembly here makes even a tiny

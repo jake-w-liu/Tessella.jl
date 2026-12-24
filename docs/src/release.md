@@ -76,7 +76,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   full-quad recombination (`Mesh.RecombinationAlgorithm` 2 and 3).
 - Faces with a period or a seam refuse embedded points and curves and
   full-quad recombination.
-- `Mesh.Algorithm` 9 (packing of parallelograms) is refused.
+- `Mesh.Algorithm` 9 (packing of parallelograms, on which Gmsh 4.15.2 mostly
+  crashes) and 11 (quasi-structured quadrangles) are refused.
 - Volume algorithms 4 and 7 are not Netgen and MMG3D. Compare sizes and
   quality with Gmsh's meshes, not counts.
 - An option that has an effect in Gmsh and none here prints a warning with

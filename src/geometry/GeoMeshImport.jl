@@ -694,7 +694,9 @@ function _geo_import_mesh_file!(m,context,file,caller)
         identities=(node_tags=data.external_node_tags,element_tags=data.external_element_tags,
             element_partitions=(),zero_groups=nothing,element_lookup_primed=false,
             node_lookup_primed=false)
-        return _geo_publish_import_mesh!(m,context,mixed,identities,caller)
+        _geo_publish_import_mesh!(m,context,mixed,identities,caller)
+        extension==".cgns" && _geo_create_file_topology!(m,context,"CgnsConstructTopology")
+        return nothing
     end
     # `Geometry.MatchGeomAndMesh` — `GeomMeshMatcher::match` grafts the file's
     # mesh onto the current model's entities instead of merging it. OpenFile
@@ -713,7 +715,81 @@ function _geo_import_msh_file!(m,context,file,caller;switch_tags::Bool)
     _geo_import_cleared_native_factory!(m,context,file,caller) && return nothing
     mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags,
         ignore_periodicity_msh2=_geo_mesh_ignore_periodicity(context))
-    return _geo_publish_import_mesh!(m,context,mixed,identities,caller)
+    _geo_publish_import_mesh!(m,context,mixed,identities,caller)
+    _geo_file_is_msh2(file) && _geo_create_file_topology!(m,context,"CreateTopologyMsh2")
+    return nothing
+end
+
+function _geo_file_is_msh2(file)
+    open(file) do io
+        for line in eachline(io)
+            startswith(line,"\$MeshFormat") && return startswith(readline(io),"2")
+        end
+        return false
+    end
+end
+
+# `Mesh.CreateTopologyMsh2` and `Mesh.CgnsConstructTopology`: the entities of the
+# file get boundaries. After that the entities hold the whole mesh.
+function _geo_create_file_topology!(m,context,option)
+    iszero(_geo_option_number(context,"Mesh",0,option)) && return nothing
+    create_topology!(m)
+    return _geo_entities_hold_mesh!(m,context)
+end
+
+function _geo_entities_hold_mesh!(m,context)
+    m.meshing.mesh_authority=nothing
+    context.mesh=nothing;context.mesh_node_owner=empty(context.mesh_node_owner)
+    empty!(context.mesh_parts);empty!(context.mesh_part_rows)
+    context.mesh_geometry_parts=nothing;empty!(context.mesh_node_parametric)
+    for record in values(m.discrete)
+        context.mesh_node_max=maximum(record.node_tags;init=context.mesh_node_max)
+        context.mesh_element_max=maximum((maximum(tags;init=UInt64(0)) for tags in record.element_tags);
+            init=context.mesh_element_max)
+    end
+    return nothing
+end
+
+# Gmsh pairs all nodes of a periodic entity of an MSH 4 file by its affine map. The
+# file lists only corner nodes unless `Mesh.HighOrderSavePeriodic` was set.
+function _geo_complete_periodic_links(mesh)
+    data=mesh.entity_data;links=mesh.periodic_links
+    any(link->link.affine!==nothing,links) || return mesh
+    rows=Dict{Tuple{Int,Int},Vector{Int32}}()
+    for (row,(dim,tag)) in enumerate(data.node_entities)
+        push!(get!(Vector{Int32},rows,(dim,Int(tag))),Int32(row))
+    end
+    # the nodes of an entity and of its boundary that have no partner yet
+    function unpaired(dim,tag,paired)
+        found=Int32[];level=[Int(tag)]
+        for d in dim:-1:0
+            foreach(t->append!(found,get(rows,(d,t),Int32[])),level)
+            level=unique!([abs(Int(t)) for u in level if haskey(data.entities,(d,u))
+                for t in data.entities[(d,u)].boundaries])
+        end
+        return setdiff!(found,paired)
+    end
+    point(row)=(mesh.coords[1,row],mesh.coords[2,row],mesh.coords[3,row])
+    completed=map(links) do link
+        affine=link.affine
+        affine===nothing && return link
+        slaves=unpaired(link.dim,link.slave_entity,link.slave_nodes)
+        masters=unpaired(link.dim,link.master_entity,link.master_nodes)
+        isempty(slaves) || length(slaves)!=length(masters) && return link
+        images=map(masters) do row
+            x,y,z=point(row)
+            ntuple(i->affine[4i-3]*x+affine[4i-2]*y+affine[4i-1]*z+affine[4i],3)
+        end
+        grid=Model._model_remesh_center_grid(images)
+        partners=[Model._model_remesh_nearest_center(grid,images,point(row)) for row in slaves]
+        allunique(partners) || return link
+        return Elements.MixedPeriodicLink(link.dim,link.slave_entity,link.master_entity,
+            vcat(link.slave_nodes,slaves),vcat(link.master_nodes,masters[partners]);affine)
+    end
+    return MixedMesh(mesh.coords,mesh.blocks;physical_names=mesh.physical_names,
+        entity_data=data,elementary_entities=mesh.elementary_entities,
+        partition_data=mesh.partition_data,periodic_links=completed,
+        ancillary_sections=mesh.ancillary_sections,data_sections=mesh.data_sections)
 end
 
 function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
@@ -732,6 +808,7 @@ function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
         return lines===nothing
     end
     incoming=_geo_import_actual_mesh(mixed,identities,caller;ghost_dimension)
+    mixed.entity_data===nothing || (incoming=_geo_complete_periodic_links(incoming))
     previous=m.meshing.mesh_authority
     if context.mesh!==nothing && (previous===nothing || previous.mesh===nothing ||
             previous.carrier!==context.mesh)

@@ -89,7 +89,7 @@ using ..IO: _geo_exchange_onelab_number!, _geo_exchange_onelab_string!
 using ..IO: _geo_onelab_changed!, _geo_canonical_statement
 using ..IO: _geo_split_list, _geo_split_range, _geo_range_count
 using ..IO: _geo_numeric_list_terms, _geo_numeric_list_values
-using ..IO: _geo_signed_gmsh_int_value
+using ..IO: _geo_signed_gmsh_int_value, _set_model_rule!, _MODEL_RULES
 using ..IO: _geo_store_option_number!, _GEO_NUMBER_OPTION_TABLE, _GEO_STRING_OPTION_TABLE,
             _GEO_COLOR_OPTION_TABLE, _GEO_COMPUTED_OPTIONS, _geo_option_name, _timed_mesh
 using ..IO: _GEO_SIDE_EFFECT_SYMBOLS
@@ -1090,6 +1090,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     model isa GeoModel || throw(ArgumentError("execute_geo: initial model must be a GeoModel"))
     _initial_model_name===nothing || (model.name=String(_initial_model_name))
     context=_GeoNumericContext()
+    model.meshing.rules=context.rules
     context.native_onelab_action=String(_initial_onelab_action)
     if _initial_views!==nothing
         _GEO_EXEC_VIEWS[context]=copy(_initial_views)
@@ -3444,8 +3445,9 @@ function _geo_endcurve_check!(m::GeoModel,context::_GeoNumericContext,
     mv=_occ_cross(n,u12);mn=norm(mv)
     mv=mn>0 ? mv./mn : mv
     # Single-assignment copies keep the `proj` closure capture unboxed.
-    pn,pmv=n,mv
-    proj(v)=(u12[1]*v[1]+u12[2]*v[2]+u12[3]*v[3],
+    pu,pn,pmv=context.rules.old_circle && n[1]==0 && n[2]==0 ?
+        ((1.0,0.0,0.0),(0.0,0.0,1.0),(0.0,1.0,0.0)) : (u12,n,mv)
+    proj(v)=(pu[1]*v[1]+pu[2]*v[2]+pu[3]*v[3],
              pmv[1]*v[1]+pmv[2]*v[2]+pmv[3]*v[3],
              pn[1]*v[1]+pn[2]*v[2]+pn[3]*v[3])
     pv0=proj(d12);pv2=proj(d32)
@@ -3483,7 +3485,7 @@ function _geo_endcurve_check!(m::GeoModel,context::_GeoNumericContext,
     end
     a1=_geo_angle_02pi(a1);a3=_geo_angle_02pi(a3)
     a1>=a3 && (a3+=2π)
-    if arc && itag>0 && a3-a1>1.01*π
+    if arc && itag>0 && !context.rules.long_arcs && a3-a1>1.01*π
         _geo_msg_error!(context,
             "Circle or ellipse arc $itag greater than Pi (angle=$(g(a3-a1)))")
         _geo_msg_error!(context,
@@ -8507,6 +8509,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         m.meshing.recombine_3d_level=0
         m.meshing.recombine_3d_conformity=0
         m.meshing.lc_extend_from_boundary=1
+        foreach(((name,_),)->_set_model_rule!(context.rules,name,name=="Geometry.ExactExtrusion"),_MODEL_RULES)
         callback=context.native_numeric_option_callback
         for (family,index,member) in collect(keys(context.option_numbers))
             "$family.$member" in _GEO_COMPUTED_OPTIONS && continue
@@ -12840,8 +12843,10 @@ function _geo_exec_create_topology!(m::GeoModel,rest::AbstractString,
                                     caller::AbstractString)
     caller="$caller: CreateTopology"
     s=String(strip(rest))
+    incomplete=!Model._model_has_topology(m)
     if isempty(s) || s==";"
         create_topology!(m)
+        incomplete && _geo_entities_hold_mesh!(m,context)
         _geo_export_discrete_internals!(m,context)
         return nothing
     end
@@ -12851,6 +12856,7 @@ function _geo_exec_create_topology!(m::GeoModel,rest::AbstractString,
     _geo_require_statement_end(rest,caller)
     create_topology!(m;make_simply_connected=!iszero(values[1]),
                      export_discrete=!iszero(values[2]))
+    incomplete && _geo_entities_hold_mesh!(m,context)
     iszero(values[2]) || _geo_export_discrete_internals!(m,context)
     return nothing
 end

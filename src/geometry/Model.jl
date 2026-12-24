@@ -15,6 +15,7 @@ module Model
 import Mmap
 import ..Elements
 using ..Elements: NodeParameter, NodeParameterColumn
+using ..IO: ModelRules
 using ..DiscreteCurvature: triangle_mesh_curvatures
 import ..NURBS
 import ..BRep
@@ -563,6 +564,8 @@ mutable struct ModelMeshingAttributes
     first_node_tag::Int
     first_element_tag::Int
     save_without_orphans::Bool
+    # The options that decide what a geometry is. A script shares this record.
+    rules::ModelRules
 end
 
 ModelMeshingAttributes() = ModelMeshingAttributes(
@@ -629,7 +632,8 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}(),false,
     1,
     1,
-    false)
+    false,
+    ModelRules())
 
 Base.:(==)(a::ModelMeshingAttributes,b::ModelMeshingAttributes)=
     all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelMeshingAttributes))
@@ -9106,7 +9110,8 @@ function _transfinite_sides_agree(m::GeoModel,t::Int,signed_curves,cells)
                for i in eachindex(corners)]
         backward && reverse!(sides)
     end
-    length(sides)==4 && return sides[1]==sides[3] && sides[2]==sides[4]
+    length(sides)==4 && return m.meshing.rules.quasi_transfinite ||
+        sides[1]==sides[3] && sides[2]==sides[4]
     length(sides)==3 || return true
     # The collapsed corner is the first one, or the second when Gmsh chooses.
     return sides[1]==sides[3] || (isempty(corners) && sides[1]==sides[2])
@@ -9638,7 +9643,14 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         (interpolate=_transfinite_quad_sphere_eval(m,t,signed_curves,junctions,sphere_center,caller))
     bottom,right,top,left=curve_points
     smoothing=_transfinite_surface_smoothing(m,t)
-    kernel=if _model_surface_recombined(m,t)
+    quasi=length(bottom)!=length(top) || length(right)!=length(left)
+    quasi && !m.meshing.rules.quasi_transfinite && throw(ArgumentError(
+        "$caller: opposite sides of transfinite Surface[$t] have different numbers of nodes"))
+    kernel=if quasi
+        Transfinite._quasi_transfinite_patch(bottom,right,top,left;arrangement=spec.arrangement,
+            recombine=_model_surface_recombined(m,t),allow_warped,project_plane,interpolate,smoothing,
+            side_tags=_transfinite_side_tags(m,signed_curves,junctions,composite,caller))
+    elseif _model_surface_recombined(m,t)
         mesh_transfinite_quad_patch(bottom,right,top,left;
                                      side_tags=_transfinite_side_tags(m,signed_curves,junctions,composite,caller),
                                     arrangement=spec.arrangement,
@@ -9662,9 +9674,10 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
     (composite===nothing ? _transfinite_quad_frame_reversed(m,signed_curves,junctions,caller,t) : composite.reversed) &&
         (mesh=_reversed_surface_mesh(mesh,caller,t))
     mesh=_consume_surface_attributes(m,t,_model_orientation_canonical_occ(m,t,mesh,caller),caller)
-    L=length(bottom)-1;H=length(right)-1
-    birth_rows=Int32[i+1+j*(L+1) for i in 0:L for j in 0:H]
-    producer_parameters=_model_transfinite_ruled_parameters(interpolate,mesh,L,H,caller)
+    L=max(length(bottom),length(top))-1;H=max(length(right),length(left))-1
+    rows=quasi ? Transfinite._quasi_grid_rows(length.(curve_points)) : Base.OneTo(Int32((L+1)*(H+1)))
+    birth_rows=unique!(Int32[rows[i+1+j*(L+1)] for i in 0:L for j in 0:H])
+    producer_parameters=_model_transfinite_ruled_parameters(interpolate,mesh,L,H,rows,caller)
     return _return_surface_production && _mesh_input!==nothing ?
         _model_transfinite_surface_production(m,t,kernel,mesh,_mesh_input,
             _mesh_node_high_water,param_sizes,caller;size_field,_geometry_points,

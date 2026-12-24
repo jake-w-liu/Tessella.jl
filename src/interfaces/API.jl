@@ -344,6 +344,7 @@ function _set_model_options!(model,options=OPTIONS)
     settings.first_node_tag=Int(options["Mesh.FirstNodeTag"])
     settings.first_element_tag=Int(options["Mesh.FirstElementTag"])
     settings.save_without_orphans=!iszero(options["Mesh.SaveWithoutOrphans"])
+    foreach(name->IO._set_model_rule!(settings.rules,name,options[name]),keys(IO._MODEL_RULES))
     return nothing
 end
 
@@ -3004,8 +3005,9 @@ function _generate_native_lookup_live(dim::Integer)
                 generation_meshing=_generation_meshing_options(order)))::NamedTuple
             Base.inferencebarrier(_higher_capture_dim01_authority!)(plan)
             reconciled=(_dim01_plan_records_reconciled(plan) &&
-                !_high_order_optimize_relocation())::Bool
-            plan=(Base.inferencebarrier(_high_order_optimize_plan!)(plan,caller))::NamedTuple
+                !_high_order_optimize_relocation() &&
+                iszero(OPTIONS["Mesh.HighOrderPeriodic"]))::Bool
+            plan=(Base.inferencebarrier(_high_order_finish_plan!)(plan,caller))::NamedTuple
             (Base.inferencebarrier(_commit_tagged_plan_locked!)(plan;preserve_visibility=true,keep_numbering=false,
                                        element_tag_map=plan.visibility_tag_map,
                                        reconcile_records=!reconciled))::Nothing
@@ -3052,8 +3054,9 @@ function _generate_native_lookup_live(dim::Integer)
             initial_max_node_tag=NODE_TAG_MAX[],initial_max_element_tag=ELEMENT_TAG_MAX[],
             preserve_geometry))::NamedTuple
         reconciled=(_dim01_plan_records_reconciled(plan) &&
-            !_high_order_optimize_relocation())::Bool
-        plan=(Base.inferencebarrier(_high_order_optimize_plan!)(plan,caller))::NamedTuple
+            !_high_order_optimize_relocation() &&
+                iszero(OPTIONS["Mesh.HighOrderPeriodic"]))::Bool
+        plan=(Base.inferencebarrier(_high_order_finish_plan!)(plan,caller))::NamedTuple
         (Base.inferencebarrier(_commit_tagged_plan_locked!)(plan;preserve_visibility=true,keep_numbering=false,
             element_tag_map=plan.visibility_tag_map,reconcile_records=!reconciled))::Nothing
         for (kind,message) in get(plan,:native_recombine_events,())
@@ -8111,6 +8114,7 @@ function _create_topology(make_simply_connected=true,export_discrete=true)
     flag1=_mesh_query_bool(make_simply_connected,caller,"make_simply_connected")
     flag2=_mesh_query_bool(export_discrete,caller,"export_discrete")
     return lock(STATE_LOCK) do
+        Model._model_has_topology(_model_locked()) && return nothing
         create_topology!(_model_locked();
                          make_simply_connected=flag1,export_discrete=flag2)
         # The records own the reorganized mesh (see _classify_surfaces).
@@ -8705,14 +8709,14 @@ function _set_order_native_lookup_live(order)
         if order<=2 && cached isa Mesh && class!==nothing && class.public_tags!==nothing
             model.meshing.order=previous_order
             plan=_native_set_order_labels_plan(model,cached,class,Int(order),"API.mesh.set_order")
-            plan=_high_order_optimize_plan!(plan,"API.mesh.set_order")
+            plan=_high_order_finish_plan!(plan,"API.mesh.set_order")
             _commit_renumber_labels_locked!(plan)
             return nothing
         end
         if order<=2 && cached isa MixedMesh && cached.entity_data===nothing && class!==nothing && class.public_tags!==nothing
             model.meshing.order=previous_order
             plan=_native_mixed_set_order_labels_plan(model,cached,class,Int(order),"API.mesh.set_order")
-            plan=_high_order_optimize_plan!(plan,"API.mesh.set_order")
+            plan=_high_order_finish_plan!(plan,"API.mesh.set_order")
             _commit_renumber_labels_locked!(plan)
             return nothing
         end
@@ -8727,7 +8731,7 @@ function _set_order_native_lookup_live(order)
                 linear=!iszero(OPTIONS["Mesh.SecondOrderLinear"]),
                 incomplete=!iszero(OPTIONS["Mesh.SecondOrderIncomplete"]))
             plan.model.meshing.order=Int(order)
-            plan=_high_order_optimize_plan!(plan,"API.mesh.set_order")
+            plan=_high_order_finish_plan!(plan,"API.mesh.set_order")
             _commit_tagged_plan_locked!(plan;
                                        preserve_visibility=true,
                                        element_tag_map=plan.visibility_tag_map)
@@ -9442,9 +9446,10 @@ end
 
 # Rows that are not a higher-order node: a row is higher-order when it only
 # ever occupies a non-corner slot of a cell (rows no cell references stay primary).
-function _mesh_primary_node_mask(mesh::MixedMesh)
-    corner=falses(nnodes(mesh));higher=falses(nnodes(mesh))
-    for block in mesh.blocks
+_mesh_primary_node_mask(mesh::MixedMesh)=_mesh_primary_node_mask(mesh.blocks,nnodes(mesh))
+function _mesh_primary_node_mask(blocks,count)
+    corner=falses(count);higher=falses(count)
+    for block in blocks
         block isa ElementBlock || continue
         family=msh_spec(block.msh).family
         corners=family===:pnt ? 1 : family===:lin ? 2 : family===:tri ? 3 :
@@ -11827,7 +11832,7 @@ Return `(element_tag, element_type, node_tags, u, v, w)` for the first cached
 element at a finite point, using its actual interpolation nodes and reference
 map. With `dim=-1`, the deterministic first
 match has the greatest dimension and then the smallest public tag. `strict=true`
-uses the pinned Gmsh 4.15.2 reference tolerance of `1e-6`; relaxed search widens
+uses the tolerance `Mesh.ToleranceReferenceElement`; relaxed search widens
 that tolerance by decades through `1.0` and stops at the first nonempty level.
 No match is an error.
 """

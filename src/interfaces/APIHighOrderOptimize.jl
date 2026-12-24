@@ -451,6 +451,40 @@ end
 # quadratic mesh, or a retained overlay): those are detached into copies first
 # so the relocation can never mutate published session state, and the plan is
 # rebound so the commit stays atomic.
+_high_order_finish_plan!(plan, caller::AbstractString) =
+    _periodic_relocate_plan(_high_order_optimize_plan!(plan, caller))
+
+# `Mesh.HighOrderPeriodic`: the nodes of a periodic curve or surface move to the images
+# of their partners, brought back to the entity by its parametrization (1) or by the
+# closest point (2).
+function _periodic_relocate_plan(plan)
+    mode = Int(OPTIONS["Mesh.HighOrderPeriodic"])
+    mesh = get(plan, :mesh, nothing)
+    mode != 0 && mesh isa MixedMesh || return plan
+    class = plan.class; model = plan.model
+    coords = copy(mesh.coords); moved = Dict{Int,Vector{Float64}}()
+    for dim in 1:2, link in mesh.periodic_links
+        tag = Int(link.slave_entity); affine = link.affine
+        link.dim == dim && affine !== nothing || continue
+        for (slave, master) in zip(link.slave_nodes, link.master_nodes)
+            class.node_entities[slave] == (dim, link.slave_entity) || continue
+            x, y, z = coords[:, master]
+            image = [affine[4i-3]*x + affine[4i-2]*y + affine[4i-1]*z + affine[4i] for i in 1:3]
+            u = mode > 1 ? last(Model.model_closest_point(model, dim, tag, image)) :
+                Model.model_parametrization(model, dim, tag, image)
+            coords[:, slave] = Model.model_value(model, dim, tag, u)
+            moved[Int(slave)] = collect(Float64, u)
+        end
+    end
+    isempty(moved) && return plan
+    mesh = _mixed_rebuild_metadata(mesh, mesh.blocks; coords=coords, keep_empty_blocks=true)
+    rebound = _mixed_rebind_class(class, mesh)
+    merge!(rebound.mid_parametric, class.mid_parametric)
+    merge!(rebound.mid_keys, class.mid_keys)
+    mesh, class = _high_order_optimize_commit_sliders(mesh, rebound, moved)
+    return merge(plan, (mesh=mesh, class=class))
+end
+
 function _high_order_optimize_plan!(plan, caller::AbstractString)
     _high_order_optimize_relocation() || return plan
     return Base.inferencebarrier(_high_order_optimize_enabled_plan!)(plan, caller)
