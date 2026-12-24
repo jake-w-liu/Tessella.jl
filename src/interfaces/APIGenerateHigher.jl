@@ -4101,19 +4101,19 @@ function _higher_alternate_births!(births,nodes::Vector{_Dim01Node},mapping,coor
     return births
 end
 
-# Whether the cells of these Surfaces close up: each side has an even number of them. A
-# Surface without cells leaves no hole when it is as thin as one side.
-function _higher_closed_boundary(assembly,faces)
-    open=Set{NTuple{2,Int32}}()
+# The sides that an odd number of the cells of each of these Surfaces have: its rim.
+function _higher_rims(assembly,faces)
+    rims=Dict(face=>Set{NTuple{2,Int32}}() for face in faces)
     for cell in assembly.cells
-        cell.owner in faces || continue
+        rim=get(rims,cell.owner,nothing)
+        rim===nothing && continue
         corners=msh_spec(cell.msh).family===:tri ? 3 : 4
         for k in 1:corners
             side=minmax(cell.nodes[k],cell.nodes[mod1(k+1,corners)])
-            side in open ? delete!(open,side) : push!(open,side)
+            side in rim ? delete!(rim,side) : push!(rim,side)
         end
     end
-    return isempty(open)
+    return rims
 end
 
 function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
@@ -4134,13 +4134,16 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
     meshed=_higher_volume_mesh_tags(m,entities,options,have)
     # Without cells on any of its Surfaces a Region stays empty: they were
     # skipped, are hidden, or gave their cells to a partition. So does a Region
-    # with a hole in its boundary: `clear` takes the cells of a Surface, which
-    # still counts as meshed.
+    # with a hole in its boundary, which `clear` and `remove_elements` can leave in a
+    # Surface that was meshed before; the rims of closed boundaries cancel.
+    made=Set((2,Int32(part[1])) for part in surface_parts)
+    faces_of=Dict(tag=>[(2,Int32(abs(face))) for (_,face) in
+        model_boundary(m,[(3,tag)],false,false,false)] for tag in meshed)
+    changed=Set(tag for tag in meshed if Model._extrude_gate(m,3,tag)===nothing && !all(in(made),faces_of[tag]))
+    rims=_higher_rims(assembly,Set(face for tag in changed for face in faces_of[tag]))
     filter!(meshed) do tag
-        faces=[(2,Int32(abs(face))) for (_,face) in
-            model_boundary(m,[(3,tag)],false,false,false)]
-        closed=Model._extrude_gate(m,3,tag)!==nothing || all(in(have),faces) ||
-            _higher_closed_boundary(assembly,Set(faces))
+        faces=faces_of[tag]
+        closed=!(tag in changed) || isempty(foldl(symdiff!,(rims[face] for face in faces);init=Set{NTuple{2,Int32}}()))
         closed && (isempty(faces) || any(in(have),faces)) && return true
         @warn "No elements in volume $tag"
         push!(discarded,(3,Int32(tag)));push!(done,(3,Int32(tag)))

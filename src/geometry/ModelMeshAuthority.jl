@@ -784,7 +784,8 @@ function _model_surface_constructor_binding(actual::MixedMesh,constructor::Mixed
     _model_surface_nodes_aligned(actual,constructor) &&
         _model_surface_cells_aligned(actual,constructor) && return nothing
     actual_rows=Dict(uid=>row for (row,uid) in enumerate(data.external_node_tags))
-    if !(length(actual_rows)==nnodes(actual)==nnodes(constructor) &&
+    # The Surface can have got nodes that no element uses.
+    if !(length(actual_rows)==nnodes(actual)>=nnodes(constructor) &&
         allunique(receipt.external_node_tags) &&
         all(uid->haskey(actual_rows,uid),receipt.external_node_tags))
         throw(ArgumentError(
