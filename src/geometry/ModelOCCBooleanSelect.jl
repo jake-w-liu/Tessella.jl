@@ -148,9 +148,9 @@ function _ld_select!(m::GeoModel,op::Symbol,st,in_dt::Vector{Tuple{Int,Int}},obj
         return id==0 ? UInt64[] : UInt64[id],id==0
     end
     whole_still(i)=isempty(first(history[i])) && !last(history[i])
-    return (shapes=fresh,tags=Dict{UInt64,Tuple{Int,Int}}(),explorer=Dict{UInt64,Vector{UInt64}}(),
-        tops=UInt64[(ids[(0,x)] for x in points)...,(ids[(1,e)] for e in edges)...],
-        images=Vector{UInt64}[first(h) for h in history],
+    return _occ_boolean_plan(fresh,Dict{UInt64,Tuple{Int,Int}}(),Dict{UInt64,Vector{UInt64}}(),
+        UInt64[(ids[(0,x)] for x in points)...,(ids[(1,e)] for e in edges)...],
+        Vector{UInt64}[first(h) for h in history];
         stays=Int[i for i in eachindex(history) if whole_still(i)],
         itself=Int[i for (i,(d,t)) in enumerate(in_dt) if d==1 && haskey(curve_at,t) && !intact(t)])
 end

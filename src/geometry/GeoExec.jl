@@ -2179,11 +2179,14 @@ function _geo_occ_forget!(kernel,id)
                                         last(entry))
     delete!(kernel.bindings,entry);delete!(kernel.shape_tags,id)
     first(entry)==0 && delete!(kernel.mirrored_points,last(entry))
-    for child in kernel.shapes[id].children
-        _geo_occ_forget!(kernel,child)
+    for part in Model._model_occ_parts(kernel.shapes[id])
+        _geo_occ_forget!(kernel,part)
     end
     return nothing
 end
+
+_geo_occ_fast_unbind(context)=
+    trunc(Int,something(_geo_option_number(context,"Geometry",0,"OCCFastUnbind"),1.0))
 
 # OCC solids and lower-dimensional operands use the OCC kernel like the API's
 # `model.occ` Booleans, whose publication numbers the result as Gmsh does
@@ -6425,7 +6428,7 @@ function _geo_occ_apply_transform!(m::GeoModel,entities,t::Model._AffineTransfor
         _geo_occ_bind_entities!(m,_geo_occ_lazy_owners(m,entities,kernel),
                                 kernel,caller)
         _geo_occ_bind_entities!(m,entities,kernel,caller)
-        kernel.fast_unbind=!iszero(something(_geo_option_number(context,"Geometry",0,"OCCFastUnbind"),1.0))
+        kernel.fast_unbind=_geo_occ_fast_unbind(context)
         # `Dilate` and `Symmetry` are `BRepBuilderAPI_GTransform`s upstream
         Model._model_occ_transform!(m,entities,t,caller;
             gtransform=what in ("dilate","apply symmetry to"))
