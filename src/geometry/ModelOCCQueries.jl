@@ -324,9 +324,7 @@ end
 # `BRepTools_WireExplorer` over each wire as the face holds it: from its
 # first stored curve, curve after curve end to start. For a hole held
 # reversed that walks the stored traversal backwards: hole [5,6,7,8] lists
-# [5,8,7,6] (Gmsh 4.15.2). Every wire and edge in the kernel is bound, so
-# the on-demand `_bind` upstream performs for unbound members never
-# triggers.
+# [5,8,7,6] (Gmsh 4.15.2).
 function _model_occ_get_curve_loops(m::GeoModel,surface_tag)
     caller="OCC.get_curve_loops"
     tag=_model_occ_requested_tag(surface_tag,caller)
@@ -339,9 +337,7 @@ function _model_occ_get_curve_loops(m::GeoModel,surface_tag)
     plane=get(face.geometry,:kind,nothing)===:plane
     outer_area=nothing; origin=(0.0,0.0,0.0)
     for (k,wire_id) in enumerate(face.children)
-        haskey(kernel.shape_tags,wire_id) || throw(ErrorException(
-            "$caller: unbound wire inside Surface[$tag]"))
-        push!(loop_tags,kernel.shape_tags[wire_id][2])
+        push!(loop_tags,_model_occ_member_tag!(kernel,wire_id,caller))
         rec=kernel.shapes[wire_id].geometry
         uses=rec.uses
         held=if k==1
@@ -364,13 +360,7 @@ function _model_occ_get_curve_loops(m::GeoModel,surface_tag)
                      b=kernel.shapes[e].children[2]) for (e,r) in held]
             _model_occ_wire_traversal(stored)
         end
-        push!(curve_tags,[
-            begin
-                edge_id=held[i][1]
-                haskey(kernel.shape_tags,edge_id) || throw(ErrorException(
-                    "$caller: unbound curve inside Surface[$tag]"))
-                kernel.shape_tags[edge_id][2]
-            end for i in order])
+        push!(curve_tags,[_model_occ_member_tag!(kernel,held[i][1],caller) for i in order])
     end
     return loop_tags,curve_tags
 end
@@ -386,15 +376,9 @@ function _model_occ_get_surface_loops(m::GeoModel,volume_tag)
         "$caller: Unknown OpenCASCADE volume with tag $tag"))
     loop_tags=Int[]; surface_tags=Vector{Int}[]
     for shell_id in kernel.shapes[id].children
-        haskey(kernel.shape_tags,shell_id) || throw(ErrorException(
-            "$caller: unbound shell inside Volume[$tag]"))
-        push!(loop_tags,kernel.shape_tags[shell_id][2])
-        push!(surface_tags,[
-            begin
-                haskey(kernel.shape_tags,face_id) || throw(ErrorException(
-                    "$caller: unbound surface inside Volume[$tag]"))
-                kernel.shape_tags[face_id][2]
-            end for (face_id,_) in kernel.shapes[shell_id].geometry.uses])
+        push!(loop_tags,_model_occ_member_tag!(kernel,shell_id,caller))
+        push!(surface_tags,[_model_occ_member_tag!(kernel,face_id,caller)
+            for (face_id,_) in kernel.shapes[shell_id].geometry.uses])
     end
     return loop_tags,surface_tags
 end

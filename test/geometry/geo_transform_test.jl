@@ -279,6 +279,27 @@ end
     @test r.model.points[1]==(0.0,0.0,0.0)
 end
 
+# A moved shape keeps its tag, its parts get the next free ones. What other shapes
+# still use of it gets new tags where Gmsh synchronizes next, so a script counts on
+# without them; if the model had it before, it stays. Tags are Gmsh 4.15.2's, but
+# for the unused duplicates that it adds in the last case.
+@testset ".geo transforms of parts of other shapes: $script" for (script,next,tags) in (
+    ("Translate{0,0,3}{Surface{1};}",13,(5:17,5:20,1:7)),
+    ("Translate{0,0,3}{Surface{1};} Box(2)={5,0,0,1,1,1};",21,(5:25,5:32,1:13)),
+    ("Translate{0,0,3}{Surface{1};} Translate{4,0,0}{Duplicata{Volume{1};}}",21,(5:25,5:32,1:13)),
+    ("Translate{0,0,3}{Surface{1};} Delete{Volume{1};}",17,(5:17,5:20,1:6)),
+    ("Rotate{{0,0,1},{0,0,0},1}{Curve{3};}",11,([1:2;5:13],1:13,1:6)),
+    ("Translate{0,0,3}{Point{1};}",9,(1:10,1:12,1:6)),
+    ("s()=Surface{:}; Translate{0,0,3}{Curve{1};}",11,(1:11,1:13,1:6)))
+    path=joinpath(mktempdir(),"parts.geo")
+    write(path,"SetFactory(\"OpenCASCADE\");\nBox(1)={0,0,0,1,1,1};\n$script\na=newp;\nPoint(a)={9,9,9};\n")
+    ex=execute_geo(path)
+    @test isempty(ex.errors)
+    @test ex.values["a"]==next
+    @test Tuple(sort!(collect(keys(d))) for d in (ex.model.points,ex.model.curves,ex.model.surfaces))==
+        Tuple(collect(t) for t in tags)
+end
+
 @testset ".geo Coherence statements" begin
     # Coherence merges coincident entities globally.
     r=_execute_transform_source("""

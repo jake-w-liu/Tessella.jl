@@ -304,48 +304,67 @@ function _model_occ_bind_tree!(kernel:: _ModelNativeOCCKernel,shapes,id,dim,
     return nothing
 end
 
-_model_occ_rekey_dict(pcurves,tagmap)=
-    Dict{Int,NamedTuple}(get(tagmap,tag,tag)=>entry for (tag,entry) in pcurves)
+# A table of a record by tag, with the tags of `names` renamed. A key that a
+# renamed entity takes was left by a removed one.
+function _model_occ_rekey_table(table,names)
+    any(tag->haskey(names,tag),keys(table)) || return table
+    result=filter(pair->!haskey(names,first(pair)),table)
+    for (tag,entry) in table
+        haskey(names,tag) && (result[names[tag]]=entry)
+    end
+    return result
+end
 
-# Re-key every transformed shape's pcurve dictionaries — bound faces carry
-# `rec.pcurves`, embedded faces inside degenerate/surface_iso curve records
-# carry `rec.face.pcurves` — from the pre-transform curve tags to the
-# realized fresh tags.
-function _model_occ_rekey_pcurves!(kernel:: _ModelNativeOCCKernel,newshapes,
+# The record of a face or an edge after renaming curves and points: its tables of
+# parameter curves and vertex parameters, also those of the plane that a patch was
+# made from and of the face that a degenerate edge lies on.
+function _model_occ_rekey_record(record,curves,points)
+    record isa NamedTuple || return record
+    haskey(record,:pcurves) && (record=merge(record,
+        (pcurves=_model_occ_rekey_table(record.pcurves,curves),)))
+    haskey(record,:vertex_uv) && (record=merge(record,
+        (vertex_uv=_model_occ_rekey_table(record.vertex_uv,points),)))
+    for name in (:plane_rec,:face)
+        haskey(record,name) && (record=merge(record,NamedTuple{(name,)}(
+            (_model_occ_rekey_record(record[name],curves,points),))))
+    end
+    return record
+end
+
+function _model_occ_rekey_shape!(kernel::_ModelNativeOCCKernel,id,curves,points)
+    shape=kernel.shapes[id]
+    haskey(shape.geometry,:geometry) || return nothing
+    kernel.shapes[id]=_ModelOCCShape(shape.dimension,merge(shape.geometry,
+        (geometry=_model_occ_rekey_record(shape.geometry.geometry,curves,points),)),
+        shape.children)
+    return nothing
+end
+
+# Bring the records of new shapes from the tags of the shapes they were made of
+# to their own.
+function _model_occ_rekey_pcurves!(kernel::_ModelNativeOCCKernel,newshapes,
                                    tagmap;tagmap0=Dict{Int,Int}())
     for (id,shape) in newshapes
-        if shape.dimension==2
-            rec=shape.geometry.geometry
-            haskey(rec,:pcurves) || haskey(rec,:vertex_uv) ||
-                haskey(rec,:plane_rec) || continue
-            if haskey(rec,:pcurves)
-                rec=merge(rec,(pcurves=_model_occ_rekey_dict(
-                    rec.pcurves,tagmap),))
+        shape.dimension in (1,2) && _model_occ_rekey_shape!(kernel,id,tagmap,tagmap0)
+    end
+    return nothing
+end
+
+# Follow the new tags of edges and vertices (`shape => (old => new)`) in the
+# records of the faces that use them, and of the edges of these.
+function _model_occ_rekey_owners!(kernel::_ModelNativeOCCKernel,renamed)
+    isempty(renamed) && return nothing
+    for face in [id for (id,shape) in kernel.shapes if shape.dimension==2]
+        curves=Dict{Int,Int}();points=Dict{Int,Int}()
+        edges=_occ_xp_edges(kernel,face)
+        for edge in edges
+            haskey(renamed,edge) && push!(curves,renamed[edge])
+            for vertex in kernel.shapes[edge].children
+                haskey(renamed,vertex) && push!(points,renamed[vertex])
             end
-            # vertex_uv is keyed by vertex tags — the dim-0 map —
-            # and a reclassified cap's nested `plane_rec` carries its
-            # own edge-keyed pcurve table.
-            if haskey(rec,:vertex_uv)
-                rec=merge(rec,(vertex_uv=Dict{Int,NTuple{2,Float64}}(
-                    get(tagmap0,k,k)=>v for (k,v) in rec.vertex_uv),))
-            end
-            if haskey(rec,:plane_rec) && haskey(rec.plane_rec,:pcurves)
-                rec=merge(rec,(plane_rec=merge(rec.plane_rec,
-                    (pcurves=_model_occ_rekey_dict(
-                        rec.plane_rec.pcurves,tagmap),)),))
-            end
-            kernel.shapes[id]=_ModelOCCShape(2,
-                (kind=shape.geometry.kind,geometry=rec),shape.children)
-        elseif shape.dimension==1
-            rec=shape.geometry.geometry
-            (haskey(rec,:face) && haskey(rec.face,:pcurves)) || continue
-            kernel.shapes[id]=_ModelOCCShape(1,
-                (kind=shape.geometry.kind,
-                 geometry=merge(rec,(face=merge(rec.face,
-                     (pcurves=_model_occ_rekey_dict(
-                         rec.face.pcurves,tagmap),)),))),
-                shape.children)
         end
+        isempty(curves) && isempty(points) && continue
+        foreach(id->_model_occ_rekey_shape!(kernel,id,curves,points),(face,edges...))
     end
     return nothing
 end
@@ -452,45 +471,87 @@ function _model_occ_affine_prepare!(m::GeoModel,kernel,union,dim_tags,
     return true
 end
 
-# Move the bound vertex `id` from tag `from` to the free tag `to`, in the
-# kernel and in what the model has already imported of it: the point record,
-# the end points of the curves that use it and the vertex tables of their
-# faces. Its tag is then free for another shape.
-function _model_occ_rebind_owned_vertex!(m::GeoModel,kernel,id,from,to,caller)
-    point=kernel.shapes[id].geometry.point
-    _model_occ_retag_shape!(kernel,0,from,to,caller)
-    if haskey(kernel.mirrored_points,from)
-        delete!(kernel.mirrored_points,from)
-        kernel.mirrored_points[to]=point
+# The tags in use in the kernel and the model by namespace, -2 to 3, in rising
+# order.
+function _model_occ_tag_stacks(m::GeoModel)
+    kernel=m.occ_kernel
+    stacks=[Int[] for _ in 1:6]
+    for entities in (keys(kernel.bindings),kernel.unbound),(dimension,tag) in entities
+        _model_occ_provisional(tag) || push!(stacks[dimension+3],tag)
     end
-    if haskey(m.points,from)
-        m.points[to]=m.points[from]
-        haskey(m.point_size,from) && (m.point_size[to]=m.point_size[from])
-        m.next_tag[1]=max(m.next_tag[1],to)
-        # the old tag's record goes with the unbind; `synchronize` imports
-        # the shape that takes the tag
-        delete!(m.points,from);delete!(m.point_size,from)
-        delete!(m.point_w,from)
+    for (dimension,store) in ((-2,m.surface_loops),(-1,m.loops),(0,m.points),
+                              (1,m.curves),(2,m.surfaces),(3,m.volumes)),tag in keys(store)
+        _model_occ_provisional(tag) || (dimension,tag) in kernel.removed ||
+            push!(stacks[dimension+3],tag)
     end
-    rename(tags)=map(tag->tag==from ? to : tag,tags)
-    for ((dimension,tag),owner) in kernel.bindings
-        shape=kernel.shapes[owner]
-        if dimension==1 && id in shape.children
-            haskey(m.curves,tag) && (m.curves[tag]=rename(m.curves[tag]))
-        elseif dimension==2
-            record=shape.geometry.geometry
-            (record isa NamedTuple && haskey(record,:vertex_uv) &&
-             haskey(record.vertex_uv,from)) || continue
-            _model_occ_contains_shape(kernel,owner,id) || continue
-            table=copy(record.vertex_uv)
-            table[to]=pop!(table,from)
-            record=merge(record,(vertex_uv=table,))
-            kernel.shapes[owner]=_ModelOCCShape(2,
-                merge(shape.geometry,(geometry=record,)),shape.children)
-            haskey(m.surface_geometry,tag) && (m.surface_geometry[tag]=record)
+    foreach(sort!,stacks)
+    return stacks
+end
+
+# Take the tag from a shape that is to be moved, also when other shapes use it.
+function _model_occ_release!(kernel,id,lost)
+    entry=get(kernel.shape_tags,id,nothing)
+    entry===nothing && return nothing
+    lost[id]=entry
+    dimension,tag=entry
+    _model_occ_entity_map_unbind!(kernel.entity_maps[dimension+3],tag)
+    delete!(kernel.bindings,entry);delete!(kernel.shape_tags,id);delete!(kernel.kept,id)
+    dimension==0 && delete!(kernel.mirrored_points,tag)
+    dimension in (0,1) && (kernel.former_tags[id]=tag)
+    push!(kernel.removed,entry)
+    kernel.changed=true
+    return nothing
+end
+
+# What other curves, surfaces and volumes still use of the moved shapes `lost`.
+# Gmsh gives these parts new tags at its next synchronization. If it had
+# synchronized before the move, its model also keeps the old entities at the old
+# tags: they stay there, unless a moved shape has taken the tag.
+function _model_occ_leave_parts!(kernel,moved,lost)
+    # most often nothing else uses them: only then is there more to do than to
+    # forget them
+    low,high=extrema(moved);parts=Set(moved)
+    if !any(kernel.shapes) do (id,shape)
+            any(child->low<=child<=high && child in parts,shape.children) && !(id in parts)
+        end
+        for id in moved
+            delete!(kernel.shapes,id);delete!(kernel.explorer,id);delete!(kernel.former_tags,id)
+        end
+        isempty(kernel.loose) || _model_occ_drop_loose!(kernel,setdiff(keys(kernel.loose),parts))
+        return nothing
+    end
+    _model_occ_collect_shapes!(kernel)
+    used=Set(_model_occ_synchronize_order(kernel))
+    renamed=Dict{UInt64,Pair{Int,Int}}()
+    for (id,(dimension,tag)) in lost
+        id in used || continue
+        shape=kernel.shapes[id]
+        delete!(kernel.former_tags,id)
+        if _model_occ_settled(kernel,id) && !_model_occ_provisional(tag) &&
+                !haskey(kernel.bindings,(dimension,tag))
+            delete!(kernel.removed,(dimension,tag))
+            _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
+            dimension==0 && (kernel.mirrored_points[tag]=shape.geometry.point)
+            push!(kernel.kept,id)
+        else
+            provisional=_MODEL_OCC_PROVISIONAL+Int(id)
+            _model_occ_bind_shape!(kernel,dimension,provisional,id,shape)
+            provisional==tag || (renamed[id]=tag=>provisional)
+            haskey(kernel.loose,id) || (kernel.loose[id]=(dimension,tag))
         end
     end
+    _model_occ_rekey_owners!(kernel,renamed)
     return nothing
+end
+
+# The tags by which records know the shapes `ids`.
+function _model_occ_record_tags(kernel,ids)
+    tags=Dict{UInt64,Int}()
+    for id in ids
+        haskey(kernel.former_tags,id) && (tags[id]=kernel.former_tags[id])
+        haskey(kernel.shape_tags,id) && (tags[id]=last(kernel.shape_tags[id]))
+    end
+    return tags
 end
 
 function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
@@ -516,8 +577,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
     remap=Dict{UInt64,UInt64}(zip(
         union,_model_occ_reserve_shapes(kernel,length(union),caller)))
     inverse=Dict{UInt64,UInt64}(v=>k for (k,v) in remap)
-    oldtags=Dict{UInt64,Int}(id=>kernel.shape_tags[id][2]
-        for id in union if haskey(kernel.shape_tags,id))
+    oldtags=_model_occ_record_tags(kernel,union)
     # Worst-case fresh allocations per dimension — every new sub-shape may
     # take its own tag before any of them are bound.
     needed=Dict{Int,Int}()
@@ -561,13 +621,6 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         newshapes[remap[id]]=_ModelOCCShape(shape.dimension,geometry,
             UInt64[remap[c] for c in shape.children])
     end
-    # Upstream's `_transform` unbinds and rebinds one input at a time:
-    # `_unbind(old, tag, true)` releases the input and the sub-shapes nothing
-    # else uses (the maxima drop to the surviving entities), then `_bind(new,
-    # tag, true)` emits each re-created sub-shape not bound yet at
-    # `getMaxTag+1` in original enumeration order. A later input sees the
-    # tags the earlier ones took (Gmsh 4.15.2: translating two boxes renumbers
-    # the second box's points 25-32, a copied square's points 9-12).
     for id in union
         x=get(kernel.explorer,id,nothing)
         x===nothing || (kernel.explorer[remap[id]]=UInt64[remap[c] for c in x])
@@ -579,54 +632,33 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         id=>_model_occ_closure(kernel,UInt64[id]) for (_,_,id) in entries)
     walks=Dict{UInt64,Dict{UInt64,Int}}(
         id=>_model_occ_walk_rank(kernel,id) for (_,_,id) in entries)
+    # Gmsh's `_transform` takes one input after the other: the input and all its
+    # parts lose their tags, also the parts that other shapes use; then the moved
+    # shape takes the tag of the input and its parts, as `_bind` meets them, the
+    # next free ones above the tags that are left. A later input sees the tags
+    # that the earlier ones took (Gmsh 4.15.2: translating two boxes renumbers the
+    # second box's points 25-32, a copied square's points 9-12).
+    stacks=_model_occ_tag_stacks(m)
+    taken=zeros(Int,6)
+    lost=Dict{UInt64,Tuple{Int,Int}}()
     for (d,tg,id) in entries
-        _model_occ_unbind!(kernel,id,true)
-        # `getMaxTag` counts every live GModel entity — including lazily-bound
-        # `.geo` records a shared-boundary transform leaves alone — so rebind
-        # tags can never overwrite an unrelated public tag.
-        for dd in 0:3
-            store=dd==0 ? m.points : dd==1 ? m.curves : dd==2 ? m.surfaces :
-                m.volumes
-            for t in keys(store)
-                (dd,t) in kernel.removed && continue
-                kernel.maxima[dd+3]=max(kernel.maxima[dd+3],t)
+        foreach(part->_model_occ_release!(kernel,part,lost),closures[id])
+        for (slot,stack) in enumerate(stacks)
+            while !isempty(stack) && (slot-3,last(stack)) in kernel.removed &&
+                    !haskey(kernel.bindings,(slot-3,last(stack)))
+                pop!(stack)
             end
-        end
-        for t in keys(m.loops)
-            (-1,t) in kernel.removed || (kernel.maxima[2]=max(kernel.maxima[2],t))
-        end
-        for t in keys(m.surface_loops)
-            (-2,t) in kernel.removed || (kernel.maxima[1]=max(kernel.maxima[1],t))
+            kernel.maxima[slot]=max(isempty(stack) ? 0 : last(stack),taken[slot])
         end
         order=Tuple{Int,Int,UInt64}[]
-        rank=walks[id]
-        for cid in closures[id]
-            # the input itself keeps its tag (`_bind(new, tag)`); a point's
-            # still-used old vertex needs one (below)
-            cid==id && d!=0 && continue
-            haskey(oldtags,cid) || continue
-            nid=remap[cid]
-            (haskey(newtags,nid) || haskey(kernel.shape_tags,nid)) && continue
-            push!(order,(kernel.shapes[cid].dimension,rank[cid],nid))
+        for part in closures[id]
+            moved=remap[part]
+            part==id || haskey(newtags,moved) || haskey(kernel.shape_tags,moved) ||
+                push!(order,(kernel.shapes[part].dimension,walks[id][part],moved))
         end
-        sort!(order)
-        for (od,old,nid) in order
-            od>=-2 || continue
-            t=_model_occ_next_tag(kernel,od,-1,caller)
-            kernel.maxima[od+3]=t
-            newtags[nid]=t
-        end
-        if d==0 && haskey(kernel.shape_tags,id)
-            # The ownership-protected unbind left a vertex that a bound edge
-            # still uses. Upstream's `_bind` then hands its tag to the moved
-            # copy, which is a free vertex; the corner the tag came from
-            # stays where it was, part of its solid, and is bound again
-            # under the next free tag (Gmsh 4.15.2, `Translate {0,0,1} {
-            # Point{1}; }` on a box: nine points, the corner (0,0,1) is
-            # Point 9 and Curves 1, 2 and 10 end there). It used to be
-            # dragged along with the copy.
-            _model_occ_rebind_owned_vertex!(m,kernel,id,tg,
-                newtags[remap[id]],caller)
+        for (dimension,_,moved) in sort!(order)
+            taken[dimension+3]=newtags[moved]=_model_occ_next_tag(kernel,dimension,-1,caller)
+            kernel.maxima[dimension+3]=newtags[moved]
         end
         _model_occ_bind_tree!(kernel,newshapes,remap[id],d,tg,ctx)
     end
@@ -634,7 +666,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         tagmap0=ctx.tagmap0)
     kernel.next_shape=max(kernel.next_shape,
                           maximum(collect(values(remap)))+UInt64(1))
-    _model_occ_collect_shapes!(kernel)
+    _model_occ_leave_parts!(kernel,union,lost)
     return nothing
 end
 
@@ -666,8 +698,7 @@ function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString;tag_map=no
     remap=Dict{UInt64,UInt64}(zip(
         union,_model_occ_reserve_shapes(kernel,length(union),caller)))
     inverse=Dict{UInt64,UInt64}(v=>k for (k,v) in remap)
-    oldtags=Dict{UInt64,Int}(id=>kernel.shape_tags[id][2]
-        for id in union if haskey(kernel.shape_tags,id))
+    oldtags=_model_occ_record_tags(kernel,union)
     newshapes=Dict{UInt64,_ModelOCCShape}()
     for id in union
         shape=kernel.shapes[id]
@@ -698,7 +729,6 @@ function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString;tag_map=no
         rank=_model_occ_walk_rank(kernel,id)
         for cid in _model_occ_closure(kernel,UInt64[id])
             cid==id && continue
-            haskey(oldtags,cid) || continue
             haskey(kernel.shape_tags,remap[cid]) && continue
             haskey(ctx.newtags,remap[cid]) && continue
             push!(order,(kernel.shapes[cid].dimension,rank[cid],remap[cid]))

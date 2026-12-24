@@ -62,6 +62,25 @@ end
     @test box(3, 1) ≈ [0, 0, 0, 1, 1, 1] atol = 1e-6
 end
 
+# The box's own face, which the box still uses, gets its new tag when the shapes
+# are synchronized. The moved face was lost.
+@testset "translate: a face of a box" begin
+    fresh()
+    occ.add_box(0, 0, 0, 1, 1, 1)
+    occ.translate([(2, 1)], 0, 0, 3)
+    @test mass(3, 1) ≈ 1 atol = 1e-12
+    @test [occ.get_max_tag(d) for d in 0:2] == [12, 16, 6]
+    @test occ.get_entities(2) == [(2, t) for t in 1:6]
+    @test occ.add_point(9, 9, 9) == 13
+    @test occ.get_surface_loops(1)[2] == [[7, 2, 3, 4, 5, 6]]
+    occ.synchronize()
+    @test (tags(0), tags(1), tags(2)) == (5:17, 5:20, 1:7)
+    @test (center(2, 1), center(2, 7)) == ([0, 0.5, 3.5], [0, 0.5, 0.5])
+    @test last.(A.model.get_boundary([(3, 1)], false, false)) == [7, 2, 3, 4, 5, 6]
+    A.mesh.generate(2)
+    @test all(t -> !isempty(only(A.mesh.get_elements(2, t)[2])), 1:7)
+end
+
 @testset "rotate" begin
     fresh()
     occ.add_box(0, 0, 0, 4, 1, 2); occ.add_cylinder(0, 0, 0, 0, 0, 2, 1); occ.synchronize()

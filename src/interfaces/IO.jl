@@ -3532,8 +3532,10 @@ end
 # boundary records resync to the model: tags that vanished drop from both
 # factories, and untracked tags join the active factory's live set.
 function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
-    mtags=(Set{Int}(keys(m.points)),Set{Int}(keys(m.curves)),
-           Set{Int}(keys(m.surfaces)))
+    # A part that a moved OpenCASCADE shape left behind has a key above all tags
+    # until it gets one.
+    tags_of(store)=Set{Int}(tag for tag in keys(store) if tag<=typemax(Int32))
+    mtags=(tags_of(m.points),tags_of(m.curves),tags_of(m.surfaces))
     live_b=(state.live_builtin_points,state.live_builtin_curves,
             state.live_builtin_surfaces)
     live_o=(state.live_occ_points,state.live_occ_curves,
@@ -3552,7 +3554,7 @@ function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
     for k in 1:3
         join!(live_b[k],live_o[k],mtags[k],k-1)
     end
-    join!(state.live_builtin_volumes,state.live_occ_volumes,Set{Int}(keys(m.volumes)),3)
+    join!(state.live_builtin_volumes,state.live_occ_volumes,tags_of(m.volumes),3)
     empty!(state.volume_boundaries)
     for (t,shells) in m.volumes
         isempty(shells) && continue

@@ -179,6 +179,18 @@ function _model_identity_periodic(
     return result
 end
 
+# The records by tag after renaming one curve or point in their tables.
+function _model_identity_records(records,dimension::Int,old_tag::Int,new_tag::Int)
+    names=Dict(old_tag=>new_tag);none=Dict{Int,Int}()
+    result=copy(records)
+    for (tag,record) in records
+        renamed=dimension==0 ? _model_occ_rekey_record(record,none,names) :
+            _model_occ_rekey_record(record,names,none)
+        renamed===record || (result[tag]=renamed)
+    end
+    return result
+end
+
 function _model_identity_point_state(
     m::GeoModel,old_tag::Int,new_tag::Int,caller::AbstractString)
     points=_model_identity_rekey(
@@ -211,18 +223,8 @@ function _model_identity_point_state(
             Int[p==old_tag ? new_tag : p for p in cps]
     end
     # The `In Sphere`/`Using Point` surface constraint references a Point.
-    surface_geometry=copy(m.surface_geometry)
+    surface_geometry=_model_identity_records(m.surface_geometry,0,old_tag,new_tag)
     for (surf,geom) in m.surface_geometry
-        if _model_nurbs_surface(geom)
-            haskey(geom.vertex_uv,new_tag) && throw(ArgumentError(
-                "$caller: Surface[$surf] already references missing target Point[$new_tag]"))
-            if haskey(geom.vertex_uv,old_tag)
-                vertex_uv=copy(geom.vertex_uv)
-                vertex_uv[new_tag]=pop!(vertex_uv,old_tag)
-                surface_geometry[surf]=merge(geom,(vertex_uv=vertex_uv,))
-            end
-            continue
-        end
         hasproperty(geom,:sphere_center) || continue
         geom.sphere_center==new_tag && throw(ArgumentError(
             "$caller: Surface[$surf] already references missing target " *
@@ -230,9 +232,10 @@ function _model_identity_point_state(
         geom.sphere_center==old_tag || continue
         surface_geometry[surf]=(sphere_center=new_tag,)
     end
+    curve_geometry=_model_identity_records(m.curve_geometry,0,old_tag,new_tag)
     return (points=points,point_size=point_size,point_w=point_w,
             curves=curves,curve_control_points=curve_control_points,
-            surface_geometry=surface_geometry)
+            curve_geometry=curve_geometry,surface_geometry=surface_geometry)
 end
 
 function _model_identity_curve_state(
@@ -243,8 +246,9 @@ function _model_identity_curve_state(
         m.curve_control_points,old_tag,new_tag,caller,"Curve control points")
     curve_types=_model_identity_rekey(
         m.curve_types,old_tag,new_tag,caller,"Curve type")
-    curve_geometry=_model_identity_rekey(
-        m.curve_geometry,old_tag,new_tag,caller,"Curve geometry")
+    curve_geometry=_model_identity_records(_model_identity_rekey(
+        m.curve_geometry,old_tag,new_tag,caller,"Curve geometry"),1,old_tag,new_tag)
+    surface_geometry=_model_identity_records(m.surface_geometry,1,old_tag,new_tag)
     curve_params=_model_identity_rekey(
         m.curve_params,old_tag,new_tag,caller,"Curve mesh parameters")
     loops=copy(m.loops)
@@ -259,7 +263,7 @@ function _model_identity_curve_state(
     return (curves=curves,loops=loops,
             curve_control_points=curve_control_points,
             curve_types=curve_types,curve_geometry=curve_geometry,
-            curve_params=curve_params)
+            curve_params=curve_params,surface_geometry=surface_geometry)
 end
 
 function _model_identity_surface_state(
@@ -324,6 +328,11 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
     (haskey(entities,new_entity_tag) ||
      haskey(m.discrete,(dimension,new_entity_tag))) && throw(ArgumentError(
         "$caller: entity ($dimension,$new_entity_tag) already exists"))
+    return _model_move_tag!(m,dimension,old_entity_tag,new_entity_tag,caller)
+end
+
+function _model_move_tag!(m::GeoModel,dimension::Int,old_entity_tag::Int,
+                          new_entity_tag::Int,caller)
     old_is_discrete=haskey(m.discrete,(dimension,old_entity_tag))
 
     entity_names=_model_identity_names(
@@ -352,7 +361,8 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
     discrete=_model_identity_discrete(
         m,dimension,old_entity_tag,new_entity_tag)
     next_tag=copy(m.next_tag)
-    next_tag[dimension+1]=max(next_tag[dimension+1],new_entity_tag)
+    _model_occ_provisional(new_entity_tag) ||
+        (next_tag[dimension+1]=max(next_tag[dimension+1],new_entity_tag))
 
     if old_is_discrete
         curve_geometry=dimension==1 ? _model_identity_rekey(
@@ -391,6 +401,7 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
         m.point_w=dimension_state.point_w
         m.curves=dimension_state.curves
         m.curve_control_points=dimension_state.curve_control_points
+        m.curve_geometry=dimension_state.curve_geometry
         m.surface_geometry=dimension_state.surface_geometry
     elseif dimension==1
         m.curves=dimension_state.curves
@@ -399,6 +410,7 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
         m.curve_types=dimension_state.curve_types
         m.curve_geometry=dimension_state.curve_geometry
         m.curve_params=dimension_state.curve_params
+        m.surface_geometry=dimension_state.surface_geometry
     elseif dimension==2
         m.surfaces=dimension_state.surfaces
         m.surface_loops=dimension_state.surface_loops

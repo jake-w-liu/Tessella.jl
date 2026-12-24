@@ -26,14 +26,20 @@ function _model_occ_reserve_shapes(kernel,count,caller)
     return UInt64[kernel.next_shape+UInt64(i) for i in 0:count-1]
 end
 
+# A part that waits for its tag has a provisional one, this number plus that of
+# the shape, which counts for no maximum and no order.
+const _MODEL_OCC_PROVISIONAL=1<<40
+_model_occ_provisional(tag)=tag>_MODEL_OCC_PROVISIONAL
+
 function _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
-    _model_occ_entity_map_bind!(kernel.entity_maps[dimension+3],tag)
     kernel.bindings[dimension,tag]=id
     delete!(kernel.unbound,(dimension,tag))
     kernel.shape_tags[id]=(dimension,tag)
     kernel.shapes[id]=shape
-    kernel.maxima[dimension+3]=max(kernel.maxima[dimension+3],tag)
     kernel.changed=true
+    _model_occ_provisional(tag) && return nothing
+    _model_occ_entity_map_bind!(kernel.entity_maps[dimension+3],tag)
+    kernel.maxima[dimension+3]=max(kernel.maxima[dimension+3],tag)
     return nothing
 end
 
@@ -160,12 +166,123 @@ function _model_occ_shape_tag(kernel,id,caller)
     return last(entry)
 end
 
-function _model_occ_synchronize!(m::GeoModel)
+# Whether the last synchronization has seen a shape.
+_model_occ_settled(kernel,id)=id<kernel.settled || id in kernel.settled_ids
+
+_model_occ_note_tag!(m::GeoModel,dimension,tag)=_model_occ_provisional(tag) ||
+    (m.next_tag[dimension+1]=max(m.next_tag[dimension+1],tag))
+
+# All shapes in the order in which Gmsh's synchronization meets them: under the
+# curves, then the surfaces, then the volumes, each in the order of its map.
+function _model_occ_synchronize_order(kernel)
+    order=UInt64[];seen=Set{UInt64}()
+    function walk(id)
+        id in seen && return
+        push!(seen,id);push!(order,id)
+        dimension=kernel.shapes[id].dimension
+        foreach(walk,dimension==2 ? _occ_xp_edges(kernel,id) :
+                     dimension==1 ? _occ_xp_vertices(kernel,id) : kernel.shapes[id].children)
+    end
+    for dimension in 1:3
+        for entity in _model_occ_entity_map_entities(kernel.entity_maps[dimension+3],dimension)
+            walk(kernel.bindings[entity])
+        end
+    end
+    return order
+end
+
+# Bind a shape that has a provisional tag at a true one; `renamed` collects such
+# changes for the records.
+function _model_occ_bind_provisional!(kernel,id,tag,renamed,caller)
+    tag<=typemax(Int32) || throw(ArgumentError(
+        "$caller: OCC entity tag allocation exceeds Int32"))
+    dimension,provisional=kernel.shape_tags[id]
+    delete!(kernel.bindings,(dimension,provisional))
+    _model_occ_bind_shape!(kernel,dimension,tag,id,kernel.shapes[id])
+    renamed[id]=provisional=>tag
+    return tag
+end
+
+# The tag of a member of a shape. As in Gmsh, asking for it gives a part that a
+# moved shape left behind the next free one.
+function _model_occ_member_tag!(kernel,id,caller)
+    dimension,tag=get(kernel.shape_tags,id) do
+        throw(ErrorException("$caller: a member shape has no tag"))
+    end
+    _model_occ_provisional(tag) || return tag
+    renamed=Dict{UInt64,Pair{Int,Int}}()
+    tag=_model_occ_bind_provisional!(kernel,id,kernel.maxima[dimension+3]+1,renamed,caller)
+    _model_occ_rekey_owners!(kernel,renamed)
+    return tag
+end
+
+# Give the parts that moved shapes left behind their tags, in the order in which
+# Gmsh's synchronization meets the shapes, and rename them in the model. `early`,
+# before Gmsh synchronizes a script, they stay provisional; but a part that a
+# former synchronization has seen can have constraints, which need a true tag.
+function _model_occ_bind_loose!(m::GeoModel,order,early::Bool,caller)
+    kernel=m.occ_kernel
+    top=kernel.maxima[3:6]
+    for (dimension,tag) in Iterators.flatten((keys(m.discrete),
+            ((d,tag) for d in 0:3 for tag in keys(_model_entity_dictionary(m,d)))))
+        _model_occ_provisional(tag) || (top[dimension+1]=max(top[dimension+1],tag))
+    end
+    renamed=Dict{UInt64,Pair{Int,Int}}()
+    for id in order
+        dimension=kernel.shapes[id].dimension
+        if id in kernel.kept
+            # Gmsh has the part twice, the second time at the next free tag
+            early && continue
+            tag=top[dimension+1]+=1
+            kernel.maxima[dimension+3]=tag;_model_occ_note_tag!(m,dimension,tag)
+        elseif haskey(kernel.loose,id)
+            tag=last(kernel.shape_tags[id])
+            _model_occ_provisional(tag) && (!early || _model_occ_settled(kernel,id)) &&
+                (tag=_model_occ_bind_provisional!(kernel,id,top[dimension+1]+=1,renamed,caller))
+            former=last(kernel.loose[id])
+            if former!=tag && haskey(_model_entity_dictionary(m,dimension),former)
+                _model_move_tag!(m,dimension,former,tag,caller)
+                dimension==0 && (kernel.mirrored_points[tag]=kernel.shapes[id].geometry.point)
+            end
+            _model_occ_provisional(tag) ? (kernel.loose[id]=(dimension,tag)) : delete!(kernel.loose,id)
+        end
+    end
+    early || empty!(kernel.kept)
+    _model_occ_rekey_owners!(kernel,renamed)
+    return nothing
+end
+
+# Forget the parts left behind by moved shapes that nothing in `used` holds.
+function _model_occ_drop_loose!(kernel,used)
+    for (id,(dimension,former)) in collect(kernel.loose)
+        id in used && continue
+        delete!(kernel.loose,id)
+        # one that a query has given a tag is an entity of its own
+        entry=get(kernel.shape_tags,id,nothing)
+        entry===nothing || _model_occ_provisional(last(entry)) || continue
+        if entry!==nothing
+            delete!(kernel.bindings,entry);delete!(kernel.shape_tags,id)
+            dimension in (0,1) && (kernel.former_tags[id]=last(entry))
+        end
+        push!(kernel.removed,(dimension,former))
+    end
+    intersect!(kernel.kept,used)
+    return nothing
+end
+
+# Publish the kernel's shapes in the model. The statements of a script do it
+# `early`, before Gmsh synchronizes.
+function _model_occ_synchronize!(m::GeoModel;early::Bool=false)
     caller="OCC.synchronize"
     kernel=m.occ_kernel
+    left=!isempty(kernel.loose) || !early && !isempty(kernel.kept)
+    # what only a wire or a shell without an owner uses is not in the model
+    order=left ? _model_occ_synchronize_order(kernel) : UInt64[]
+    left && _model_occ_drop_loose!(kernel,Set(order))
     removed=sort!([(d,t) for (d,t) in kernel.removed if d>=0];by=e->(-e[1],e[2]))
-    isempty(removed) || remove_entities!(m,removed,false)
+    isempty(removed) || _model_remove_entities!(m,removed,false,caller)
     empty!(kernel.removed)
+    left && _model_occ_bind_loose!(m,order,early,caller)
     imported=false
     # OCC synchronizes the bound shape graph, independently of the current
     # public entity values. Existing public tags are reused without overwrite.
@@ -174,7 +291,7 @@ function _model_occ_synchronize!(m::GeoModel)
         g=kernel.shapes[id].geometry
         if !haskey(m.points,tag) && !haskey(m.discrete,(0,tag))
             m.points[tag]=g.point;m.point_size[tag]=0.0
-            m.next_tag[1]=max(m.next_tag[1],tag)
+            _model_occ_note_tag!(m,0,tag)
             kernel.mirrored_points[tag]=g.point
             imported=true
         elseif haskey(m.points,tag)
@@ -204,7 +321,7 @@ function _model_occ_synchronize!(m::GeoModel)
                            _model_occ_shape_tag(kernel,b,caller))
             m.curve_types[tag]=shape.geometry.kind
             m.curve_geometry[tag]=shape.geometry.geometry
-            m.next_tag[2]=max(m.next_tag[2],tag)
+            _model_occ_note_tag!(m,1,tag)
             imported=true
         end
     end
@@ -243,7 +360,7 @@ function _model_occ_synchronize!(m::GeoModel)
             m.surfaces[tag]=loops
             m.surface_types[tag]=shape.geometry.kind
             m.surface_geometry[tag]=shape.geometry.geometry
-            m.next_tag[3]=max(m.next_tag[3],tag)
+            _model_occ_note_tag!(m,2,tag)
             # internal vertices of a Boolean result face (a point contact
             # with another shape) are embedded points of the surface
             # (and internal edges: a sheet's cut line inside the face)
@@ -330,7 +447,7 @@ function _model_occ_synchronize!(m::GeoModel)
                     new===nothing || (m.box_extents[tag]=new)
                 end
             end
-            m.next_tag[4]=max(m.next_tag[4],tag)
+            _model_occ_note_tag!(m,3,tag)
             imported=true
         end
     end
@@ -345,7 +462,25 @@ function _model_occ_synchronize!(m::GeoModel)
         new===nothing ? delete!(m.box_extents,tag) : (m.box_extents[tag]=new)
     end
     kernel.changed=false
+    early || _model_occ_settle!(m)
     return imported || !isempty(removed)
+end
+
+# Note what a synchronization has seen.
+function _model_occ_settle!(m::GeoModel)
+    kernel=m.occ_kernel
+    kernel.settled=kernel.next_shape
+    empty!(kernel.settled_ids)
+    copyto!(kernel.settled_tags,m.next_tag)
+    return nothing
+end
+
+# Gmsh's synchronization in a script, whose statements have published their
+# shapes before.
+function _model_occ_synchronize_script!(m::GeoModel)
+    kernel=m.occ_kernel
+    return kernel.changed || !isempty(kernel.loose) || !isempty(kernel.kept) ?
+        _model_occ_synchronize!(m) : _model_occ_settle!(m)
 end
 
 # Kernel edits that validate while they rebuild (fillet, chamfer, defeature,
@@ -364,7 +499,9 @@ _model_occ_kernel_copy(kernel)=_ModelNativeOCCKernel(copy(kernel.bindings),
     map(e->_ModelOCCEntityMap(copy(e.heads),copy(e.links)),kernel.entity_maps),
     copy(kernel.maxima),kernel.next_shape,copy(kernel.removed),
     kernel.changed,copy(kernel.shell_loops),copy(kernel.mirrored_points),
-    copy(kernel.former_tags),copy(kernel.explorer),copy(kernel.face_loops),copy(kernel.unbound))
+    copy(kernel.former_tags),copy(kernel.explorer),copy(kernel.face_loops),copy(kernel.unbound),
+    copy(kernel.loose),copy(kernel.kept),kernel.settled,copy(kernel.settled_ids),
+    copy(kernel.settled_tags))
 
 function _model_occ_transaction(f,m::GeoModel)
     kernel=m.occ_kernel
@@ -410,7 +547,7 @@ end
 function _model_occ_highest_tag(kernel,dimension)
     top=0
     for entities in (keys(kernel.bindings),kernel.unbound),(d,tag) in entities
-        d==dimension && (top=max(top,tag))
+        d==dimension && !_model_occ_provisional(tag) && (top=max(top,tag))
     end
     return top
 end
@@ -451,9 +588,10 @@ function _model_occ_remove!(m::GeoModel,dim_tags,recursive=false)
     return nothing
 end
 
+# Drop the shapes that no bound shape uses. A provisional tag keeps none.
 function _model_occ_collect_shapes!(kernel)
     reachable=Set{UInt64}()
-    stack=collect(values(kernel.bindings))
+    stack=UInt64[id for ((_,tag),id) in kernel.bindings if !_model_occ_provisional(tag)]
     while !isempty(stack)
         id=pop!(stack)
         id in reachable && continue
@@ -463,6 +601,8 @@ function _model_occ_collect_shapes!(kernel)
     filter!(pair->first(pair) in reachable,kernel.shapes)
     filter!(pair->first(pair) in reachable,kernel.explorer)
     filter!(pair->first(pair) in reachable,kernel.former_tags)
+    isempty(kernel.loose) && isempty(kernel.kept) ||
+        _model_occ_drop_loose!(kernel,reachable)
     return nothing
 end
 function _model_occ_geometry_equal(a,b)
