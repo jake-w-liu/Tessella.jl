@@ -113,6 +113,25 @@ end
     @test sum(A.mesh.get_element_qualities(Int.(A.mesh.get_elements_by_type(4)[1]), "volume")) ≈ mass(3, 1) rtol = 0.06
 end
 
+# A face made of an end's wire keeps the wire, but turns it where it runs clockwise about
+# the normal that BRepBuilderAPI_FindPlane sets: that of a circle, or through the first
+# point, the farthest one and the first farthest from their line (Gmsh 4.15.2).
+@testset "the ends of a loft" begin
+    corners(z, h=0, w=1) = [(h, h, z), (h + w, h, z), (h + w, h + w, z), (h, h + w, z)]
+    curves(t) = Int.(last.(A.model.get_boundary([(2, t)], false, true)))
+    fresh(); w = [loop(corners(0)), loop(corners(1, 0.2, 0.5))]
+    occ.add_thru_sections(w); occ.synchronize()
+    @test occ.get_max_tag(-1) == 6                       # two loops and four walls: the ends add none
+    @test curves(5) == [-4, -3, -2, -1] && curves(6) == [-8, -7, -6, -5]
+    @test [Int.(occ.get_curve_loops(t)[2][1]) for t in 5:6] == [[1, 4, 3, 2], [5, 6, 7, 8]]
+    @test all(isapprox.(A.model.get_parametrization_bounds(2, 5), ([0, -sqrt(0.5)], [sqrt(2), sqrt(0.5)]); atol=1e-12))
+    @test Int.(last.(A.model.get_boundary([(3, 1)], false, true))) == [1, 2, 3, 4, 5, -6]
+    fresh(); occ.add_thru_sections([loop(corners(0)), loop(corners(1, 0.2, 0.5)), loop(corners(2))]); occ.synchronize()
+    @test curves(5) == [-13, -23, -20, -17] && curves(6) == [-24, -22, -19, -15]
+    fresh(); occ.add_thru_sections([occ.add_curve_loop([-occ.add_circle(0, 0, z, r)]) for (z, r) in ((0, 0.5), (1, 0.3))]); occ.synchronize()
+    @test curves(2) == [1] && curves(3) == [2]
+end
+
 # Closed sections with different numbers of edges are cut where the corners of the
 # others are seen from the centre; Gmsh pairs the first edges and leaves the solid open.
 # From a square of half side h to a circle of radius R, the areas and the mixed area

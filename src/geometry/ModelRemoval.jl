@@ -125,9 +125,8 @@ function _model_removal_boundary(
         endpoints=get(m.curves,tag,nothing)
         endpoints===nothing && throw(ErrorException(
             "$caller: Curve[$tag] disappeared during removal planning"))
-        # The boundary is every vertex the curve wires — endpoints plus arc
-        # control points (center, major-axis point).
-        owned=unique!(Int[endpoints...,get(m.curve_control_points,tag,Int[])...])
+        # The centre of an arc and the inner points of a spline stay in the model.
+        owned=unique!(Int[endpoints...])
         for point in owned
             haskey(m.points,point) || throw(ErrorException(
                 "$caller: Curve[$tag] references missing Point[$point]; " *
@@ -474,13 +473,19 @@ end
     return haskey(_model_entity_dictionary(m,dimension),tag)
 end
 
+# The control points that a script's deletion takes for parts of a curve: those of a
+# built-in one. The centre of an arc is a point of its own to OpenCASCADE.
+_geo_removal_controls(m::GeoModel,curve::Int)=
+    haskey(m.occ_kernel.bindings,(1,curve)) || (1,curve) in m.occ_kernel.unbound ? Int[] :
+        get(m.curve_control_points,curve,Int[])
+
 function _geo_removal_owned(m::GeoModel,removed::Set{Tuple{Int,Int}},
                             dimension::Int,tag::Int)
     if dimension==0
         for (curve,endpoints) in m.curves
             _geo_removal_lookup(m,removed,1,curve) || continue
             tag in endpoints && return true
-            tag in get(m.curve_control_points,curve,Int[]) && return true
+            tag in _geo_removal_controls(m,curve) && return true
         end
     elseif dimension==1
         for (surface,loops) in m.surfaces
@@ -517,7 +522,7 @@ function _geo_cascade_collect_surface!(m::GeoModel,surface_tag::Int,
             endpoints=get(m.curves,curve,nothing)
             endpoints===nothing && continue
             append!(points,endpoints)
-            append!(points,get(m.curve_control_points,curve,Int[]))
+            append!(points,_geo_removal_controls(m,curve))
         end
     end
     return nothing
@@ -533,7 +538,7 @@ function _geo_removal_cascade(m::GeoModel,dimension::Int,tag::Int)
         endpoints=get(m.curves,tag,nothing)
         endpoints===nothing && return Tuple{Int,Int}[]
         points=unique!(Int[endpoints...,
-                           get(m.curve_control_points,tag,Int[])...])
+                           _geo_removal_controls(m,tag)...])
         sort!(points)
         return Tuple{Int,Int}[(0,point) for point in points]
     end

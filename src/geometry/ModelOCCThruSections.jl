@@ -8,8 +8,8 @@
 # two. Three sections or more are approximated across by one surface per edge, whose
 # outer edges are new. Parameters, orientation, tags and the order of faces and edges
 # are Gmsh's. Unlike there, ruled walls keep the section curves (OpenCASCADE's conics
-# are up to 1e-7 off, whatever their size), flat walls are planes, the ends lie in their
-# sections as given, and a solid whose ends are not flat is refused instead of left open.
+# are up to 1e-7 off, whatever their size), flat walls are planes, and a solid whose
+# ends are not flat is refused instead of left open.
 
 # A section's edge in the direction of its wire: its curve over its own parameters,
 # `flip` minus them where the wire runs against it, as OpenCASCADE reverses a curve.
@@ -442,6 +442,27 @@ function _loft_area_vector(section,c)
     return area
 end
 
+# The frame BRepBuilderAPI_FindPlane gives the plane of an end, from its edges in the
+# order of the wire: that of the first conic; else X runs from the first point to the
+# farthest one, and the first point farthest from that line sets the normal.
+function _loft_end_frame(records)
+    points=NTuple{3,Float64}[]
+    for g in records
+        g.occ in (:circle,:ellipse) &&
+            return NTuple{3,Float64}(g.center),_occ_dir(NTuple{3,Float64}(g.X)),_occ_dir(NTuple{3,Float64}(g.n))
+        n=g.occ===:line ? 3 : length(g.curve.curve.controls)
+        for i in 0:n-1
+            x=g.t0+(g.t1-g.t0)*i/(n-1)
+            push!(points,g.occ===:line ? _occ_line_point(g,x) :
+                first(_model_occ_curve_d2(g.curve isa _ModelOCCNURBSCurve ? g.curve : _ModelOCCNURBSCurve(:bspline,g.curve.curve),x)))
+        end
+    end
+    p=points[1]
+    d=_occ3_sub(points[argmax([_dot3(_occ3_sub(q,p),_occ3_sub(q,p)) for q in points])],p)
+    n=[_occ_cross(d,_occ3_sub(q,p)) for q in points]
+    return p,_occ_dir(d),_occ_dir(n[argmax([_dot3(v,v) for v in n])])
+end
+
 # ── shapes ──────────────────────────────────────────────────────────────────
 
 function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,make_ruled=false,
@@ -614,15 +635,38 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
         face!(wall isa NURBS.NURBSSurface ? :tensor_bspline : wall.kind,
             merge(record,(pcurves=_brep_pc_slots(traces),reversed=turned)),wire,turned)
     end
+    loose=UInt64[];stored=Dict{UInt64,Vector{UInt64}}()
     if make_solid && !ring
         for (n,j) in enumerate((1,nsec))
-            wire=!ruled ? wire!(Tuple{UInt64,Bool}[(outer[(j,k)],false) for k in 1:ne]) :
-                matched ? wire!(Tuple{UInt64,Bool}[(e.id,e.reversed) for e in edges[j]]) : wires[j]
-            uses=shape_of(wire).geometry.uses
-            plane=_model_occ_wire_plane_geometry(shape_of,tag_of,[uses],caller;find_surface=true)
+            # the wire as BRepBuilderAPI_MakeFace takes it: new edges run backwards at
+            # the first end, and a wire clockwise about the plane's normal is turned
+            uses=ruled ? Tuple{UInt64,Bool}[(e.id,e.reversed) for e in edges[j]] :
+                Tuple{UInt64,Bool}[(outer[(j,n==1 ? mod1(2-k,ne) : k)],n==1) for k in 1:ne]
+            origin,X,normal=_loft_end_frame([shape_of(id).geometry.geometry for (id,_) in uses])
+            inside=(_dot3(normal,areas[n])>0)⊻(ruled && n==1)
+            wire=if inside
+                ruled && !matched ? wires[j] : wire!(uses)
+            else
+                # a turned wire starts at the edge it stores last
+                last_edge=ruled ? edges[j][ne].id : outer[(j,ne)]
+                uses=[(id,!r) for (id,r) in reverse(uses)]
+                uses=circshift(uses,1-findfirst(u->u[1]==last_edge,uses))
+                if ruled && !matched
+                    # the section's own wire, held backwards by this face alone
+                    id=_model_occ_sweep_id!(sw,kernel);push!(loose,id)
+                    sw.shapes[id]=_ModelOCCShape(-1,(uses=uses,held=wires[j]),first.(uses))
+                    id
+                else
+                    wire!(uses)
+                end
+            end
+            plane=_model_occ_wire_plane_geometry(shape_of,tag_of,[uses],caller;orient=normal)
             plane===nothing && throw(ArgumentError("$caller: a solid needs flat ends: the $(n==1 ? "first" : "last") section is not flat"))
+            plane=_occ_plane_reframe(plane,shape_of,tag_of,[uses],origin,X,_occ_cross(plane.axis,X))
             inward=(_dot3(plane.axis,areas[n])<0)⊻turned
             face!(:plane,merge(plane,(reversed=inward,)),wire,inward)
+            # its explorer meets the edges as the wire stores them
+            stored[faces[end][1]]=UInt64[ruled ? edges[j][k].id : outer[(j,k)] for k in 1:ne]
         end
     end
     out=Tuple{Int,Int}[]
@@ -634,9 +678,13 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
     else
         append!(out,((2,tag_of(f)) for (f,_) in faces))
     end
+    for id in loose
+        kernel.shapes[id]=sw.shapes[id]
+    end
     for (dimension,t,id,shape) in sw.pending
         _model_occ_bind_shape!(kernel,dimension,t,id,shape)
     end
+    merge!(kernel.explorer,stored)
     kernel.next_shape=max(kernel.next_shape,sw.next_id)
     return out
 end
