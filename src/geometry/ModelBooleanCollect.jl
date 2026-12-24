@@ -453,7 +453,7 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
     # Fragments keep an operand whose every face, edge and vertex comes through
     # whole (`_brep_uncut_faces`): `rebuilt` collects the others.
     uncut=op===:fragments && !mixed ?
-        _brep_uncut_faces(solids,esplits,secs_pf,extra_arcs,tol) : nothing
+        _brep_uncut_faces(solids,esplits,secs_pf,extra_arcs,beside,tol) : nothing
     rebuilt=falses(N);paired=falses(N)
     # (operand, owner, carrier, point, faces kept before it) of walls another
     # operand's face stands for

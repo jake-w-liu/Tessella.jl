@@ -429,9 +429,9 @@ end
 # Volume removal for consumed operands (Boolean `Delete`, API cut/fuse/common):
 # recursive so a materialized primitive's boundary entities go with it, while
 # the ownership guards keep children still referenced by surviving parents.
-function _remove_volume_entity!(m::GeoModel,tag::Int)
-    return remove_entities!(m,[(3,tag)],true)>0
-end
+_remove_volume_entity!(m::GeoModel,tag::Int)=_remove_volume_entities!(m,[tag])
+_remove_volume_entities!(m::GeoModel,tags)=
+    !isempty(tags) && remove_entities!(m,Tuple{Int,Int}[(3,t) for t in tags],true)>0
 
 # ---------------------------------------------------------------------------
 # `.geo` `Delete { ListOfShapes }` / `Recursive Delete { ... }` — the Gmsh

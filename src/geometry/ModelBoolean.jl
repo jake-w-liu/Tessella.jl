@@ -8275,7 +8275,7 @@ end
 # coinciding vertices make a new one, and with it new edges and faces). Such a
 # face stands for all that coincide with it (BOPAlgo_Builder prefers the original
 # face over a piece of a split one).
-function _brep_uncut_faces(solids,esplits,secs_pf,extras,tol)
+function _brep_uncut_faces(solids,esplits,secs_pf,extras,beside,tol)
     return map(eachindex(solids)) do i
         S=solids[i]
         whole=map(enumerate(S.edges)) do (eidx,e)
@@ -8286,8 +8286,8 @@ function _brep_uncut_faces(solids,esplits,secs_pf,extras,tol)
                 q=_brep_vertex_eval(e.curve,t)
                 all(p->_b3dist(q,p)>_occ_confusion(),ends) && return false
             end
-            return !any(eachindex(solids)) do j
-                j!=i && any(enumerate(solids[j].pts)) do (b,q)
+            return !any(beside[i]) do j
+                any(enumerate(solids[j].pts)) do (b,q)
                     any(p->_b3dist(p,q)<=tol,ends) && !(solids[j].ptags[b] in S.ptags)
                 end
             end
