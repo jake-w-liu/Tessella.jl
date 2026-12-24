@@ -61,6 +61,12 @@ end
 # bounding box (endpoints plus axis-aligned extrema) for curved kinds.
 function _model_curve_bounding_box(
     m::GeoModel,curve::Int,caller::AbstractString)
+    kept=_model_kept(m)
+    kept===nothing && return _model_curve_bounding_box_built(m,curve,caller)
+    return get!(()->_model_curve_bounding_box_built(m,curve,caller),kept.boxes,(1,curve))
+end
+function _model_curve_bounding_box_built(
+    m::GeoModel,curve::Int,caller::AbstractString)
     record=get(m.discrete,(1,curve),nothing)
     if record!==nothing
         # Discrete curves bound themselves: their node coordinates are the
@@ -275,9 +281,11 @@ function _model_entity_bounding_box(
     end
     haskey(entities,tag) || throw(ArgumentError(
         "$caller: unknown entity ($dimension,$tag)"))
-    return (Base.inferencebarrier(_model_entity_bounding_box_selected)(m,
+    selected()=(Base.inferencebarrier(_model_entity_bounding_box_selected)(m,
         dimension==0 ? Val(0) : dimension==1 ? Val(1) : dimension==2 ? Val(2) : Val(3),
         tag,caller))::NTuple{6}
+    kept=dimension<2 ? nothing : _model_kept(m)
+    return kept===nothing ? selected() : get!(selected,kept.boxes,(dimension,tag))
 end
 
 function _model_entity_bounding_box_selected(m::GeoModel,::Val{0},tag::Int,caller::AbstractString)
@@ -736,8 +744,9 @@ end
 function _dist_ruled_closest(m::GeoModel,stag::Int,q::NTuple{3,Float64},
                              caller::AbstractString)
     best=Inf;best_point=(0.0,0.0,0.0);found=false
+    lower,upper,within=_dist_ruled_domain(m,stag,caller);size=upper.-lower
     for init_u in 1:5, init_v in 1:5
-        u=(init_u-0.5)/5.0;v=(init_v-0.5)/5.0
+        u=lower[1]+(init_u-0.5)/5.0*size[1];v=lower[2]+(init_v-0.5)/5.0*size[2]
         for _ in 1:_DIST_GN_ITERS
             point=_ruled_surface_point(m,stag,u,v,caller)
             du=_ruled_surface_d1(m,stag,u,v,1,caller)
@@ -749,12 +758,14 @@ function _dist_ruled_closest(m::GeoModel,stag::Int,q::NTuple{3,Float64},
             b1=-_dot3(du,r);b2=-_dot3(dv,r)
             step_u=(a22*b1-a12*b2)/determinant
             step_v=(a11*b2-a12*b1)/determinant
-            next_u=clamp(u+step_u,0.0,1.0)
-            next_v=clamp(v+step_v,0.0,1.0)
+            next_u=clamp(u+step_u,lower[1],upper[1])
+            next_v=clamp(v+step_v,lower[2],upper[2])
             step=(next_u-u)^2+(next_v-v)^2
             u=next_u;v=next_v
             step<=1e-24 && break
         end
+        # The curves around the patch are measured on their own.
+        within(u,v) || continue
         point=_ruled_surface_point(m,stag,u,v,caller)
         dist=_sqdist(point,q)
         if dist<best
@@ -791,9 +802,16 @@ function _dist_face_project(m::GeoModel,stag::Int,q::NTuple{3,Float64},
         u0,v0,xyz0=_occ_surface_closest(geometry,q,lc)
         state=_occ_face_state(m,stag,geometry,(u0,v0),_OCC_CONFUSION)
         (state===:in || state===:on) && return _sqdist(q,xyz0),xyz0
-        umin,umax,vmin,vmax=_occ_uvbounds(m,stag,geometry)
-        acc=_occ_surface_extrema(
-            geometry,q,umin,umax,vmin,vmax,_OCC_CONFUSION,_OCC_CONFUSION)
+        acc=if _model_nurbs_surface(geometry)
+            domain=_model_nurbs_projection_domain(geometry)
+            result=domain===nothing ? _model_nurbs_projection_cached(geometry.patch,q) :
+                _model_nurbs_projection_cached(geometry.patch,q,domain...)
+            [(_model_nurbs_public_parameters(geometry,uv...)...,xyz,_sqdist(q,xyz)) for (uv,xyz) in result.states]
+        else
+            umin,umax,vmin,vmax=_occ_uvbounds(m,stag,geometry)
+            _occ_surface_extrema(
+                geometry,q,umin,umax,vmin,vmax,_OCC_CONFUSION,_OCC_CONFUSION)
+        end
         best=Inf;best_point=(0.0,0.0,0.0)
         if acc!==nothing
             for (u,v,xyz,sqd) in acc
@@ -1152,13 +1170,44 @@ function _dist_encoded_contains(m::GeoModel,tag::Int,q::NTuple{3,Float64},
     return nothing
 end
 
+# The parameters of a built-in patch: the box, and whether a point is in the patch. A patch
+# with three curves lies on one side of the diagonal unless it has Gmsh's old formula.
+function _dist_ruled_domain(m::GeoModel,tag::Int,caller::AbstractString)
+    if _surface_on_geometry(m,tag)!==nothing
+        polygons=_geometry_boundary_polygons(m,tag,caller)
+        lower,upper=_geometry_parameter_bounds(m,tag,caller)
+        return lower,upper,(u,v)->_geometry_contains(polygons,u,v)
+    end
+    triangle=length(m.loops[first(m.surfaces[tag])])==3
+    return (0.0,0.0),(1.0,1.0),(u,v)->0.0<=u<=1.0 && 0.0<=v<=(triangle ? u : 1.0)
+end
+
+# A box around a whole Surface. A built-in patch bulges out of the box of its curves.
+# Between samples it leaves their box by about an eighth of the second differences.
+function _dist_surface_enclosure(m::GeoModel,tag::Int,caller::AbstractString)
+    geometry=get(m.surface_geometry,tag,nothing)
+    if haskey(m.discrete,(2,tag)) || !(_surface_type(m,tag) in (:ruled,:tric)) ||
+            (geometry!==nothing && hasproperty(geometry,:occ))
+        return _model_occ_surface_enclosure(()->_model_entity_bounding_box(m,2,tag,caller),geometry)
+    end
+    lower,upper,_=_dist_ruled_domain(m,tag,caller);n=16
+    x=[_ruled_surface_point(m,tag,lower[1]+(upper[1]-lower[1])*i/n,
+        lower[2]+(upper[2]-lower[2])*(_surface_on_geometry(m,tag)===nothing &&
+            length(m.loops[first(m.surfaces[tag])])==3 ? i*j/n^2 : j/n),caller) for i in 0:n,j in 0:n]
+    bend=0.0
+    for i in 1:n+1,j in 1:n+1
+        1<i<=n && (bend=max(bend,maximum(abs,x[i-1,j].+x[i+1,j].-2.0.*x[i,j])))
+        1<j<=n && (bend=max(bend,maximum(abs,x[i,j-1].+x[i,j+1].-2.0.*x[i,j])))
+    end
+    low=reduce((a,b)->min.(a,b),x).-bend;high=reduce((a,b)->max.(a,b),x).+bend
+    return (low...,high...)
+end
+
 # Ray parameter interval where the ray meets a box around the entity.
 function _dist_ray_bbox(m::GeoModel,dim::Int,tag::Int,
                         P::NTuple{3,Float64},D::NTuple{3,Float64},
                         caller::AbstractString)
-    bounds=_model_occ_surface_enclosure(
-        ()->_model_entity_bounding_box(m,dim,tag,caller),
-        dim==2 ? get(m.surface_geometry,tag,nothing) : nothing)
+    bounds=dim==2 ? _dist_surface_enclosure(m,tag,caller) : _model_entity_bounding_box(m,dim,tag,caller)
     t_lo=-Inf;t_hi=Inf
     for axis in 1:3
         d=D[axis]
@@ -1266,10 +1315,96 @@ function _dist_ray_torus(m::GeoModel,stag::Int,g,
     return roots,ambiguous
 end
 
-# Ray∩face crossing count with an ambiguity flag → (count, ambiguous).
+# The Bézier pieces of a tensor patch with their parameter boxes.
+function _dist_patch_pieces(surface::NURBS.NURBSSurface,lower,upper)
+    all(>(0.0),surface.weights) || throw(ArgumentError(
+        "a line cannot be intersected with a patch that has a weight of zero or less"))
+    breaks(knots,a,b)=unique!(Float64[a;[k for k in knots if a<k<b];b])
+    us=breaks(surface.knots_u,lower[1],upper[1]);vs=breaks(surface.knots_v,lower[2],upper[2])
+    boxes=[(us[i],us[i+1],vs[j],vs[j+1]) for i in 1:length(us)-1 for j in 1:length(vs)-1]
+    return collect(zip(_occ_tensor_bezier_pieces(surface,lower,upper),boxes))
+end
+
+function _dist_bezier_point(net,u::Float64,v::Float64)
+    n=size(net,1)-1;p=size(net,2)-1
+    total=(0.0,0.0,0.0,0.0);wu=(1.0-u)^n
+    for i in 0:n
+        wi=u==1.0 ? Float64(i==n) : wu;row=(0.0,0.0,0.0,0.0);wv=(1.0-v)^p
+        for j in 0:p
+            row=row.+(v==1.0 ? Float64(j==p) : wv).*net[i+1,j+1]
+            v==1.0 || (wv*=(p-j)/(j+1)*v/(1.0-v))
+        end
+        total=total.+wi.*row
+        u==1.0 || (wu*=(n-i)/(i+1)*u/(1.0-u))
+    end
+    return total
+end
+
+# Where a ray meets a tensor patch, as (u, v, t). These are the common roots of the
+# distances to two planes through the ray, both Bézier polynomials on a piece. A piece is
+# dropped when one of them has no root by its poles. It has at most one common root when
+# x - J⁻¹F(x), for a fixed J, contracts the whole piece, and that iteration finds it.
+# Other pieces are halved. `nothing`: a root that is too degenerate, as of a tangent.
+function _dist_ray_patch(pieces,P::NTuple{3,Float64},D::NTuple{3,Float64},tol::Float64)
+    axis=argmin(abs.(D));e1=_model_cross3(D,ntuple(k->Float64(k==axis),3))
+    e1=e1./sqrt(_sqlen(e1));e2=_model_cross3(D,e1)
+    roots=NTuple{3,Float64}[];work=Vector{NTuple{4,Float64}}(undef,64);visited=0
+    for (poles,box) in pieces
+        start=map(poles) do q
+            d=(q[1]-q[4]*P[1],q[2]-q[4]*P[2],q[3]-q[4]*P[3])
+            (_dot3(e1,d),_dot3(e2,d),_dot3(D,d),q[4])
+        end
+        stack=[(start,box)]
+        while !isempty(stack)
+            net,(u0,u1,v0,v1)=pop!(stack);visited+=1
+            visited>20_000 && return nothing
+            any(k->all(q->q[k]>0.0,net) || all(q->q[k]<0.0,net),1:2) && continue
+            all(q->q[3]<=tol*q[4],net) && continue
+            n,p=size(net).-1
+            du=[n.*(net[i+1,j].-net[i,j]) for i in 1:n,j in 1:p+1]
+            dv=[p.*(net[i,j+1].-net[i,j]) for i in 1:n+1,j in 1:p]
+            au,av=reduce((x,y)->x.+y,du)./length(du),reduce((x,y)->x.+y,dv)./length(dv)
+            det=au[1]*av[2]-av[1]*au[2]
+            extent(d,k)=maximum(q->abs(q[k]),d)
+            if abs(det)>1e-12*(extent(du,1)+extent(du,2))*(extent(dv,1)+extent(dv,2))
+                solve(a,b)=((av[2]*a-av[1]*b)/det,(au[1]*b-au[2]*a)/det)
+                left(d,k,own)=maximum(q->abs(Float64(k==own)-solve(q[1],q[2])[k]),d)
+                if max(left(du,1,1)+left(dv,1,2),left(du,2,1)+left(dv,2,2))<0.5
+                    s=t=0.5;step=Inf
+                    for _ in 1:60
+                        q=_dist_bezier_point(net,s,t)
+                        ds,dt=solve(q[1],q[2]);step=max(abs(ds),abs(dt))
+                        s,t=clamp(s-ds,0.0,1.0),clamp(t-dt,0.0,1.0)
+                        step<=1e-15 && break
+                    end
+                    q=_dist_bezier_point(net,s,t)
+                    if maximum(abs,solve(q[1],q[2]))<=1e-9
+                        root=(u0+s*(u1-u0),v0+t*(v1-v0),q[3]/q[4])
+                        # Two pieces find a root on their common side.
+                        root[3]>tol && !any(r->abs(r[3]-root[3])<=tol &&
+                            abs(r[1]-root[1])<=1e-8*(1.0+abs(r[1])) &&
+                            abs(r[2]-root[2])<=1e-8*(1.0+abs(r[2])),roots) && push!(roots,root)
+                    end
+                    continue
+                end
+            end
+            dim=extent(du,1)+extent(du,2)>=extent(dv,1)+extent(dv,2) ? 1 : 2
+            first_half,second_half=similar(net),similar(net)
+            _occ_bezier_halves!(first_half,second_half,net,dim,work)
+            um=(u0+u1)/2;vm=(v0+v1)/2
+            (dim==1 ? um-u0<=1e-12*(1.0+abs(um)) : vm-v0<=1e-12*(1.0+abs(vm))) && return nothing
+            push!(stack,(first_half,dim==1 ? (u0,um,v0,v1) : (u0,u1,v0,vm)))
+            push!(stack,(second_half,dim==1 ? (um,u1,v0,v1) : (u0,u1,vm,v1)))
+        end
+    end
+    return roots
+end
+
+# Ray∩face crossing count with an ambiguity flag → (count, ambiguous). `patches` keeps
+# the pieces of tensor patches for the next ray.
 function _dist_ray_face(m::GeoModel,stag::Int,P::NTuple{3,Float64},
                         D::NTuple{3,Float64},lc::Float64,
-                        caller::AbstractString)
+                        caller::AbstractString,patches=Dict{Int,Any}())
     tol=1e-9*lc
     record=get(m.discrete,(2,stag),nothing)
     if record!==nothing
@@ -1291,6 +1426,20 @@ function _dist_ray_face(m::GeoModel,stag::Int,P::NTuple{3,Float64},
         return count,ambiguous
     end
     geometry=get(m.surface_geometry,stag,nothing)
+    if _model_nurbs_surface(geometry)
+        pieces=get!(patches,stag) do
+            _dist_patch_pieces(geometry.patch.surface,_model_nurbs_patch_bounds(geometry)...)
+        end
+        roots=_dist_ray_patch(pieces,P,D,tol)
+        roots===nothing && return 0,true
+        count=0;ambiguous=false
+        for (u,v,_) in roots
+            state=_occ_face_state(m,stag,geometry,_model_nurbs_public_parameters(geometry,u,v),_OCC_CONFUSION)
+            (state===:on || state===:unknown) && (ambiguous=true)
+            state===:in && (count+=1)
+        end
+        return count,ambiguous
+    end
     if geometry!==nothing && hasproperty(geometry,:occ)
         if geometry.occ===:torus
             params,ambiguous=_dist_ray_torus(m,stag,geometry,P,D,caller)
@@ -1378,10 +1527,11 @@ function _dist_ray_ruled(m::GeoModel,stag::Int,P::NTuple{3,Float64},
     interval=_dist_ray_bbox(m,2,stag,P,D,caller)
     interval===nothing && return 0,false
     t_lo,t_hi=interval
+    lower,upper,within=_dist_ruled_domain(m,stag,caller);size=upper.-lower
     roots=Tuple{Float64,Float64,Float64}[]
     ambiguous=false
     for init_u in 1:7, init_v in 1:7, init_t in 1:3
-        u=(init_u-0.5)/7.0;v=(init_v-0.5)/7.0
+        u=lower[1]+(init_u-0.5)/7.0*size[1];v=lower[2]+(init_v-0.5)/7.0*size[2]
         t=fma(t_hi-t_lo,init_t/4.0,t_lo)
         converged=false
         for _ in 1:15
@@ -1406,15 +1556,17 @@ function _dist_ray_ruled(m::GeoModel,stag::Int,P::NTuple{3,Float64},
         point=_ruled_surface_point(m,stag,u,v,caller)
         resid=_occ_modulus(_arc_sub(point,_add3(P,_occ_mul(D,t))))
         resid>100.0*tol && (ambiguous=true;continue)
-        (t>tol && -1e-9<=u<=1.0+1e-9 && -1e-9<=v<=1.0+1e-9) ||
-            continue
+        near=1e-9 .*size
+        (t>tol && all(((du,dv),)->!within(u+du*near[1],v+dv*near[2]),
+            ((0,0),(1,0),(-1,0),(0,1),(0,-1)))) && continue
+        t>tol || continue
         t_end=t
         duplicate=any(root->abs(root[3]-t_end)<=tol,roots)
         duplicate || push!(roots,(u,v,t_end))
     end
     count=0
     for (u,v,t) in roots
-        if u<1e-9 || u>1.0-1e-9 || v<1e-9 || v>1.0-1e-9
+        if !all(((du,dv),)->within(u+du*size[1],v+dv*size[2]),((1e-9,0),(-1e-9,0),(0,1e-9),(0,-1e-9)))
             ambiguous=true;continue
         end
         count+=1
@@ -1429,7 +1581,7 @@ end
 
 # Point-in-solid by ray parity over the boundary faces.
 function _dist_point_in_shell(m::GeoModel,tag::Int,q::NTuple{3,Float64},
-                              lc::Float64,caller::AbstractString)
+                              lc::Float64,caller::AbstractString,patches=Dict{Int,Any}())
     tol=1e-9*lc
     faces=_dist_volume_faces(m,tag,caller)
     isempty(faces) && throw(ArgumentError(
@@ -1437,7 +1589,7 @@ function _dist_point_in_shell(m::GeoModel,tag::Int,q::NTuple{3,Float64},
     for D in _BREP_RAY_DIRS
         count=0;ambiguous=false
         for stag in faces
-            c,amb=_dist_ray_face(m,stag,q,D,lc,caller)
+            c,amb=_dist_ray_face(m,stag,q,D,lc,caller,patches)
             count+=c;ambiguous|=amb
         end
         ambiguous && continue
@@ -1449,10 +1601,10 @@ end
 # Solid containment: encodings, then shell parity.
 # `nothing` when the geometry cannot decide (all rays degenerate).
 function _dist_point_in_volume(m::GeoModel,tag::Int,q::NTuple{3,Float64},
-                               lc::Float64,caller::AbstractString)
+                               lc::Float64,caller::AbstractString,patches=Dict{Int,Any}())
     encoded=_dist_encoded_contains(m,tag,q,lc,caller)
     encoded!==nothing && return encoded
-    return _dist_point_in_shell(m,tag,q,lc,caller)
+    return _dist_point_in_shell(m,tag,q,lc,caller,patches)
 end
 
 # Deterministic interior boundary sample of a volume: the
@@ -1535,6 +1687,28 @@ function _dist_volume_project(m::GeoModel,tag::Int,q::NTuple{3,Float64},
         "$caller: solid containment query is degenerate on all ray " *
         "directions"))
     return best,best_point
+end
+
+# How many of the points lie in the Volume or, within OpenCASCADE's 1e-7, on its boundary.
+function _model_volume_count_inside(m::GeoModel,tag::Int,values::Vector{Float64},caller::AbstractString)
+    lc=_model_lc(m)
+    around(box)=(box[1]-_OCC_CONFUSION,box[2]-_OCC_CONFUSION,box[3]-_OCC_CONFUSION,
+        box[4]+_OCC_CONFUSION,box[5]+_OCC_CONFUSION,box[6]+_OCC_CONFUSION)
+    within(box,q)=box[1]<=q[1]<=box[4] && box[2]<=q[2]<=box[5] && box[3]<=q[3]<=box[6]
+    faces=[(face,around(_dist_surface_enclosure(m,face,caller))) for face in _dist_volume_faces(m,tag,caller)]
+    volume=isempty(faces) ? around(_model_entity_bounding_box(m,3,tag,caller)) :
+        reduce(_model_bounds_union,last.(faces))
+    patches=Dict{Int,Any}()
+    return count(1:3:length(values)) do index
+        q=(values[index],values[index+1],values[index+2])
+        within(volume,q) || return false
+        any(((face,box),)->within(box,q) &&
+            first(_dist_face_project(m,face,q,lc,caller))<=_OCC_CONFUSION^2,faces) && return true
+        inside=_dist_point_in_volume(m,tag,q,lc,caller,patches)
+        inside===nothing && throw(ErrorException(
+            "$caller: solid containment query is degenerate on all ray directions"))
+        inside
+    end
 end
 
 # Boundary minimum between two volumes.

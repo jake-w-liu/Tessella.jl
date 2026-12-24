@@ -629,6 +629,9 @@ function _onelab_set(data,format;client="")
     lock(STATE_LOCK) do
         _model_locked()
         parsed=_onelab_json_parse(String(data),caller)
+        # The whole database, as `gmsh.onelab.get` returns it.
+        database=parsed isa AbstractDict ? get(parsed,"onelab",nothing) : nothing
+        database isa AbstractDict && (parsed=get(database,"parameters",Any[]))
         items=parsed isa Vector ? parsed : Any[parsed]
         for item in items
             p=_onelab_param_from_json(item,caller)
@@ -657,6 +660,22 @@ function _onelab_get(name,format)
         write(io,"\n]")
         return String(take!(io))
     end
+end
+
+# `gmsh.onelab.get`: the database in Gmsh's form, or the one parameter.
+function _onelab_get_database(name="",format="json")
+    parameters=_onelab_get(name,format)
+    if !isempty(name)
+        parameters=="[]" && return ""
+        return String(strip(parameters[nextind(parameters,1):prevind(parameters,lastindex(parameters))]))
+    end
+    date=Libc.strftime("%a %b %d %H:%M:%S %Y",time())
+    return """{ "onelab":{
+  "creator":"Gmsh",
+  "date":"$date",
+  "version":"1.3",
+  "parameters":$parameters } }
+"""
 end
 
 function _onelab_get_names(search)

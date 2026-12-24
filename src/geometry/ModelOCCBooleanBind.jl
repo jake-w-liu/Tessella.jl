@@ -85,9 +85,8 @@ function _occ_bind_result!(m::GeoModel,made,result::Vector{UInt64},images,gone,
     end
     originals=UInt64[kernel.bindings[e] for e in in_dt]
     kept=Set{Tuple{Int,Int}}()              # tags that stay
-    parents=_model_occ_parents(kernel)
     remove(i)=removes[i<=nobj ? 1 : 2]
-    unbind!(i)=remove(i) && _model_occ_unbind!(kernel,originals[i],true;preserve=kept,parents)
+    unbind!(i)=remove(i) && _model_occ_unbind!(kernel,originals[i],true;preserve=kept)
     bound(id)=haskey(kernel.shape_tags,id)
     bind!(d,tag,id)=_model_occ_bind_shape!(kernel,d,tag,id,kernel.shapes[id])
     for i in eachindex(in_dt)

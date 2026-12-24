@@ -154,7 +154,15 @@ the list. A script that fails leaves this list as it was, and
 Repeated `gmsh.initialize()` calls keep an existing session. The command-line,
 configuration and GUI arguments are accepted for compatibility and have no
 effect. Use `Tessella.CLI.main` for command-line processing.
-`gmsh.model.geo.copy` supports built-in points, curves and plane surfaces.
+The one function of Gmsh's API that is missing is
+`gmsh.model.occ.importShapesNativePointer`, which takes a pointer to an
+OpenCASCADE C++ object. Write the shape to a BREP file and use
+`importShapes` instead.
+
+`gmsh.model.geo` continues what an opened or merged `.geo` script declared.
+`geo.addGeometry` defines a sphere or a surface with parametric equations,
+and `geo.addPointOnGeometry` puts points on it. Lines and splines between such
+points follow it, and a surface bounded by them is a part of it.
 Use `geo.addSurfaceLoop` with signed surface tags to define a shell, then
 `geo.addVolume` with the exterior shell first and any cavities after it.
 `geo.addPhysicalGroup` reserves a tag and makes the group name available
@@ -164,7 +172,9 @@ set by `geo.setMaxTag` use dimensions -1 and -2 for curve and surface loops.
 
 The OCC adapters accept positional options such as
 `gmsh.model.occ.fillet([volume], [edge], [radius], false)`, which retains
-the source solid. Surface filling uses Tessella's default construction.
+the source solid. `addSurfaceFilling` uses Tessella's default construction,
+`addBSplineFilling` and `addBezierFilling` give Gmsh's patches of three or
+four curves in the styles "Stretch", "Coons" and "Curved".
 `gmsh.model.occ.addTrimmedSurface(surface, [outer, hole])` uses the first
 wire as the exterior and any following wires as holes. By default the
 wire coordinates are surface parameters. Pass `wire3D=true` to project

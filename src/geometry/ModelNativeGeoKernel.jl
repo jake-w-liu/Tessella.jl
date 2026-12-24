@@ -39,9 +39,82 @@ function _native_geo_owns(m::GeoModel,dim::Int,tag::Int)
     dim==1 && return !haskey(get(m.curve_geometry,tag,(;)),:occ)
     if dim==2
         geometry=get(m.surface_geometry,tag,nothing)
-        return geometry===nothing || haskey(geometry,:sphere_center)
+        return geometry===nothing || haskey(geometry,:sphere_center) || haskey(geometry,:geometry)
     end
     return true
+end
+
+# The tables of meshing attributes that a built-in Curve, Surface or Volume takes back
+# from its declaration. Transfinite Curves have their own table in the kernel.
+const _GEO_ATTRIBUTES=((:reverse,),
+    (:transfinite_surfaces,:recombine,:smoothing,:reverse,:algorithm,:size_from_boundary),
+    (:transfinite_volumes,:recombine))
+
+_geo_attribute_key(name::Symbol,dim::Int,tag::Int)=
+    name===:transfinite_surfaces || name===:transfinite_volumes ? tag : (dim,tag)
+_geo_attribute(m::GeoModel,name::Symbol,dim::Int,tag::Int)=
+    get(getfield(m.meshing,name),_geo_attribute_key(name,dim,tag),nothing)
+function _geo_attribute!(m::GeoModel,name::Symbol,dim::Int,tag::Int,value)
+    values=getfield(m.meshing,name);key=_geo_attribute_key(name,dim,tag)
+    value===nothing ? delete!(values,key) : (values[key]=value)
+    return nothing
+end
+
+# `gmshEdge`, `gmshFace` and `gmshRegion::resetMeshAttributes`. The number of smoothing
+# steps comes back only with a transfinite declaration.
+function _geo_reset_attributes!(m::GeoModel,dim::Int,tag::Int)
+    dim==0 && return nothing
+    k=m.meshing.native_geo_kernel
+    aliases=dim==1 ? k.curve_aliases : k.surface_aliases
+    origin=dim==3 ? tag : get(aliases,tag,tag)
+    for name in _GEO_ATTRIBUTES[dim]
+        name===:smoothing && !haskey(k.attributes,(:transfinite_surfaces,dim,origin)) && continue
+        _geo_attribute!(m,name,dim,tag,get(k.attributes,(name,dim,origin),nothing))
+    end
+    if dim==1
+        law=get(k.transfinite_curves,origin,nothing)
+        law===nothing ? delete!(m.meshing.transfinite_curves,tag) :
+            (m.meshing.transfinite_curves[tag]=law)
+    end
+    return nothing
+end
+
+# The entities with an attribute in the model or a declared one. `setTag` leaves the
+# declaration at the first tag.
+function _geo_attributed(m::GeoModel)
+    k=m.meshing.native_geo_kernel
+    now=Dict((dim,origin)=>(dim,tag) for (dim,aliases) in ((1,k.curve_aliases),(2,k.surface_aliases))
+        for (tag,origin) in aliases)
+    result=Set(get(now,(dim,tag),(dim,tag)) for (_,dim,tag) in keys(k.attributes))
+    for dim in 1:3,name in _GEO_ATTRIBUTES[dim],key in keys(getfield(m.meshing,name))
+        entity=key isa Tuple ? key : (dim,key)
+        entity[1]==dim && push!(result,entity)
+    end
+    return filter!(((dim,tag),)->_model_entity_known(m,dim,tag) && _native_geo_owns(m,dim,tag),result)
+end
+
+# What scripts and edits left on the built-in entities is declared.
+function _geo_declare_attributes!(m::GeoModel)
+    declared=m.meshing.native_geo_kernel.attributes
+    entities=_geo_attributed(m)
+    empty!(declared)
+    for (dim,tag) in entities,name in _GEO_ATTRIBUTES[dim]
+        value=_geo_attribute(m,name,dim,tag)
+        value===nothing || (declared[(name,dim,tag)]=value)
+    end
+    return nothing
+end
+
+# One attribute of the kernel by the call `set` that gives it to the model, which keeps
+# what it had.
+function _geo_declare_attribute!(set,m::GeoModel,name::Symbol,dim::Int,tag::Int)
+    before=_geo_attribute(m,name,dim,tag)
+    set(m)
+    value=_geo_attribute(m,name,dim,tag)
+    declared=m.meshing.native_geo_kernel.attributes
+    value===nothing ? delete!(declared,(name,dim,tag)) : (declared[(name,dim,tag)]=value)
+    _geo_attribute!(m,name,dim,tag,before)
+    return nothing
 end
 
 # Declarations that the next synchronization would still bring into the model.
@@ -81,7 +154,9 @@ function _native_geo_kernel_adopt!(m::GeoModel)
         largest[2]=max(largest[2],tag)
         record=get(k.curves,tag,nothing)
         if record===nothing || record.endpoints!=ends ||
-                record.controls!=get(m.curve_control_points,tag,nothing)
+                record.controls!=get(m.curve_control_points,tag,nothing) ||
+                record.kind!==get(m.curve_types,tag,:line) ||
+                record.kind===:on_geometry && record.geometry!=m.curve_geometry[tag]
             _native_geo_kernel_admit_curve!(m,tag)
             law=record===nothing ? get(m.meshing.transfinite_curves,tag,nothing) : nothing
             law===nothing || _native_geo_kernel_declare_transfinite!(m,tag,law)
@@ -102,8 +177,9 @@ function _native_geo_kernel_adopt!(m::GeoModel)
         boundary=[m.loops[loop] for loop in loops if haskey(m.loops,loop)]
         get(k.copied_surfaces,tag,nothing)==boundary ||
             (k.copied_surfaces[tag]=copy.(boundary))
-        haskey(m.surface_types,tag) && (k.filling_centers[tag]=
-            get(get(m.surface_geometry,tag,(;)),:sphere_center,-1))
+        record=get(m.surface_geometry,tag,(;))
+        get(record,:declared,_surface_type(m,tag))===:plane ||
+            (k.filling_centers[tag]=get(record,:sphere_center,-1))
     end
     for tag in keys(m.volumes)
         _native_geo_owns(m,3,tag) && (largest[4]=max(largest[4],tag))
@@ -120,6 +196,7 @@ function _native_geo_kernel_adopt!(m::GeoModel)
     for tag in keys(m.surface_loops)
         tag in m.derived_surface_loops || tag in imported || (k.shell_max=max(k.shell_max,tag))
     end
+    _geo_declare_attributes!(m)
     return nothing
 end
 
@@ -180,15 +257,23 @@ function _native_geo_kernel_update_point!(m::GeoModel,tag::Int)
     coordinate=m.points[tag]
     kernel.points[origin]=(
         coordinate[1],coordinate[2],coordinate[3],get(m.point_size,tag,0.0))
+    haskey(kernel.point_geometry,origin) && _geometry_left!(m,tag,origin)
     return nothing
 end
 
-function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry_tolerance=1.0e-8)
+# `attributes=false` leaves the meshing attributes as they are.
+function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry_tolerance=1.0e-8,
+                                         attributes::Bool=true)
     kernel=m.meshing.native_geo_kernel
     isempty(kernel.points) && isempty(kernel.curves) && isempty(kernel.surface_wires) &&
         isempty(kernel.copied_surfaces) && isempty(kernel.surface_loops) &&
         isempty(kernel.volumes) && isempty(kernel.pending_physicals) &&
         isempty(kernel.cleared_physicals) && return nothing
+    # A name stays with its tag, and returns with an entity that gets its first tag back.
+    names=copy(m.entity_names)
+    for (dim,aliases) in ((1,kernel.curve_aliases),(2,kernel.surface_aliases)),(tag,origin) in aliases
+        tag!=origin && haskey(names,(dim,tag)) && (names[(dim,origin)]=pop!(names,(dim,tag)))
+    end
     surface_removals=Tuple{Int,Int}[(2,tag) for (tag,origin) in kernel.surface_aliases
         if tag!=origin && haskey(m.surfaces,tag)]
     isempty(surface_removals) || remove_entities!(m,surface_removals,false)
@@ -253,6 +338,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
                 add_ruled_surface!(m,loops;tag,_zero_literal=true,
                     sphere_center=center<0 ? nothing : center)
             end
+            _geometry_bind_surface!(m,tag)
         elseif !copied
             # A negative reference was published as a derived wire. Its
             # slot can have moved if a later Curve Loop claimed its tag.
@@ -264,7 +350,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
                     m.loops[published[i]] == -reverse(kernel.curve_loops[-wires[i]])
             end || throw(ArgumentError("native GEO synchronize: conflicting Surface[$tag] declaration"))
         end
-        center===nothing || continue
+        center===nothing && _surface_on_geometry(m,tag)===nothing || continue
         # Every explicit GEO synchronization resets its native CAD frame.
         # This happens before the session bounding-box update, including
         # repeat synchronization of an already published Plane.
@@ -320,6 +406,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
         push!(retired,(point,affected))
     end
     isempty(point_removals) || remove_entities!(m,point_removals,false)
+    m.entity_names=names
     for (point,curves) in retired
         haskey(m.points,point) && continue
         for (curve,labels) in curves
@@ -329,15 +416,10 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
     empty!(kernel.point_aliases)
     empty!(kernel.curve_aliases)
     empty!(kernel.surface_aliases)
-    # resetMeshAttributes copies the internal declaration even on a pure sync;
-    # API-only transfinite laws have no corresponding internal declaration.
-    for tag in keys(kernel.curves)
-        spec=get(kernel.transfinite_curves,tag,nothing)
-        if spec===nothing
-            delete!(m.meshing.transfinite_curves,tag)
-        else
-            m.meshing.transfinite_curves[tag]=spec
-        end
+    attributes || return nothing
+    foreach(tag->_geo_reset_attributes!(m,1,tag),keys(kernel.curves))
+    for (dim,tag) in _geo_attributed(m)
+        dim==1 || _geo_reset_attributes!(m,dim,tag)
     end
     return nothing
 end
@@ -405,24 +487,30 @@ function _native_geo_kernel_add_volume!(m::GeoModel,shells,tag)
     return id
 end
 
-function _native_geo_kernel_add_physical!(m::GeoModel,dim,tags,tag,name)
-    caller="API.model.geo.add_physical_group"
+# Gmsh keeps every group in its built-in kernel and gives it to the entities that exist
+# when that kernel is synchronized, whichever kernel made them. With `live` the entities
+# that exist now have the group at once.
+function _native_geo_kernel_add_physical!(m::GeoModel,dim,tags,tag,name;live::Bool=false,
+                                          caller="API.model.geo.add_physical_group")
     k=m.meshing.native_geo_kernel
     d=_dimension(dim,caller)
     name isa AbstractString || throw(ArgumentError("$caller: name must be a string"))
-    members=Int[_signed_member_tag(t,caller,d) for t in tags]
-    isempty(members) && throw(ArgumentError("$caller: expected at least one entity"))
-    allunique(abs.(members)) || throw(ArgumentError("$caller: duplicate entity tags"))
-    all(t->_native_geo_known(m,k,d,abs(t)),members) || throw(ArgumentError("$caller: unknown entity"))
+    members=unique!(abs,Int[_signed_member_tag(t,caller,d) for t in tags])
     requested=_mesh_attr_positive_int(tag,caller,"tag")
     id=requested<0 ? _alloc_physical_tag(m,0,caller;dimension=d) : _tag(requested,caller,d)
     (haskey(k.pending_physicals,(d,id)) ||
         (haskey(m.physical,(d,id)) && !((d,id) in k.cleared_physicals))) &&
         throw(ArgumentError("$caller: Physical($d,$id) already exists"))
+    m.physical_tag_max=max(m.physical_tag_max,id)
+    known=live ? filter(t->_model_entity_known(m,d,abs(t)),members) : Int[]
+    isempty(known) || add_physical_group!(m,d,known;tag=id,_literal_tag=true)
     # Gmsh binds the display name immediately, then the entities at synchronize.
     isempty(name) || set_physical_name!(m,d,id,name)
-    k.pending_physicals[(d,id)]=members
-    m.physical_tag_max=max(m.physical_tag_max,id)
+    (live && !isempty(members) && length(known)==length(members)) ||
+        (k.pending_physicals[(d,id)]=members)
+    live && for t in setdiff(members,known)
+        @warn "Unknown entity of dimension $d and tag $t in physical group $id"
+    end
     return id
 end
 
@@ -439,16 +527,27 @@ function _native_geo_publish_physicals!(m,k)
     isempty(k.pending_physicals) && return nothing
     for (d,t) in sort!(collect(keys(k.pending_physicals)))
         members=k.pending_physicals[(d,t)]
-        add_physical_group!(m,d,members;tag=t,_literal_tag=true)
-        delete!(k.pending_physicals,(d,t))
+        known=filter(member->_model_entity_known(m,d,abs(member)),members)
+        present=abs.(get(m.physical,(d,t),Int[]))
+        if isempty(present)
+            isempty(known) || add_physical_group!(m,d,known;tag=t,_literal_tag=true)
+        else
+            for member in known
+                abs(member) in present && continue
+                push!(m.physical[(d,t)],abs(member))
+                push!(get!(() -> Int[],m.entity_physicals,(d,abs(member))),sign(member)*t)
+            end
+        end
+        # A group keeps waiting for entities that are still missing.
+        length(known)==length(members) && !isempty(members) && delete!(k.pending_physicals,(d,t))
     end
     return nothing
 end
 
 # Native geo.addPoint/addLine buffer internal records until synchronization.
 # Keep the existing model.add_* convenience factories separate.
-function _native_geo_kernel_add_point!(m::GeoModel,x,y,z,mesh_size,tag)
-    caller="API.model.geo.add_point"
+function _native_geo_kernel_add_point!(m::GeoModel,x,y,z,mesh_size,tag;
+                                       caller="API.model.geo.add_point")
     coordinate=_finite3(x,y,z,caller)
     size=_mesh_attr_finite(mesh_size,caller,"mesh_size")
     requested=_mesh_attr_positive_int(tag,caller,"tag")
@@ -458,6 +557,19 @@ function _native_geo_kernel_add_point!(m::GeoModel,x,y,z,mesh_size,tag)
         "$caller: built-in GEO Point[$assigned] already exists"))
     kernel.points[assigned]=(coordinate[1],coordinate[2],coordinate[3],size)
     kernel.point_max=max(kernel.point_max,assigned)
+    return assigned
+end
+
+# A Point at (u,v) of a geometry.
+function _native_geo_kernel_add_point_on_geometry!(m::GeoModel,geometry,u,v,mesh_size,tag)
+    caller="API.model.geo.add_point_on_geometry"
+    uv=(_finite_scalar(u,caller,"x"),_finite_scalar(v,caller,"y"))
+    place=try geometry(uv...) catch err
+        err isa ArgumentError || rethrow()
+        throw(ArgumentError("$caller: "*err.msg))
+    end
+    assigned=_native_geo_kernel_add_point!(m,place...,mesh_size,tag;caller)
+    m.meshing.native_geo_kernel.point_geometry[assigned]=(geometry=geometry,uv=uv)
     return assigned
 end
 
@@ -472,7 +584,10 @@ function _native_geo_kernel_add_line!(m::GeoModel,first,last,tag)
         "$caller: built-in GEO Curve[$assigned] already exists"))
     haskey(kernel.points,first_tag) && haskey(kernel.points,last_tag) ||
         throw(ArgumentError("$caller: unknown built-in GEO endpoint"))
-    kernel.curves[assigned]=_ModelNativeGeoCurve((first_tag,last_tag),nothing,:line,nothing)
+    ends=Int[first_tag,last_tag];place=_geometry_curve_record(kernel,ends,:line)
+    kernel.curves[assigned]=place===nothing ?
+        _ModelNativeGeoCurve((first_tag,last_tag),nothing,:line,nothing) :
+        _ModelNativeGeoCurve((first_tag,last_tag),ends,:on_geometry,place)
     kernel.curve_max=max(kernel.curve_max,assigned)
     return assigned
 end
@@ -499,6 +614,8 @@ function _native_geo_kernel_add_control_curve!(m::GeoModel,controls,kind::Symbol
         _arc_geometry(points,kind,n,assigned,caller)
         geometry=(n=n,)
     end
+    place=_geometry_curve_record(kernel,ids,kind)
+    place===nothing || ((kind,geometry)=(:on_geometry,place))
     kernel.curves[assigned]=_ModelNativeGeoCurve((first(ids),last(ids)),ids,kind,geometry)
     kernel.curve_max=max(kernel.curve_max,assigned)
     return assigned
@@ -626,7 +743,7 @@ end
 # Whether `_native_geo_kernel_copy!` can copy the entities: Points, Curves and
 # Surfaces of which the kernel's record says all.
 _native_geo_kernel_stages_copy(m::GeoModel,entities)=all(entities) do (dim,tag)
-    dim<2 || dim==2 && !haskey(m.surface_types,tag)
+    dim<2 || dim==2 && !haskey(m.surface_types,tag) && !haskey(m.surface_geometry,tag)
 end
 
 # Stage just the requested topology in a detached model. Reuse Duplicata's
@@ -639,12 +756,11 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
     stage.physical_tag_max=max(m.physical_tag_max,k.loop_max,k.shell_max,k.volume_max,
         _surface_loop_tag_max(m))
     stage.next_tag .= (k.point_max,k.curve_max,max(k.surface_max,m.next_tag[3]),m.next_tag[4])
-    # With `Geometry.CopyMeshingMethod` the copies enter the declared laws of
-    # the Curves and the attributes of the model's Surfaces.
+    # With `Geometry.CopyMeshingMethod` the copies take what is declared.
     stage.meshing.copy_method=m.meshing.copy_method
     stage.meshing.transfinite_curves=k.transfinite_curves
-    for name in (:transfinite_surfaces,:recombine,:reverse,:algorithm,:size_from_boundary)
-        setfield!(stage.meshing,name,getfield(m.meshing,name))
+    for (dim,tag) in entities,name in (dim==2 ? _GEO_ATTRIBUTES[2] : ())
+        _geo_attribute!(stage,name,2,tag,get(k.attributes,(name,2,tag),nothing))
     end
     function point!(tag)
         p=get(k.points,tag,nothing)
@@ -690,6 +806,7 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
             throw(ArgumentError("$caller: expected a Point, Curve or Surface"))
         end
     end
+    stage.meshing.native_geo_kernel.point_geometry=k.point_geometry
     result=duplicate_entities!(stage,entities;caller)
     stage.meshing.native_geo_kernel=k
     for tag in k.point_max+1:stage.next_tag[1]
@@ -702,6 +819,10 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
         dim==2 || continue
         k.copied_surfaces[tag]=[stage.loops[l] for l in stage.surfaces[tag]]
         haskey(k.filling_centers,source) && (k.filling_centers[tag]=k.filling_centers[source])
+        for name in _GEO_ATTRIBUTES[2]
+            value=_geo_attribute(stage,name,2,tag)
+            value===nothing || (k.attributes[(name,2,tag)]=value)
+        end
         k.surface_max=max(k.surface_max,tag)
     end
     return result
@@ -709,9 +830,12 @@ end
 
 function _native_geo_kernel_forget!(m::GeoModel,removed)
     kernel=m.meshing.native_geo_kernel
+    gone=Set(removed)
+    filter!(((key,_),)->!((key[2],key[3]) in gone),kernel.attributes)
     for (dimension,tag) in removed
         if dimension==0
             delete!(kernel.points,tag)
+            delete!(kernel.point_geometry,tag)
             delete!(kernel.point_aliases,tag)
             tag==kernel.point_max && (kernel.point_max-=1)
         elseif dimension==1

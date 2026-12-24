@@ -8,10 +8,15 @@
 const _PARSER_NUMBERS = Dict{String,Vector{Float64}}()
 const _PARSER_STRINGS = Dict{String,Vector{String}}()
 
+# Variables, macros and structures of the scripts so far.
 function _parser_reset_session!()
     empty!(_PARSER_NUMBERS);empty!(_PARSER_STRINGS)
+    _ONELAB_LIVE_GEO[]=nothing
     return nothing
 end
+
+# `newp` and the like are counters here, not variables.
+_parser_number_names()=(name for name in keys(_PARSER_NUMBERS) if !(name in IO._GEO_SIDE_EFFECT_SYMBOLS))
 
 function _parser_check_name(name,caller::AbstractString)
     name isa AbstractString || throw(ArgumentError(
@@ -101,7 +106,7 @@ function _parser_get_names(search)
         _model_locked()
         names=String[]
         if isempty(pattern)
-            append!(names,keys(_PARSER_NUMBERS))
+            append!(names,_parser_number_names())
             append!(names,keys(_PARSER_STRINGS))
         else
             re=try Regex(pattern) catch err
@@ -109,7 +114,7 @@ function _parser_get_names(search)
                 throw(ArgumentError(
                     "$caller: invalid regular expression '$pattern'"))
             end
-            for key in keys(_PARSER_NUMBERS)
+            for key in _parser_number_names()
                 occursin(re,key) && push!(names,key)
             end
             for key in keys(_PARSER_STRINGS)
@@ -127,7 +132,7 @@ function _parser_search_names(search="")
     pattern=_parser_check_name(search,"gmsh.parser.getNames")
     return lock(STATE_LOCK) do
         _model_locked()
-        return _gmsh_search_names(pattern,keys(_PARSER_NUMBERS),keys(_PARSER_STRINGS))
+        return _gmsh_search_names(pattern,collect(_parser_number_names()),keys(_PARSER_STRINGS))
     end
 end
 

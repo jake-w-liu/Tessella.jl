@@ -153,6 +153,8 @@ function _model_high_order_spline_point(g,u::Float64)
         return _model_high_order_bezier_point(g.cps,u)
     elseif kind===:bspline
         return _model_high_order_ubs_point(g.cps,g.closed,u)
+    elseif kind===:on_geometry
+        return _spline_point(g,u)
     end
     return _model_high_order_nurbs_point(g,u)
 end

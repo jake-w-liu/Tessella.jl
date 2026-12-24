@@ -367,6 +367,7 @@ function transform_entities!(m::GeoModel, t::_AffineTransform,
         nw===nothing && continue   # OCC-geometry vertices keep w untouched
         nw==1.0 ? delete!(m.point_w,tag) : (m.point_w[tag]=nw)
     end
+    _geometry_moved!(m,move,t)
     for plan in plans
         _apply_volume_plan!(m,plan)
     end
@@ -1534,7 +1535,7 @@ end
 # codes of the curve types.
 function _geo_split_curve_refusal(m::GeoModel,tag::Int)
     haskey(m.curves,tag) || return "Unknown curve $tag to split"
-    kind=get(m.curve_types,tag,:line)
+    kind=_declared_curve_type(m,tag)
     kind in (:line,:spline,:bspline) && return nothing
     code=kind===:circle ? 202 : kind===:ellipse ? 204 : kind===:nurbs ? 208 :
         kind===:bezier ? 209 : 0
@@ -1576,13 +1577,14 @@ function split_curve!(m::GeoModel,curve::Int,points;caller::AbstractString="spli
         i+=1
     end
     length(run)>1 && push!(runs,run)
-    kind=get(m.curve_types,curve,:line)
+    kind=_declared_curve_type(m,curve)
     pieces=Int[]
     for nodes in runs
         tag=_geo_newreg_alloc!(m,1,caller)
         m.curves[tag]=(first(nodes),last(nodes))
         (kind!==:line || length(nodes)>2) && (m.curve_control_points[tag]=nodes)
         kind===:line || (m.curve_types[tag]=kind)
+        _geometry_bind_curve!(m,tag)
         push!(pieces,tag)
     end
     # Gmsh 4.15.2 loses the pieces of a reversed member of a Physical group.
@@ -1643,6 +1645,7 @@ function compound_curve!(m::GeoModel,curves,intervals::Integer,kind::Symbol,tag:
     m.curves[tag]=(first(controls),last(controls))
     m.curve_control_points[tag]=controls
     m.curve_types[tag]=kind
+    _geometry_bind_curve!(m,tag)
     m.next_tag[2]=max(m.next_tag[2],tag)
     return tag
 end
@@ -1652,6 +1655,8 @@ function _fresh_point_copy!(m::GeoModel, src::Int, caller, pmemo=nothing)
     t=_alloc_tag!(m,0,0,caller)
     m.points[t]=m.points[src]
     haskey(m.point_size,src) && (m.point_size[t]=m.point_size[src])
+    places=m.meshing.native_geo_kernel.point_geometry
+    haskey(places,src) && (places[t]=places[src])
     pmemo!==nothing && (pmemo[src]=t)
     return t
 end
@@ -1759,6 +1764,8 @@ function _duplicate_curve!(m::GeoModel, src::Int, caller; reversed::Bool=false,
         geometry!==nothing && hasproperty(geometry,:knots) &&
             (geometry=(knots=reverse(geometry.knots),deg=geometry.deg,
                        ubeg=1.0-geometry.uend,uend=1.0-geometry.ubeg))
+        geometry!==nothing && hasproperty(geometry,:uv) &&
+            (geometry=merge(geometry,(uv=reverse(geometry.uv),)))
     end
     t=_geo_newreg_alloc!(m,1,caller)
     isempty(source_cps) || (m.curve_control_points[t]=
@@ -2092,6 +2099,7 @@ function _extrude_point_copy!(m::GeoModel, src::Int, spec,
         return _extrude_point_twist!(m,src,chapeau,spec,params,caller)
     m.points[chapeau]=_finite_result(
         _extrude_move(spec,m.points[chapeau]),caller)
+    _geometry_moved!(m,chapeau,spec)
     _points_close(m.points[chapeau],m.points[src],tolerance) &&
         return (nothing,chapeau)
     curve=_geo_newreg_alloc!(m,1,caller)
@@ -2337,6 +2345,7 @@ function _extrude_surface!(m::GeoModel, is::Int, spec,
     haskey(m.surface_geometry,tag) &&
         (m.surface_geometry[top]=_extrude_occ_surface_transform(
             m.surface_geometry[tag],spec,caller,"Surface[$top]"))
+    _geometry_bind_surface!(m,top)
     _occ_surface_entity(m,tag) || _copy_meshing_method!(m,2,tag,top)
     if params!==nothing
         m.meshing.extrude[(2,top)]=params
@@ -2388,6 +2397,7 @@ function _transform_curve_points!(m::GeoModel, curve::Int, spec, caller)
     for p in unique!(pts)
         m.points[p]=_finite_result(_extrude_move(spec,m.points[p]),caller)
     end
+    _geometry_moved!(m,pts,spec)
     return nothing
 end
 

@@ -20,6 +20,7 @@ end
 
 function _onelab_geo_adopt_namespace!(stage)
     _ONELAB_LIVE_GEO[]=(;context=stage.context,allocator=stage.allocator)
+    empty!(SESSION_GEOMETRIES);merge!(SESSION_GEOMETRIES,stage.context.parametric_surfaces)
     empty!(_PARSER_NUMBERS);merge!(_PARSER_NUMBERS,stage.numbers)
     empty!(_PARSER_STRINGS);merge!(_PARSER_STRINGS,stage.strings)
     return nothing
@@ -172,6 +173,7 @@ end
 
 
 function _onelab_geo_seed_namespace!(context)
+    merge!(context.parametric_surfaces,SESSION_GEOMETRIES)
     allocator=GeoExec._GeoTagAllocatorState()
     previous=_ONELAB_LIVE_GEO[]
     if previous!==nothing
@@ -204,6 +206,7 @@ function _onelab_geo_seed_namespace!(context)
     return allocator
 end
 
+# A file stops at its first error like one that is opened or merged, and leaves nothing.
 function _onelab_live_parse_string!(source;filename=nothing)
     caller=filename===nothing ? "ONELAB ParseString" : "API.parser.parse"
     current=_model_locked();index=_current_slot_index_locked()
@@ -237,8 +240,14 @@ function _onelab_live_parse_string!(source;filename=nothing)
     GeoExec._GEO_EXEC_VIEWS[context]=copy(views.views)
     GeoExec._GEO_EXEC_VIEW_MAX[context]=views.maximum
     GeoExec._GEO_EXEC_VIEW_CALLBACK[context]=tag->(views.next[]=max(views.next[],tag);nothing)
-    transfinite=_native_logged_run(diagnostics.last_error) do
-        Base.invokelatest(_onelab_geo_source!,model,context,allocator,source;filename)
+    context.abort_on_error=filename!==nothing
+    transfinite=try
+        _native_logged_run(diagnostics.last_error) do
+            Base.invokelatest(_onelab_geo_source!,model,context,allocator,source;filename)
+        end
+    catch err
+        err isa IO._GeoImportAbort || rethrow()
+        throw(ArgumentError("$caller: $(err.message)"))
     end
     _geo_import_view_options!(views,context)
     _onelab_geo_sync!(runner)

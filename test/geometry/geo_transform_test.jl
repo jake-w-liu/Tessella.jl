@@ -413,6 +413,21 @@ end
     @test Tuple(r.model.curves[1])==(2,9) && Tuple(r.model.curves[2])==(9,3) &&
         Tuple(r.model.curves[10])==(9,5)
 
+    # A face or an edge moves the same way; the box gets new ones, tagged after
+    # those of the copy (Gmsh 4.15.2).
+    for (part,points,curves,surfaces) in (("Surface{1}",5:16,5:20,1:7),("Curve{1}",3:12,1:13,1:6))
+        r=_execute_transform_source("""
+            SetFactory("OpenCASCADE");
+            Box(1) = {0,0,0, 1,1,1};
+            Physical Volume(5) = {1};
+            Translate {0,0,1} { $part; }
+            """)
+        @test sort!(collect(keys(r.model.points)))==points && sort!(collect(keys(r.model.curves)))==curves &&
+            sort!(collect(keys(r.model.surfaces)))==surfaces
+        @test Tessella.Model.model_bounding_box(r.model,3,1)==(0.0,0.0,0.0,1.0,1.0,1.0)
+        @test Tessella.Model.model_entities_for_physical_group(r.model,3,5)==[1]
+    end
+
     # Implicit primitives update their encodings.
     r=_execute_transform_source("""
         SetFactory("OpenCASCADE");

@@ -233,6 +233,7 @@ end
 function _model_high_order_ruled_surface(m,tag,caller)
     haskey(m.surfaces,tag) && !haskey(m.discrete,(2,tag)) || return false
     _surface_type(m,tag) in (:ruled,:tric) || return false
+    _surface_on_geometry(m,tag)===nothing || return true
     loops=m.surfaces[tag]
     length(loops)==1 && haskey(m.loops,only(loops)) || return false
     generatrices=m.loops[only(loops)]
@@ -259,6 +260,8 @@ end
 function _model_closest_ruled_native(m,tag,coordinate,caller;initial=nothing)
     _model_high_order_ruled_surface(m,tag,caller) || throw(ArgumentError(
         "$caller: Surface[$tag] lacks a supported built-in geometry provider"))
+    geometry=_surface_on_geometry(m,tag)
+    geometry===nothing || return _geometry_closest(m,tag,geometry,coordinate,caller,initial)
     # The surface resolved once (`_ruled_surface_evaluator`, the same values
     # as `_ruled_surface_point`): the scan and the minimization ask ~400
     # points, each of which otherwise re-resolves the sweep and the arcs.

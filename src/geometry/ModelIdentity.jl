@@ -15,9 +15,9 @@ end
 """
     set_entity_name!(model, dim, tag, name) -> String
 
-Set or replace the name of an existing positive-tag entity. Names need not be
-unique. An empty name removes the current name, and a missing entity is a no-op.
-Return the resulting name.
+Set or replace the name of the entity with a positive tag. Names need not be
+unique. An empty name removes the current name. An entity can be named before it
+is synchronized. Return the resulting name.
 """
 function set_entity_name!(m::GeoModel,dim,tag,name)
     caller="set_entity_name!"
@@ -25,7 +25,6 @@ function set_entity_name!(m::GeoModel,dim,tag,name)
     entity_tag=_model_identity_tag(tag,dimension,caller,"entity tag")
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
-    _model_entity_known(m,dimension,entity_tag) || return ""
     entity_name=String(name)
     key=(dimension,entity_tag)
     if isempty(entity_name)
@@ -39,14 +38,12 @@ end
 """
     model_entity_name(model, dim, tag) -> String
 
-Return the name of an existing positive-tag entity, or an empty string when the
-entity is missing or unnamed.
+Return the name given to a positive tag, or an empty string when it has none.
 """
 function model_entity_name(m::GeoModel,dim,tag)
     caller="model_entity_name"
     dimension=_dimension(dim,caller)
     entity_tag=_model_identity_tag(tag,dimension,caller,"entity tag")
-    _model_entity_known(m,dimension,entity_tag) || return ""
     return get(m.entity_names,(dimension,entity_tag),"")
 end
 
@@ -96,8 +93,6 @@ function _model_identity_names(
     caller::AbstractString)
     result=copy(m.entity_names)
     old_key=(dimension,old_tag);new_key=(dimension,new_tag)
-    haskey(result,new_key) && throw(ArgumentError(
-        "$caller: the target entity name slot $(new_key) is already occupied"))
     if haskey(result,old_key)
         result[new_key]=pop!(result,old_key)
     end

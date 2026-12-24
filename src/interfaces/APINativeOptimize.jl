@@ -249,7 +249,7 @@ function _native_default_optimize_locked!(force,pairs,caller;netgen=false)
         element_max=ELEMENT_TAG_MAX[],diagnostic=_native_diagnostic_emit_locked)
     plan===nothing && return nothing
     _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-        element_tag_map=plan.visibility_tag_map)
+        element_tag_map=plan.visibility_tag_map,reconcile_records=!_dim01_plan_records_reconciled(plan))
     # With renumbering disabled native lookup memo retains misses for births.
     renumber && _native_lookup_invalidate_locked!()
     return nothing
@@ -268,17 +268,9 @@ function _merge_mesh_records_locked!(caller)
         cached,admitted=false,renumber=false,save_all=!iszero(OPTIONS["Mesh.SaveAll"]),
         node_max=NODE_TAG_MAX[],element_max=ELEMENT_TAG_MAX[])
     plan===nothing && return cached
-    # Edges and faces keep the numbers they have.
-    edges=LAST_MESH_EDGES[];faces=LAST_MESH_FACES[];nodes=_mesh_public_tags(cached)
-    _commit_tagged_plan_locked!(plan;preserve_visibility=true,element_tag_map=plan.visibility_tag_map)
-    merged=LAST_MESH[]
-    if edges!==nothing || faces!==nothing
-        table=_mesh_public_tags(merged)
-        row(node)=Int32(_cache_node_index(table,_cache_node_tag(nodes,node),nnodes(merged),caller))
-        LAST_MESH_EDGES[]=_mesh_topology_with_nodes(edges,row,nnodes(merged))
-        LAST_MESH_FACES[]=_mesh_topology_with_nodes(faces,row,nnodes(merged))
-    end
-    return merged
+    _commit_tagged_plan_locked!(plan;preserve_visibility=true,element_tag_map=plan.visibility_tag_map,
+        reconcile_records=!_dim01_plan_records_reconciled(plan))
+    return LAST_MESH[]
 end
 
 # A change of the whole mesh, with the elements added to it. If the change fails,
@@ -296,18 +288,32 @@ function _joined_mesh_change(change::F,caller;need_cache::Bool=false) where {F}
     end
 end
 
+# The same edges or faces on other rows; one that loses a node goes, and its
+# number stays taken. `identity` keeps the tables, which nobody edits in place.
 _mesh_topology_with_nodes(::Nothing,row,count)=nothing
+_mesh_topology_with_nodes(edges::MeshEdgeTopology,::typeof(identity),count)=edges.node_count==count ? edges :
+    MeshEdgeTopology(count,edges.nodes,edges.identifiers,edges.tags,edges.used_tags)
+_mesh_topology_with_nodes(faces::MeshFaceTopology,::typeof(identity),count)=faces.node_count==count ? faces :
+    MeshFaceTopology(count,faces.triangle_nodes,faces.triangle_identifiers,faces.triangle_tags,
+        faces.quadrangle_nodes,faces.quadrangle_identifiers,faces.quadrangle_tags,faces.used_tags)
 function _mesh_topology_with_nodes(edges::MeshEdgeTopology,row,count)
-    nodes=[map(row,edge) for edge in edges.nodes]
-    return MeshEdgeTopology(count,nodes,edges.identifiers,
-        typeof(edges.tags)(minmax(map(row,edge)...)=>tag for (edge,tag) in edges.tags),edges.used_tags)
+    nodes,identifiers,tags=_topology_rows(edges.nodes,edges.identifiers,MeshEntityTopology._edge_key,row)
+    return MeshEdgeTopology(count,nodes,identifiers,tags,edges.used_tags)
 end
 function _mesh_topology_with_nodes(faces::MeshFaceTopology,row,count)
-    moved(list)=[map(row,face) for face in list]
-    table(tags)=typeof(tags)(Tuple(sort!(collect(map(row,face))))=>tag for (face,tag) in tags)
-    return MeshFaceTopology(count,moved(faces.triangle_nodes),faces.triangle_identifiers,
-        table(faces.triangle_tags),moved(faces.quadrangle_nodes),faces.quadrangle_identifiers,
-        table(faces.quadrangle_tags),faces.used_tags)
+    triangles=_topology_rows(faces.triangle_nodes,faces.triangle_identifiers,MeshEntityTopology._triangle_key,row)
+    quadrangles=_topology_rows(faces.quadrangle_nodes,faces.quadrangle_identifiers,MeshEntityTopology._quadrangle_key,row)
+    return MeshFaceTopology(count,triangles...,quadrangles...,faces.used_tags)
+end
+function _topology_rows(nodes::Vector{NTuple{N,Int32}},identifiers,key,row) where {N}
+    moved=NTuple{N,Int32}[];numbers=UInt64[];tags=Dict{NTuple{N,Int32},UInt64}()
+    foreach(list->sizehint!(list,length(nodes)),(moved,numbers,tags))
+    for (item,number) in zip(nodes,identifiers)
+        target=map(node->Int32(row(node)),item)
+        all(>(0),target) || continue
+        push!(moved,target);push!(numbers,number);tags[key(target...)]=number
+    end
+    return moved,numbers,tags
 end
 
 # Detached so a .geo OptimizeMesh can use its own model, options and tag

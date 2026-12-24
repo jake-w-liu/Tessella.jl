@@ -105,6 +105,10 @@ end
             ("zero width or height", () -> occ.add_rectangle(0, 0, 0, 1, 0)),
             ("must be finite", () -> occ.add_rectangle(0, 0, 0, NaN, 1)),
             ("must be finite", () -> occ.add_rectangle(0, 0, 0, 1, 1; roundedRadius=NaN)),
+            # Gmsh 4.15.2 refuses 0.5 on a side of 1 as well.
+            ("no straight sides", () -> occ.add_rectangle(0, 0, 0, 1, 2; roundedRadius=0.5)),
+            ("no straight sides", () -> occ.add_rectangle(0, 0, 0, -2, 1; roundedRadius=0.6)),
+            ("no straight sides", () -> occ.add_rectangle(0, 0, 0, 1, 2; roundedRadius=1e-8)),
             ("already exists", () -> occ.add_rectangle(0, 0, 0, 1, 1; tag=1)),
             ("unknown", () -> occ.add_surface_filling(99999)),
             ("Could not create surface", () -> occ.add_surface_filling(open)),

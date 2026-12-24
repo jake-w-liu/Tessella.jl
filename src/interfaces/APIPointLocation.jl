@@ -433,14 +433,13 @@ function _location_insert!(tree::_LocationOctree,element::Int)
     tree.next[element]=tree.bucket_head[bucket]
     tree.bucket_head[bucket]=element
     tree.bucket_count[bucket]+=1
-    again=true
-    while again
-        again=false
-        tree.bucket_count[bucket]>_LOCATION_BUCKET_SIZE || break
+    all_new=tree.bucket_count[bucket]==_LOCATION_BUCKET_SIZE+1
+    while tree.bucket_count[bucket]>_LOCATION_BUCKET_SIZE && _location_separable(tree,bucket,all_new)
         lower=tree.bucket_lower[bucket];upper=tree.bucket_upper[bucket]
         _location_add_children!(tree,bucket,((upper[1]-lower[1])/2,(upper[2]-lower[2])/2,
             (upper[3]-lower[3])/2))
-        link=tree.bucket_head[bucket]
+        link=tree.bucket_head[bucket];tree.bucket_head[bucket]=0
+        full=0
         while link!=0
             target=_location_bucket(tree,bucket,tree.centroid[link])
             moved=link;link=tree.next[link]
@@ -448,15 +447,28 @@ function _location_insert!(tree::_LocationOctree,element::Int)
             tree.next[moved]=tree.bucket_head[target]
             tree.bucket_head[target]=moved
             tree.bucket_count[target]+=1
-            if tree.bucket_count[target]>_LOCATION_BUCKET_SIZE
-                again=true
-                tree.bucket_head[bucket]=0
-                bucket=target
-            end
+            tree.bucket_count[target]>_LOCATION_BUCKET_SIZE && (full=target)
         end
-        again || (tree.bucket_head[bucket]=0)
+        full==0 && break
+        bucket=full;all_new=true
     end
     return nothing
+end
+
+# Whether smaller buckets can part the elements of a full one. They cannot when
+# all centroids are one point, as for elements that repeat, nor when the box is
+# down to the spacing of the numbers. Gmsh splits such a bucket without end.
+# A bucket that stayed whole before (`all_new` is false) had one centroid, and
+# only the element at its head is new.
+function _location_separable(tree::_LocationOctree,bucket::Int,all_new::Bool)
+    link=tree.bucket_head[bucket];place=tree.centroid[link];link=tree.next[link]
+    while link!=0 && tree.centroid[link]==place
+        all_new || return false
+        link=tree.next[link]
+    end
+    link==0 && return false
+    lower=tree.bucket_lower[bucket];upper=tree.bucket_upper[bucket]
+    return any(axis->lower[axis]<lower[axis]+(upper[axis]-lower[axis])/2<upper[axis],1:3)
 end
 
 # `insertOneBB`.
@@ -636,10 +648,13 @@ const LAST_LOCATION_OCTREE=Ref{Union{Nothing,_LocationOctree}}(nothing)
 
 function _location_octree_locked(mesh::Union{Mesh,MixedMesh},class,caller::AbstractString)
     tree=LAST_LOCATION_OCTREE[]
-    if tree===nothing || tree.source!==mesh
-        tree=_LocationOctree(_model_locked(),mesh,class,caller)
-        mesh===LAST_MESH[] && (LAST_LOCATION_OCTREE[]=tree)
-    end
+    tree===nothing || tree.source!==mesh || return tree
+    # A mesh that only the queries see keeps its tree with it.
+    view=STATE_LOCK.view
+    view=mesh===LAST_MESH[] || view===nothing || view.mesh!==mesh ? nothing : view
+    view===nothing || view.tree===nothing || return view.tree::_LocationOctree
+    tree=_LocationOctree(_model_locked(),mesh,class,caller)
+    mesh===LAST_MESH[] ? (LAST_LOCATION_OCTREE[]=tree) : view===nothing || (view.tree=tree)
     return tree
 end
 
