@@ -12,7 +12,8 @@ const _BREP_FIT=1e-10
 _brep_text(x::Real)=@sprintf("%.17g",Float64(x))
 _brep_text(p::Tuple)=join((_brep_text(x) for x in p)," ")
 
-struct _BrepWriter{K}
+struct _BrepWriter{M,K}
+    model::M
     kernel::K
     version::Int
     curves2::Vector{String}
@@ -25,7 +26,7 @@ struct _BrepWriter{K}
     uses::Dict{UInt64,Vector{Tuple{UInt64,Bool}}}        # the edges of a wire, oriented
     holders::Dict{UInt64,Tuple{Int,Vector{UInt64}}}      # wires and shells around inner parts
 end
-_BrepWriter(kernel,version)=_BrepWriter(kernel,version,String[],String[],String[],UInt64[],
+_BrepWriter(model,version)=_BrepWriter(model,model.occ_kernel,version,String[],String[],String[],UInt64[],
     Dict{UInt64,Int}(),Dict{UInt64,Vector{String}}(),Dict{UInt64,Float64}(),
     Dict{UInt64,Vector{Tuple{UInt64,Bool}}}(),Dict{UInt64,Tuple{Int,Vector{UInt64}}}())
 
@@ -214,13 +215,14 @@ function _brep_parts!(w::_BrepWriter,id)
     parts=Pair{UInt64,String}[child=>"+" for child in shape.children]
     held=UInt64[]
     for part in get(shape.geometry,:internal,())
-        w.kernel.shapes[part].dimension==d-1 ? push!(held,part) : push!(parts,part=>"i")
+        w.kernel.shapes[part].dimension==d-1 && push!(held,part)
     end
     if !isempty(held)
         holder=typemax(UInt64)-id
         w.holders[holder]=(d==2 ? -1 : -2,held)
         push!(parts,holder=>"+")
     end
+    append!(parts,[part=>"i" for part in get(shape.geometry,:internal,()) if !(part in held)])
     return parts
 end
 
@@ -281,11 +283,15 @@ function _brep_face_traces!(w,id,shape)
     g.occ===:plane && !_model_nurbs_surface(g) && return nothing   # found from the curve
     chart=_brep_chart(g)
     seen=Set{UInt64}()
-    for (wire,swap) in wires,(edge,_) in w.uses[wire]
+    # The face has no trace of a curve inside it.
+    inner=Dict(edge=>(fwd=_trim_project_pcurve(w.model,w.kernel,g,edge,"BREP export"),rev=nothing)
+        for edge in get(shape.geometry,:internal,()) if w.kernel.shapes[edge].dimension==1)
+    edges=[[(edge,swap) for (wire,swap) in wires for (edge,_) in w.uses[wire]];[(edge,false) for edge in keys(inner)]]
+    for (edge,swap) in edges
         edge in seen && continue
         push!(seen,edge)
         e=w.kernel.shapes[edge].geometry.geometry
-        entry=_brep_trace(w,g,edge)
+        entry=haskey(inner,edge) ? inner[edge] : _brep_trace(w,g,edge)
         both=entry.rev===nothing ? (entry.fwd,) : swap ? (entry.rev,entry.fwd) : (entry.fwd,entry.rev)
         numbers=[_brep_entry!(w.curves2,_brep_pcurve_text(pc,chart,e.t0,e.t1)) for pc in both]
         line=length(both)==1 ? "2  $(numbers[1]) $surface 0" : "3  $(numbers[1]) $(numbers[2])CN $surface 0"
@@ -416,7 +422,7 @@ function _model_occ_brep(m::GeoModel,caller;version=1,visible=Returns(true))
     roots=_model_occ_export_roots(m,caller;visible)
     isempty(roots) && throw(ArgumentError("$caller: no OpenCASCADE geometry to export"))
     version=version in (1,2) ? version : 3
-    w=_BrepWriter(kernel,version)
+    w=_BrepWriter(m,version)
     foreach(id->_brep_collect!(w,id),roots)
     _brep_vertex_tolerances!(w)
     shapes=IOBuffer()

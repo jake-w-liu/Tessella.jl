@@ -226,9 +226,19 @@ end
 function _write_shapes(io,m,header,visible)
     kernel=m.occ_kernel
     roots=Model._model_occ_export_roots(m,_caller;visible)
+    # STEP has no place for what lies inside a solid or a face: it follows as free
+    # faces, curves and points.
+    seen=Set{UInt64}()
+    function inside(id)
+        id in seen && return
+        push!(seen,id);s=kernel.shapes[id]
+        append!(roots,get(s.geometry,:internal,()))
+        foreach(inside,Model._model_occ_parts(s))
+    end
+    foreach(inside,copy(roots));unique!(roots)
     isempty(roots) && throw(ArgumentError("$_caller: no geometry to export"))
     emit,shape,ctx=_begin(io,header,"Tessella geometry")
-    w=Model._BrepWriter(kernel,1)
+    w=Model._BrepWriter(m,1)
     point(p)=emit("CARTESIAN_POINT('',($(_xyz(p))))")
     direction(d)=emit("DIRECTION('',($(_xyz(d))))")
     frame(center,axis,X)=emit("AXIS2_PLACEMENT_3D('',#$(point(center)),#$(direction(axis)),#$(direction(X)))")
@@ -301,14 +311,11 @@ function _write_shapes(io,m,header,visible)
             voids=[emit("ORIENTED_CLOSED_SHELL('',*,#$(shell(hole,true)),.F.)") for hole in s.children[2:end]]
             push!(solids,isempty(voids) ? emit("MANIFOLD_SOLID_BREP($name,#$outer)") :
                 emit("BREP_WITH_VOIDS($name,#$outer,($(_refs(voids))))"))
-            for part in get(s.geometry,:internal,())
-                kernel.shapes[part].dimension==2 && push!(free,part)
-            end
         elseif s.dimension==2
             push!(free,id)
         elseif s.dimension==1
-            s.geometry.geometry.occ===:degenerate && continue
-            g=s.geometry.geometry;a,b=(point(kernel.shapes[v].geometry.point) for v in (s.children[1],s.children[end]))
+            g=s.geometry.geometry;g.occ===:degenerate && continue
+            a,b=(point(kernel.shapes[v].geometry.point) for v in (s.children[1],s.children[end]))
             push!(lines,emit("TRIMMED_CURVE('',#$(curve(id)),(#$a,PARAMETER_VALUE($(_xyz(g.t0)))),(#$b,PARAMETER_VALUE($(_xyz(g.t1)))),.T.,.PARAMETER.)"))
         else
             push!(lines,point(s.geometry.point))

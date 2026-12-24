@@ -24,6 +24,13 @@ const SHAPES = [
     ("scaled cylinder", o->(o.addCylinder(0,0,0,0,0,1,1);o.dilate([(3,1)],0,0,0,2,1,1)), nothing),
     ("crossing cylinders", o->(o.addCylinder(-1,0,0,2,0,0,.3);o.addCylinder(0,-1,0,0,2,0,.2);o.fuse([(3,1)],[(3,2)])), nothing),
     ("two boxes that overlap", o->(o.addBox(0,0,0,1,1,1);o.addBox(.5,.5,.5,1,1,1);o.fragment([(3,1)],[(3,2)])), [36,54,24,3]),
+    # What lies inside a solid or a face follows in STEP as free entities.
+    ("line, point and disk in a box", o->(o.addBox(0,0,0,1,1,1);l=o.addLine(o.addPoint(.2,.2,.2),o.addPoint(.4,.5,.6));
+        q=o.addPoint(.8,.8,.2);d=o.addDisk(.6,.6,.5,.2,.1);o.fragment([(3,1)],[(1,l),(0,q),(2,d)])), nothing),
+    ("line and point in a square", o->(o.addRectangle(0,0,0,1,1);l=o.addLine(o.addPoint(.2,.2,0),o.addPoint(.6,.5,0));
+        q=o.addPoint(.8,.8,0);o.fragment([(2,1)],[(1,l),(0,q)])), nothing),
+    ("line on a cylinder", o->(o.addCylinder(0,0,0,0,0,2,1);l=o.addLine(o.addPoint(0,1,.3),o.addPoint(0,1,1.2));
+        o.fragment([(3,1)],[(1,l)])), nothing),
     ("sheet in a box", o->(o.addBox(0,0,0,1,1,1);o.addRectangle(.2,.2,.5,.5,.5);o.fragment([(3,1)],[(2,7)])), nothing),
     ("Bezier patch", o->o.addBezierSurface([o.addPoint(i,j,.3sin(i*j)) for j in 0:3 for i in 0:2],3), nothing),
     ("curves and a point", o->(p=[o.addPoint(x,y,z) for (x,y,z) in ((0,0,0),(1,1,0),(2,0,1),(3,1,1))];
@@ -31,6 +38,7 @@ const SHAPES = [
 ]
 
 entities() = [length(gmsh.model.getEntities(d)) for d in 0:3]
+embedded() = [sort(gmsh.model.mesh.getEmbedded(d,t)) for d in 2:3 for (_,t) in gmsh.model.getEntities(d)]
 measure(d) = sum(gmsh.model.occ.getMass(d,last(e)) for e in gmsh.model.getEntities(d);init=0.0)
 function session(f)
     gmsh.initialize(String[],false)
@@ -49,8 +57,9 @@ function balanced(text::String,::Val{:brep})
     shapes = Tessella.Model._occ_brep_parse(text,"test").shapes
     uses = Dict{Int,Vector{Int}}()
     walk(ref,sign) = let s = shapes[ref.shape], sign = ref.orientation=='-' ? -sign : sign
+        ref.orientation=='i' && return
         s.kind=="Ed" ? s.data.degenerate || push!(get!(()->Int[],uses,ref.shape),sign) :
-            ref.orientation=='i' || foreach(part->walk(part,sign),s.children)
+            foreach(part->walk(part,sign),s.children)
     end
     foreach(s->s.kind=="So" && foreach(shell->walk(shell,1),s.children),shapes)
     return all(u->iszero(sum(u)),values(uses))
@@ -76,12 +85,13 @@ end
             file = joinpath(dir,"shape."*extension)
             session() do
                 made(make)
-                before = (entities(),[measure(d) for d in 1:3])
+                before = (entities(),[measure(d) for d in 1:3],length.(embedded()))
                 gmsh.write(file)
                 gmsh.open(file)
                 extension=="step" && apart!==nothing || @test [measure(d) for d in 1:3] ≈ before[2] rtol=1e-7
                 @test entities() == (extension=="step" && apart!==nothing ? apart : before[1])
                 @test measure(3) ≈ before[2][3] rtol=1e-7
+                extension=="step" || @test length.(embedded()) == before[3]
             end
             extension=="xao" || @test balanced(read(file,String),Val(Symbol(extension)))
         end

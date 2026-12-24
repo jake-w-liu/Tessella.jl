@@ -1749,7 +1749,7 @@ function _occ_import_results(m,roots,highest_dim_only,caller)
         id=pop!(stack)
         shape=kernel.shapes[id]
         shape.dimension>=0 && push!(tiers[shape.dimension+1],kernel.shape_tags[id])
-        append!(stack,Iterators.reverse(shape.children))
+        append!(stack,reverse!(collect(_model_occ_parts(shape))))
     end
     return reduce(vcat,reverse(tiers))
 end

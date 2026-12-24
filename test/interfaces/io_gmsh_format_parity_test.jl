@@ -394,7 +394,7 @@ const SAVE_SQUARES = """
         @test "Print.PostElementary = 0;" in readlines(joinpath(dir, "r.opt"))
         @test "Mesh.Binary = 0;" ∉ readlines(joinpath(dir, "r.opt"))
         # Formats without a writer are reported and the script continues.
-        @test run.errors == ["Output format '.brep' is not implemented (BREP geometry output)",
+        @test run.errors == ["Output format '.iges' is not implemented (IGES geometry output)",
             "Unknown output file format"]
         @test !isfile(joinpath(dir, "r.brep"))
     end
