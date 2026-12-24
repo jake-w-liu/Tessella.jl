@@ -798,10 +798,14 @@ end
 @inline _brep_plane_uv(sg,p) =
     (d=_b3(p,sg.center); (_b3dot(d,sg.X),_b3dot(d,sg.Y)))
 
+# The ellipse of equal radii that bounds addDisk's disk: a circle to the engine.
+_brep_is_disk_rim(curve)=curve.kind===:circle && get(curve,:named,nothing)=="Ellipse"
+
 # Add an edge of a Boolean result between the Points a and b.
 function _brep_add_result_curve!(m::GeoModel,curve,a,b,t0,t1,caller)
     curve.kind===:degenerate && return _add_occ_degenerate!(m,a,t0,t1)
-    if curve.kind===:circle
+    disk=_brep_is_disk_rim(curve)
+    if curve.kind===:circle && !disk
         c=_add_occ_circle!(m,a,b,curve.c,curve.n,curve.x,curve.y,curve.r,t0,t1)
         haskey(curve,:named) && (m.curve_geometry[c]=merge(m.curve_geometry[c],
             (native_type=curve.named,)))
@@ -809,7 +813,11 @@ function _brep_add_result_curve!(m::GeoModel,curve,a,b,t0,t1,caller)
     end
     c=_alloc_tag!(m,1,0,caller)
     m.curves[c]=(a,b)
-    if curve.kind===:line
+    if disk
+        m.curve_types[c]=:ellipse
+        m.curve_geometry[c]=(occ=:ellipse,center=curve.c,n=curve.n,X=curve.x,Y=curve.y,
+            rx=curve.r,ry=curve.r,t0=t0,t1=t1)
+    elseif curve.kind===:line
         m.curve_geometry[c]=(occ=:line,origin=curve.o,dir=curve.d,t0=t0,t1=t1)
     elseif curve.kind===:ellipse
         m.curve_types[c]=:ellipse
@@ -3007,7 +3015,9 @@ function _brep_rim_sections(Sa,fa,Sb,fb,traced,caller)
         (e.curve.kind===:degenerate || _brep_along_rims(e.curve,out,e.t0,e.t1)) && continue
         on(x)=(P=_brep_curve_eval(e.curve,e.t0+x*(e.t1-e.t0));
                _brep_on_surface(sg,P,10tol*max(1.0,maximum(abs,P))))
-        count(on,(0.0,0.21,0.5,0.79,1.0))<2 && continue
+        # a plane or a quadric holds the whole edge or meets it in points, which may be
+        # its ends and its middle (an ellipse and the plane of its axis)
+        count(on,(0.0,0.21,0.5,0.79,1.0))<(sg.occ in (:tensor_bspline,:tensor_bezier) ? 2 : 5) && continue
         for (lo,hi) in _brep_ranges_on(sg,e,tol)
             trace(g)=((pc,neg)=_brep_pc_on_surface(g,e.curve,lo,hi,tol,caller);
                       neg ? (neg2d=(pc,),) : pc)
@@ -3864,9 +3874,9 @@ function _brep_pc_intersect(sec_pc,edge_pc,et0,et1,tol;
     return nsec ? .-out : out
 end
 
-# Whether one of two traces lies on the other all the way.
+# Whether one of two traces lies on the other all the way: a line has no end.
 _brep_pc_run_along(a,b,tol)=any(((a,b),(b,a))) do (x,y)
-    isfinite(first(_brep_pc_domain(x))) && _brep_pc_same_carrier(x,y,tol)
+    !hasproperty(x,:lin2d) && _brep_pc_same_carrier(x,y,tol)
 end
 
 # snap a circle parameter into [lo,hi] modulo 2π; nothing when out of range.
@@ -6466,6 +6476,8 @@ function _brep_pc_same_carrier(a,b,tol)
                abs(r1-r2)<100tol
     elseif hasproperty(a,:ellips2d) && hasproperty(b,:ellips2d)
         o1,x1,a1,b1=a.ellips2d;o2,x2,a2,b2=b.ellips2d
+        # run backwards, in a chart seen from the other side, its second radius is < 0
+        a1,b1,a2,b2=abs.((a1,b1,a2,b2))
         (abs(o1[1]-o2[1])<100tol && abs(o1[2]-o2[2])<100tol &&
          abs(a1-a2)<100tol && abs(b1-b2)<100tol) || return false
         # a circle's x direction is arbitrary; a true ellipse needs the
@@ -7954,7 +7966,8 @@ function _brep_coinc_imprints_n!(solids,si,fi,oj,fj,esplits,sec_cuts,imps_out,
         eidx in seen && continue
         push!(seen,eidx)
         e=O.edges[eidx]
-        e.curve.kind===:degenerate && continue
+        # a curve that bounds both faces has nothing to add
+        (e.curve.kind===:degenerate || _brep_face_has_curve(S,f,O.ctags[eidx])) && continue
         for (elo,ehi) in _brep_ranges_on(f.sg,e,tol)
             mpc,neg=mp===:same ? (epc,false) : mp===nothing ?
                 _brep_pc_on_surface(f.sg,e.curve,elo,ehi,tol,String(caller)) : _brep_map_pc(epc,mp)
@@ -9334,10 +9347,11 @@ function _brep_stored_pc(m::GeoModel,c::Int,pc)
 end
 
 # The surface record of a rebuilt face. A piece of a patch that covered its
-# whole knot domain (an untrimmed STEP face) is bounded by a section or an
-# imprint and is a trimmed face now: the measures integrate its wires, not
-# the patch (component8.step cut by a plane kept both halves of a bore face
-# at the whole face's area).
+# whole knot domain (an untrimmed STEP face) is a trimmed face now, unless its
+# wire is the rim of that domain: the measures integrate its wires, not the
+# patch (component8.step cut by a plane kept both halves of a bore face at the
+# whole face's area, and so did the two halves of an elliptic wall that another
+# body's seam divides).
 # `name(arc)` is the Curve an arc of the piece became.
 function _brep_piece_sg(m::GeoModel,spec,pcdict,caller,name)
     sg=merge(spec.sg,(pcurves=_brep_pc_slots(pcdict),))
@@ -9361,12 +9375,10 @@ function _brep_piece_sg(m::GeoModel,spec,pcdict,caller,name)
     # piece's (`_brep_source_frame`)
     sg.occ===:plane && spec.stag>0 && (sg=merge(sg,(src_face=spec.stag,)))
     (hasproperty(sg,:patch) && !get(sg,:trimmed,false)) || return sg
-    for w in spec.wires, ar in w
-        key=ar.key isa Tuple && ar.key[1]===:j ? ar.key[2] : ar.key        # `:j`: joined edges
-        key isa Tuple && key[1]===:e && continue
-        return merge(sg,(trimmed=true,))
-    end
-    return sg
+    lo,hi=_model_nurbs_surface_bounds(sg);near=1e-7 .*(hi.-lo)
+    rim(ar)=(uv=[_brep_pc_eval(ar.pc,ar.t0+x*(ar.t1-ar.t0)) for x in (0.0,0.3,0.7,1.0)];
+        any(((i,side),)->all(q->abs(q[i]-side[i])<=near[i],uv),((1,lo),(1,hi),(2,lo),(2,hi))))
+    return all(rim,Iterators.flatten(spec.wires)) ? sg : merge(sg,(trimmed=true,))
 end
 
 # A rebuilt plane face in its source face's frame. OpenCASCADE keeps the

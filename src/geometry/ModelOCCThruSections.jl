@@ -1,8 +1,9 @@
 # ── addThruSections ─────────────────────────────────────────────────────────
 #
 # `BRepOffsetAPI_ThruSections` as Gmsh 4.15.2 calls it: edges pair in the order of
-# their wires; nothing is turned or split to fit. Two sections, or `makeRuled`, join
-# each pair of edges by straight lines: a cylinder, a cone or a rectangle where the
+# their wires; nothing is turned or split to fit, but for closed sections of different
+# numbers of edges, which Gmsh leaves open (`_loft_match!`). Two sections, or `makeRuled`,
+# join each pair of edges by straight lines: a cylinder, a cone or a rectangle where the
 # edges allow it, else a ruled B-spline surface over the longer parameter range of the
 # two. Three sections or more are approximated across by one surface per edge, whose
 # outer edges are new. Parameters, orientation, tags and the order of faces and edges
@@ -73,6 +74,107 @@ function _loft_edge_trace(e::_LoftEdge,u0,rate,v)
     o=e.reversed ? u0+rate*(e.flip-e.lo) : u0-rate*e.lo
     d=e.reversed ? -rate : rate
     return e.chart===nothing ? (lin2d=((o,v),(d,0.0)),) : (tan2d=(e.chart,o,d,v),)
+end
+
+# ── sections with different numbers of edges ────────────────────────────────
+#
+# Cut to one number of edges as BRepFill_CompatibleWires does by its polar method: each
+# corner is seen from the centre of its section, and every other section is cut at that
+# angle unless a corner of its own stands within a tenth of an edge. The start of a
+# circle or an ellipse is no corner. Sections that run the other way are turned, and all
+# start at the first corner of the first one that has any.
+
+# The part [a,b] of an edge in the direction of its wire.
+function _loft_part(e::_LoftEdge,a,b)
+    t0,t1=e.reversed ? (e.flip-b,e.flip-a) : (a,b);flip=e.flip
+    if t0<0 && _loft_is(e,:circle,:ellipse)
+        t0+=_OCC_TWO_PI;t1+=_OCC_TWO_PI;flip+=_OCC_TWO_PI
+    end
+    return _LoftEdge(zero(UInt64),e.reversed,merge(e.geometry,(t0=t0,t1=t1)),nothing,a,b,flip)
+end
+
+# A section's centre and the frame in which its angles count, carried from the section
+# before by the least turn (`nothing` where the section runs the other way).
+function _loft_view(section,old,caller)
+    c=(0.0,0.0,0.0);len=0.0
+    for e in section, panel in 0:3, i in 1:4, side in (-1,1)
+        h=(e.hi-e.lo)/8;p,d=_loft_edge_d1(e,e.lo+(2panel+1+side*_OCC_GL_T[i])*h)
+        w=_OCC_GL_W[i]*h*_occ_modulus(d);c=_occ3_add(c,_occ3_scale(p,w));len+=w
+    end
+    c=_occ3_scale(c,1/len);area=_loft_area_vector(section,c)
+    _occ_modulus(area)>1e-3*len^2 || throw(ArgumentError(
+        "$caller: sections with different numbers of edges must enclose an area"))
+    z=_occ_dir(area)
+    if old===nothing
+        x=_occ3_sub(first(_loft_edge_d1(section[1],section[1].lo)),c)
+    else
+        n=_occ_cross(old.X,old.Y);k=_dot3(n,z)
+        k<0 && return nothing
+        v=_occ_cross(n,z);turned=_occ_cross(v,old.X)
+        x=_occ3_add(_occ3_add(old.X,turned),_occ3_scale(_occ_cross(v,turned),1/(1+k)))
+    end
+    x=_occ_dir(_occ3_sub(x,_occ3_scale(z,_dot3(x,z))))
+    return (centre=c,X=x,Y=_occ_cross(z,x))
+end
+function _loft_angle(view,p,near)
+    d=_occ3_sub(p,view.centre)
+    a=atan(_dot3(d,view.Y),_dot3(d,view.X))
+    return a+2π*round((near-a)/2π)
+end
+
+function _loft_match!(edges,corners,turn,vertex!,edge!,caller)
+    smooth=[length(s)==1 && _loft_is(s[1],:circle,:ellipse) for s in edges]
+    views=[];angles=Vector{Float64}[]
+    for j in eachindex(edges)
+        view=_loft_view(edges[j],j==1 ? nothing : views[end],caller)
+        if view===nothing
+            edges[j]=turn.(reverse(edges[j]));corners[j]=reverse(corners[j])
+            view=_loft_view(edges[j],views[end],caller)
+        end
+        push!(views,view)
+        a=Float64[];near=0.0                          # the angle where each edge starts
+        for e in edges[j], i in 0:16
+            near=_loft_angle(view,first(_loft_edge_d1(e,e.lo+i*(e.hi-e.lo)/16)),near)
+            i==0 && push!(a,near)
+        end
+        push!(a,near)
+        all(>(1e-6),diff(a)) && abs(a[end]-a[1]-2π)<1e-6 || throw(ArgumentError(
+            "$caller: sections with different numbers of edges must be seen whole from their centres"))
+        push!(angles,a)
+    end
+    base=angles[something(findfirst(!,smooth),1)][1]
+    turned(a)=(x=mod(a-base,2π);x>2π-1e-9 ? x-2π : x)
+    corner=sort!([(turned(angles[j][k]),j,k) for j in eachindex(edges) if !smooth[j] for k in eachindex(edges[j])])
+    # corners of different sections that are close to one another are one place
+    near=0.1*2π/maximum(length,edges);places=Vector{NTuple{3,Real}}[]
+    joins(g,p)=p[1]-g[1][1]<=near && all(q->q[2]!=p[2],g)
+    for p in corner
+        !isempty(places) && joins(places[end],p) ? push!(places[end],p) : push!(places,[p])
+    end
+    if length(places)>1 && all(p->joins([(q[1]-2π,q[2],q[3]) for q in places[end]],p),places[1])
+        append!(places[1],[(q[1]-2π,q[2],q[3]) for q in pop!(places)])
+    end
+    for (j,section) in enumerate(edges)
+        a=angles[j]
+        cuts=map(places) do g                           # edge, parameter and vertex
+            i=findfirst(q->q[2]==j,g)
+            i===nothing || (k=Int(g[i][3]);return (k,section[k].lo,corners[j][k]))
+            target=a[1]+mod(base+sum(first,g)/length(g)-a[1],2π)
+            k=clamp(searchsortedlast(a,target),1,length(section));e=section[k];lo,hi=e.lo,e.hi
+            for _ in 1:60
+                x=(lo+hi)/2
+                _loft_angle(views[j],first(_loft_edge_d1(e,x)),target)<target ? (lo=x) : (hi=x)
+            end
+            (k,(lo+hi)/2,vertex!(first(_loft_edge_d1(e,(lo+hi)/2))))
+        end
+        edges[j]=map(eachindex(cuts)) do i
+            (k,x,u),(l,y,v)=cuts[i],cuts[mod1(i+1,end)];e=section[k]
+            smooth[j] ? y<=x && (y+=2π) : (l==k && y>x) || (y=e.hi)
+            !smooth[j] && x==e.lo && y==e.hi ? e : edge!(_loft_part(e,x,y),u,v)
+        end
+        corners[j]=[c[3] for c in cuts[[1:end;1]]]
+    end
+    return nothing
 end
 
 # ── conics as polynomials ───────────────────────────────────────────────────
@@ -371,9 +473,6 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
         id
     end
     edges=[[_loft_edge(kernel,id,rev,caller) for (id,rev) in kernel.shapes[w].geometry.uses] for w in wires]
-    ne=length(edges[1])
-    all(==(ne)∘length,edges) || throw(ArgumentError(
-        "$caller: inconsistent number of edges in through sections"))
     ends(e)=(c=kernel.shapes[e.id].children;e.reversed ? (c[2],c[1]) : (c[1],c[2]))
     corners=[push!([ends(e)[1] for e in s],ends(s[end])[2]) for s in edges]     # vertices, ne+1 per section
     closed=[c[1]==c[end] for c in corners]
@@ -381,6 +480,25 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
     allequal(closed) || throw(ArgumentError("$caller: cannot loft mixed open and closed sections"))
     ring=wires[1]==wires[end] && nsec>2
     ruled=make_ruled || nsec==2
+    # new shapes are numbered here and bound when all are made
+    sw=_model_occ_sweep_setup((0.0,0.0,0.0),caller,kernel)
+    function shape!(d,record,children=())
+        id=_model_occ_sweep_id!(sw,kernel)
+        _model_occ_sweep_bind!(sw,d,_model_occ_sweep_tag!(sw,kernel,d),id,_ModelOCCShape(d,record,UInt64[children...]))
+        return id
+    end
+    edge!(record,kind,children)=shape!(1,(kind=kind,geometry=record),children)
+    matched=!allequal(length.(edges))
+    if matched
+        closed[1] && !ring || throw(ArgumentError(
+            "$caller: sections with different numbers of edges must be closed and end apart"))
+        edges=Vector{_LoftEdge}[s for s in edges]
+        _loft_match!(edges,corners,e->_loft_edge(kernel,e.id,!e.reversed,caller),
+            p->shape!(0,(point=p,mesh_size=0.0)),
+            (e,u,v)->ruled ? _LoftEdge(edge!(e.geometry,_loft_is(e,:line,:circle,:ellipse) ? e.geometry.occ : :tensor_bspline,
+                e.reversed ? (v,u) : (u,v)),e.reversed,e.geometry,nothing,e.lo,e.hi,e.flip) : e,caller)
+    end
+    ne=length(edges[1])
     gaps=ruled ? nsec-1 : 1
     # `_multiBind` refuses the second face of one requested tag
     !make_solid && requested>0 && gaps*ne>1 && throw(ArgumentError(
@@ -390,13 +508,9 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
 
     # Stage 2: new edges, met as each face runs around: first section, the side at its
     # end, second section, the side at its start
-    sw=_model_occ_sweep_setup((0.0,0.0,0.0),caller,kernel)
-    place(v)=kernel.shapes[v].geometry.point
-    function edge!(record,kind,children)
-        id=_model_occ_sweep_id!(sw,kernel);t=_model_occ_sweep_tag!(sw,kernel,1)
-        _model_occ_sweep_bind!(sw,1,t,id,_ModelOCCShape(1,(kind=kind,geometry=record),UInt64[children...]))
-        return id
-    end
+    shape_of=id->_model_occ_sweep_shape_of(sw,kernel,id)
+    tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
+    place(v)=shape_of(v).geometry.point
     iso(knots,degree,controls,weights)=(cv=_ModelOCCNURBSCurve(:bspline,NURBS.NURBSCurve(degree,knots,controls,weights));
         (occ=:copied_curve,curve=cv,t0=first(knots),t1=last(knots)))
     column(k)=k>ne && closed[1] ? 1 : k
@@ -418,9 +532,10 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
         if ruled
             # a curve that was moved or removed after its wire was made has no number
             id=edges[j][k].id
-            for part in (id,kernel.shapes[id].children...)
-                haskey(kernel.shape_tags,part) || haskey(sw.tags,part) || _model_occ_sweep_bind!(sw,
-                    kernel.shapes[part].dimension,_model_occ_sweep_tag!(sw,kernel,kernel.shapes[part].dimension),part,kernel.shapes[part])
+            for part in (id,shape_of(id).children...)
+                (haskey(kernel.shape_tags,part) || haskey(sw.tags,part)) && continue
+                d=shape_of(part).dimension
+                _model_occ_sweep_bind!(sw,d,_model_occ_sweep_tag!(sw,kernel,d),part,shape_of(part))
             end
             return id
         end
@@ -436,8 +551,6 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
             edge!(record,:tensor_bspline,(corners[j][k],corners[j][k+1]))
         end
     end
-    shape_of=id->_model_occ_sweep_shape_of(sw,kernel,id)
-    tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
 
     # Stage 3: which way the walls face. By du×dv they face out of a section that runs
     # counterclockwise about the loft's direction, the first end against it
@@ -462,12 +575,7 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
         _model_occ_sweep_bind!(sw,2,t,id,_ModelOCCShape(2,(kind=kind,geometry=record),UInt64[wire_id]))
         push!(faces,(id,reversed))
     end
-    function wire!(uses)
-        id=_model_occ_sweep_id!(sw,kernel)
-        _model_occ_sweep_bind!(sw,-1,_model_occ_sweep_tag!(sw,kernel,-1),id,
-            _ModelOCCShape(-1,(uses=uses,),UInt64[u[1] for u in uses]))
-        return id
-    end
+    wire!(uses)=shape!(-1,(uses=uses,),first.(uses))
     for j in 1:gaps, k in 1:ne
         wall=ruled ? walls[k,j] : walls[k];top=ruled ? j+1 : nsec
         low=outer!(j,k,wall);right=side!(j,k+1,wall,true);high=outer!(top,k,wall);left=side!(j,k,wall,false)
@@ -508,7 +616,8 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
     end
     if make_solid && !ring
         for (n,j) in enumerate((1,nsec))
-            wire=ruled ? wires[j] : wire!(Tuple{UInt64,Bool}[(outer[(j,k)],false) for k in 1:ne])
+            wire=!ruled ? wire!(Tuple{UInt64,Bool}[(outer[(j,k)],false) for k in 1:ne]) :
+                matched ? wire!(Tuple{UInt64,Bool}[(e.id,e.reversed) for e in edges[j]]) : wires[j]
             uses=shape_of(wire).geometry.uses
             plane=_model_occ_wire_plane_geometry(shape_of,tag_of,[uses],caller;find_surface=true)
             plane===nothing && throw(ArgumentError("$caller: a solid needs flat ends: the $(n==1 ? "first" : "last") section is not flat"))
@@ -518,9 +627,7 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
     end
     out=Tuple{Int,Int}[]
     if make_solid
-        shell=_model_occ_sweep_id!(sw,kernel)
-        _model_occ_sweep_bind!(sw,-2,_model_occ_sweep_tag!(sw,kernel,-2),shell,
-            _ModelOCCShape(-2,(uses=faces,),UInt64[f[1] for f in faces]))
+        shell=shape!(-2,(uses=faces,),first.(faces))
         t=_model_occ_next_tag(kernel,3,requested,caller)
         _model_occ_sweep_bind!(sw,3,t,_model_occ_sweep_id!(sw,kernel),_ModelOCCShape(3,(kind=:solid,),UInt64[shell]))
         push!(out,(3,t))

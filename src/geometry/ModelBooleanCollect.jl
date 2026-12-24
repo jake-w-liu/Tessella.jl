@@ -2,6 +2,26 @@
 # `boolean_volumes!`, `boolean_volumes_multi!` and the OpenCASCADE Booleans of
 # the API all come here.
 
+_brep_face_has_curve(S,f,curve)=any(w->any(use->S.ctags[use[1]]==curve,w),f.wires)
+
+# The operands that have an edge of the crossing face where the section runs, and those
+# edges.
+function _brep_section_owners(solids,sec,tol)
+    owners=Int[];owned=Int[]
+    for (k,f) in ((sec.oi,sec.fa),(sec.oj,sec.fb))
+        S=solids[k]
+        for wire in S.faces[f].wires, (e,_,_) in wire
+            edge=S.edges[e]
+            (_brep_same_curve3d(sec.curve,edge.curve,tol) && _brep_span_on_edge(sec,edge,tol)) ||
+                (sec.curve.kind===:bspline && _brep_sec_on_edge(sec.curve,sec.spans,edge,tol)) || continue
+            push!(owners,k);push!(owned,e)
+            @goto next
+        end
+        @label next
+    end
+    return owners,owned
+end
+
 # How the operands `solids` (their faces and edges; `isvol` tells the solids
 # from the sheets) meet: the section edges, the splits of every operand's edges,
 # and what is drawn on each face. `touched` marks the operands that take part.
@@ -94,7 +114,10 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
     # coincident face pairs imprint each partner's boundary onto the other
     sec_cuts=Dict{Int,Vector{Float64}}()
     onface=Dict{Tuple{Int,Int},Vector{Int}}()
+    owners_of=[_brep_section_owners(solids,sec,tol) for sec in sections]
     for (si,sec) in enumerate(sections)
+        # a section along an edge meets nothing that the edge does not meet
+        isempty(owners_of[si][1]) || continue
         push!(get!(Vector{Int},onface,(sec.oi,sec.fa)),si)
         push!(get!(Vector{Int},onface,(sec.oj,sec.fb)),si)
     end
@@ -112,22 +135,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
     esec_imps=[[NamedTuple[] for _ in solids[i].faces] for i in 1:N]
     esec_skip=falses(length(sections))
     for (si,sec) in enumerate(sections)
-        owners=Int[];owned=Int[]
-        for k in (sec.oi,sec.oj)
-            S=solids[k]
-            efound=0
-            for wire in S.faces[k==sec.oi ? sec.fa : sec.fb].wires,
-                (eidx,_,_) in wire
-                if (_brep_same_curve3d(sec.curve,S.edges[eidx].curve,tol) &&
-                        _brep_span_on_edge(sec,S.edges[eidx],tol)) ||
-                        (sec.curve.kind===:bspline &&
-                         _brep_sec_on_edge(sec.curve,sec.spans,
-                                           S.edges[eidx],tol))
-                    efound=eidx;break
-                end
-            end
-            efound==0 || (push!(owners,k);push!(owned,efound))
-        end
+        owners,owned=owners_of[si]
         isempty(owners) && continue
         esec_skip[si]=true
         # a third operand's edge can coincide with the section line over the
@@ -155,6 +163,8 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
         wpos=argmin(owners);w=owners[wpos];weidx=owned[wpos]
         we=solids[w].edges[weidx]
         targets=Tuple{Int,Int,Any}[]
+        # a face bounded by this very curve needs no imprint of it
+        bounded(k,f)=_brep_face_has_curve(solids[k],solids[k].faces[f],solids[w].ctags[weidx])
         for k in (sec.oi,sec.oj)
             k==w && continue
             kf=k==sec.oi ? sec.fa : sec.fb
@@ -208,6 +218,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                         max(l1,l2));touched[k2]=true)
                 end
                 for (tk,tf,spc) in targets
+                    bounded(tk,tf) && continue
                     tface=solids[tk].faces[tf]
                     pc,neg = if spc!==nothing
                         α=(sb-sa)/(tb-ta);β=sa-α*ta
@@ -532,7 +543,11 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
                     # the identical uses, so non-owners emit nothing
                     owner=whole_p<=N ? whole_p : minimum(vcat(i,same_p,opp_p))
                     if owner!=i
-                        touched[i]=rebuilt[i]=true
+                        # a face that two operands share from the start, whole, is
+                        # no change of either
+                        uncut!==nothing && uncut[i][fidx] && any(cofaces) do (oj,of)
+                            oj==owner && uncut[oj][of] && solids[oj].faces[of].stag==f.stag
+                        end || (touched[i]=rebuilt[i]=true)
                         # the owner's piece stands for this one in the image
                         if isvol[i] && isvol[owner]
                             push!(replaced,(i,owner,f.sg,P,length(kept)))

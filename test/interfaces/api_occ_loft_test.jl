@@ -113,6 +113,26 @@ end
     @test sum(A.mesh.get_element_qualities(Int.(A.mesh.get_elements_by_type(4)[1]), "volume")) ≈ mass(3, 1) rtol = 0.06
 end
 
+# Closed sections with different numbers of edges are cut where the corners of the
+# others are seen from the centre; Gmsh pairs the first edges and leaves the solid open.
+# From a square of half side h to a circle of radius R, the areas and the mixed area
+# 8√2hR/π count a third each.
+@testset "$name" for (name, sections, options, walls, volume) in (
+        ("square to circle", () -> [square(0.4, 0), circle(0.5, 1)], (;), 4, (0.64 + 1.6sqrt(2) / π + 0.25π) / 3),
+        ("circle to square", () -> [circle(0.5, 0), square(0.4, 1)], (;), 4, (0.64 + 1.6sqrt(2) / π + 0.25π) / 3),
+        ("triangle to square, turned the other way",
+            () -> [loop([(0.4, -0.4, 0), (-0.4, -0.4, 0), (0, 0.5, 0)]), square(0.4, 1)], (;), 5, nothing),
+        ("square, circle, square", () -> [square(0.4, 0), circle(0.5, 1), square(0.4, 2)], (; makeRuled=true), 8,
+            2 * (0.64 + 1.6sqrt(2) / π + 0.25π) / 3),
+        ("square, circle, square, smooth", () -> [square(0.4, 0), circle(0.5, 1), square(0.4, 2)], (;), 4, nothing))
+    fresh()
+    v = only(occ.add_thru_sections(sections(); options...)); occ.synchronize()
+    @test length(A.model.get_boundary([v], false, false)) == walls + 2
+    volume === nothing || @test mass(v...) ≈ volume rtol = 1e-10
+    A.option("Mesh.MeshSizeMax", 0.1); A.mesh.generate(3)
+    @test sum(A.mesh.get_element_qualities(Int.(A.mesh.get_elements_by_type(4)[1]), "volume")) ≈ mass(v...) rtol = 5e-3
+end
+
 # OpenCASCADE's conics are 1e-7 off whatever their size: Gmsh's loft of circles of one
 # micrometre is 5 % too small. A stretched line keeps its parameter range; its traces
 # in the plane it bounds went a part of their way only. A wire keeps the curves it was
