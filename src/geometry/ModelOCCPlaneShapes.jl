@@ -521,8 +521,9 @@ function _model_occ_plane_pcurve(g,center,X,Y)
     # projects to ±0.7071067811865476, not ±0.7071067811865475).
     if g.occ===:line
         o=_arc_sub(g.origin,center)
+        # the direction of a dilated line is as long as its parameter needs
         return (lin2d=((_dot3(o,X),_dot3(o,Y)),
-                       _occ_dir2d(_dot3(g.dir,X),_dot3(g.dir,Y))),)
+                       _occ_dir2d(_dot3(g.dir,X),_dot3(g.dir,Y)).*_occ_stretch(g.dir)),)
     end
     o=_arc_sub(g.center,center)
     g.occ===:ellipse && return (ellips2d=(
@@ -723,7 +724,10 @@ function _occ_plane_reframe(geo,shape_of,tag_of,uses_per_wire,center,X,Y)
                       uvb=([umin,vmin],[umax,vmax])))
 end
 
-function _model_occ_add_plane_surface!(m::GeoModel,wire_tags;tag=-1)
+_model_occ_add_plane_surface!(m::GeoModel,wire_tags;tag=-1)=
+    _model_occ_with_wires(()->_model_occ_plane_surface_build!(m,wire_tags;tag),m,wire_tags)
+
+function _model_occ_plane_surface_build!(m::GeoModel,wire_tags;tag=-1)
     caller="OCC.add_plane_surface"
     kernel=m.occ_kernel
     allocated=_model_occ_next_tag(kernel,2,

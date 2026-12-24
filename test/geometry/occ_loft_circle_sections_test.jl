@@ -56,7 +56,7 @@ const A = Tessella.API
         @test rim.approx_of.center == (-10.0, 0.0, 3.0)
         for t in (0.0, 0.7, 3.2, 5.1)
             reference = Tessella.Model._occ_circle_point(rim.approx_of, t)
-            @test m.get_value(1, edge, [t]) ≈ collect(reference) atol=2e-7
+            @test m.get_value(1, edge, [t / 2π]) ≈ collect(reference) atol=2e-7
         end
         # Stretching just one radius invalidates the circular sweep seed.
         o.dilate(copy_edge, 0, 0, 0, 2, 1, 1)

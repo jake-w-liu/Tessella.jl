@@ -300,7 +300,7 @@ end
 function _occ_record_place(g,q)
     kind=get(g,:occ,nothing);tol=1e-8*max(1.0,maximum(abs,q))
     t=if kind===:line
-        _dot3(_arc_sub(q,g.origin),g.dir)
+        _dot3(_arc_sub(q,g.origin),g.dir)/_occ_stretch(g.dir)^2
     elseif kind===:circle
         d=_arc_sub(q,g.center);atan(_dot3(d,g.Y),_dot3(d,g.X))
     elseif kind===:ellipse

@@ -313,7 +313,7 @@ end
         for (_,t) in api.model.get_entities(2)
             api.model.get_type(2,t)=="Plane" || continue
             center=api.model.occ.get_center_of_mass(2,t)
-            z=center[3];z in (5.0,7.0) || continue
+            z=round(center[3];digits=12);z in (5.0,7.0) || continue
             caps+=1;radius=z==5 ? 1.0 : 0.8
             points=Float64[];expected=0
             for x in range(-1.1,1.1;length=20),y in range(-1.13,1.07;length=20)

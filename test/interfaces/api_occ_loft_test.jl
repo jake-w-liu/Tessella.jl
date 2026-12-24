@@ -90,6 +90,51 @@ end
     @test checked >= 20
 end
 
+# Walls between two sections: a cylinder or a cone around one axis, a plane between
+# parallel or coplanar lines, else a ruled surface over the longer parameter range of
+# the two (points of Gmsh's getValue).
+@testset "ruled walls between $name" for (name, sections, type, low, high, uv, xyz) in (
+        ("equal circles", () -> [circle(0.5, 0), circle(0.5, 1)], "Cylinder", [0, 0], [2π, 1],
+            (0.6π, 0.6), (0.5cos(0.6π), 0.5sin(0.6π), 0.6)),
+        ("coaxial circles", () -> [circle(0.5, 1), circle(0.3, 0)], "Cone", [0, 0], [2π, sqrt(1.04)],
+            (0.6π, 0.6sqrt(1.04)), (0.38cos(0.6π), 0.38sin(0.6π), 0.4)),
+        ("shifted circles", () -> [circle(0.5, 0), circle(0.3, 1, 0.2)], "BSpline surface", [0, 0], [2π, 1],
+            (0.6π, 0.6), (0.12 + 0.38cos(0.6π), 0.38sin(0.6π), 0.6)),
+        ("squares", () -> [square(1, 0), square(0.5, 2)], "Plane", nothing, nothing, nothing, nothing),
+        ("closed splines", () -> [occ.add_curve_loop([occ.add_spline((p = [point(r * cospi(0.4i), r * sinpi(0.4i), z) for i in 0:4]; [p; p[1]]))])
+            for (r, z) in ((0.5, 0), (0.4, 1))], "BSpline surface", nothing, nothing, nothing, nothing))
+    fresh()
+    @test occ.add_thru_sections(sections()) == [(3, 1)]
+    occ.synchronize()
+    @test A.model.get_type(2, 1) == type
+    low === nothing || @test all(isapprox.(A.model.get_parametrization_bounds(2, 1), (low, high); atol=1e-12))
+    uv === nothing || @test A.model.get_value(2, 1, collect(uv)) ≈ collect(xyz) atol = 1e-12
+    A.mesh.generate(3)
+    @test sum(A.mesh.get_element_qualities(Int.(A.mesh.get_elements_by_type(4)[1]), "volume")) ≈ mass(3, 1) rtol = 0.06
+end
+
+# OpenCASCADE's conics are 1e-7 off whatever their size: Gmsh's loft of circles of one
+# micrometre is 5 % too small. A stretched line keeps its parameter range; its traces
+# in the plane it bounds went a part of their way only. A wire keeps the curves it was
+# made of, which take new numbers in the faces made of it (tags of Gmsh 4.15.2).
+@testset "small circles, stretched lines, curves moved from their wire" begin
+    volume(s) = (fresh(); mass(only(occ.add_thru_sections([circle(r * s, z * s) for (r, z) in ((1, 0), (0.6, 1), (0.9, 2))]))...) / s^3)
+    @test all(v -> isapprox(v, 3.29809; rtol=1e-4), (volume(1e-6), volume(1)))
+    unit(z=0) = loop([(x, y, z) for (x, y) in ((0, 0), (1, 0), (1, 1), (0, 1))])
+    lines = [(1, t) for t in 1:4]
+    fresh(); unit(); occ.dilate(lines, 0, 0, 0, 2, 3, 1)
+    s = occ.add_plane_surface([occ.add_curve_loop(1:4)])
+    @test mass(2, s) ≈ 6 rtol = 1e-12
+    occ.synchronize()
+    @test A.model.get_closest_point(1, 1, [0.7, 1.1, 0.3])[2] ≈ [0.35] atol = 1e-12
+    bounds(d, t) = Int.(last.(A.model.get_boundary([(d, t)], false, true)))
+    fresh(); w = unit(); occ.translate(lines, 5, 0, 0)
+    s = occ.add_plane_surface([w]); occ.synchronize()
+    @test mass(2, s) ≈ 1 && counts() == [8, 8, 1, 0] && bounds(2, s) == [5, 6, 7, 8]
+    fresh(); w = unit(); occ.translate(lines, 5, 0, 0); v = only(occ.add_thru_sections([w, unit(1)])); occ.synchronize()
+    @test mass(v...) ≈ 1 && counts() == [12, 16, 6, 1] && bounds.(2, 1:4) == [[9, 10, -5, -11], [12, 13, -6, -10], [14, 15, -7, -13], [16, 11, -8, -15]]
+end
+
 # OpenCASCADE approximates the compatible section poles in v
 # (Approx_BSplComputeLine): chord-length parameters over the poles of the
 # closed section, one Bezier of degree n-1 where maxDegree allows it, else knots
@@ -148,6 +193,13 @@ wavy(n) = [(1 + 0.3sin(1.7i), 0.6i + 0.08i^2, 0.04i * (-1)^i) for i in 0:n-1]
     @test all(isapprox(A.model.get_value(2, 1, collect(uv)), collect(p); atol=tol) for (uv, p) in at)
 end
 
+@testset "Geometry.OCCThruSectionsDegree" begin
+    lofts(; options...) = (occ.add_thru_sections([square(s...) for s in S5]; options...); mass(3, occ.get_max_tag(3)))
+    fresh(); A.option("Geometry.OCCThruSectionsDegree", 2)
+    @test lofts() ≈ 8.8068269445373 rtol = 1e-11
+    @test lofts(maxDegree=3) ≈ 7.5508327605934 rtol = 1e-11
+end
+
 @testset "tags and errors of lofts" begin
     fresh()                                                # tag 0 is unset here
     @test occ.add_thru_sections([square(1, 0), square(0.5, 1)]; tag=0) == [(3, 1)]
@@ -193,11 +245,11 @@ turned(degrees, x) = (occ.add_disk(1, 0, 0, 0.2, 0.2; zAxis=[0, 1, 0], xAxis=[x,
     @test occ.get_max_tag.((-1, -2)) == before .+ new
     if endswith(name, "line")
         d == 3 && @test center(d, t) ≈ [0, 0, 0.5] atol = 1e-9
-        # the box of the sections: the rational poles reach twice the radius
-        box = [-0.5, -0.5, 0, 0.5, 0.5, 1] .+ 1e-7 .* [-1, -1, -1, 1, 1, 1]
+        box = [-0.5, -0.5, 0, 0.5, 0.5, 1]                 # the wall is a cylinder
         @test collect(occ.get_bounding_box(d, t)) ≈ box atol = 1e-12
         occ.synchronize()
         @test collect(A.model.get_bounding_box(d, t)) ≈ box atol = 1e-12
+        @test "Cylinder" in [A.model.get_type(2, f) for (_, f) in A.model.get_entities(2)]
     end
 end
 

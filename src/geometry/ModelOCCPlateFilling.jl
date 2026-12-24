@@ -211,7 +211,9 @@ end
 
 # `OCC_Internals::addSurfaceFilling` — the filling surface's tag binds dim 2;
 # sub-entities stay owned by the input wire (no recursive rebind).
-function _model_occ_surface_filling(m::GeoModel,tag,wire_tag;points=Int[],degree=2,
+_model_occ_surface_filling(m::GeoModel,tag,wire_tag;kwargs...)=
+    _model_occ_with_wires(()->_model_occ_surface_filling_build(m,tag,wire_tag;kwargs...),m,(wire_tag,))
+function _model_occ_surface_filling_build(m::GeoModel,tag,wire_tag;points=Int[],degree=2,
         points_on_curves=15,iterations=2,tol3d=1e-4,caller="OCC.addSurfaceFilling")
     kernel=m.occ_kernel
     allocated,wid=_model_occ_filling_slots(kernel,tag,wire_tag,caller)

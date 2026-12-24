@@ -20,7 +20,6 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Geometry.OCCImportLabels"=>"the names of solids are always imported, colors never",
     "Geometry.OCCMakeSolids"=>"imported shells are not made into solids",
     "Geometry.OCCSewFaces"=>"imported faces are not sewn",
-    "Geometry.OCCThruSectionsDegree"=>"the sections set the degree",
     "Geometry.OCCUseGenericClosestPoint"=>"there is one projection algorithm",
     "Geometry.OldCircle"=>"the old description of circles is not supported",
     "Geometry.PipeDefaultTrihedron"=>"pipes always use the discrete trihedron",

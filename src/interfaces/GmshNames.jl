@@ -544,17 +544,12 @@ module gmsh
             none without tangent faces. The surface is stored exactly enough for `tol3d`, so
             `maxDegree` and `maxSegments` do not limit it.
             """
-            function addSurfaceFilling(wireTag,tag=-1,pointTags=Int[],degree=2,numPointsOnCurves=15,
-                    numIter=2,anisotropic=false,tol2d=1e-5,tol3d=1e-4,tolAng=0.01,
-                    tolCurv=0.1,maxDegree=8,maxSegments=9)
+            addSurfaceFilling(args...; kwargs...) = _forward(_surface_filling, 1, (:tag,:pointTags,:degree,
+                :numPointsOnCurves,:numIter,:anisotropic,:tol2d,:tol3d,:tolAng,:tolCurv,:maxDegree,:maxSegments,), args, kwargs)
+            _surface_filling(wireTag;tag=-1,pointTags=Int[],degree=2,numPointsOnCurves=15,numIter=2,
+                    anisotropic=false,tol2d=1e-5,tol3d=1e-4,tolAng=0.01,tolCurv=0.1,maxDegree=8,maxSegments=9)=
                 API.model.occ.add_surface_filling(wireTag;tag,points=pointTags,degree,
                     points_on_curves=numPointsOnCurves,iterations=numIter,tol3d)
-            end
-            addSurfaceFilling(wireTag;tag=-1,pointTags=Int[],degree=2,numPointsOnCurves=15,numIter=2,
-                    anisotropic=false,tol2d=1e-5,tol3d=1e-4,tolAng=0.01,tolCurv=0.1,maxDegree=8,
-                    maxSegments=9)=
-                addSurfaceFilling(wireTag,tag,pointTags,degree,numPointsOnCurves,numIter,anisotropic,
-                    tol2d,tol3d,tolAng,tolCurv,maxDegree,maxSegments)
             const add_surface_filling = addSurfaceFilling
             addBSplineFilling(args...; kwargs...) = _forward(API.model.occ.add_bspline_filling, 1, (:tag,:type,), args, kwargs)
             const add_bspline_filling = addBSplineFilling

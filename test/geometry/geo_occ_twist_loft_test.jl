@@ -4,8 +4,7 @@
 # plane fit stopped with "boundary conics have inconsistent orientations";
 # a conic wound against the face axis now traces its projection backwards
 # (a `neg2d` pcurve). Gmsh 4.15.2: 6 faces, 1 volume of 0.0706312232625922
-# (OpenCASCADE's approximated sections; Tessella interpolates them
-# exactly: the caps are pi*0.3*0.075, Gmsh's 1.7e-8 below).
+# (its sections are polynomials: the caps are 1.7e-8 below pi*0.3*0.075).
 module GeoOccTwistLoftTest
 using Test, Tessella
 
@@ -39,7 +38,7 @@ using Test, Tessella
         @test length(A.model.get_entities(2))==6
         @test length(A.model.get_entities(3))==1
         @test occ.get_mass(3,1)≈0.0706312232625922 rtol=1e-7
-        @test occ.get_mass(2,5)≈π*0.3*0.075 rtol=1e-12
+        @test occ.get_mass(2,5)≈π*0.3*0.075 rtol=1e-7          # its rim is a polynomial
         @test occ.get_mass(2,1)≈0.323743630051411 rtol=1e-7
     finally
         A.finalize()

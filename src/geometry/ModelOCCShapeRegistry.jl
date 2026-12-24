@@ -431,6 +431,29 @@ function _model_occ_transaction(f,m::GeoModel)
     end
 end
 
+# `make()`, which makes faces of wires, once every curve and point of the wires has a
+# number again: one that was moved or removed after the wire was made is still a part of
+# it, and Gmsh numbers it when it binds the face. Nothing stays if `make` throws.
+function _model_occ_with_wires(make,m::GeoModel,wire_tags)
+    kernel=m.occ_kernel
+    loose=UInt64[]
+    for t in wire_tags
+        wire=t isa Integer ? get(kernel.bindings,(-1,abs(Int(t))),nothing) : nothing
+        wire===nothing && continue
+        for (edge,_) in kernel.shapes[wire].geometry.uses, id in (edge,kernel.shapes[edge].children...)
+            haskey(kernel.shape_tags,id) || id in loose || push!(loose,id)
+        end
+    end
+    isempty(loose) && return make()
+    return _model_occ_transaction(m) do
+        for id in loose
+            shape=kernel.shapes[id];d=shape.dimension
+            _model_occ_bind_shape!(kernel,d,_model_occ_next_tag(kernel,d,-1,"OCC"),id,shape)
+        end
+        make()
+    end
+end
+
 function _model_occ_contains_shape(kernel,parent,id)
     for part in _model_occ_parts(kernel.shapes[parent])
         part==id && return true

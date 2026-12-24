@@ -983,14 +983,18 @@ function _curve_loop_tag_reserved!(m::GeoModel,t::Int)
     return nothing
 end
 
-# A derived loop occupying the tag of an explicit `Curve Loop(t)` declaration
-# moves to a fresh tag (rewiring its surfaces) — upstream the derived surface
-# has no loop record that could clash.
+# A derived loop, or the slot of an OpenCASCADE face's wire whose number the kernel
+# has not given to a wire, occupying the tag of an explicit `Curve Loop(t)` declaration
+# moves to a fresh tag (rewiring its surfaces) — upstream the surface has no loop record
+# that could clash.
 function _yield_derived_loop!(m::GeoModel,t::Int)
-    (haskey(m.loops,t) && t in m.derived_loops) || return nothing
+    haskey(m.loops,t) || return nothing
+    slots=t in m.derived_loops ? m.derived_loops :
+        t in m.occ_kernel.face_loops && !haskey(m.occ_kernel.bindings,(-1,t)) ?
+        m.occ_kernel.face_loops : return nothing
     fresh=maximum(keys(m.loops))+1
     m.loops[fresh]=pop!(m.loops,t)
-    delete!(m.derived_loops,t);push!(m.derived_loops,fresh)
+    delete!(slots,t);push!(slots,fresh)
     for (s,ls) in m.surfaces
         any(l->abs(l)==t,ls) || continue
         m.surfaces[s]=Int[abs(l)==t ? (l<0 ? -fresh : fresh) : l for l in ls]
@@ -1277,6 +1281,7 @@ include("ModelOCCBooleanBind.jl")
 include("ModelOCCBooleanUnchanged.jl")
 include("ModelOCCNurbsConvert.jl")
 include("ModelOCCLoft.jl")
+include("ModelOCCThruSections.jl")
 include("ModelOCCPlateFilling.jl")
 include("ModelOCCFilletCorners.jl")
 include("ModelOCCExplorerOrder.jl")

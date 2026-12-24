@@ -4901,9 +4901,10 @@ end
 # `mytolu` post-check (line resolution = Tol again, non-periodic).
 function _occ_extpe_line(g,P,uinf,usup)
     # gp_Vec(OR, P)·gp_Vec(L.Direction()) — the stored `gp_Dir`, no
-    # renormalization.
-    u=_dot3(g.dir,_arc_sub(P,g.origin))
-    if u>=uinf-_OCC_CONFUSION && u<=usup+_OCC_CONFUSION
+    # renormalization; a dilated line's direction is as long as its parameter needs
+    stretch=_occ_stretch(g.dir)
+    u=_dot3(g.dir,_arc_sub(P,g.origin))/stretch^2
+    if u>=uinf-_OCC_CONFUSION/stretch && u<=usup+_OCC_CONFUSION/stretch
         # `OR.Translated(u·dir)` — scalar product rounded before the add.
         xyz=_add3(g.origin,_occ_mul(g.dir,u))
         return [(u,xyz,_sqdist(xyz,P))]
