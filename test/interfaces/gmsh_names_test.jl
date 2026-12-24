@@ -1195,6 +1195,39 @@ end
     end
 end
 
+# Queries by element type list the elements of one entity after the other, also those
+# that were added last.
+@testset "order of the elements of a type after a change" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        mesh = gmsh.model.mesh
+        gmsh.model.occ.addBox(0,0,0,1,1,1);gmsh.model.occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax",1);mesh.generate(2)
+        _,(tags,),(nodes,) = mesh.getElements(2,1)
+        mesh.removeElements(2,1,tags[1:1]);mesh.addElementsByType(1,2,tags[1:1],nodes[1:3])
+        mesh.addNodes(2,1,[9001],[0,0.2,0.2],[0.2,0.2])
+        all_tags,all_nodes = mesh.getElementsByType(2)
+        @test all_tags[length(tags)] == tags[1] && all_tags == only(mesh.getElements(2)[2])
+        corners = reshape(all_nodes,3,:)
+        @test mesh.getElementEdgeNodes(2) == vec(corners[[1,2,2,3,3,1],:])
+        @test mesh.getElementFaceNodes(2,3) == all_nodes
+        node_tags,places,_ = mesh.getNodes()
+        @test findfirst(==(9001),node_tags) == length(mesh.getNodes(0)[1]) + length(mesh.getNodes(1)[1]) + length(mesh.getNodes(2,1)[1])
+        @test mesh.getNodes(2)[1] == node_tags[end-length(mesh.getNodes(2)[1])+1:end]
+        place = Dict(zip(node_tags,eachcol(reshape(places,3,:))))
+        centres = reduce(vcat,[sum(place[n] for n in column) ./ 3 for column in eachcol(corners)])
+        @test mesh.getBarycenters(2,-1,false,true) ≈ centres && mesh.getJacobians(2,[1/3,1/3,0])[3] ≈ centres
+        by_type = mesh.getNodesByElementType(2)
+        @test by_type[1] == all_nodes && reshape(by_type[2],3,:) == reduce(hcat,[place[n] for n in all_nodes])
+        for task in 0:2     # tasks take parts of the same list
+            @test mesh.getElementsByType(2,-1,task,3)[1] == all_tags[task*length(all_tags)÷3+1:(task+1)*length(all_tags)÷3]
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
 # Each Surface has elements of its own, also on the same three nodes of the boundary.
 @testset "two Surfaces with one boundary, recombined $quads" for (quads, elements, nodes) in ((false,14,16),(true,6,14))
     gmsh.initialize()

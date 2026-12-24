@@ -152,6 +152,14 @@ function _mesh_query_composed_pair(cached,class,public,records,model,caller)
             cells[uid]=(kind,owner,nodes)
         end
     end
+    # The elements of each type are listed entity by entity.
+    for kind in order
+        issorted(owners[kind]) && continue
+        turn=sortperm(owners[kind];alg=MergeSort)
+        for table in (columns,physical,owners,labels)
+            table[kind]=table[kind][turn]
+        end
+    end
     coordinates=Matrix{Float64}(undef,3,length(points))
     for row in eachindex(points),axis in 1:3
         coordinates[axis,row]=points[row][axis]
