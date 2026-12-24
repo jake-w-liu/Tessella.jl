@@ -3614,7 +3614,8 @@ function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
                 bound==dim && (top=max(top,tag))
             end
             for tag in keys(drawn)
-                tag in derived || (top=max(top,tag))
+                # the slot of a face's loop is no wire of the kernel
+                tag in derived || dim==-1 && tag in kernel.face_loops || (top=max(top,tag))
             end
             owner=dim==-1 ? 2 : 3
             all(tag->haskey(kernel.bindings,(owner,tag)),

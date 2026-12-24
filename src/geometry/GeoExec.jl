@@ -2185,6 +2185,8 @@ function _geo_occ_forget!(kernel,id)
     return nothing
 end
 
+_geo_occ_loft_degree(context)=
+    trunc(Int,something(_geo_option_number(context,"Geometry",0,"OCCThruSectionsDegree"),-1.0))
 _geo_occ_fast_unbind(context)=
     trunc(Int,something(_geo_option_number(context,"Geometry",0,"OCCFastUnbind"),1.0))
 
@@ -6614,7 +6616,7 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
             wire_tags=Int[Base.inferencebarrier(_geo_occ_wire_tag!)(m,wt,kernel,caller) for wt in wires]
             Base.inferencebarrier(Model._model_occ_thru_sections!)(m,
                 _geo_occ_requested_tag(tag,zero_literal),wire_tags;
-                make_ruled=ruled)
+                make_ruled=ruled,max_degree=_geo_occ_loft_degree(context))
         catch err
             err isa InterruptException && rethrow()
             err isa ArgumentError || rethrow()
@@ -6744,7 +6746,7 @@ function _geo_occ_thru_sections_run(m::GeoModel,wire_tags,
         # (Gmsh.y: `addThruSections(-1, wires, false, …)`); only the tagged
         # definition makes a solid. Open section wires are legal here.
         Model._model_occ_thru_sections!(m,-1,tags;make_solid=false,
-                                        make_ruled=ruled)
+                                        make_ruled=ruled,max_degree=_geo_occ_loft_degree(context))
     catch err
         err isa InterruptException && rethrow()
         err isa ArgumentError || rethrow()

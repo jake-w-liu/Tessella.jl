@@ -326,12 +326,10 @@ function _model_occ_add_disk!(m::GeoModel,x,y,z,rx,ry;tag=-1,
                         UInt64[vertex_id,vertex_id])
     uses=Tuple{UInt64,Bool}[(edge_id,false)]
     wire=_ModelOCCShape(-1,(uses=uses,),UInt64[edge_id])
-    # The face frame equals the ellipse frame, so the closed edge's pcurve
-    # parameterizes identically in 2-D and 3-D.
-    pcurves=Dict{Int,NamedTuple}(edge_tag=>
-        (fwd=(ellips2d=((0.0,0.0),(1.0,0.0),a,b),),rev=nothing))
-    geometry=(occ=:plane,center=center,axis=n,X=X,Y=Y,reversed=false,
-              pcurves=pcurves,uvb=([-a,-b],[a,b]))
+    # BRepLib_FindSurface puts the plane's origin at a mean of points of the
+    # ellipse, which is its center only for equal radii
+    geometry=_model_occ_plane_face_geometry(id->id==vertex_id ? vertex : edge,
+        id->edge_tag,(uses,),caller;find_surface=true)
     face=_ModelOCCShape(2,(kind=:plane,geometry=geometry),UInt64[wire_id])
     for (dimension,current,id,shape) in (
             (0,vertex_tag,vertex_id,vertex),

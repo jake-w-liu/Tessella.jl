@@ -107,11 +107,11 @@ end
 end
 
 # Tessella once ran the built-in sweep on an OCC arc: the ruled Surface 5 with
-# top curve 2 (`out[] = 2 5 4 -3`), where Gmsh 4.15.2 builds the cylinder face 1
-# with top curve 4. A sweep the OCC kernel cannot build, like that of an arc
-# within its plane, reports upstream's recoverable "Could not extrude shapes"
-# and creates nothing.
-@testset "geo OCC Extrude of an arc along $direction" for direction in ("0,0,1","1,1,0")
+# top curve 2 (`out[] = 2 5 4 -3`), where Gmsh 4.15.2 builds face 1 with top curve
+# 4, a plane if the arc stays in its plane. A sweep that folds over itself (Gmsh:
+# area 0) reports the recoverable "Could not extrude shapes" and creates nothing.
+@testset "geo OCC Extrude of an arc along $direction" for (direction,type,area) in (
+        ("0,0,1","Cylinder",pi/2),("1,1,0","Plane",2),("1,-1,0","",0))
     path=joinpath(mktempdir(),"arc.geo")
     write(path,"""
         SetFactory("OpenCASCADE");
@@ -119,14 +119,59 @@ end
         out[] = Extrude {$direction} { Curve{1}; };
         """)
     ex=execute_geo(path)
-    if direction=="0,0,1"
+    if area>0
         @test isempty(ex.errors)
         @test Int.(ex.lists["out"])==[4,1,2,3]
-        @test Tessella.Model.model_entity_type(ex.model,2,1)=="Cylinder"
+        @test Tessella.Model.model_entity_type(ex.model,2,1)==type
+        @test Tessella.Model._model_occ_get_mass(ex.model,2,1) ≈ area rtol=1e-12
     else
         @test any(e->occursin("Could not extrude shapes",e),ex.errors)
         @test isempty(ex.model.surfaces)
         @test sort!(collect(keys(ex.model.curves)))==[1]
+    end
+end
+
+# Every face sweeps a solid: one of a cylinder, a sphere or a cone, one with holes,
+# one beside the axis. Faces with a common edge share the wall over it, whatever its
+# curve: a disk in a plate had two walls, so its volumes were not connected. The
+# volumes with their shells and the types of the walls are Gmsh 4.15.2's.
+const PLATE="Rectangle(1)={1,0,0,1,1}; Disk(2)={1.5,0.5,0,0.2}; " *
+    "BooleanFragments{Surface{1};Delete;}{Surface{2};Delete;} "
+@testset "geo OCC solids of $script" for (script,solids,types) in (
+    ("Cylinder(1)={0,0,0,0,0,2,1,Pi/2}; Extrude{3,3,0}{Surface{1};}",
+     [(2,12.0,[[6,7,8,9,1,10]])],[7=>"Plane"]),
+    ("Sphere(1)={0,0,0,1,0,Pi/2}; Extrude{0,0,3}{Surface{1};}",
+     [(2,3pi,[[3,1,4]])],[3=>"Cylinder",4=>"Sphere"]),
+    ("Sphere(1)={3,0,0,1,0.2,1,1.2}; Extrude{{0,0,1},{0,0,0},Pi/3}{Surface{1};}",
+     [(2,1.06164,[[6,7,8,9,1,10]])],[6=>"Surface of Revolution"]),
+    ("Rectangle(1)={1,0,0,1,1}; Extrude{{0,1,1},{0,0,0},Pi/3}{Surface{1};}",
+     [(1,pi/sqrt(8),[[2,3,4,5,1,6]])],[2=>"Plane",3=>"Surface of Revolution"]),
+    ("Rectangle(1)={0,0,0,3,3}; Rectangle(2)={1,1,0,1,1}; Delete{Surface{1,2};} " *
+     "Curve Loop(11)={1,2,3,4}; Curve Loop(12)={5,6,7,8}; Plane Surface(1)={11,12}; " *
+     "Extrude{{0,1,0},{-3,0,0},2*Pi}{Surface{1};}",
+     [(1,72pi,[[2,3,4,5],[6,7,8,9]])],[2=>"Plane",3=>"Cylinder"]),
+    (PLATE*"Extrude{0,0,1}{Surface{:};}",
+     [(1,0.04pi,[[4,2,5]]),(2,1-0.04pi,[[6,7,8,9,4,3,10]])],[4=>"Unknown"]),
+    (PLATE*"Extrude{{0,1,0},{0,0,0},Pi/2}{Surface{:};}",
+     [(1,0.03pi^2,[[4,2,5]]),(2,0.75pi-0.03pi^2,[[6,7,8,9,4,3,10]])],
+     [4=>"Surface of Revolution",7=>"Cylinder"]))
+    path=joinpath(mktempdir(),"solids.geo")
+    write(path,"SetFactory(\"OpenCASCADE\");\nMesh.MeshSizeMax=0.5;\n"*script*"\n")
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(path)
+        for (volume,mass,shells) in solids
+            @test A.model.occ.get_mass(3,volume) ≈ mass rtol=1e-5
+            @test A.model.occ.get_surface_loops(volume)[2]==shells
+        end
+        @test all(A.model.get_type(2,face)==type for (face,type) in types)
+        A.mesh.generate(3)
+        whole=sum(A.model.occ.get_mass(d,t) for (d,t) in A.model.get_entities(3))
+        tets=A.mesh.get_elements_by_type(4)[1]
+        @test sum(A.mesh.get_element_qualities(tets,"volume")) ≈ whole rtol=0.08
+    finally
+        A.finalize()
     end
 end
 

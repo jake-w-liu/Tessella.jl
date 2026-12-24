@@ -353,6 +353,23 @@ end
     @test all(isapprox.(sort(masses(out)), gmsh; rtol=1e-4))
 end
 
+# addDisk bounds its disk by an ellipse of equal radii, which did not meet the
+# circles of a cylinder: a bar through such a rod was refused, and half a disk at
+# the edge of a plate left 54 points too many. The rims keep Gmsh's type.
+@testset "a $name in a plate, $(bar ? "with a bar" : "alone")" for (name, x, bar, n, volume) in (
+        ("disk", 0.5, false, [10, 15, 9, 2], 1), ("disk", 0.5, true, [36, 63, 36, 7], 1.04),
+        ("half disk", 0, false, [14, 25, 15, 3], 1 + 0.02π),
+        ("half disk", 0, true, [40, 73, 42, 8], 1.04 + 0.02π - 0.2 * (0.1 * sqrt(0.03) + 0.04 * asin(0.5))))
+    fresh()
+    faces, _ = occ.fragment([(2, occ.add_rectangle(0, 0, 0, 1, 1))], [(2, occ.add_disk(x, 0.5, 0, 0.2, 0.2))])
+    solids = [e for e in occ.extrude(faces, 0, 0, 1) if e[1] == 3]
+    out, _ = bar ? boolean(:fragment, solids, [(3, occ.add_box(-0.5, 0.4, 0.4, 2, 0.2, 0.2))]) :
+        boolean(:fragment, solids[1:1], solids[2:end])
+    @test counts() == n && all(closed, out)
+    @test sum(masses(out)) ≈ volume rtol = 1e-9
+    @test count(e -> A.model.get_type(e...) == "Ellipse", A.model.get_entities(1)) >= 2
+end
+
 # One torus face and planes were always measured as a sector of a torus.
 @testset "a toroidal cavity" begin
     out, _ = pair(:cut, CUBE, (:torus, 0.26, 0, 0, 0.26, 0.14))

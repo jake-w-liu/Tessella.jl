@@ -322,8 +322,9 @@ end
 
 # `getCurveLoops` — `TopExp_Explorer(face, TopAbs_WIRE)`, then
 # `BRepTools_WireExplorer` over each wire as the face holds it: from its
-# first stored curve, curve after curve end to start. For a hole held
-# reversed that walks the stored traversal backwards: hole [5,6,7,8] lists
+# first stored curve, curve after curve end to start, backwards in a face that
+# its solid uses reversed. For a hole held reversed that walks the stored
+# traversal backwards: hole [5,6,7,8] lists
 # [5,8,7,6] (Gmsh 4.15.2). Every wire and edge in the kernel is bound, so
 # the on-demand `_bind` upstream performs for unbound members never
 # triggers.
@@ -364,13 +365,16 @@ function _model_occ_get_curve_loops(m::GeoModel,surface_tag)
                      b=kernel.shapes[e].children[2]) for (e,r) in held]
             _model_occ_wire_traversal(stored)
         end
-        push!(curve_tags,[
-            begin
-                edge_id=held[i][1]
-                haskey(kernel.shape_tags,edge_id) || throw(ErrorException(
-                    "$caller: unbound curve inside Surface[$tag]"))
-                kernel.shape_tags[edge_id][2]
-            end for i in order])
+        walk=UInt64[held[i][1] for i in order]
+        first_edge=findfirst(in(walk),get(kernel.explorer,id,UInt64[]))
+        first_edge===nothing || circshift!(walk,
+            1-findfirst(==(kernel.explorer[id][first_edge]),walk))
+        get(face.geometry.geometry,:reversed,false) && reverse!(walk,2)
+        push!(curve_tags,map(walk) do edge_id
+            haskey(kernel.shape_tags,edge_id) || throw(ErrorException(
+                "$caller: unbound curve inside Surface[$tag]"))
+            kernel.shape_tags[edge_id][2]
+        end)
     end
     return loop_tags,curve_tags
 end

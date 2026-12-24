@@ -21,11 +21,15 @@ const A = Tessella.API
             lower = o.add_wire([edge])
             _, face = only(o.add_thru_sections([lower, upper]; makeSolid=false))
             o.synchronize()
+            # the wall runs over the longer parameter range of its two sections
             lo, hi = m.get_parametrization_bounds(1, edge)
+            first_u, last_u = first.(m.get_parametrization_bounds(2, face))
+            @test last_u - first_u ≈ max(hi[1] - lo[1], 1)
             for u in (0.0, 0.2, 1/3, 0.5, 2/3, 0.8, 1.0)
                 t = lo[1] + u * (hi[1] - lo[1])
-                @test m.get_value(2, face, [u, 0.0]) ≈ m.get_value(1, edge, [t]) atol=2e-13
-                @test m.get_value(2, face, [u, 1.0]) ≈ m.get_value(1, top, [u]) atol=2e-13
+                x = first_u + u * (last_u - first_u)
+                @test m.get_value(2, face, [x, 0.0]) ≈ m.get_value(1, edge, [t]) atol=2e-13
+                @test m.get_value(2, face, [x, 1.0]) ≈ m.get_value(1, top, [u]) atol=2e-13
             end
         end
     finally

@@ -1,38 +1,6 @@
 # ============================================================================
-# `occ.addThruSections` — `OCC_Internals::addThruSections`:
-# `BRepOffsetAPI_ThruSections` lofting through a sequence of bound wire
-# sections (dim −1 shapes). Wires are consumed verbatim — gmsh calls
-# `CheckCompatibility(false)`, so edges pair strictly in traversal order
-# (no origin/orientation normalization); mismatched member counts reject
-# like `BRepFill`'s inconsistent-profile check, and `makeSolid` requires
-# closed wires exactly like `ts.AddWire`'s `wire.Closed()` gate.
-#
-# Every member edge is canonicalized to a directed NURBS curve on the
-# normalized internal parameter ũ ∈ [0,1] (knot rescale is affine, hence
-# exact; traversal-reversed members are pole/knot-reversed). `makeRuled`
-# builds the v-degree-1 ruled patch between each pair of consecutive
-# unified nets — the `GeomFill_Generator` construction — producing
-# (nsec−1)·ne lateral faces; two sections always loft ruled. The default
-# smooth path through three sections or more approximates the section nets
-# in v in homogeneous coordinates the way `BRepOffsetAPI_ThruSections::
-# TotalSurf` does (`Approx_BSplComputeLine`: ChordLength/Centripetal/
-# IsoParametric parameters over the compatible section poles, one Bézier of
-# degree nsec−1 when maxDegree — 8 by default, at least 2 — allows it, else
-# knots at fractional-index parameters or the C2 cubic through every
-# section), producing one face per edge column. Unification elevates
-# lower-degree members and merges knot vectors through exact homogeneous
-# knot insertion, so every lateral patch interpolates its boundary edges
-# exactly.
-#
-# Seam edges join corresponding section vertices: straight line records on
-# ruled faces, the surface's v-direction boundary interpolant (a
-# `copied_curve` B-spline) on smooth faces. `makeSolid` caps the first/last
-# sections through `_model_occ_plane_face_geometry` — the upstream
-# `BRepBuilderAPI_MakeFace` contract, so nonplanar caps reject — and binds
-# the whole shell as a volume. Section edges keep their own t→ũ pcurves:
-# affine `lin2d` for line/B-spline members, the `tan2d` record for conics
-# whose t→ũ map is the normalized tangent half-angle reparam. The loft
-# never mutates the registry before every patch and record has staged.
+# Spline curves joined to surfaces: what `addThruSections` (ModelOCCThruSections.jl),
+# surface fillings and pipes share, and the operations on corners and edges.
 # ============================================================================
 
 # ── homogeneous-pole helpers ────────────────────────────────────────────────
@@ -564,35 +532,6 @@ function _loft_occ_fit_error(F,X,W)
     return max(sqrt(e3),sqrt(e2))
 end
 
-# Section parameters of a ruled loft's faces: normalized cumulative chord
-# lengths between section barycenters (IsoParametric: uniform; Centripetal:
-# square-rooted chords).
-function _loft_vparams(centers,parametrization,caller)
-    n=length(centers)
-    if parametrization=="" || parametrization=="ChordLength"
-        power=1.0
-    elseif parametrization=="Centripetal"
-        power=0.5
-    elseif parametrization=="IsoParametric"
-        return Float64[(i-1)/(n-1) for i in 1:n]
-    else
-        throw(ArgumentError(
-            "$caller: unknown parametrization '$parametrization'"))
-    end
-    v=Float64[0.0]
-    for j in 2:n
-        d2=0.0
-        for k in 1:3
-            d2+=(centers[j][k]-centers[j-1][k])^2
-        end
-        push!(v,last(v)+sqrt(d2)^power)
-    end
-    total=last(v)
-    total>0.0 || throw(ArgumentError(
-        "$caller: through sections have coincident centers"))
-    return v./total
-end
-
 # Bernstein basis of degree n at s. Reuse the binomial coefficients and
 # scratch vector throughout the projection and error check.
 function _loft_bernstein!(b, coefficients, n, s)
@@ -600,97 +539,6 @@ function _loft_bernstein!(b, coefficients, n, s)
         b[k+1] = coefficients[k+1] * s^k * (1-s)^(n-k)
     end
     return b
-end
-
-# The unit circle (cos 2πs, sin 2πs), s ∈ [0,1], as the degree-n Bézier
-# curve OpenCASCADE's skinning uses (measured on Gmsh 4.15.2's lofts: poles
-# equal to 1e-12): value and first derivative interpolated at both ends, the
-# remaining poles the L²([0,1]) projection. Returns the poles and the curve's
-# largest distance from the circle.
-function _loft_unit_circle_bezier(n)
-    # 32 panels of the 8-point Gauss rule: exact well past the integrands'
-    # degree
-    ts=Float64[]; ws=Float64[]
-    for p in 0:31, i in 1:4, sg in (-1.0,1.0)
-        h=1/64
-        push!(ts,(2p+1)*h+sg*h*_OCC_GL_T[i]); push!(ws,_OCC_GL_W[i]*h)
-    end
-    τ=_OCC_TWO_PI
-    coefficients = [binomial(n, k) for k in 0:n]
-    b = Vector{Float64}(undef, n+1)
-    Q=zeros(n+1,2)
-    Q[1,1]=1.0; Q[1,2]=0.0; Q[2,1]=1.0; Q[2,2]=τ/n
-    Q[n+1,1]=1.0; Q[n+1,2]=0.0; Q[n,1]=1.0; Q[n,2]=-τ/n
-    nf=n-3
-    if nf>0
-        A=zeros(length(ts),nf); R=zeros(length(ts),2)
-        for (r,s) in enumerate(ts)
-            _loft_bernstein!(b, coefficients, n, s)
-            w = sqrt(ws[r])
-            for c in 1:nf
-                A[r,c]=w*b[c+2]
-            end
-            for c in 1:2
-                f=c==1 ? cos(τ*s) : sin(τ*s)
-                fx=b[1]*Q[1,c]+b[2]*Q[2,c]+b[n]*Q[n,c]+b[n+1]*Q[n+1,c]
-                R[r,c]=w*(f-fx)
-            end
-        end
-        X=A\R
-        for c in 1:2, i in 1:nf
-            Q[i+2,c]=X[i,c]
-        end
-    end
-    err=0.0
-    for i in 0:_LOFT_CIRCLE_INTERVALS
-        s = i / _LOFT_CIRCLE_INTERVALS
-        _loft_bernstein!(b, coefficients, n, s)
-        x=0.0; y=0.0
-        for k in 1:n+1
-            x+=b[k]*Q[k,1]; y+=b[k]*Q[k,2]
-        end
-        err=max(err,hypot(x-cos(τ*s),y-sin(τ*s)))
-    end
-    return Q,err
-end
-
-# The projection and its error depend only on degree. Fit each degree at
-# most once, leaving the shared poles read-only even for concurrent lofts.
-const _LOFT_CIRCLE_INTERVALS = 2000
-const _LOFT_UNIT_CIRCLES = ntuple(11) do i
-    Base.OncePerProcess{Tuple{Matrix{Float64},Float64}}(
-        () -> _loft_unit_circle_bezier(i + 3))
-end
-
-# A full circle edge as OpenCASCADE skins it: the lowest-degree polynomial
-# approximation (`_loft_unit_circle_bezier`, degree ≤ 14) within 9e-8 of the
-# circle, scaled onto the edge, in the edge's direction on [0,1]. The
-# tolerance fits every radius measured (1e-3 … 10: degrees 10 … 14);
-# `nothing` past degree 14 (OpenCASCADE splits the span there).
-function _loft_circle_poly(g)
-    C=g.center; r=g.r
-    P0=_occ_circle_point(g,g.t0)
-    X=_occ3_scale(_occ3_sub(P0,C),1.0/r)
-    Y=_occ_dir(_occ_circle_derivative(g,g.t0))
-    for n in 4:14
-        # A difference of order k = n+1 annihilates a degree-n polynomial.
-        # For exp(2πis) the same difference has modulus (2sin(πh))^k,
-        # while differences of errors bounded by ε are at most 2^k ε.
-        # Use a step on the actual sample grid to skip impossible degrees.
-        k = n + 1
-        h = div(_LOFT_CIRCLE_INTERVALS, k) / _LOFT_CIRCLE_INTERVALS
-        r * sinpi(h)^k > 9e-8 && continue
-        Q, err = _LOFT_UNIT_CIRCLES[n-3]()
-        err*r<=9e-8 || continue
-        poles=NTuple{3,Float64}[]
-        for k in 1:n+1
-            push!(poles,_occ3_add(C,_occ3_add(_occ3_scale(X,r*Q[k,1]),
-                _occ3_scale(Y,r*Q[k,2]))))
-        end
-        knots=vcat(zeros(n+1),ones(n+1))
-        return NURBS.NURBSCurve(n,knots,poles,ones(n+1))
-    end
-    return nothing
 end
 
 # All degree-q basis values at v ∈ [knots[s], knots[s+1]) — The NURBS Book
@@ -753,632 +601,6 @@ function _loft_ruled_seam_pcurve(u_side,t0,t1,v_lo,v_hi,a,b)
     return (brep_nurbs2d=_ModelOCCNURBSCurve(:bspline,nc),)
 end
 
-# ── driver ──────────────────────────────────────────────────────────────────
-#
-# `_model_occ_thru_sections!(m, tag, wire_tags; make_solid, make_ruled,
-#   max_degree, continuity, parametrization, smoothing)` → outDimTags.
-# Publication is staged: every shape rides one pending vector and binds only
-# after all geometry has been constructed, so a failure leaves the kernel
-# untouched.
-
-function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
-                                   make_solid=true,make_ruled=false,
-                                   max_degree=-1,continuity="",
-                                   parametrization="",smoothing=false)
-    caller="OCC.addThruSections"
-    kernel=m.occ_kernel
-    requested=_model_occ_requested_tag(tag,caller)
-    dim=make_solid ? 3 : 2
-    nsec=length(wire_tags)
-    nsec>=2 || throw(ArgumentError(
-        "$caller: ThruSections require at least 2 wires"))
-    make_solid isa Bool && make_ruled isa Bool ||
-        throw(ArgumentError("$caller: makeSolid/makeRuled must be Bool"))
-    smoothing isa Bool || throw(ArgumentError(
-        "$caller: smoothing must be Bool"))
-    smoothing && throw(ArgumentError(
-        "$caller: smoothing loft is not implemented"))
-    max_degree isa Integer && !(max_degree isa Bool) || throw(ArgumentError(
-        "$caller: maxDegree must be an integer"))
-    continuity in ("","C0","C1","C2","C3","CN","G1","G2") ||
-        throw(ArgumentError("$caller: unknown continuity '$continuity'"))
-    parametrization in ("","ChordLength","Centripetal","IsoParametric") ||
-        throw(ArgumentError(
-            "$caller: unknown parametrization '$parametrization'"))
-    # `OCC_Internals::addThruSections` refuses a bound tag ≥ 0; `_multiBind`
-    # then allocates for any tag ≤ 0, so tag 0 means "next free".
-    if requested>=0 && haskey(kernel.bindings,(dim,requested))
-        throw(ArgumentError("$caller: OCC $(dim==3 ? "Volume" : "Surface")" *
-            "[$requested] already exists"))
-    end
-    requested==0 && (requested=-1)
-    allocated=dim==3 ?
-        _model_occ_next_tag(kernel,3,requested,caller) :
-        -1   # surface mode: every face gets its own tag; `tag` binds the first
-    dim==3 && haskey(kernel.bindings,(3,allocated)) && throw(ArgumentError(
-        "$caller: OCC Volume[$allocated] already exists"))
-
-    # ── Stage 1: resolve wires, read member uses (no mutation) ──
-    uses_per_wire=Vector{Vector{Tuple{UInt64,Bool}}}(undef,nsec)
-    for j in 1:nsec
-        wt=wire_tags[j]
-        wt isa Integer || throw(ArgumentError(
-            "$caller: wire tags must be integers"))
-        id=get(kernel.bindings,(-1,Int(wt)),nothing)
-        id===nothing && throw(ArgumentError(
-            "$caller: Unknown OpenCASCADE wire or curve loop with tag $wt"))
-        uses=kernel.shapes[id].geometry.uses
-        isempty(uses) && throw(ArgumentError(
-            "$caller: wire tag $wt has no edges"))
-        uses_per_wire[j]=uses
-    end
-    ne=length(uses_per_wire[1])
-    for j in 2:nsec
-        length(uses_per_wire[j])==ne || throw(ArgumentError(
-            "$caller: inconsistent number of edges in through sections"))
-    end
-
-    # Traversal-start vertex of each member edge; the traversal-end vertex of
-    # the last edge detects closedness by shared shape identity (an OCC wire
-    # is closed exactly when its end vertex IS the start vertex).
-    vstart=[Vector{UInt64}(undef,ne) for _ in 1:nsec]
-    vend=Vector{UInt64}(undef,nsec)
-    closed=Vector{Bool}(undef,nsec)
-    for j in 1:nsec
-        for k in 1:ne
-            eid,rev=uses_per_wire[j][k]
-            a,b=kernel.shapes[eid].children
-            vstart[j][k]=rev ? b : a
-        end
-        eid,rev=uses_per_wire[j][ne]
-        a,b=kernel.shapes[eid].children
-        vend[j]=rev ? a : b
-        closed[j]=vend[j]==vstart[j][1]
-    end
-    if make_solid
-        all(closed) || throw(ArgumentError(
-            "$caller: Making solid requires closed wires"))
-    end
-    all(closed) || all(.!closed) || throw(ArgumentError(
-        "$caller: cannot loft mixed open and closed sections"))
-    ncols=closed[1] ? ne : ne+1
-    vcol(j,c)= c<=ne ? vstart[j][c] : vend[j]
-
-    # ── Stage 2: canonical directed nets + pcurve descriptors ──
-    nets=[Vector{NURBS.NURBSCurve}(undef,ne) for _ in 1:nsec]
-    umaps=[Vector{Any}(undef,ne) for _ in 1:nsec]
-    centers=Vector{NTuple{3,Float64}}(undef,nsec)
-    for j in 1:nsec
-        cx=cy=cz=0.0; cnt=0
-        for k in 1:ne
-            eid,rev=uses_per_wire[j][k]
-            g=kernel.shapes[eid].geometry.geometry
-            nc,um=_loft_edge_nc(g,rev,caller)
-            nets[j][k]=nc; umaps[j][k]=um
-            for vid in kernel.shapes[eid].children
-                p=kernel.shapes[vid].geometry.point
-                cx+=p[1]; cy+=p[2]; cz+=p[3]; cnt+=1
-            end
-        end
-        cnt>0 || throw(ArgumentError("$caller: wire has no vertices"))
-        centers[j]=(cx/cnt,cy/cnt,cz/cnt)
-    end
-
-    # A smooth loft through full circles: OpenCASCADE replaces each circle by
-    # a non-rational polynomial approximation before skinning and measures
-    # the section parameters on those poles (`_loft_circle_poly`).
-    polys=NURBS.NURBSCurve[]
-    if !make_ruled && nsec>=3 && ne==1
-        for j in 1:nsec
-            eid,rev=uses_per_wire[j][1]
-            g=kernel.shapes[eid].geometry.geometry
-            get(g,:occ,nothing)===:circle &&
-                abs(g.t1-g.t0-_OCC_TWO_PI)<=1e-12 || break
-            pc=_loft_circle_poly(g)
-            pc===nothing && break
-            push!(polys,pc)
-        end
-        length(polys)==nsec || empty!(polys)
-        for j in eachindex(polys)
-            rev=uses_per_wire[j][1][2]
-            nets[j][1]=rev ? _loft_nc_reverse(polys[j]) : polys[j]
-            # the section edge keeps its circle's angle parameter t:
-            # ũ = (t − t0)/2π along the edge
-            g=kernel.shapes[uses_per_wire[j][1][1]].geometry.geometry
-            umaps[j][1]=rev ? (:lin,g.t1/_OCC_TWO_PI,-1/_OCC_TWO_PI) :
-                (:lin,-g.t0/_OCC_TWO_PI,1/_OCC_TWO_PI)
-        end
-    end
-
-    # ── Stage 3: column unification + patches ──
-    # Two sections always loft ruled (`BRepOffsetAPI_ThruSections::Build`);
-    # maxDegree only bounds the smooth approximation, never below 2.
-    ruled=make_ruled || nsec==2
-    # `_multiBind` binds one requested tag to the first face and refuses the
-    # second ("Cannot bind multiple surfaces to single tag"), so a surface
-    # loft with several faces takes no positive tag.
-    !make_solid && requested>0 && (ruled ? (nsec-1)*ne : ne)>1 &&
-        throw(ArgumentError(
-            "$caller: Cannot bind multiple surfaces to single tag $requested"))
-    if ruled
-        vbar=_loft_vparams(centers,parametrization,caller)
-    else
-        X,W,hscale=_loft_occ_sections(nets)
-        vbar=_loft_occ_params(X,W,parametrization,caller)
-        # `AppBlend_AppSurf::SetContinuity`: C1 → 1, C2 (the default) → 2,
-        # and every other value (C0 included) → 3.
-        cont=continuity in ("","C2") ? 2 : continuity=="C1" ? 1 : 3
-        degmax=max(max_degree>0 ? Int(max_degree) : 8,2)
-        qv,vknots,vmap=_loft_occ_vfit(X,W,vbar,degmax,cont,caller)
-    end
-    # col_patches[k]: ruled → Vector of per-gap patches; smooth → single patch
-    col_patches=Vector{Any}(undef,ne)
-    for k in 1:ne
-        unified=_loft_nc_unify([nets[j][k] for j in 1:nsec])
-        pu=unified[1].degree
-        knotsU=unified[1].knots
-        nu=length(unified[1].controls)
-        if ruled
-            patches=Vector{NURBS.NURBSSurface}(undef,nsec-1)
-            for j in 1:nsec-1
-                A=_loft_hcurve(unified[j]); B=_loft_hcurve(unified[j+1])
-                ctrl=Matrix{NTuple{3,Float64}}(undef,nu,2)
-                wts=Matrix{Float64}(undef,nu,2)
-                for i in 1:nu
-                    wa=A[i][4]; wb=B[i][4]
-                    ctrl[i,1]=(A[i][1]/wa,A[i][2]/wa,A[i][3]/wa)
-                    ctrl[i,2]=(B[i][1]/wb,B[i][2]/wb,B[i][3]/wb)
-                    wts[i,1]=wa; wts[i,2]=wb
-                end
-                patches[j]=NURBS.NURBSSurface(pu,1,knotsU,
-                    Float64[vbar[j],vbar[j],vbar[j+1],vbar[j+1]],ctrl,wts)
-            end
-            col_patches[k]=patches
-        else
-            # the column's homogeneous nets, scaled like the concatenated
-            # section's, through the section-data → v-pole map. Equal weights
-            # throughout fit the poles themselves: the weights' fit would
-            # come back 1±ulp, a rational patch to every later evaluator.
-            polynomial=all(==(first(W)),W)
-            columns=[_loft_hcurve(unified[j]) for j in 1:nsec]
-            nv=size(vmap,1)
-            ctrl=Matrix{NTuple{3,Float64}}(undef,nu,nv)
-            wts=Matrix{Float64}(undef,nu,nv)
-            for i in 1:nu, r in 1:nv
-                if polynomial
-                    x=y=z=0.0
-                    for j in 1:nsec
-                        f=vmap[r,j]; c=unified[j].controls[i]
-                        x+=f*c[1]; y+=f*c[2]; z+=f*c[3]
-                    end
-                    ctrl[i,r]=(x,y,z); wts[i,r]=1.0
-                    continue
-                end
-                x=y=z=w=0.0
-                for j in 1:nsec
-                    f=vmap[r,j]*hscale[j,k]; h=columns[j][i]
-                    x+=f*h[1]; y+=f*h[2]; z+=f*h[3]; w+=f*h[4]
-                end
-                (isfinite(w) && w>0.0) || throw(ArgumentError(
-                    "$caller: loft produced a non-positive control weight"))
-                ctrl[i,r]=(x/w,y/w,z/w); wts[i,r]=w
-            end
-            col_patches[k]=NURBS.NURBSSurface(pu,qv,knotsU,vknots,ctrl,wts)
-        end
-    end
-
-    # ── Stage 4: allocation (ids + tags through the sweep cursor) ──
-    sw=_model_occ_sweep_setup((0.0,0.0,0.0),caller,kernel)
-    # Seam edges: ruled → one per (gap, column); smooth → one per column.
-    nseams=ruled ? (nsec-1)*ncols : ncols
-    nfaces=ruled ? (nsec-1)*ne : ne
-    # A smooth loft through three sections or more bounds its faces with new
-    # edges at the first and last sections (B-splines in Gmsh 4.15.2, the
-    # section edges themselves stay free); `_multiBind` meets each face's
-    # edges as first section, seam at its end, last section, seam at its
-    # start.
-    fresh=!ruled && nsec>=3
-    sec_ids=Dict{Tuple{Int,Int},UInt64}(); sec_tags=Dict{Tuple{Int,Int},Int}()
-    seam_ids=zeros(UInt64,nseams); seam_tags=zeros(Int,nseams)
-    if fresh
-        for k in 1:ne
-            for (j,c) in ((1,k==ne ? (closed[1] ? 1 : ne+1) : k+1),(nsec,k))
-                sec_ids[(j,k)]=_model_occ_sweep_id!(sw,kernel)
-                sec_tags[(j,k)]=_model_occ_sweep_tag!(sw,kernel,1)
-                if seam_ids[c]==0
-                    seam_ids[c]=_model_occ_sweep_id!(sw,kernel)
-                    seam_tags[c]=_model_occ_sweep_tag!(sw,kernel,1)
-                end
-            end
-        end
-    else
-        for i in 1:nseams
-            seam_ids[i]=_model_occ_sweep_id!(sw,kernel)
-        end
-        for i in 1:nseams
-            seam_tags[i]=_model_occ_sweep_tag!(sw,kernel,1)
-        end
-    end
-    wire_ids=UInt64[_model_occ_sweep_id!(sw,kernel) for _ in 1:nfaces+2]
-    wire_tags=Int[_model_occ_sweep_tag!(sw,kernel,-1) for _ in 1:nfaces+2]
-    face_ids=UInt64[_model_occ_sweep_id!(sw,kernel) for _ in 1:nfaces+2]
-    face_tags=Vector{Int}(undef,nfaces+2)
-    # `tag` binds the solid (makeSolid) or the first lateral face. Bump the
-    # dim-2 cursor past a requested face tag so later draws cannot collide.
-    first_face_slot=1
-    if !make_solid && requested>=0
-        face_tags[1]=requested
-        sw.cursor[5]=max(sw.cursor[5],requested)
-        first_face_slot=2
-    end
-    for i in first_face_slot:nfaces+2
-        face_tags[i]=_model_occ_sweep_tag!(sw,kernel,2)
-    end
-    if make_solid
-        shell_id=_model_occ_sweep_id!(sw,kernel)
-        shell_tag=_model_occ_sweep_tag!(sw,kernel,-2)
-        solid_id=_model_occ_sweep_id!(sw,kernel)
-        solid_tag=allocated
-    end
-
-    # ── Stage 5: records ──
-    # seam_at(j,c): seam edge (id,tag) at gap j (ruled) or column c (smooth).
-    seam_at(j,c)=ruled ? ((j-1)*ncols+c) : c
-    # v-span helpers
-    v_lo_of(j)=ruled ? vbar[j] : 0.0
-    v_hi_of(j)=ruled ? vbar[j+1] : 1.0
-
-    # Seam edge records.
-    if ruled
-        for j in 1:nsec-1, c in 1:ncols
-            va=vcol(j,c); vb=vcol(j+1,c)
-            pa=kernel.shapes[va].geometry.point
-            pb=kernel.shapes[vb].geometry.point
-            rec=_loft_line_record(pa,pb,caller)
-            idx=seam_at(j,c)
-            _model_occ_sweep_bind!(sw,1,seam_tags[idx],seam_ids[idx],
-                _ModelOCCShape(1,(kind=:line,geometry=rec),UInt64[va,vb]))
-        end
-    else
-        for c in 1:ncols
-            va=vcol(1,c); vb=vcol(nsec,c)
-            # The v-boundary interpolant of the adjacent column's patch:
-            # vertex column c is ũ=0 of edge-column c (c<=ne) or ũ=1 of
-            # edge-column ne (open wire's last column).
-            if c<=ne
-                patch=col_patches[c]; iu=1
-            else
-                patch=col_patches[ne]; iu=size(patch.controls,1)
-            end
-            nv=size(patch.controls,2)
-            poles=[patch.controls[iu,j] for j in 1:nv]
-            wts=[patch.weights[iu,j] for j in 1:nv]
-            nc=NURBS.NURBSCurve(patch.degree_v,patch.knots_v,poles,wts)
-            cv=_ModelOCCNURBSCurve(:bspline,nc)
-            lo,hi=_model_occ_curve_bounds(cv)
-            rec=(occ=:copied_curve,curve=cv,t0=lo,t1=hi)
-            idx=seam_at(1,c)
-            _model_occ_sweep_bind!(sw,1,seam_tags[idx],seam_ids[idx],
-                _ModelOCCShape(1,(kind=:tensor_bspline,geometry=rec),
-                               UInt64[va,vb]))
-        end
-    end
-    # The new end-section edges: the section's curve and vertices (exact —
-    # OpenCASCADE's are approximations within 1e-7 of it), typed BSpline.
-    if fresh
-        for j in (1,nsec)
-            for k in 1:ne
-                eid,_=uses_per_wire[j][k]
-                sh=kernel.shapes[eid]
-                if !isempty(polys)
-                    # the polynomial section, in the section edge's direction
-                    cg=sh.geometry.geometry
-                    pj=polys[j]
-                    kn=Float64[]
-                    for x in pj.knots
-                        push!(kn,cg.t0+x*(cg.t1-cg.t0))
-                    end
-                    cv=_ModelOCCNURBSCurve(:bspline,
-                        NURBS.NURBSCurve(pj.degree,kn,pj.controls,pj.weights))
-                    rec=(occ=:copied_curve,curve=cv,t0=cg.t0,t1=cg.t1,
-                         approx_of=cg)
-                    _model_occ_sweep_bind!(sw,1,sec_tags[(j,k)],
-                        sec_ids[(j,k)],_ModelOCCShape(1,(kind=:tensor_bspline,
-                            geometry=rec),copy(sh.children)))
-                    continue
-                end
-                _model_occ_sweep_bind!(sw,1,sec_tags[(j,k)],sec_ids[(j,k)],
-                    _ModelOCCShape(1,merge(sh.geometry,(geometry=merge(
-                        sh.geometry.geometry,(native_type="BSpline",)),)),
-                        copy(sh.children)))
-            end
-            uses_per_wire[j]=Tuple{UInt64,Bool}[(sec_ids[(j,k)],r)
-                for (k,(_,r)) in enumerate(uses_per_wire[j])]
-        end
-    end
-
-    # Lateral faces.
-    shape_of=id->_model_occ_sweep_shape_of(sw,kernel,id)
-    tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
-    # Orientation. Every lateral runs u along its section edge's traversal
-    # t and v from section to section (local loft direction L), so all of
-    # them share the natural normal t × L; it points away from the section
-    # interior exactly when the section winds counterclockwise about L
-    # (Newell normal N with L·N > 0), whatever the section's shape. With
-    # that normal the caps face −N at the first section and +N at the last
-    # (each cap edge is traversed against its lateral). A per-face test
-    # against the section centres' mean flipped the notch faces of a
-    # concave section and every face of a loft bent past 180°. A smooth
-    # loft can leave an end section backwards (OpenCASCADE's IsoParametric
-    # skin of five squares does, z falling just above the first one): when
-    # the two ends disagree, the sign of the shell's natural signed volume
-    # decides, as OpenCASCADE classifies the finished solid.
-    lat_flip=false; N_first=N_last=nothing; L_first=L_last=(0.0,0.0,0.0)
-    if make_solid
-        function loft_dir(j,v)
-            patch=ruled ? col_patches[1][j] : col_patches[1]
-            _,_,dv=_occ_surface_d1(
-                (patch=_ModelNURBSSurface(:bspline,patch),),0.5,v)
-            return dv
-        end
-        L_first=loft_dir(1,v_lo_of(1))
-        L_last=loft_dir(ruled ? nsec-1 : 1,v_hi_of(ruled ? nsec-1 : 1))
-        ends=Any[]
-        for (j,L) in ((1,L_first),(nsec,L_last))
-            samples=_model_occ_wire_samples(shape_of,uses_per_wire[j],caller)
-            N=_model_occ_wire_axis(samples)
-            j==1 ? (N_first=N) : (N_last=N)
-            N===nothing && continue
-            push!(ends,(samples,_dot3(L,N)/max(_occ_modulus(L),floatmin())))
-        end
-        isempty(ends) && throw(ArgumentError(
-            "$caller: cannot orient a loft without a planar end section"))
-        windings=[w for (_,w) in ends]
-        if length(ends)==2 && !(all(>(1e-9),windings) || all(<(-1e-9),windings))
-            # 3·volume = ∮ (r−c)·n dA with the laterals' natural normals and
-            # the caps consistent with them (a closed shell's flux does not
-            # depend on c, taken on the first section against cancellation);
-            # a planar cap's flux is (r₀−c)·(vector area)
-            (s1,_),(sn,_)=ends
-            c=s1[1]
-            vecarea(ps)=begin
-                a=(0.0,0.0,0.0)
-                for i in eachindex(ps)
-                    a=_occ3_add(a,_occ_cross(_occ3_sub(ps[i],c),
-                        _occ3_sub(ps[mod1(i+1,length(ps))],c)))
-                end
-                _occ3_scale(a,0.5)
-            end
-            flux=0.0
-            for k in 1:ne, patch in (ruled ? col_patches[k] : (col_patches[k],))
-                flux+=_loft_patch_flux(patch,c)
-            end
-            flux-=_dot3(_occ3_sub(s1[1],c),vecarea(s1))
-            flux+=_dot3(_occ3_sub(sn[1],c),vecarea(sn))
-            lat_flip=flux<0
-        else
-            lat_flip=first(windings)<0
-        end
-    end
-    face_of=Dict{Tuple{Int,Int},Int}()   # (gap_or_0, col) -> face_ids index
-    lat_rev=Dict{Int,Bool}()             # face_ids index -> outward flip
-    fi=0
-    lat_order=Tuple{Int,Int}[]
-    for k in 1:ne
-        ngaps=ruled ? nsec-1 : 1
-        for j in 1:ngaps
-            fi+=1
-            patch=ruled ? col_patches[k][j] : col_patches[k]
-            ulo,ulo2=v_lo_of(j),v_hi_of(j)
-            # Wire: bottom edge (ũ inc), right seam up, top edge reversed,
-            # left seam down — CCW in (ũ,v).
-            eid_lo,rev_lo=uses_per_wire[j][k]
-            jhi=ruled ? j+1 : nsec
-            eid_hi,rev_hi=uses_per_wire[jhi][k]
-            kR= k==ne ? (closed[1] ? 1 : ne+1) : k+1
-            seamR=ruled ? seam_at(j,kR) : seam_at(1,kR)
-            seamL=ruled ? seam_at(j,k) : seam_at(1,k)
-            uses=Tuple{UInt64,Bool}[(eid_lo,rev_lo),
-                (seam_ids[seamR],false),(eid_hi,!rev_hi),
-                (seam_ids[seamL],true)]
-            # Coplanar straight-section laterals classify as planes — OCCT
-            # likewise emits Geom_Plane for coplanar ruled sections, and
-            # plane faces mesh through the standard (Delaunay-conforming)
-            # planar path instead of the curved-patch tessellator. The
-            # degree-1×1 gate is exact: a bilinear patch is planar iff its
-            # boundary is, and higher-degree patches can bow out of a
-            # coplanar boundary's plane.
-            plangeo=patch.degree_u==1 && patch.degree_v==1 ?
-                _model_occ_wire_plane_geometry(shape_of,tag_of,[uses],caller) : nothing
-            if plangeo!==nothing
-                planar_rev=false
-                if make_solid
-                    # Same mechanism as the caps: `reversed` flips the stored
-                    # normal; reversing the wire uses would be cancelled by
-                    # conic axis normalization.
-                    # The plane's axis is its traversal's normal, the
-                    # patch's t × L; follow the laterals' common flip
-                    # relative to it.
-                    _,pdu,pdv=_occ_surface_d1(
-                        (patch=_ModelNURBSSurface(:bspline,patch),),
-                        0.5,(ulo+ulo2)/2)
-                    planar_rev=xor(lat_flip,
-                        _dot3(plangeo.axis,_occ_cross(pdu,pdv))<0)
-                    planar_rev && (plangeo=(;plangeo...,reversed=true))
-                end
-                _model_occ_sweep_bind!(sw,-1,wire_tags[fi],wire_ids[fi],
-                    _ModelOCCShape(-1,(uses=uses,),UInt64[u[1] for u in uses]))
-                _model_occ_sweep_bind!(sw,2,face_tags[fi],face_ids[fi],
-                    _ModelOCCShape(2,(kind=:plane,geometry=plangeo),
-                                   UInt64[wire_ids[fi]]))
-                face_of[(ruled ? j : 0,k)]=fi
-                lat_rev[fi]=planar_rev
-                push!(lat_order,(ruled ? j : 0,k))
-                continue
-            end
-            # pcurves: bottom edge t→(ũ(t),v_lo), top t→(ũ(t),v_hi),
-            # seams t→(u_side, v(t)).
-            pc=Dict{Int,NamedTuple}()
-            etag_lo=tag_of(eid_lo)
-            etag_hi=tag_of(eid_hi)
-            pc[etag_lo]=(fwd=_loft_umap_pcurve(umaps[j][k],ulo),rev=nothing)
-            pc[etag_hi]=(fwd=_loft_umap_pcurve(umaps[jhi][k],ulo2),rev=nothing)
-            for (sidx,u_side,reversed_use) in
-                    ((seamL,0.0,true),(seamR,1.0,false))
-                rec=sw.shapes[seam_ids[sidx]].geometry.geometry
-                iu=u_side==0.0 ? 1 : size(patch.controls,1)
-                pcv=ruled ? _loft_ruled_seam_pcurve(u_side,rec.t0,rec.t1,
-                        ulo,ulo2,patch.weights[iu,1],patch.weights[iu,2]) :
-                    _loft_seam_pcurve(u_side,rec.t0,rec.t1,ulo,ulo2-ulo)
-                stag=seam_tags[sidx]
-                # Closed sections reuse one seam edge on both uv columns —
-                # `fwd`/`rev` are selected by the use sign, like the swept
-                # cylinder's two-sided seam encoding.
-                ent=get(pc,stag,(fwd=nothing,rev=nothing))
-                pc[stag]=reversed_use ? (fwd=ent.fwd,rev=pcv) :
-                                        (fwd=pcv,rev=ent.rev)
-            end
-            # vertex_uv for `_occ_vertex_reparam_on_face` on patch faces.
-            vuv=Dict{Int,NTuple{2,Float64}}()
-            kR_=kR
-            for (vid,uv) in ((vcol(j,k),(0.0,ulo)),
-                             (vcol(j,kR_),(1.0,ulo)),
-                             (vcol(jhi,k),(0.0,ulo2)),
-                             (vcol(jhi,kR_),(1.0,ulo2)))
-                vuv[_model_occ_shape_tag(kernel,vid,caller)]=uv
-            end
-            # Bake the outward normal into the record: volume assembly uses
-            # `abs(signed_surface)`, so shell use-signs cannot reorient the
-            # PLC — the stored `reversed` flag is what the curved mesher's
-            # winding alignment (via `_brep_surface_normal`) honors.
-            face_reversed=make_solid && lat_flip
-            # Each ruling joins two section points by a straight segment.
-            # Its extrema lie on the section edges, even when their rational
-            # control points extend beyond the curves. Polynomial section
-            # approximations do not share that exact boundary.
-            ruled_bounds=ruled && isempty(polys) &&
-                shape_of(eid_lo).geometry.geometry.occ in (:line,:circle,:ellipse) &&
-                shape_of(eid_hi).geometry.geometry.occ in (:line,:circle,:ellipse)
-            geometry=(occ=:tensor_bspline,
-                      patch=_ModelNURBSSurface(:bspline,patch),
-                      pcurves=_brep_pc_slots(pc),vertex_uv=vuv,reversed=face_reversed,
-                      ruled_bounds=ruled_bounds)
-            _model_occ_sweep_bind!(sw,-1,wire_tags[fi],wire_ids[fi],
-                _ModelOCCShape(-1,(uses=uses,),UInt64[u[1] for u in uses]))
-            _model_occ_sweep_bind!(sw,2,face_tags[fi],face_ids[fi],
-                _ModelOCCShape(2,(kind=:tensor_bspline,geometry=geometry),
-                               UInt64[wire_ids[fi]]))
-            face_of[(ruled ? j : 0,k)]=fi
-            lat_rev[fi]=face_reversed
-            push!(lat_order,(ruled ? j : 0,k))
-        end
-    end
-
-    # Caps + shell + solid when makeSolid.
-    out=Tuple{Int,Int}[]
-    if make_solid
-        # Cap faces bind the section wires verbatim; each must be planar.
-        cap_uses=[uses_per_wire[1],uses_per_wire[nsec]]
-        caps=Tuple{Int,UInt64,Bool}[]
-        for (which,uses) in enumerate(cap_uses)
-            geo=_model_occ_plane_face_geometry(shape_of,tag_of,[uses],caller)
-            # −N at the first section and +N at the last face the laterals'
-            # natural side; the loft's flip turns both
-            N=which==1 ? N_first : N_last
-            outward=N===nothing ?
-                (which==1 ? _occ3_scale(L_first,-1.0) : L_last) :
-                _occ3_scale(N,xor(which==1,lat_flip) ? -1.0 : 1.0)
-            # `_model_occ_plane_face_geometry` normalizes `axis` back to the
-            # boundary conics' intrinsic normal, so reversing the wire uses
-            # cannot bake an outward normal — the `reversed` record flag is
-            # the mechanism (`_occ_surface_normal` and the winding alignment
-            # honor it), matching `_model_box_plane_geometry`'s convention.
-            cap_rev=_dot3(geo.axis,outward)<0
-            fi+=1
-            _model_occ_sweep_bind!(sw,-1,wire_tags[fi],wire_ids[fi],
-                _ModelOCCShape(-1,(uses=uses,),UInt64[u[1] for u in uses]))
-            # The planar mesher admits a cap only when its boundary is
-            # BITWISE coplanar (`orient3 == 0` on every sample — a rotated
-            # transport frame leaves ~ulp residuals the exact predicate
-            # rejects even though the cap is genuinely planar).  When the
-            # fit plane leaves any residual, publish the same disk as a
-            # trimmed degree-1 tensor patch over the identical (X,Y) frame
-            # so the curved mesher lifts its pcurve boundary instead — the
-            # geometry is truthful, just classified differently.
-            cap_samples=_model_occ_wire_samples(shape_of,uses,caller)
-            bitwise=all(
-                p->_dot3(_arc_sub(p,geo.center),geo.axis)==0.0,cap_samples)
-            if bitwise
-                cap_rev && (geo=(;geo...,reversed=true))
-                _model_occ_sweep_bind!(sw,2,face_tags[fi],face_ids[fi],
-                    _ModelOCCShape(2,(kind=:plane,geometry=geo),
-                                   UInt64[wire_ids[fi]]))
-            else
-                ulo,uhi=geo.uvb[1][1],geo.uvb[2][1]
-                vlo,vhi=geo.uvb[1][2],geo.uvb[2][2]
-                ctrl=Matrix{NTuple{3,Float64}}(undef,2,2)
-                wts=ones(Float64,2,2)
-                for (i,uu) in enumerate((ulo,uhi)),
-                        (j,vv) in enumerate((vlo,vhi))
-                    p=geo.center .+ uu.*geo.X .+ vv.*geo.Y
-                    ctrl[i,j]=(p[1],p[2],p[3])
-                end
-                patch=NURBS.NURBSSurface(1,1,Float64[ulo,ulo,uhi,uhi],
-                    Float64[vlo,vlo,vhi,vhi],ctrl,wts)
-                vuv=Dict{Int,NTuple{2,Float64}}()
-                for (eid,_) in uses, vid in shape_of(eid).children
-                    o=_arc_sub(shape_of(vid).geometry.point,geo.center)
-                    vuv[tag_of(vid)]=(_dot3(o,geo.X),_dot3(o,geo.Y))
-                end
-                # `plane_rec` keeps the exact fitted-plane record for the
-                # measures path — the trimmed-CDT quadrature cannot reach
-                # plane-shoelace precision on conic wires, and the
-                # reclassification is a meshing admission, not a geometry
-                # claim.
-                tgeo=(occ=:tensor_bspline,
-                      patch=_ModelNURBSSurface(:bspline,patch),
-                      pcurves=geo.pcurves,vertex_uv=vuv,reversed=cap_rev,
-                      trimmed=true,plane_rec=geo,native_type="Plane")
-                _model_occ_sweep_bind!(sw,2,face_tags[fi],face_ids[fi],
-                    _ModelOCCShape(2,(kind=:tensor_bspline,geometry=tgeo),
-                                   UInt64[wire_ids[fi]]))
-            end
-            push!(caps,(fi,face_ids[fi],cap_rev))
-        end
-        # The measure path orients each face's canonical normal by the shell
-        # use-sign alone (σ·axis / σ·(du×dv)), so every use carries that
-        # face's outward flip — `rev` equals the record's `reversed` flag
-        # here, the same pairing `occ.extrude` emits on its source cap.
-        shell_uses=Tuple{UInt64,Bool}[]
-        for (fi_,fid,cap_rev) in caps
-            push!(shell_uses,(fid,cap_rev))
-        end
-        for (j,k) in lat_order
-            fid=face_ids[face_of[(j,k)]]
-            push!(shell_uses,(fid,lat_rev[face_of[(j,k)]]))
-        end
-        _model_occ_sweep_bind!(sw,-2,shell_tag,shell_id,
-            _ModelOCCShape(-2,(uses=shell_uses,),
-                           UInt64[u[1] for u in shell_uses]))
-        _model_occ_sweep_bind!(sw,3,solid_tag,solid_id,
-            _ModelOCCShape(3,(kind=:solid,),UInt64[shell_id]))
-        push!(out,(3,solid_tag))
-    else
-        # Surface mode: `_multiBind` explores FACE — one (2,tag) per lateral,
-        # in creation order; `tag` already bound to the first face.
-        for (j,k) in lat_order
-            push!(out,(2,face_tags[face_of[(j,k)]]))
-        end
-    end
-
-    for (dimension,t,id,shape) in sw.pending
-        _model_occ_bind_shape!(kernel,dimension,t,id,shape)
-    end
-    isempty(sw.pending) ||
-        (kernel.next_shape=max(kernel.next_shape,sw.next_id))
-    return out
-end
-
 # ∬ (r−c)·(∂u×∂v) du dv over a tensor patch with the 8-point Gauss rule per
 # knot span: three times its share of a closed shell's signed volume, enough
 # to tell the shell's orientation (not a measure).
@@ -1396,14 +618,6 @@ function _loft_patch_flux(patch::NURBS.NURBSSurface,c)
         end
     end
     return flux
-end
-
-function _loft_line_record(a,b,caller)
-    d=_arc_sub(b,a)
-    len=_occ_modulus(d)
-    len>0.0 || throw(ArgumentError(
-        "$caller: loft collapsed on coincident section vertices"))
-    return (occ=:line,origin=a,dir=_occ_dir(d),t0=0.0,t1=len)
 end
 
 # ── `addBSplineFilling` / `addBezierFilling` ──────────────────────────────────
@@ -1493,7 +707,9 @@ _fill_stretch_umap(um,range)=(um[1:end-2]...,range[1]+(range[2]-range[1])*um[end
 # parameters of the longer range of its two curves. Between three curves the side
 # opposite the second one is a point, closed by a degenerate edge. The face has a
 # wire of its own.
-function _model_occ_patch_filling(m::GeoModel,tag,wire_tag,family::Symbol,style::AbstractString="";
+_model_occ_patch_filling(m::GeoModel,tag,wire_tag,args...;kwargs...)=
+    _model_occ_with_wires(()->_model_occ_patch_filling_build(m,tag,wire_tag,args...;kwargs...),m,(wire_tag,))
+function _model_occ_patch_filling_build(m::GeoModel,tag,wire_tag,family::Symbol,style::AbstractString="";
         caller=family===:bezier ? "OCC.addBezierFilling" : "OCC.addBSplineFilling")
     kernel=m.occ_kernel
     allocated,wid=_model_occ_filling_slots(kernel,tag,wire_tag,caller)
@@ -1688,7 +904,7 @@ function _model_occ_add_pipe_build!(m::GeoModel,tag,profile,wire_tag)
     P=NTuple{3,Float64}[]; T=NTuple{3,Float64}[]
     for (eid,rev) in suses
         g=kernel.shapes[eid].geometry.geometry
-        etag=_model_occ_shape_tag(kernel,eid,caller)
+        etag=get(kernel.shape_tags,eid,(1,0))[2]         # for messages
         params=_pipe_edge_stations(g)
         rev && reverse!(params)
         for u in params
@@ -1792,13 +1008,11 @@ function _occ_pipe_number!(kernel,out,base,requested,caller)
     if solid
         vid=kernel.bindings[first(out)]
         shell=only(kernel.shapes[vid].children)
+        # the loft's shell lists its two caps last, the pipe's one of them first
         uses=kernel.shapes[shell].geometry.uses
-        # the loft's shell lists its two caps first
-        push!(faces,uses[1][1])
-        for u in @view uses[3:end]
-            push!(faces,u[1])
-        end
-        push!(faces,uses[2][1])
+        uses=vcat(uses[end-1:end-1],uses[1:end-2],uses[end:end])
+        append!(faces,first.(uses))
+        kernel.shapes[shell]=_ModelOCCShape(-2,(uses=uses,),copy(faces))
     else
         for dt in out
             push!(faces,kernel.bindings[dt])
@@ -2386,7 +1600,10 @@ function _trim_on_surface!(m,allocated,wids,base,wire_3d,caller)
     return _trim_bind_face!(kernel,allocated,face,displaced,caller)
 end
 
-function _model_occ_trimmed_surface(m::GeoModel,tag,wire_tag,surface_tag;
+_model_occ_trimmed_surface(m::GeoModel,tag,wire_tag,surface_tag;kwargs...)=
+    _model_occ_with_wires(()->_model_occ_trimmed_surface_build(m,tag,wire_tag,surface_tag;kwargs...),
+        m,wire_tag isa Integer ? (wire_tag,) : wire_tag)
+function _model_occ_trimmed_surface_build(m::GeoModel,tag,wire_tag,surface_tag;
                                     wire_3d=true,caller="OCC.addTrimmedSurface")
     kernel=m.occ_kernel
     requested=_model_occ_requested_tag(tag,caller)
@@ -4105,8 +3322,11 @@ _fillet_periodic_knots(n::Int)=[(j-3)*(2π/n) for j in 0:n+6]
 # is a closed 2π circle, so the uv trace is defined mod the edge span
 # (analytic pcurves extrapolate harmlessly, spl2d ones must stay in
 # range).
-_rim_pc_uv(pc,eg,θ)=_occ_pcurve_d0(pc,
-    eg.t0+mod(θ-eg.t0,eg.t1-eg.t0))
+function _rim_pc_uv(pc,eg,θ)
+    x=eg.t0+mod(θ-eg.t0,eg.t1-eg.t0)
+    a,b=get(eg,:approx_map,(0.0,1.0))
+    return _occ_pcurve_d0(pc,a+b*x)
+end
 
 # Incident-face descriptor for one swept fillet. `perdim`/`period` name
 # the periodic parameter direction (1=u, 2=v, 0=none); `seam_uv` is the
@@ -5176,7 +4396,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
         eg=kernel.shapes[eid].geometry.geometry
         # a loft's polynomial section stands for the circle it
         # approximates (within 9e-8)
-        hasproperty(eg,:approx_of) && (eg=eg.approx_of)
+        hasproperty(eg,:approx_of) && (eg=merge(eg.approx_of,(approx_map=eg.approx_map,)))
         eocc=get(eg,:occ,nothing)
         # Parametric seams bound the same face twice — a periodic
         # parametrization line or a degenerate meridian arc, not a
