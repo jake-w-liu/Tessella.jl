@@ -86,3 +86,25 @@ end
         _REMOVAL_API.finalize()
     end
 end
+
+# Points left of an arc and of a spline, as in Gmsh 4.15.2: removeEntities leaves the
+# centre and the inner points; the built-in kernel's own deletion takes them along, to
+# OpenCASCADE they are points like others.
+@testset "centres of arcs and inner points of splines stay" begin
+    A=_REMOVAL_API
+    points()=[Int(t) for (_,t) in A.model.get_entities(0)]
+    arc="Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={0,1,0};Circle(1)={2,1,3};"
+    spline="Point(1)={0,0,0};Point(2)={0.3,0.1,0};Point(3)={0.6,0.1,0};Point(4)={1,0,0};Spline(1)={1,2,3,4};"
+    for (factory,script,removed,left) in (("Built-in",arc,"model",[1]),("Built-in",arc,"script",Int[]),
+            ("OpenCASCADE",arc,"model",[1]),("OpenCASCADE",arc,"script",[1]),
+            ("Built-in",spline,"model",[2,3]),("Built-in",spline,"script",Int[]),
+            ("OpenCASCADE",spline,"model",[2,3]),("OpenCASCADE",spline,"script",[2,3]))
+        A.finalize();A.initialize()
+        path=tempname()*".geo"
+        write(path,"SetFactory(\"$factory\");$script"*(removed=="script" ? "Recursive Delete{Curve{1};}" : "")*"\n")
+        A.open(path);rm(path)
+        removed=="model" && A.model.remove_entities([(1,1)],true)
+        @test points()==left
+    end
+    A.finalize()
+end
