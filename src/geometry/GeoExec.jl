@@ -6238,6 +6238,8 @@ function _geo_occ_bind_volume!(m::GeoModel,tag::Int,kernel,caller)
     vid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
     Model._model_occ_bind_shape!(kernel,3,tag,vid,
         Model._ModelOCCShape(3,(kind=:solid,),shell_ids))
+    any(x->haskey(x,tag),(m.cylinders,m.cones,m.spheres)) &&
+        foreach(shell->Model._occ_store_backwards!(kernel,shell),shell_ids)
     kernel.next_shape=vid+UInt64(1)
     return vid
 end

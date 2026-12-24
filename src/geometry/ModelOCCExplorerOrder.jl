@@ -584,6 +584,17 @@ function _occ_explorer_wedge!(kernel,id)
     return nothing
 end
 
+# A face that a solid of revolution uses reversed, a bottom cap or the cut at its
+# turned end, stores its wire backwards.
+function _occ_store_backwards!(kernel,shell)
+    for (face,reversed) in kernel.shapes[shell].geometry.uses
+        reversed && length(kernel.shapes[face].children)==1 || continue
+        wire=only(kernel.shapes[face].children);shape=kernel.shapes[wire]
+        kernel.shapes[wire]=_ModelOCCShape(-1,merge(shape.geometry,(backwards=true,)),shape.children)
+    end
+    return nothing
+end
+
 # The explorer order of `BRepPrim_OneAxis`, which makes cylinders, cones,
 # spheres and tori, for the shapes in `pending`. An edge lists its end vertex
 # first, but the lines from the axis of a sector to its top rim and to the turned
@@ -615,14 +626,7 @@ function _occ_explorer_revolved!(kernel,pending,caps=nothing)
             cut>0 && sort!(edges;by=edge->findfirst(==(number(edge)),cuts[cut]))
             kernel.explorer[id]=edges
         elseif dimension==-2
-            # a face used reversed, a bottom cap or the cut at the turned end,
-            # stores its wire backwards
-            for (face,reversed) in shape.geometry.uses
-                reversed || continue
-                wire=only(kernel.shapes[face].children)
-                old=kernel.shapes[wire]
-                kernel.shapes[wire]=_ModelOCCShape(-1,merge(old.geometry,(backwards=true,)),old.children)
-            end
+            _occ_store_backwards!(kernel,id)
         end
     end
     return nothing
