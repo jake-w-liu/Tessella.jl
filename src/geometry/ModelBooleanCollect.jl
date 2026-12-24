@@ -716,12 +716,7 @@ end
 _brep_collect_volumes(m::GeoModel,op::Symbol,tags::Vector{Int},sides,caller;listing=nothing,
                       join::Bool=op===:union)=
     _brep_with_span_layouts() do
-        # Collect actual values without inferring every CAD evaluator for a
-        # generator's element type.
-        solids=NamedTuple[]
-        for t in tags
-            push!(solids,merge(_brep_extract(m,t,caller),something(listing,(;))))
-        end
+        solids=_BrepSolid[_brep_extract(m,t,caller;listing) for t in tags]
         if op===:union && join && length(tags)>=3 && isodd(length(tags))
             tube=Base.inferencebarrier(_brep_swept_tube)(solids)
             tube===nothing || return (kept=tube,touched=trues(length(tags)),merged=true,

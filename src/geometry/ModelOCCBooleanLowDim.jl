@@ -131,7 +131,7 @@ end
 # containment test of a trimmed tensor patch.
 function _ld_engine_face(sm::GeoModel,f::Int,caller)
     sg=sm.surface_geometry[f]
-    edges=NamedTuple[];emap=Dict{Int,Int}()
+    edges=_BrepEdge[];emap=Dict{Int,Int}()
     wires=Vector{Tuple{Int,Int,NamedTuple}}[]
     for l in sm.surfaces[f]
         wire=Tuple{Int,Int,NamedTuple}[]
@@ -139,7 +139,7 @@ function _ld_engine_face(sm::GeoModel,f::Int,caller)
             ctag=abs(sc);sgn=sc>0 ? 1 : -1
             eidx=get!(emap,ctag) do
                 curve,t0,t1=_brep_edge_curve(sm,ctag)
-                push!(edges,(curve=curve,t0=t0,t1=t1));length(edges)
+                push!(edges,_BrepEdge(curve,t0,t1));length(edges)
             end
             ent=_brep_occ_face_pc(sm,sg,ctag,f,caller)
             pc=(sgn<0 && ent.rev!==nothing) ? ent.rev : ent.fwd
@@ -149,7 +149,7 @@ function _ld_engine_face(sm::GeoModel,f::Int,caller)
         end
         push!(wires,wire)
     end
-    return edges,(sg=sg,stag=f,orev=1,wires=wires)
+    return edges,_BrepFace(sg,f,1,wires)
 end
 
 # Whether the foot (u,v) of `q` on a face without wires lies in the natural
@@ -776,8 +776,8 @@ function _ld_divide_face!(sm::GeoModel,f::Int,net::Vector{Int},stored::Dict{Int,
     regions,arcs,cycles=_brep_face_regions(rep,face,1,Dict{Int,Vector{Float64}}(),
         NamedTuple[],extras,tol,caller;joined)
     length(regions)<=1 && isempty(joined) && return Int[f],net
-    listed=merge(rep,(listed=Dict(f=>listing),end_first=end_first))
-    regions,orders,flip,_=_brep_face_orders(listed,face,regions,arcs,cycles,tol;joined,
+    rep.listing=(listed=Dict(f=>listing),end_first=end_first)
+    regions,orders,flip,_=_brep_face_orders(rep,face,regions,arcs,cycles,tol;joined,
         inner=true,rank=c->(1,something(findfirst(==(c),net),0)))
     faces=Int[];bounds=Set{Int}()
     for region in regions

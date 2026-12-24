@@ -80,3 +80,24 @@ end
 
 # The boxes that may hold `p`, in their order.
 _box_index_at(index::_BoxIndex,p)=get(index.cells,_box_index_place(index,p),())
+
+# Numbers places: `table(p)` is the first of `points` closer than `reach` to `p`,
+# which is added if there is none.
+struct _PlaceTable
+    points::Vector{NTuple{3,Float64}}
+    index::_PointIndex{Int}
+    reach::Float64
+end
+_PlaceTable(scale::Float64,reach::Float64)=
+    _PlaceTable(NTuple{3,Float64}[],_PointIndex{Int}(max(_point_index_cell(scale),2reach)),reach)
+function (table::_PlaceTable)(p::NTuple{3,Float64})
+    first=0
+    _point_index_near(table.index,p,table.reach) do q,i
+        d=p.-q
+        (first==0 || i<first) && sqrt(sum(abs2,d))<table.reach && (first=i)
+    end
+    first==0 || return first
+    push!(table.points,p)
+    _point_index_add!(table.index,p,length(table.points))
+    return length(table.points)
+end
