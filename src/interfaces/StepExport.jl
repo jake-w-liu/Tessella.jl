@@ -226,7 +226,7 @@ end
 
 # The shapes of the OpenCASCADE kernel. A face is written for each solid that it
 # bounds, with the side that this solid sees, as OpenCASCADE writes it.
-function _write_shapes(io,m,header,visible)
+function _write_shapes(io,m,header,visible;oriented=nothing)
     kernel=m.occ_kernel
     roots=Model._model_occ_export_roots(m,_caller;visible)
     # STEP has no place for what lies inside a solid or a face: it follows as free
@@ -242,6 +242,7 @@ function _write_shapes(io,m,header,visible)
     isempty(roots) && throw(ArgumentError("$_caller: no geometry to export"))
     emit,shape,ctx=_begin(io,header,"Tessella geometry")
     w=Model._BrepWriter(m,1)
+    oriented===nothing || merge!(w.uses,oriented)       # the wires after a repair
     point(p)=emit("CARTESIAN_POINT('',($(_xyz(p))))")
     direction(d)=emit("DIRECTION('',($(_xyz(d))))")
     frame(center,axis,X)=emit("AXIS2_PLACEMENT_3D('',#$(point(center)),#$(direction(axis)),#$(direction(X)))")
@@ -290,7 +291,10 @@ function _write_shapes(io,m,header,visible)
     end
     function face(id,reversed)
         g=kernel.shapes[id].geometry.geometry;wires=kernel.shapes[id].children
-        haskey(surfaces,id) || (Model._brep_orient_wires!(w,g,wires);surfaces[id]=surface(g))
+        if !haskey(surfaces,id)
+            oriented===nothing && Model._brep_orient_wires!(w,g,wires)
+            surfaces[id]=surface(g)
+        end
         # A loop runs counterclockwise around the side that the face shows.
         bounds=map(wires) do wire
             uses=[(e,turned!=reversed) for (e,turned) in w.uses[wire]
@@ -427,5 +431,7 @@ Whether a model has OpenCASCADE entities only, so that an XAO file holds it.
 only_shapes(m::Model.GeoModel)=!isempty(m.points) && isempty(m.discrete) &&
     all(tag->haskey(m.occ_kernel.bindings,(0,tag)) || (0,tag) in m.occ_kernel.unbound,
         keys(m.points))
+
+include("StepRepair.jl")
 
 end

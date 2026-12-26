@@ -197,4 +197,39 @@ end
     g.finalize(); rm(path)
 end
 
+# Gmsh 4.15.2 finds the same solids; the gaps change the volume by about 1e-5
+@testset "imported faces are sewn: $name" for (name, build, count, volume) in (
+        ("a cylinder", occ -> occ.addCylinder(0, 0, 0, 1, 1, 1, 0.5), [2, 3, 3, 1], pi / 4 * sqrt(3)),
+        ("a drilled box", occ -> (occ.addBox(0, 0, 0, 1, 1, 1); occ.addCylinder(0.5, 0.5, -1, 0, 0, 3, 0.2);
+            occ.cut([(3, 1)], [(3, 2)])), [10, 15, 7, 1], 1 - pi * 0.04)), gap in (0, 1e-5)
+    g = Tessella.gmsh; g.initialize(); g.option.setNumber("General.Terminal", 0); occ = g.model.occ
+    build(occ); path = tempname() * ".step"
+    for (i, face) in enumerate(occ.getEntities(2))
+        copy = occ.copy([face]); occ.translate(copy, gap * sin(i), gap * cos(3i), gap * sin(5i))
+    end
+    occ.remove([(3, 1)], true); occ.synchronize(); g.write(path); g.clear()
+    occ.importShapes(path); @test isempty(occ.getEntities(3))
+    g.clear(); g.option.setNumber("Geometry.OCCSewFaces", 1); g.option.setNumber("Geometry.OCCMakeSolids", 1)
+    g.option.setNumber("Geometry.Tolerance", gap == 0 ? 1e-8 : 1e-3)
+    @test occ.importShapes(path) == [(3, 1)]; occ.synchronize()
+    @test [length(g.model.getEntities(d)) for d in 0:3] == count
+    @test occ.getMass(3, 1) ≈ volume rtol = gap == 0 ? 1e-12 : 3e-5
+    g.model.mesh.generate(3); @test !isempty(g.model.mesh.getElements(3)[2])
+    g.finalize(); rm(path)
+end
+
+@testset "small curves and surfaces of a file are left out with $option" for option in ("OCCFixSmallEdges", "OCCFixSmallFaces")
+    g = Tessella.gmsh; g.initialize(); g.option.setNumber("General.Terminal", 0); occ = g.model.occ
+    p = [occ.addPoint(x, y, 0) for (x, y) in ((0, 0), (1, 0), (1, 1e-5), (1, 1), (0, 1))]
+    occ.extrude([(2, occ.addPlaneSurface([occ.addCurveLoop([occ.addLine(p[i], p[mod1(i + 1, 5)]) for i in 1:5])]))], 0, 0, 1)
+    occ.synchronize(); path = tempname() * ".step"; g.write(path)
+    for (tolerance, count) in ((1e-8, [10, 15, 7, 1]), (1e-3, [8, 12, 6, 1]))
+        g.clear(); g.option.setNumber("Geometry.$option", 1); g.option.setNumber("Geometry.Tolerance", tolerance)
+        occ.importShapes(path); occ.synchronize()
+        @test [length(g.model.getEntities(d)) for d in 0:3] == count
+        @test occ.getMass(3, 1) ≈ 1 rtol = 1e-5
+    end
+    g.finalize(); rm(path)
+end
+
 end

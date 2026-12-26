@@ -52,7 +52,7 @@ module gmsh
     module option
         import ..API
         """Gmsh's `gmsh.option.setNumber(name, value)`; see [`Tessella.API.option`](@ref)."""
-        setNumber(name,value)=(API.option(name,value);nothing)
+        setNumber(name,value)=(API.option(name,value isa Bool ? Int(value) : value);nothing)
         const set_number = setNumber
         """Gmsh's `gmsh.option.getNumber(name)`."""
         getNumber(name)=API.option(name)
