@@ -6226,7 +6226,8 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;join
                 pcu=ar.pc
                 if uper>0
                     umid=_brep_pc_eval(ar.pc,(ua+ub)/2)[1]
-                    band=floor(Int,(umid-ulo)/uper)
+                    # (the middle of a rim may be its leftmost point, to the rounding)
+                    band=floor(Int,(umid-ulo+tol)/uper)
                     band>0 && umid-ulo-band*uper<tol && (band-=1)
                     band==0 || (pcu=_brep_shift_pc(ar.pc,band*uper))
                 end
@@ -6241,7 +6242,7 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;join
                     pc2=pcu
                     if vper>0
                         vmid=_brep_pc_eval(pcu,(ta+tb)/2)[2]
-                        vband=floor(Int,(vmid-vlo)/vper)
+                        vband=floor(Int,(vmid-vlo+tol)/vper)
                         vband>0 && vmid-vlo-vband*vper<tol && (vband-=1)
                         vband==0 || (pc2=_brep_shift_pc_v(pcu,vband*vper))
                     end

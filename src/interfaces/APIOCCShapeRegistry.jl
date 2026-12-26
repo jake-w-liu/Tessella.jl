@@ -203,7 +203,7 @@ function _defeature_volumes(volume_tags,tags;removeVolume=true)
     return _with_model() do m
         _edit_volumes(m,volume_tags,removeVolume,"OCC.defeature") do stage,vols,mapped
             faces=Int[mapped(2,t) for t in tags]
-            [(3,Model._model_occ_defeature(stage,vt,faces)) for vt in vols]
+            [(3,t) for t in Model._model_occ_defeature(stage,vols,faces)]
         end
     end
 end

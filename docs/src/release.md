@@ -47,6 +47,9 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   converted to NURBS.
 - `model.occ.fillet` and `model.occ.chamfer` also take concave edges, circular
   rims, arcs, and edges that go on smoothly in one another.
+- `model.occ.defeature` removes faces of every kind: holes, bosses, pockets, grooves,
+  fillets and chamfers, also through an edge or on a curved face. The faces around
+  them grow or shrink until they meet again. Where they cannot, it is an error.
 - Built-in curves, surfaces and volumes can use the entities of a mesh that was
   read or made discrete.
 - After Gmsh's optimizer a volume mesh can keep flat tetrahedra. They give way to
