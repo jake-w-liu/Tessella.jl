@@ -63,11 +63,11 @@ function _gmsh_curve_spill_points!(points::_GmshCurveIntegrationPoints)
     points.path=path
     points.stream=stream
     try
-        truncate(stream,_GMSH_CURVE_INTEGRATION_CAPACITY*sizeof(_IntegrationPoint))
-        seekstart(stream)
         write(stream,reinterpret(UInt8,points.memory))
         flush(stream)
-        mapping=Mmap.mmap(stream,Vector{_IntegrationPoint},_GMSH_CURVE_INTEGRATION_CAPACITY,0;grow=false)
+        # Let the mapping extend the file. `truncate` would write the whole capacity,
+        # 2.7 GB of zeros, for each long Curve on Windows.
+        mapping=Mmap.mmap(stream,Vector{_IntegrationPoint},_GMSH_CURVE_INTEGRATION_CAPACITY,0;grow=true)
         points.mapping=mapping
         points.memory=_IntegrationPoint[]
     catch
