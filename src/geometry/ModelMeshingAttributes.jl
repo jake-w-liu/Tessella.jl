@@ -400,14 +400,14 @@ end
     set_compound!(model, dim, tags)
 
 Record a compound meshing constraint — entities `(dim, tags)` are meshed as a
-single entity, matching Gmsh's `setCompound`. `dim` must be 1 or 2 and every
-listed entity must exist.
+single entity, matching Gmsh's `setCompound`. Every listed entity must exist.
+A compound of volumes (`dim` 3) is recorded but, as in Gmsh, each is meshed alone.
 """
 function set_compound!(m::GeoModel,dim,tags)
     caller="set_compound!"
     dimension=_dimension(dim,caller)
-    dimension in (1,2) || throw(ArgumentError(
-        "$caller: only dim 1 (curves) or dim 2 (surfaces) is supported"))
+    dimension in 1:3 || throw(ArgumentError(
+        "$caller: dim must be 1 (curves), 2 (surfaces) or 3 (volumes)"))
     (tags isa AbstractVector || tags isa Tuple) || throw(ArgumentError(
         "$caller: tags must be a vector or tuple of entity tags"))
     isempty(tags) && throw(ArgumentError("$caller: tags must not be empty"))

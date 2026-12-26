@@ -279,17 +279,36 @@ end
 # Quadrangles on a torus: relocation in space folds some of them in the chart,
 # and leaves the tips of pyramids behind their base. Gmsh 4.15.2 inverts four
 # pyramids with algorithm 6 and reads invalid memory with algorithm 8.
-@testset "a torus of quadrangles, algorithm $algorithm" for (algorithm, dim) in ((6, 3), (8, 2))
+@testset "a torus of quadrangles, algorithm $algorithm" for algorithm in (6, 8)
     session() do
         A.model.occ.add_torus(0, 0, 0, 1.5, 0.5); A.model.occ.synchronize()
         for (name, value) in ("Mesh.MeshSizeMax" => 0.25, "Mesh.Algorithm" => algorithm, "Mesh.RecombineAll" => 1)
             A.option(name, value)
         end
-        A.mesh.generate(dim)
+        A.mesh.generate(3)
         quality(kind) = A.mesh.get_element_qualities(A.mesh.get_elements_by_type(kind)[1], "minSICN")
         @test length(quality(3)) > 450 && length(A.mesh.get_elements_by_type(2)[1]) < 30
         @test all(>(0), quality(3))
-        dim == 3 && @test length(quality(7)) == length(quality(3)) && all(>(0), quality(7)) && all(>(0), quality(4))
+        @test length(quality(7)) == length(quality(3)) && all(>(0), quality(7)) && all(>(0), quality(4))
+    end
+end
+
+# Quadrangles bent over a curved seam: Gmsh 4.15.2 crashes on the closed ones or writes
+# inverted pyramids (scaled Jacobians of -1.5 and worse).
+@testset "bent quadrangles of a $name, size $h" for (name, h, build) in (
+        ("ball", 0.2, occ -> occ.add_sphere(0, 0, 0, 1)), ("bend", 0.2, occ -> occ.add_torus(0, 0, 0, 1.5, 0.5; angle=2.0)),
+        ("tee", 0.27, occ -> (occ.add_cylinder(0, 0, -1, 0, 0, 2, 0.5); occ.add_cylinder(0, 0, 0, 1.5, 0, 0, 0.3); occ.fuse([(3, 1)], [(3, 2)]))))
+    session() do
+        build(A.model.occ); A.model.occ.synchronize(); body, = A.model.get_entities(3)
+        A.option("Mesh.MeshSizeMax", h); A.option("Mesh.Algorithm", 8); A.option("Mesh.RecombineAll", 1); A.mesh.generate(3)
+        types, tags, _ = A.mesh.get_elements(3)
+        quads = length(A.mesh.get_elements_by_type(3)[1])
+        @test sort(Int.(types)) == [4, 7] && quads > 100 && length(tags[findfirst(==(7), types)]) == quads
+        @test all(cells -> minimum(A.mesh.get_element_qualities(cells, "minSJ")) > 0, tags)
+        # no corner stands off the plane of its quadrangle
+        @test minimum(A.mesh.get_element_qualities(A.mesh.get_elements_by_type(3)[1], "minSICN")) > 0.15
+        volume = sum(sum(A.mesh.get_element_qualities(cells, "volume")) for cells in tags)
+        @test volume ≈ A.model.occ.get_mass(body...) rtol = 0.1
     end
 end
 

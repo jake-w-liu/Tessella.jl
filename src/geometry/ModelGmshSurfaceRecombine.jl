@@ -72,6 +72,19 @@ function _native_recombine_eta(s,q::NTuple{4,Int32})
     end
     return sign*(1.0-deviation*(1.0/90.0))
 end
+# Whether a corner of the quadrangle stands more than 60 degrees off its plane. The three
+# points of such a corner lie on a curved edge or seam, and their plane cuts through the
+# face: no pyramid fits on the quadrangle, and its angles, which are all that Gmsh looks
+# at, do not tell.
+function _native_recombine_folded_corner(s,q::NTuple{4,Int32})
+    p=ntuple(i->_native_recombine_point(s,q[i]),4)
+    normal=_native_recombine_unit(Mesh2D._gmsh_cross3(Mesh2D._gmsh_sub3(p[3],p[1]),Mesh2D._gmsh_sub3(p[4],p[2])))
+    return any(1:4) do i
+        corner=_native_recombine_unit(Mesh2D._gmsh_cross3(Mesh2D._gmsh_sub3(p[mod1(i+1,4)],p[i]),
+            Mesh2D._gmsh_sub3(p[mod1(i-1,4)],p[i])))
+        Mesh2D._gmsh_dot3(corner,normal)<0.5
+    end
+end
 function _native_recombine_gamma(s,t::NTuple{3,Int32})
     a,b,c=ntuple(i->_native_recombine_point(s,t[i]),3)
     va=_native_recombine_unit(Mesh2D._gmsh_sub3(c,b))
@@ -919,7 +932,8 @@ function _native_recombine_process!(state,m,tag,protected;
     whole() || return false
     if minimum_quality>0
         _native_recombine_split_if!(state;admissible) do q
-            _native_recombine_eta(state,q)<minimum_quality+1e-12
+            _native_recombine_eta(state,q)<minimum_quality+1e-12 ||
+                settings.recombine_algo in (0,1) && _native_recombine_folded_corner(state,q)
         end
     end
     relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded)

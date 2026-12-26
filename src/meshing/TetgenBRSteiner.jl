@@ -13,12 +13,10 @@ const LOC_OUTSIDE=1;const LOC_INTET=2;const LOC_ONFACE=3;const LOC_ONEDGE=4;cons
 
 # locate(): walk from `t` to the tetrahedron, face, edge or vertex that holds `p`.
 function locate!(m,p,t)
-    if ishulltet(m,t)
-        t=fsym(m,Tri(t.tet,3))
-    end
-    start=findfirst(v->(f=Tri(t.tet,v);orient3d(m,org(m,f),dest(m,f),apex(m,f),p)<0),0:3)
+    first=ishulltet(m,t) ? fsym(m,Tri(t.tet,3)) : t
+    start=findfirst(v->(f=Tri(first.tet,v);orient3d(m,org(m,f),dest(m,f),apex(m,f),p)<0),0:3)
     start===nothing && throw(Unsupported("locate: a flat tetrahedron"))
-    t=Tri(t.tet,start-1)
+    t=Tri(first.tet,start-1)
     for _ in 1:1_000_000
         o=org(m,t);d=dest(m,t);a=apex(m,t);top=oppo(m,t)
         top==p && return LOC_ONVERTEX,eprev(esym(t))

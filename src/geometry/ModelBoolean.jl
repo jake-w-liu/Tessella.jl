@@ -1455,11 +1455,11 @@ function _brep_fit_conic_pc(sg,partner,curve)
     # Invert the ellipse in the cylinder's frame. At an offset of 100,
     # rounding a 3 μm point in world coordinates displaces the angle by
     # several times the parameter tolerance, adding a spurious seam arc.
-    chart,conic=sg,curve
-    if sg.occ===:cylinder && curve.kind===:ellipse
+    chart,conic=if sg.occ===:cylinder && curve.kind===:ellipse
         c0=_b3(curve.c,sg.center)
-        chart=merge(sg,(center=(0.,0.,0.),))
-        conic=merge(curve,(c=c0,g=merge(curve.g,(center=c0,))))
+        merge(sg,(center=(0.,0.,0.),)),merge(curve,(c=c0,g=merge(curve.g,(center=c0,))))
+    else
+        sg,curve
     end
     # exact chart point (on the branch nearest `ref`) and chart velocity
     function node(θ,ref)
@@ -2697,8 +2697,8 @@ function _brep_ring_from(verts,refine,h,uper,vper,span,jump)
     n=length(verts)-1
     x=map(h,verts)
     k=findfirst(span) do i
-        a,b=x[mod1(i,n)],x[mod1(i+1,n)]
-        a==0 || a*b<0 && abs(a)+abs(b)<jump
+        here,next=x[mod1(i,n)],x[mod1(i+1,n)]
+        here==0 || here*next<0 && abs(here)+abs(next)<jump
     end
     k===nothing && return nothing
     i=mod1(span[k],n)
@@ -3011,12 +3011,10 @@ end
 
 # Whether a curve runs along the rims all the way, as near as the tracer comes
 # (operands are about one unit large here).
-function _brep_along_rims(curve,rims,lo=nothing,hi=nothing)
+function _brep_along_rims(curve,rims,first=nothing,last=nothing)
     isempty(rims) && return false
-    if lo===nothing
-        curve.kind===:bspline || return false
-        lo,hi=_model_occ_curve_bounds(curve.curve)
-    end
+    first===nothing && curve.kind!==:bspline && return false
+    lo,hi=first===nothing ? _model_occ_curve_bounds(curve.curve) : (first,last)
     return all(k->(P=_brep_curve_eval(curve,lo+(hi-lo)*k/8);
         any(rim->_brep_curve_distance(rim.curve,P,rim.range...)<=1e-5,rims)),0:8)
 end
@@ -8603,9 +8601,9 @@ function _brep_point_inside_face(S,f,P,tol)
             return false
     end
     _brep_on_surface(sg,P,tol) || return false
-    uv=_brep_surface_uv(sg,P)
-    _brep_uv_singular(sg,uv,1e-9) && return false
-    uv=_brep_wrap_uv(uv,S.edges,f);inset=1.0e-6
+    place=_brep_surface_uv(sg,P)
+    _brep_uv_singular(sg,place,1e-9) && return false
+    uv=_brep_wrap_uv(place,S.edges,f);inset=1.0e-6
     return all(((0.0,0.0),(inset,0.0),(-inset,0.0),(0.0,inset),(0.0,-inset))) do d
         _brep_uv_in_face(S.edges,f,(uv[1]+d[1],uv[2]+d[2]),tol)
     end

@@ -387,7 +387,7 @@ function _parallel_volume_prepare_workers(m::GeoModel, volume_tags, input, calle
     compound_members=Set{Int}()
     for pair in m.meshing.compounds
         pair.first==3 || continue
-        append!(compound_members,pair.second)
+        union!(compound_members,pair.second)
     end
     prepared=Vector{Any}(nothing,length(volume_tags))
     unit_draws=Vector{Union{Nothing,UInt32}}(nothing,length(volume_tags))

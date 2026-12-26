@@ -142,6 +142,13 @@ end
         ["Error   : '$(joinpath(dir,"inner.geo"))', line 3: Unknown variable 'undef_inner'"]
 end
 
+@testset "syntax errors in lists of strings and structures" begin
+    for (text,sign) in (("s() = Str[\"a\", \"b\";",";"),("s() = Str[\"a\", \"b\"] x;","x"),("Struct S [ a {1,2} x ];","x"))
+        _,(result,err)=_execute_captured(text*"\n")
+        @test result===nothing && any(contains("syntax error ($sign)"),_err_lines(err))
+    end
+end
+
 @testset "syntax errors, warnings and Msg channels" begin
     # `yyerror` diagnostics carry the same prefix as `yymsg(0)`.
     path,(result,err)=_execute_captured(

@@ -30,8 +30,10 @@ struct _ModelNativeHybridPyramidProduction
     quad_uids::Vector{UInt64}
 end
 
+# `tips` are the places of the apexes that do not start in the middle of their Quad.
 function _model_native_hybrid_quad_plan(source_uids,source_coordinates,quads,
-                                      node_clock::UInt64,caller;normal_factor::Float64=0.0)
+                                      node_clock::UInt64,caller;normal_factor::Float64=0.0,
+                                      tips=Dict{Int,NTuple{3,Float64}}())
     isfinite(normal_factor) && normal_factor>=0.0 || throw(ArgumentError(
         "$caller: hybrid Quad normal-apex factor must be finite and nonnegative"))
     size(source_coordinates,1)==3 && size(source_coordinates,2)==length(source_uids) &&
@@ -84,6 +86,7 @@ function _model_native_hybrid_quad_plan(source_uids,source_coordinates,quads,
             offset=normal_factor*diameter
             point=ntuple(axis->point[axis]+offset*normal[axis],3)
         end
+        point=get(tips,ordinal,point)
         all(isfinite,point) || throw(ArgumentError("$caller: hybrid Quad centroid is not finite"))
         coordinates[:,apex].=point;push!(tags,apex_uid)
         for side in 1:4

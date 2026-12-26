@@ -40,6 +40,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - Extruded and revolved OpenCASCADE faces report the parameters, boxes and
   types of OpenCASCADE. Skew lines and tilted circles can be revolved.
 - Boolean operations return tags and image maps in Gmsh's order.
+- The pyramids on recombined curved faces are never inverted. A quadrangle with a
+  corner that stands off its plane, which has no valid pyramid, becomes two triangles.
 - Ruled faces can be recombined to quadrangles only, and so can the
   triangles at the poles of spheres and cones.
 - The faces of a classified STL file have curvature, which sizes their mesh

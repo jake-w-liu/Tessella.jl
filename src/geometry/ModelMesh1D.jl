@@ -573,8 +573,8 @@ function _model_curve_curvature_metric(m::GeoModel,curve::Int,u::Float64,base::F
     speed>0 || return isotropic_metric(base)
     along=(d[1]/speed,d[2]/speed,d[3]/speed)
     axis=argmin(abs.(along))
-    across=_b3cross(along,ntuple(i->i==axis ? 1.0 : 0.0,3))
-    norm=hypot(across...);across=ntuple(i->across[i]/norm,3)
+    normal=_b3cross(along,ntuple(i->i==axis ? 1.0 : 0.0,3))
+    norm=hypot(normal...);across=ntuple(i->normal[i]/norm,3)
     frame=(along,across,_b3cross(along,across))
     curvature=abs(_model_curve_own_curvature(m,curve,u,native_producer,native_geometry))
     own=curvature*max(options.from_curvature,1.0)/2π

@@ -95,6 +95,11 @@ cells(G, dim, tag) = sum(length, G.model.mesh.getElements(dim, tag)[2]; init = 0
         @test nodes(G) == 134
     end
 
+    # Gmsh meshes the Volumes of a compound one by one.
+    boxes = "SetFactory(\"OpenCASCADE\"); Box(1)={0,0,0,1,1,1}; Box(2)={1,0,0,1,1,1}; Coherence; Mesh.MeshSizeMax=0.5;"
+    counts = [meshed(nodes, boxes * text, 3) for text in ("", " General.NumThreads=2; Compound Volume{1,2};")]
+    @test counts[1] == counts[2]
+
     # The volume sees the cells of the compound, not the Curve inside it. The last bit of
     # the radius moves the counts by 4 percent (241 to 250, 390 to 403).
     for (classify, count) in ((1, 249), (0, 399))

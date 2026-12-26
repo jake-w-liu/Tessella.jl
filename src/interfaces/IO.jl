@@ -5495,10 +5495,10 @@ function _geo_struct_option!(context::_GeoNumericContext,src::AbstractString,
         # `tSTRING Str_BracedRecursiveListOfStringExprVar` — `Key Str[{..}]`.
         open_at=lastindex(strm.match)
         close=_geo_matching_delim(rest,open_at)
-        close==0 && _geo_syntax_abort(rest[open_at],
+        close==0 && _geo_syntax_abort(";",
             "$caller: unbalanced Str[...] in a Struct option")
         String(strip(rest[nextind(rest,close):end]))=="" ||
-            _geo_syntax_abort(rest[nextind(rest,close)],
+            _geo_syntax_abort(first(lstrip(rest[nextind(rest,close):end]),1),
                 "$caller: unexpected text after $key Str[...]")
         inner=String(strip(rest[nextind(rest,open_at):prevind(rest,close)]))
         if startswith(inner,"{") &&
@@ -5526,7 +5526,7 @@ function _geo_struct_option!(context::_GeoNumericContext,src::AbstractString,
     end
     if startswith(rest,"{")
         close=_geo_matching_delim(rest,firstindex(rest))
-        close==0 && _geo_syntax_abort('{',
+        close==0 && _geo_syntax_abort("{",
             "$caller: unbalanced braces in a Struct option")
         inner=String(rest[nextind(rest,firstindex(rest)):prevind(rest,close)])
         after=String(strip(rest[nextind(rest,close):end]))
@@ -5534,7 +5534,7 @@ function _geo_struct_option!(context::_GeoNumericContext,src::AbstractString,
             # `FExpr_Multi tAFFECT String__Index '(' ')'` — pair the listed
             # values with a string list variable elementwise.
             em=match(r"^=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*$",after)
-            em===nothing && _geo_syntax_abort(first(after),
+            em===nothing && _geo_syntax_abort(string(first(after)),
                 "$caller: unexpected text after $key {...}")
             var=String(em.captures[1])
             vals=_geo_numeric_list_values("{$inner}",context,caller;
@@ -5569,7 +5569,7 @@ function _geo_struct_option!(context::_GeoNumericContext,src::AbstractString,
         if is_enum
             for item in items
                 em=match(r"^(.*?)\s*=\s*(.*?)\s*$",item)
-                em===nothing && _geo_syntax_abort('{',
+                em===nothing && _geo_syntax_abort("{",
                     "$caller: malformed enumeration item $(repr(item))")
                 push!(get!(fopt,key,Float64[]),_geo_eval_numeric(
                     em.captures[1],context,"$caller enumeration value"))
@@ -7872,10 +7872,10 @@ function _geo_exec_assignment!(context::_GeoNumericContext,
             if (sm=match(r"^Str\s*[\(\[]",rhs))!==nothing
                 open_at=lastindex(sm.match)
                 close=_geo_matching_delim(rhs,open_at)
-                close==0 && _geo_syntax_abort(rhs[open_at],
+                close==0 && _geo_syntax_abort(";",
                     "$caller: unbalanced Str[...] in string-list assignment")
                 String(strip(rhs[nextind(rhs,close):end]))=="" ||
-                    _geo_syntax_abort(rhs[nextind(rhs,close)],
+                    _geo_syntax_abort(first(lstrip(rhs[nextind(rhs,close):end]),1),
                         "$caller: unexpected text after Str[...]")
                 inner=String(strip(rhs[nextind(rhs,open_at):prevind(rhs,close)]))
                 if startswith(inner,"{") &&

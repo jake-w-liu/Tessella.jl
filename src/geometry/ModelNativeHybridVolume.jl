@@ -191,7 +191,8 @@ end
 
 function _model_native_hybrid_volume_production(m,tag,constructor,options,births,caller;
                                                 size_field=nothing,periodic_surface_pairs=nothing,
-                                                optimize_pyramids::Float64=0.0)
+                                                optimize_pyramids::Float64=0.0,
+                                                tips=Dict{Int,NTuple{3,Float64}}())
     _model_native_hybrid_volume_scope(m,tag,constructor,caller)
     isfinite(optimize_pyramids) || throw(ArgumentError(
         "$caller: native hybrid Pyramid optimization value must be finite"))
@@ -209,7 +210,7 @@ function _model_native_hybrid_volume_production(m,tag,constructor,options,births
     work=_ModelNativeVolumeBirths(node_clock,element_clock)
     plan=_model_native_hybrid_quad_plan(constructor.node_uids,constructor.coordinates,
         constructor.quads,node_clock,caller;
-        normal_factor=optimize_pyramids<0.0 ? -optimize_pyramids : 0.0)
+        normal_factor=optimize_pyramids<0.0 ? -optimize_pyramids : 0.0,tips)
     optimize_pyramids<0.0 && _model_native_hybrid_normal_apex_certificate(plan,constructor,caller)
     work.source=Mesh(plan.source_coordinates);work.node_tags=copy(plan.node_uids)
     work.node_high_water=plan.node_high_water
@@ -254,6 +255,14 @@ function _model_native_hybrid_volume_production(m,tag,constructor,options,births
         (optimize_pyramids==1.0 ? ModelNativeHybridWinslow : ModelNativeHybridRelocate).relocate(
             plan,smoothed.mesh,caller;birth_order=constructor.pyramid_order,
             node_uids=insertion.node_numbers)
+    if optimize_pyramids==0.0
+        # A volume where some pyramids have no valid place is filled again, with their
+        # tips inside from the start.
+        starts=ModelNativeHybridRelocate.starts_inside(plan,relocated)
+        filter!(start->!haskey(tips,first(start)),starts)
+        isempty(starts) || return _model_native_hybrid_volume_production(m,tag,constructor,options,
+            births,caller;size_field,periodic_surface_pairs,optimize_pyramids,tips=merge(tips,starts))
+    end
     pyramids=_model_native_hybrid_pyramid_production(plan,relocated.coords,
         insertion.element_high_water,caller;birth_order=constructor.pyramid_order)
     work.cell_source=relocated;work.element_tags=insertion.element_numbers

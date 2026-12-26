@@ -1,6 +1,7 @@
 # Native old Pyramid relocation uses v2t_cont's immutable-UID comparator.
 # Pointer order only serves membership queries in this operation.
 module ModelNativeHybridRelocate
+using LinearAlgebra: det
 const M=parentmodule(@__MODULE__)
 point(coords,row)=ntuple(axis->coords[axis,row],3)
 sub(a,b)=ntuple(axis->a[axis]-b[axis],3)
@@ -228,6 +229,52 @@ function raise_tips!(coords,plan,adjacency,order)
         settled && break
     end
     return coords
+end
+
+# Where the tips have to start whose pyramids are not valid in the end. A tip starts in
+# the middle of its quadrangle, and the tetrahedra around it can leave no valid place for
+# it when the quadrangle is bent. The pyramid is valid from the start at the place next to
+# the middle that lies inside the four triangles of its base by a tenth of its size.
+function starts_inside(plan,mesh)
+    apexes=Dict(birth.apex_row=>ordinal for (ordinal,birth) in enumerate(plan.births))
+    incident=[Tuple[] for _ in plan.births]
+    for cell in eachcol(mesh.tets), row in cell
+        ordinal=get(apexes,row,0)
+        ordinal==0 || push!(incident[ordinal],Tuple(cell))
+    end
+    starts=Dict{Int,NTuple{3,Float64}}()
+    for (ordinal,birth) in enumerate(plan.births)
+        planes=tip_planes(mesh.coords,birth.apex_row,birth.base_rows,volume_side(birth,incident[ordinal]),())
+        here=point(mesh.coords,birth.apex_row)
+        all(((n,d),)->dot(n,here)>d,planes) && continue
+        corners=map(row->point(mesh.coords,row),birth.base_rows)
+        middle=ntuple(k->sum(p[k] for p in corners)/4,3)
+        area=M._gopt_area(corners[1],corners[2],corners[3])+M._gopt_area(corners[1],corners[3],corners[4])
+        depth=0.1sqrt(area)
+        place=nearest_place([(n,d+depth) for (n,d) in planes],middle)
+        place===nothing || (starts[ordinal]=place)             # folded: there is no valid place
+    end
+    return starts
+end
+
+# The point nearest to `from` on the inner side of all `planes`, `nothing` if there is none.
+# It lies on up to three of the planes, each of which pushes it inwards.
+function nearest_place(planes,from)
+    m=length(planes);best=nothing;least=Inf
+    inside(p)=all(((n,d),)->dot(n,p)>=d-1e-9*max(1.0,abs(d)),planes)
+    inside(from) && return from
+    for on in Iterators.filter(on->1<=count(!iszero,on)<=3,Iterators.product(ntuple(_->0:1,m)...))
+        held=findall(!iszero,collect(on))
+        N=[planes[i][1][k] for k in 1:3, i in held]
+        gram=N'N
+        abs(det(gram))>1e-12 || continue
+        push_in=gram\[planes[i][2]-dot(planes[i][1],from) for i in held]
+        all(>=(0),push_in) || continue
+        step=N*push_in;p=(from[1]+step[1],from[2]+step[2],from[3]+step[3])
+        distance=sum(abs2,step)
+        distance<least && inside(p) && (best=p;least=distance)
+    end
+    return best
 end
 
 # 1.0 when the volume lies on the side of the normal of the pyramid's base, else -1.0:

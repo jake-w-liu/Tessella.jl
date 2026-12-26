@@ -586,6 +586,14 @@ function _gopt_swap_edge!(state,new_cells,start,edge,scratch::_GoptSwapScratch=_
                     tiling || break
                 end
             end
+            # Beside a flat cell the new one can be that cell once more.
+            tiling && any(triangulation) do triangle
+                slots=triangles[triangle];corners=(ring[slots[1]],ring[slots[2]],ring[slots[3]])
+                any(outside) do index
+                    vertices=state.cells[index].vertices
+                    all(in(vertices),corners) && (first in vertices || last in vertices)
+                end
+            end && (tiling=false)
             tiling || (quality=-1.0)
         end
         if quality!=-1.0 &&

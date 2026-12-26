@@ -59,8 +59,9 @@ struct _BoxIndex
 end
 
 function _BoxIndex(boxes,reach::Float64)
-    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
-    for (a,b) in boxes;lo=min.(lo,a.-reach);hi=max.(hi,b.+reach);end
+    low=(Inf,Inf,Inf);high=(-Inf,-Inf,-Inf)
+    for (a,b) in boxes;low=min.(low,a.-reach);high=max.(high,b.+reach);end
+    lo,hi=low,high
     n=clamp(ceil(Int,cbrt(length(boxes))),1,64)
     count=ntuple(k->isfinite(hi[k]-lo[k]) && hi[k]>lo[k] ? n : 1,Val(3))
     width=ntuple(k->count[k]==1 ? Inf : (hi[k]-lo[k])/n,Val(3))
