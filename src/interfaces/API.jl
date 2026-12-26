@@ -11476,7 +11476,7 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false,root::Int=BACKGR
         specs[tag]=GeoFieldSpec(tag,field.kind,Dict(field.options),
                                 copy(field.order))
     end
-    params=GeoParams(OPTIONS["Mesh.MeshSizeMin"],OPTIONS["Mesh.MeshSizeMax"],
+    params=GeoParams(_mesh_size_min(),OPTIONS["Mesh.MeshSizeMax"],
                      OPTIONS["Mesh.MeshSizeFactor"],0,
                      Dict{Tuple{Int,Int},String}(),specs,
                      root,copy(BOUNDARY_LAYER_FIELDS[]))
@@ -11547,7 +11547,7 @@ function _session_mesh1d_options(m::GeoModel,caller::AbstractString)
     tolerance=OPTIONS["Geometry.Tolerance"]
     return Model._ModelMesh1DOptions(
         NATIVE_CONTEXT_LC[],
-        OPTIONS["Mesh.MeshSizeMin"],OPTIONS["Mesh.MeshSizeMax"],
+        _mesh_size_min(),OPTIONS["Mesh.MeshSizeMax"],
         OPTIONS["Mesh.MeshSizeFactor"],
         !iszero(OPTIONS["Mesh.MeshSizeFromPoints"]),
         OPTIONS["Mesh.MeshSizeFromCurvature"],

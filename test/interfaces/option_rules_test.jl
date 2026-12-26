@@ -39,6 +39,24 @@ function messages(f)
     end
 end
 
+# Where the largest size is below the smallest one, the largest wins. The lines, triangles and
+# tetrahedra of a box at 0.2 are Gmsh's, whichever size a program sets first.
+@testset "MeshSizeMin above MeshSizeMax" begin
+    counts() = [length(only(API.mesh.get_elements(d)[2])) for d in 1:3]
+    for sizes in (("Min"=>0.5,"Max"=>0.2),("Max"=>0.2,"Min"=>0.5))
+        session() do
+            API.model.occ.add_box(0,0,0,1,1,1);API.model.occ.synchronize()
+            foreach(((name,value),)->API.option("Mesh.MeshSize$name",value),sizes)
+            API.mesh.generate(3)
+            @test counts()==[60,396,734]
+        end
+    end
+    field = """SetFactory("OpenCASCADE");
+        Mesh.MeshSizeMin=0.5; Mesh.MeshSizeMax=0.2; Box(1)={0,0,0,1,1,1};
+        Field[1]=MathEval; Field[1].F="0.3"; Background Field=1; Mesh 3;"""
+    session(()->script(path->(API.open(path);@test counts()==[60,396,734]),field))
+end
+
 @testset "all names are known, others are refused" begin
     session() do
         for (kind,table) in ((API.option,Tables._GEO_NUMBER_OPTION_TABLE),
