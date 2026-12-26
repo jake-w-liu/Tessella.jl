@@ -2002,11 +2002,12 @@ Base.@kwdef mutable struct ModelRules
     exact_extrusion::Bool=true          # Geometry.ExactExtrusion
     control_point_sizes::Bool=false     # Mesh.MeshSizeFromParametricPoints
     quasi_transfinite::Bool=false       # Mesh.QuasiTransfinite
+    import_labels::Bool=true            # Geometry.OCCImportLabels
 end
 Base.:(==)(a::ModelRules,b::ModelRules)=all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelRules))
 const _MODEL_RULES=Dict("General.ExpertMode"=>:long_arcs,"Geometry.OldCircle"=>:old_circle,
     "Geometry.ExactExtrusion"=>:exact_extrusion,"Mesh.MeshSizeFromParametricPoints"=>:control_point_sizes,
-    "Mesh.QuasiTransfinite"=>:quasi_transfinite)
+    "Mesh.QuasiTransfinite"=>:quasi_transfinite,"Geometry.OCCImportLabels"=>:import_labels)
 # Take the value of an option, if it is one of these.
 function _set_model_rule!(rules::ModelRules,name,value)
     haskey(_MODEL_RULES,name) && setfield!(rules,_MODEL_RULES[name],!iszero(value))
