@@ -110,6 +110,108 @@ function _elastic_components(domain)
             for (_,byblock) in sort!(collect(groups);by=first)]
 end
 
+# The Jacobian's columns as an orthonormal basis times an upper triangle, by Gram-Schmidt
+# with a second projection. Forming J'J instead would square the aspect ratio.
+@inline function _elastic_frame(columns::NTuple{D,NTuple{3,Float64}}) where D
+    dot3(a,b) = a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
+    zero3 = (0.0,0.0,0.0)
+    q1 = q2 = q3 = zero3
+    r12 = r13 = r23 = 0.0
+    r11 = hypot(columns[1]...)
+    q1 = columns[1]./r11
+    v = columns[2]
+    for _ in 1:2
+        c = dot3(q1,v); r12 += c; v = v.-c.*q1
+    end
+    r22 = hypot(v...)
+    q2 = v./r22
+    r33 = 1.0
+    if D == 3
+        v = columns[3]
+        for _ in 1:2
+            c = dot3(q1,v); r13 += c; v = v.-c.*q1
+            c = dot3(q2,v); r23 += c; v = v.-c.*q2
+        end
+        r33 = hypot(v...)
+        q3 = v./r33
+    end
+    return (q1,q2,q3),(r11,r22,r33),(r12,r13,r23)
+end
+
+# Add the stiffness of `cells` on the `normalized` reference positions to the triplets of
+# the unknown nodes (`indices`); known displacements go to the right-hand side.
+function _elastic_assemble!(rows::Vector{Int},columns::Vector{Int},values::Vector{Float64},
+        rhs::Vector{Float64},cells::Matrix{Int32},normalized::Matrix{Float64},
+        displacement::Matrix{Float64},indices::Dict{Int,Int},gradients::Array{Float64,3},
+        weights::Vector{Float64},::Val{D},mu::Float64,lambda::Float64) where D
+    nn = size(cells,1)
+    products = zeros(3nn,3nn)      # integral of the products of the gradients' components
+    slope = zeros(3nn)
+    unknown = zeros(Int,nn)
+    entries = 9*nn*nn*size(cells,2)
+    sizehint!(rows,length(rows)+entries);sizehint!(columns,length(columns)+entries)
+    sizehint!(values,length(values)+entries)
+    @inbounds for t in axes(cells,2)
+        fill!(products,0.0)
+        for i in 1:nn;unknown[i] = get(indices,Int(cells[i,t]),0);end
+        for q in eachindex(weights)
+            jacobian = ntuple(Val(D)) do axis
+                x = y = z = 0.0
+                for i in 1:nn
+                    v = cells[i,t]; g = gradients[axis,i,q]
+                    x += normalized[1,v]*g; y += normalized[2,v]*g; z += normalized[3,v]*g
+                end
+                (x,y,z)
+            end
+            (q1,q2,q3),(r11,r22,r33),(r12,r13,r23) = _elastic_frame(jacobian)
+            all(v -> isfinite(v) && v > 0,(r11,r22,r33)) ||
+                throw(ArgumentError("degenerate elastic reference element"))
+            # Weight the gradients before division: multiplying the determinant by
+            # squared unweighted gradients can underflow or overflow separately.
+            root = sqrt(r11)*sqrt(r22)*sqrt(r33)
+            isfinite(root) && root > 0 ||
+                throw(ArgumentError("unrepresentable elastic reference measure"))
+            for i in 1:nn
+                y1 = gradients[1,i,q]*root/r11
+                y2 = (gradients[2,i,q]*root-r12*y1)/r22
+                y3 = D == 3 ? (gradients[3,i,q]*root-r13*y1-r23*y2)/r33 : 0.0
+                for a in 1:3
+                    slope[3(i-1)+a] = q1[a]*y1+q2[a]*y2+q3[a]*y3
+                end
+            end
+            weight = weights[q]
+            for column in 1:3nn
+                factor = weight*slope[column]
+                @simd for row in 1:column
+                    products[row,column] += slope[row]*factor
+                end
+            end
+        end
+        for j in 1:nn, i in 1:j
+            ii = unknown[i]; jj = unknown[j]
+            ii == 0 && jj == 0 && continue
+            value(a,b) = (r = 3(i-1)+a; c = 3(j-1)+b; products[min(r,c),max(r,c)])
+            trace = value(1,1)+value(2,2)+value(3,3)
+            for b in 1:3, a in 1:3
+                entry = (a == b ? mu*trace : 0.0)+mu*value(b,a)+lambda*value(a,b)
+                iszero(entry) && continue
+                # Both halves of the symmetric matrix take the same rounded value.
+                if ii != 0 && jj != 0
+                    push!(rows,3(ii-1)+a);push!(columns,3(jj-1)+b);push!(values,entry)
+                    if i != j
+                        push!(rows,3(jj-1)+b);push!(columns,3(ii-1)+a);push!(values,entry)
+                    end
+                elseif ii != 0
+                    rhs[3(ii-1)+a] -= entry*displacement[b,cells[j,t]]
+                else
+                    rhs[3(jj-1)+b] -= entry*displacement[a,cells[i,t]]
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 function elastic_p2!(coords, allblocks; poisson::Real=0.33,
         ownership=nothing, project=nothing, itermax::Int=100,
         passes::Int=25)
@@ -176,66 +278,11 @@ function elastic_p2!(coords, allblocks; poisson::Real=0.33,
             ndofs = 3length(unknown)
             rows=Int[]; columns=Int[]; values=Float64[]; rhs=zeros(ndofs)
             for (msh,cells) in domain
-                nn = size(cells,1)
                 points,weights = mesh_integration_points(msh,"Gauss6")
                 _,flat,_ = mesh_basis_functions(msh,points,"GradLagrange")
-                gradients = reshape(flat,3,nn,:)
-                localmatrix=zeros(3nn,3nn)
-                for t in axes(cells,2)
-                    fill!(localmatrix,0.0)
-                    conn = cells[:,t]
-                    for q in eachindex(weights)
-                        g = gradients[1:dimension,:,q]
-                        jac = normalized[:,conn]*transpose(g)
-                        factorization = qr(jac)
-                        triangular = Matrix(factorization.R)
-                        diagonal = [abs(triangular[d,d]) for d in 1:dimension]
-                        all(v -> isfinite(v) && v > 0,diagonal) ||
-                            throw(ArgumentError("degenerate elastic reference element"))
-                        # Weight the gradients before division. Forming J'J squares
-                        # the aspect ratio, while multiplying detJ by squared
-                        # unweighted gradients can underflow/overflow separately.
-                        root_measure = prod(sqrt,diagonal)
-                        isfinite(root_measure) && root_measure > 0 ||
-                            throw(ArgumentError("unrepresentable elastic reference measure"))
-                        orthogonal = Matrix(factorization.Q)[:,1:dimension]
-                        world = orthogonal*(transpose(triangular)\(g.*root_measure))
-                        weight = weights[q]
-                        for i in 1:nn, j in 1:nn
-                            gg=dot(Base.view(world,:,i),Base.view(world,:,j))
-                            for a in 1:3, b in 1:3
-                                localmatrix[3(i-1)+a,3(j-1)+b] += weight*(
-                                    (a == b ? mu*gg : 0.0) +
-                                    mu*world[b,i]*world[a,j] +
-                                    lambda*world[a,i]*world[b,j])
-                            end
-                        end
-                    end
-                    # Use one rounded coefficient for each symmetric pair; independent
-                    # evaluation of cancelling Lamé terms can differ near zero.
-                    for a in axes(localmatrix,1), b in a+1:size(localmatrix,2)
-                        value = _midpoint_coordinate(localmatrix[a,b],localmatrix[b,a])
-                        localmatrix[a,b] = value
-                        localmatrix[b,a] = value
-                    end
-                    for i in 1:nn
-                        ii=get(indices,Int(conn[i]),0)
-                        ii == 0 && continue
-                        for j in 1:nn
-                            jj=get(indices,Int(conn[j]),0)
-                            for a in 1:3, b in 1:3
-                                entry=localmatrix[3(i-1)+a,3(j-1)+b]
-                                iszero(entry) && continue
-                                row=3(ii-1)+a
-                                if jj == 0
-                                    rhs[row] -= entry*displacement[b,conn[j]]
-                                else
-                                    push!(rows,row);push!(columns,3(jj-1)+b);push!(values,entry)
-                                end
-                            end
-                        end
-                    end
-                end
+                _elastic_assemble!(rows,columns,values,rhs,convert(Matrix{Int32},cells),normalized,displacement,
+                    indices,reshape(Vector{Float64}(flat),3,size(cells,1),:),
+                    Vector{Float64}(weights),Val(dimension),mu,lambda)
             end
             solution = _fem_solve_spd(ndofs,rows,columns,values,rhs)
             for (i,v) in enumerate(unknown), d in 1:3

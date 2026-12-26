@@ -3,6 +3,24 @@ module FEMLinearSolvers
 
 using LinearAlgebra: norm, dot
 
+# The positions `candidates` ordered by `keys`, which lie in 1:n; equal keys keep their order.
+function _fem_counting_order(keys::Vector{Int}, candidates, n::Int)
+    start = zeros(Int,n+1)
+    for k in candidates
+        start[keys[k]+1] += 1
+    end
+    start[1] = 1
+    for i in 2:n+1
+        start[i] += start[i-1]
+    end
+    order = Vector{Int}(undef,length(candidates))
+    for k in candidates
+        order[start[keys[k]]] = k
+        start[keys[k]] += 1
+    end
+    return order
+end
+
 # Assemble duplicate COO entries deterministically, then equilibrate symmetrically.
 # Dirichlet unknowns must already have been eliminated by the caller.
 function _fem_solve_spd(n::Int, rows::Vector{Int}, columns::Vector{Int},
@@ -15,40 +33,54 @@ function _fem_solve_spd(n::Int, rows::Vector{Int}, columns::Vector{Int},
     isfinite(rtol) && 0 < rtol < 1 || throw(ArgumentError("invalid FEM tolerance"))
     maxiter >= 0 || throw(ArgumentError("negative FEM iteration limit"))
     all(isfinite, rhs) || throw(ArgumentError("nonfinite FEM right-hand side"))
-    entries = Dict{Tuple{Int,Int},Float64}()
     for k in eachindex(values)
-        i, j, v = rows[k], columns[k], values[k]
-        1 <= i <= n && 1 <= j <= n || throw(ArgumentError("FEM sparse index out of range"))
-        isfinite(v) || throw(ArgumentError("nonfinite FEM matrix entry"))
-        key = (i,j)
-        total = get(entries, key, 0.0) + v
-        isfinite(total) || throw(ArgumentError("FEM matrix accumulation overflow"))
-        entries[key] = total
+        1 <= rows[k] <= n && 1 <= columns[k] <= n ||
+            throw(ArgumentError("FEM sparse index out of range"))
+        isfinite(values[k]) || throw(ArgumentError("nonfinite FEM matrix entry"))
     end
     n == 0 && return Float64[]
-    diagonal = [get(entries, (i,i), 0.0) for i in 1:n]
+    # Sort by column, then by row. Both passes are stable, so equal positions are
+    # added in the order of the input.
+    bycolumn = _fem_counting_order(columns,eachindex(columns),n)
+    order = _fem_counting_order(rows,bycolumn,n)
+    rowptr = ones(Int,n+1)
+    cols = Int[]; coefficients = Float64[]
+    sizehint!(cols,length(order)÷2); sizehint!(coefficients,length(order)÷2)
+    row = 0
+    for k in order
+        i, j, v = rows[k], columns[k], values[k]
+        if i == row && cols[end] == j
+            coefficients[end] += v
+        else
+            while row < i
+                row += 1
+                rowptr[row] = length(cols)+1
+            end
+            push!(cols,j); push!(coefficients,v)
+        end
+    end
+    while row <= n
+        row += 1
+        rowptr[row] = length(cols)+1
+    end
+    all(isfinite,coefficients) || throw(ArgumentError("FEM matrix accumulation overflow"))
+    entry(i,j) = begin
+        k = searchsortedfirst(cols,j,rowptr[i],rowptr[i+1]-1,Base.Order.Forward)
+        k < rowptr[i+1] && cols[k] == j ? coefficients[k] : 0.0
+    end
+    diagonal = [entry(i,i) for i in 1:n]
     all(v -> isfinite(v) && v > 0, diagonal) ||
         throw(ArgumentError("FEM matrix needs positive diagonal entries"))
     # An asymmetric assembly is an error, rather than input for a different solver.
-    for ((i,j),v) in entries
-        w = get(entries, (j,i), 0.0)
+    for i in 1:n, k in rowptr[i]:rowptr[i+1]-1
+        v = coefficients[k]; w = entry(cols[k],i)
         abs(v-w) <= 32eps(Float64)*max(abs(v),abs(w),floatmin(Float64)) ||
             throw(ArgumentError("FEM matrix is not symmetric"))
     end
     roots = sqrt.(diagonal)
-    keys_sorted = sort!(collect(keys(entries)))
-    rowptr = ones(Int,n+1)
-    for (i,_) in keys_sorted
-        rowptr[i+1] += 1
-    end
-    for i in 2:n+1
-        rowptr[i] += rowptr[i-1]-1
-    end
-    cols = Vector{Int}(undef,length(keys_sorted))
-    coefficients = Vector{Float64}(undef,length(keys_sorted))
-    for (k,(i,j)) in enumerate(keys_sorted)
-        cols[k] = j
-        coefficients[k] = i == j ? 1.0 : (entries[(i,j)]/roots[i])/roots[j]
+    for i in 1:n, k in rowptr[i]:rowptr[i+1]-1
+        j = cols[k]
+        coefficients[k] = i == j ? 1.0 : (coefficients[k]/roots[i])/roots[j]
         isfinite(coefficients[k]) || throw(ArgumentError("FEM equilibration overflow"))
     end
     b = rhs ./ roots
@@ -62,8 +94,9 @@ function _fem_solve_spd(n::Int, rows::Vector{Int}, columns::Vector{Int},
     direction = copy(b)
     product = zeros(n)
     rr = dot(residual,residual)
+    # The assembly checked every index.
     function multiply!(out, input)
-        for i in 1:n
+        @inbounds for i in 1:n
             s = 0.0
             for k in rowptr[i]:rowptr[i+1]-1
                 s = muladd(coefficients[k],input[cols[k]],s)
