@@ -359,4 +359,36 @@ end
         @test snapshot() == before
     end
 end
+
+# Sheets in an OpenCASCADE box with one face of quadrangles: a disk, whose boundary is one
+# closed curve, a spline patch, and the side of a cylinder, whose seam bounds nothing.
+# Gmsh 4.15.2 gives the box with the disk 939 tetrahedra and 44 pyramids as well.
+@testset "a volume with quadrangles around a $name" for (name, build) in (
+        ("disk", occ -> occ.add_disk(.5, .5, .55, .2, .2)),
+        ("spline patch", occ -> begin
+            p = [occ.add_point(x...) for x in ((.3,.3,.5), (.7,.3,.6), (.7,.7,.5), (.3,.7,.6))]
+            occ.add_surface_filling(occ.add_wire([occ.add_line(p[k], p[mod1(k + 1, 4)]) for k in 1:4]))
+        end),
+        ("cylinder", occ -> begin
+            pipe = occ.add_cylinder(.5, .5, .3, 0, 0, .4, .2); occ.synchronize()
+            side = only(t for (_, t) in A.model.get_entities(2) if A.model.get_type(2, t) == "Cylinder")
+            occ.remove([(3, pipe)]); occ.remove([(2, t) for (_, t) in occ.get_entities(2) if t > 6 && t != side])
+            side
+        end))
+    session(; factor=0) do
+        occ = A.model.occ; box = occ.add_box(0, 0, 0, 1, 1, 1); sheet = build(occ); occ.synchronize()
+        A.mesh.set_recombine(2, 5); A.mesh.embed(2, [sheet], 3, box)
+        A.option("Mesh.MeshSizeMax", .2); A.option("Mesh.MeshSizeMin", .2); A.mesh.generate(3)
+        types, tags, nodes = A.mesh.get_elements(3, box)
+        @test types == [4, 7] && sum(t -> sum(A.mesh.get_element_qualities(t, "volume")), tags) ≈ 1
+        name == "disk" && Sys.iswindows() && @test length.(tags) == [939, 44]
+        faces = Dict{Vector{Int},Int}()
+        for tet in eachcol(reshape(Int.(nodes[1]), 4, :)), k in 1:4
+            face = sort(tet[1:4 .!= k]); faces[face] = get(faces, face, 0) + 1
+        end
+        triangles = reshape(Int.(only(A.mesh.get_elements(2, sheet)[3])), 3, :)
+        @test all(t -> get(faces, sort(t), 0) == 2, eachcol(triangles))
+    end
+end
+
 end

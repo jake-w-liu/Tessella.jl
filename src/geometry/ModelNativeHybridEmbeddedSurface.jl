@@ -93,11 +93,11 @@ function _model_native_hybrid_embedded_surface_input(m,region,input,caller;surfa
     end
     # Planar sheets certify in a dominant-axis projection; genuinely warped
     # boundary-loop patches (`:ruled`, the upstream `RuledSurface` GFace)
-    # certify in the patch's own (u,v) domain instead — the same literal
-    # Tri3 cells and lower products feed the kernel either way.
-    haskey(m.surfaces,surface) && !isempty(m.surfaces[surface]) &&
-        get(m.surface_types,surface,:plane) in (:plane,:ruled) || throw(ArgumentError(
-        "$caller: embedded Surface requires a declared planar or ruled boundary loop sheet"))
+    # certify in the patch's own (u,v) domain instead. The triangles of any other
+    # curved face are recovered as they are: two that crossed would not be.
+    haskey(m.surfaces,surface) && !isempty(m.surfaces[surface]) || throw(ArgumentError(
+        "$caller: embedded Surface[$surface] has no boundary Curves"))
+    kind=get(m.surface_types,surface,:plane);charted=kind in (:plane,:ruled)
     loops=m.surfaces[surface]
     nested=copy(get(m.embeds,(2,surface),NTuple{2,Int}[]))
     allunique(nested) && all(owner->owner[1] in (0,1),nested) || throw(ArgumentError(
@@ -106,9 +106,11 @@ function _model_native_hybrid_embedded_surface_input(m,region,input,caller;surfa
     nested_curves=Int[tag for (dim,tag) in nested if dim==1]
     curves=_model_projection_surface_curves(m,surface)
     declared=Int[abs(curve) for loop in loops for curve in m.loops[loop]]
-    all(loop->length(m.loops[loop])>=3,loops) && length(declared)==length(curves) &&
-        allunique(declared) || throw(ArgumentError(
-        "$caller: embedded Surface requires three or more distinct boundary Curves per loop"))
+    # A curve on both sides of a face is its seam and bounds nothing.
+    seams=Set(curve for curve in curves if count(==(curve),declared)==2)
+    Set(declared)==Set(curves) && length(declared)==length(curves)+length(seams) &&
+        (isempty(seams) || !charted) || throw(ArgumentError(
+        "$caller: embedded Surface[$surface] repeats a boundary Curve"))
     # Any declared Curve whose actual product is a linear Line2 chain is a
     # legal sheet boundary: nonlinear Circles/Splines discretize to the same
     # cell family upstream inserts into the volume triangulation.
@@ -124,7 +126,7 @@ function _model_native_hybrid_embedded_surface_input(m,region,input,caller;surfa
     # actual product plus the declared (u,v) reparameterization below.
     constructor=get(input.surface_constructor_inputs,(2,Int32(surface)),nothing)
     if constructor===nothing
-        get(m.surface_types,surface,:plane)==:ruled || throw(ArgumentError(
+        kind===:plane && throw(ArgumentError(
             "$caller: embedded Surface lacks its owned actual Surface constructor"))
     else
         _model_surface_constructor_binding(product,constructor,caller)
@@ -146,8 +148,6 @@ function _model_native_hybrid_embedded_surface_input(m,region,input,caller;surfa
         "$caller: embedded Surface has an actual vertex outside its Tri3 cells"))
     endpoints=Dict(curve=>m.curves[curve] for curve in curves)
     points=sort!(unique!(Int[point for pair in values(endpoints) for point in pair]))
-    length(points)==length(declared) || throw(ArgumentError(
-        "$caller: embedded Surface requires distinct declared boundary endpoint Points"))
     nested_endpoints=sort!(unique!(Int[point for curve in nested_curves
                                        for point in m.curves[curve]]))
     point_uids=Dict{Int,UInt64}();lower_cells=NamedTuple[]
@@ -168,7 +168,8 @@ function _model_native_hybrid_embedded_surface_input(m,region,input,caller;surfa
                 "$caller: embedded Surface repeats an actual boundary segment"))
             support in sheet_edges || throw(ArgumentError(
                 "$caller: embedded Surface drops an actual boundary segment"))
-            push!(actual_edges,support);push!(lower_cells,cell)
+            curve in seams || push!(actual_edges,support)
+            push!(lower_cells,cell)
         end
     end
     for curve in nested_curves
@@ -202,7 +203,7 @@ function _model_native_hybrid_embedded_surface_input(m,region,input,caller;surfa
         push!(records,(uid=uid,coordinate=Tuple(product.coords[:,row]),node_owner=owner))
     end
     parameters=nothing
-    if get(m.surface_types,surface,:plane)==:ruled
+    if kind===:ruled
         # Upstream's `RuledSurface` GFace triangulates inside `parBounds`, so
         # the literal lifted facets form their embedded disk in the patch's
         # own (u,v) domain. Each stored vertex is reparameterized through the
@@ -220,7 +221,7 @@ function _model_native_hybrid_embedded_surface_input(m,region,input,caller;surfa
         end
     end
     _model_native_hybrid_surface_disk_certificate(triangles,records,actual_edges,
-        length(loops),caller;parameters)
+        length(loops),caller;parameters,charted)
     return _ModelNativeHybridEmbeddedSurfaceInput(m,region,surface,input,constructor,
         Dict(loop=>copy(m.loops[loop]) for loop in loops),endpoints,triangles,records,
         lower_cells,embeds)
@@ -232,9 +233,10 @@ end
 # order is reconstructed. `parameters` supplies the certifying 2D embedding:
 # nothing means the sheet is planar and is certified in its dominant-axis
 # projection (the planarity block below also runs), while a ruled sheet
-# supplies each vertex's own (u,v) parameter and skips only that block.
+# supplies each vertex's own (u,v) parameter and skips only that block. Without such
+# an embedding (`charted=false`) the incidence is all there is to check.
 function _model_native_hybrid_surface_disk_certificate(triangles,records,boundary,cycles,caller;
-                                                       parameters=nothing)
+                                                       parameters=nothing,charted::Bool=true)
     incidence=Dict{NTuple{2,UInt64},Vector{NTuple{2,UInt64}}}()
     adjacent=Dict{NTuple{2,UInt64},Vector{Int}}()
     supports=Set{NTuple{3,UInt64}}()
@@ -253,7 +255,7 @@ function _model_native_hybrid_surface_disk_certificate(triangles,records,boundar
         throw(ArgumentError("$caller: embedded Surface has incoherent or nonmanifold actual triangle edges"))
     observed=Set(edge for (edge,entries) in incidence if length(entries)==1)
     # A connected planar sheet with `cycles` boundary loops has Euler value 2-cycles.
-    observed==boundary && length(records)-length(incidence)+length(triangles)==2-cycles ||
+    observed==boundary && (!charted || length(records)-length(incidence)+length(triangles)==2-cycles) ||
         throw(ArgumentError(
         "$caller: embedded Surface triangles do not form their complete actual Line-boundary sheet"))
     boundary_graph=Dict{UInt64,Vector{UInt64}}()
@@ -272,7 +274,7 @@ function _model_native_hybrid_surface_disk_certificate(triangles,records,boundar
             push!(reached,vertex);append!(pending,boundary_graph[vertex])
         end
     end
-    components==cycles || throw(ArgumentError(
+    !charted || components==cycles || throw(ArgumentError(
         "$caller: embedded Surface lower boundary loses or merges declared cycles"))
     triangle_graph=[Int[] for _ in triangles]
     for columns in values(adjacent)
@@ -287,6 +289,7 @@ function _model_native_hybrid_surface_disk_certificate(triangles,records,boundar
     end
     length(reached_triangles)==length(triangles) || throw(ArgumentError(
         "$caller: embedded Surface has disconnected actual triangles"))
+    charted || return nothing
     coordinates=Dict(record.uid=>record.coordinate for record in records)
     project=if parameters===nothing
         a,b,c=map(uid->coordinates[uid],first(triangles).nodes)
