@@ -18,9 +18,21 @@ using Pkg
 Pkg.add("Tessella")
 ```
 
-The first load compiles the package and a set of common meshing calls, which
-takes several minutes and several gigabytes of memory; later sessions load in
-a few seconds. For the development version use
+The installation compiles the package and a set of common meshing calls. On a
+desktop PC this took 16 minutes and up to 14 GB of memory. Later sessions load
+in about four seconds and make their first mesh in a tenth of a second.
+
+If your computer has less memory, switch the meshing calls off before you
+install. Write these lines to a file `LocalPreferences.toml` beside the
+`Project.toml` of your environment:
+
+```toml
+[Tessella]
+precompile_workload = false
+```
+
+The installation then takes about a minute and 1 GB, but the first mesh of each
+session takes four to five minutes and 4 GB. For the development version use
 `Pkg.add(url="https://github.com/jake-w-liu/Tessella.jl")`.
 
 ## Generate a volume mesh
