@@ -910,7 +910,7 @@ _get_physical_groups(dim=-1)=_read_model() do current
 end
 
 _get_entities(dim=-1)=_read_model() do current
-    model_entities(current,dim)
+    _native_geo_listed(current,model_entities(current,dim))
 end
 
 _get_dimension()=_read_model() do current
@@ -1180,8 +1180,8 @@ end
 
 _get_entities_in_bounding_box(xmin,ymin,zmin,xmax,ymax,zmax,dim=-1)=
     _read_model() do current
-        model_entities_in_bounding_box(
-            current,xmin,ymin,zmin,xmax,ymax,zmax,dim)
+        _native_geo_listed(current,model_entities_in_bounding_box(
+            current,xmin,ymin,zmin,xmax,ymax,zmax,dim))
     end
 
 _get_entity_type(dim,tag)=_read_model() do current
