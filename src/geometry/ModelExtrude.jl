@@ -1752,11 +1752,20 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
         faces_scale_ctx=_extrude_bl_face_infos(m).scale_last
         bg_ctx=get(_fields,:bg,nothing)
     end
+    # The top and the volume of one extrusion share their columns, so that both take
+    # the same node positions, also those added later for another mesh of the source.
+    resolved=Dict{Any,Any}()
     for (d,tag,spec) in pending_surf
         src=Int(get(spec,:src,0))
         src==0 && continue
         stag=abs(src)
         haskey(m.surfaces,stag) || continue
+        extrusion=(src,get(spec,:index,0),get(spec,:view,-1),get(spec,:scale_last,false),
+            get(m.meshing.extrude,(d,tag),nothing))
+        if haskey(resolved,extrusion)
+            m.meshing.extrude_specs[(d,tag)]=resolved[extrusion]
+            continue
+        end
         srcmesh=_extrude_bl_srcmesh(field_model,stag;
             size_field=_size_field,_mesh_input=_mesh_input,
             _mesh1d_options=_mesh1d_options)
@@ -1773,10 +1782,14 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
             Dict{NTuple{3,Float64},Float64}() : nothing
         hprev=length(params.layers)>=2 ? params.heights[end-1] : 0.0
         t_top=params.heights[end]
+        covered=true
         for i in 1:size(srcmesh.coords,2)
             pos=(srcmesh.coords[1,i],srcmesh.coords[2,i],srcmesh.coords[3,i])
-            n=get(field,pos,(0.0,0.0,0.0))
-            # `nn[0] = 0` — a position the field never covered leaves every
+            # The field may have measured another mesh of the face, as the nodes inside
+            # a periodic face depend on the node numbers. Its own cells cover the rest.
+            haskey(field,pos) || (covered=false;continue)
+            n=field[pos]
+            # `nn[0] = 0` — a position without a normal leaves every
             # level coincident with the source vertex.
             row=n==(0.0,0.0,0.0) ? fill(pos,nl) :
                 [(pos[1]+t*n[1],pos[2]+t*n[2],pos[3]+t*n[3]) for t in offsets]
@@ -1805,7 +1818,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
         tops=Dict{NTuple{3,Float64},NTuple{3,Float64}}(
             pos=>row[end] for (pos,row) in levels)
         view_ctx=Int(get(spec,:view,-1))
-        bl_ctx=(seen=Set{UInt}((objectid(srcmesh),)),
+        bl_ctx=(seen=covered ? Set{UInt}((objectid(srcmesh),)) : Set{UInt}(),
             view=view_ctx,
             sampler=view_ctx>=0 && samplers_ctx!==nothing ?
                 get(samplers_ctx,view_ctx,nothing) : nothing,
@@ -1823,6 +1836,8 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
             scales=scales,hprev=hprev,
             index=index,view=view_ctx,
             scale_last=get(spec,:scale_last,false),bl_ctx=bl_ctx)
+        resolved[extrusion]=m.meshing.extrude_specs[(d,tag)]
+        covered || _extrude_bl_ensure_srcmesh!(m,d,tag,caller,srcmesh)
     end
     # The `MSH_SURF_BND_LAYER` laterals of a 3-D boundary layer resolve the
     # same way, keyed on their source *edge's* stored chain — a subset of
