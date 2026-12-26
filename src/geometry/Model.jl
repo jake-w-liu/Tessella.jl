@@ -10463,6 +10463,8 @@ function _model_volume_periodic_surface_constraints(
             slave in boundary_set || throw(ArgumentError(
                 "$caller: periodic Surface[$slave] must bound explicit " *
                 "Volume[$volume]"))
+            # A Surface with a transfinite mesh of its own is no copy.
+            haskey(m.meshing.transfinite_surfaces,slave) && continue
             push!(constraints,constraint)
         elseif constraint.dim==3
             continue

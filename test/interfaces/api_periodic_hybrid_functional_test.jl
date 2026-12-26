@@ -99,18 +99,25 @@ end
     end
 end
 
-@testset "explicitly transfinite periodic slave leaves actual mesh unchanged" begin
-    # An explicit transfinite slave bypasses the periodic copy path — the
-    # hybrid planner cannot certify its boundary against actual copy events,
-    # so volume generation rejects atomically without touching the mesh.
+# A periodic Surface with a transfinite mesh of its own keeps that mesh, as in Gmsh
+# 4.15.2: the relation stays, without pairs of nodes. Counts of Gmsh per face, for a box of
+# size 0.25 whose top has 4 by 4 cells and whose sides or all faces have quadrangles.
+@testset "periodic Surface with its own transfinite mesh, quadrangles on $quads" for (quads,top,bottom) in
+        ((1:6,(3,16),(3,22)),(1:4,(2,32),(2,44)),(Int[],(2,32),(2,44)))
     A.initialize()
     try
         A.option("General.Terminal",0)
-        cube(;copy_slave=false,affine=TRANSLATION)
-        A.mesh.generate(2)
-        before=snapshot()
-        @test_throws ArgumentError A.mesh.generate(3)
-        @test snapshot()==before
+        A.model.occ.add_box(0,0,0,1,1,1);A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.25);A.option("Mesh.MeshSizeMin",0.25)
+        A.mesh.set_transfinite_surface(6)
+        foreach(face->A.mesh.set_recombine(2,face),quads)
+        A.mesh.set_periodic(2,[6],[5],TRANSLATION)
+        A.mesh.generate(3)
+        cells(face)=((types,tags)=A.mesh.get_elements(2,face)[1:2];(Int(only(types)),length(only(tags))))
+        @test cells(6)==top && cells(5)==bottom
+        link=A.mesh.get_periodic_nodes(2,6)
+        @test link.master_entity==5 && isempty(link.slave_nodes)
+        @test sum(sum(A.mesh.get_element_qualities(tags,"volume")) for tags in A.mesh.get_elements(3)[2])≈1
     finally
         A.finalize()
     end
