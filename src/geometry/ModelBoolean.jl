@@ -2187,10 +2187,20 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
     travelled=cumsum([0.0;[_b3dist(places[i],places[i+1]) for i in 1:n-1]])
     periods=((tuper,tvper),(_brep_uperiod(sgB),_brep_vperiod(sgB)))
     lift(q,ref,per)=ntuple(k->per[k]>0 ? q[k]+per[k]*round((ref[k]-q[k])/per[k]) : q[k],2)
-    # the velocity in a chart that gives `V` in space
-    function chart_velocity(Su,Sv,V)
+    # the velocity in the chart of `S` that gives `V` in space
+    spans=map((sg,sgB)) do S
+        _model_nurbs_surface(S) || return nothing
+        lo,hi=_model_nurbs_surface_bounds(S);(hi[1]-lo[1],hi[2]-lo[2])
+    end
+    function chart_velocity(side,uv,Su,Sv,V)
         a,b,c=_b3dot(Su,Su),_b3dot(Su,Sv),_b3dot(Sv,Sv);det=a*c-b*b
         det>1e-12*a*c || return nothing
+        # a pole or a tip, or the collapsed side of a patch
+        _brep_uv_singular((sg,sgB)[side],uv,1e-7) && return nothing
+        if spans[side]!==nothing
+            across,down=a*spans[side][1]^2,c*spans[side][2]^2
+            min(across,down)>1e-14*max(across,down) || return nothing
+        end
         r1,r2=_b3dot(V,Su),_b3dot(V,Sv)
         return ((c*r1-b*r2)/det,(a*r2-b*r1)/det)
     end
@@ -2206,17 +2216,17 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
         dA=dB=nothing
         if sine>1e-9
             T=_b3mul(T,copysign(1/sine,_b3dot(T,along)))
-            dA,dB=chart_velocity(A[2],A[3],T),chart_velocity(B[2],B[3],T)
+            dA,dB=chart_velocity(1,q,A[2],A[3],T),chart_velocity(2,b,B[2],B[3],T)
             if dA!==nothing && dB!==nothing
                 a,c,e=_b3dot(bend(dA,A),nA),_b3dot(bend(dB,B),nB),_b3dot(nA,nB)
                 K=_b3add(_b3mul(nA,(a-e*c)/sine^2),_b3mul(nB,(c-e*a)/sine^2))
             end
         else                                    # the surfaces touch here
             T=_b3unit(along)
-            dA,dB=chart_velocity(A[2],A[3],T),chart_velocity(B[2],B[3],T)
+            dA,dB=chart_velocity(1,q,A[2],A[3],T),chart_velocity(2,b,B[2],B[3],T)
         end
-        second(d,S)=d===nothing ? nothing : chart_velocity(S[2],S[3],_b3(K,bend(d,S)))
-        return (;p,T,K,uv=(NTuple{2,Float64}(q),NTuple{2,Float64}(b)),d=(dA,dB),dd=(second(dA,A),second(dB,B)))
+        second(side,uv,d,S)=d===nothing ? nothing : chart_velocity(side,uv,S[2],S[3],_b3(K,bend(d,S)))
+        return (;p,T,K,uv=(NTuple{2,Float64}(q),NTuple{2,Float64}(b)),d=(dA,dB),dd=(second(1,q,dA,A),second(2,b,dB,B)))
     end
     # A chart without a direction at one end of a piece (a pole, a tip): the cubic
     # through that end that agrees with the other end's derivatives.
@@ -8513,6 +8523,8 @@ function _brep_vertex_contacts!(touched,esplits,solids,coinc,touches,boxes,besid
         end
         any(isnothing,places) && continue
         for ((k,fk),place) in zip(((i,fi),(j,fj)),places)
+            # where a vertex is already, nothing changes
+            place===true || !isempty(place) || continue
             touched[k]=true
             place===true ? push!(get!(Vector{NTuple{3,Float64}},contacts,(k,fk)),P) :
                 foreach(((e,t),)->push!(get!(Vector{Float64},esplits[k],e),t),place)

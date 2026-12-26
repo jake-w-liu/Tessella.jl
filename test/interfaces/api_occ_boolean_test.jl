@@ -44,6 +44,11 @@ const SOLIDS = (("overlap", :fuse, (UNIT, CORNER), 1, (;), [1], [[1], []], [1.87
 @testset "$op: $name" for (name, op, boxes, n, options, out, images, m) in SOLIDS
     fresh()
     tags = volumes([occ.add_box(b...) for b in boxes])
+    if name == "two pieces, one tag"        # an error, after which the first piece is there
+        @test_throws "Cannot bind multiple volumes to single tag 77" occ.cut(tags[1:1], tags[2:2]; options...)
+        @test occ.get_entities(3) == volumes(out)
+        A.clear(); A.option("General.AbortOnError", 0); foreach(b -> occ.add_box(b...), boxes)
+    end
     result = getproperty(occ, op)(tags[1:n], tags[n+1:end]; options...)
     @test result == (volumes(out), volumes.(images))
     @test masses(3) ≈ m rtol = 1e-12

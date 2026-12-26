@@ -102,28 +102,10 @@ end
             end
         end
     end
-    # The coarse source on the rotation-fixed axis also fails in the native
-    # SDK. Admission does not turn a failed subdivision into fabricated cells.
+    # a square with a side on the axis, where the prisms have lost an edge
     opened(source(3;axis="0")) do
-        before=(nodes=deepcopy(A.mesh.get_nodes()),cells=deepcopy(A.mesh.get_elements()),
-            node_clock=A.mesh.get_max_node_tag(),element_clock=A.mesh.get_max_element_tag(),
-            model=A._with_model() do current;current;end)
-        failure=nothing
-        try
-            A.mesh.generate(3)
-        catch error
-            failure=error
-        end
-        # Native reports "Unable to subdivide extruded mesh". The tagged
-        # Julia path rejects earlier at its strict actual-shell certificate;
-        # the native spelling and exception class are preserved separately.
-        @test failure isa ArgumentError
-        @test occursin("lower Surface cells do not exactly cover its emitted Volume boundary",sprint(showerror,failure))
-        @test A.mesh.get_nodes()==before.nodes
-        @test A.mesh.get_elements()==before.cells
-        @test A.mesh.get_max_node_tag()==before.node_clock
-        @test A.mesh.get_max_element_tag()==before.element_clock
-        @test A._with_model(current->current===before.model)
+        A.mesh.generate(3)
+        @test sum(A.mesh.get_element_qualities(only(A.mesh.get_elements(3,1)[2]),"volume"))≈3sin(π/9)/2
     end
 end
 end

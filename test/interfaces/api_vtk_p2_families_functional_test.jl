@@ -150,7 +150,7 @@ end
         A.view.add_model_data(view,0,"wide point","NodeData",[uid],[[1.25]])
         before=A.view.get_model_data(view,0)
         @test before==(["NodeData"],[uid],[1.25])
-        for invalid in (true,-1,big(1)<<64,1.0)
+        for invalid in (true,-1,big(1)<<64,1.5)
             @test_throws ArgumentError A.view.add_model_data(view,0,"wide point","NodeData",[invalid],[[9.]])
         end
         @test A.view.get_model_data(view,0)==before

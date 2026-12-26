@@ -84,7 +84,7 @@ end
             @test A.mesh.set_reverse(dim,999,true)===nothing
         end
         @test (A.model.get_entities(),A.mesh.get_nodes(),A.mesh.get_elements())==before
-        @test_throws ArgumentError A.mesh.set_smoothing(3.0,999,5)
+        @test_throws ArgumentError A.mesh.set_smoothing(3.5,999,5)
         @test_throws ArgumentError A.mesh.set_reverse(true,999,true)
         @test_throws ArgumentError A.mesh.set_smoothing(big(typemax(Int))+1,999,5)
     end

@@ -5,7 +5,7 @@ const A=Tessella.API
     A.initialize()
     try
         model=A._model_locked()
-        for dims in ([true],[Int64(typemax(Cint))+1],[Int64(typemin(Cint))-1],[1.0])
+        for dims in ([true],[Int64(typemax(Cint))+1],[Int64(typemin(Cint))-1],[1.5])
             @test_throws ArgumentError A.mesh.add_homology_request("Homology",Int[],Int[],dims)
             @test isempty(model.meshing.homology_requests)
         end

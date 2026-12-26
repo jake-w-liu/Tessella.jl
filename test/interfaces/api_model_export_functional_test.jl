@@ -69,7 +69,7 @@ function exercise(directory)
             @test only(mesh.data_sections).values==[2.5]
             @test mesh.entity_data.external_node_tags[only(only(mesh.data_sections).nodes)]==103
             before=state();path=joinpath(directory,"atomic.msh");Base.write(path,"sentinel")
-            A.option("Mesh.MshFileVersion",3.0)
+            A.option("Mesh.MshFileVersion",5.0)
             @test_throws ArgumentError A.write(path)
             @test read(path,String)=="sentinel" && state()==before
             @test_throws ArgumentError A.write(joinpath(directory,"unsupported.vtu"))
@@ -108,21 +108,19 @@ function exercise(directory)
                 @test mesh.partition_data.entities[(3,12)].parent==(3,1) && mesh.partition_data.entities[(3,12)].partitions==[2]
                 ghost=only(mesh.partition_data.ghost_elements)
                 @test flat[ghost.element]==1029 && ghost.partition==2 && ghost.ghost_partitions==[1]
-                node_section=only(filter(s->s.name=="NodeData",mesh.data_sections))
-                cell_section=only(filter(s->s.name=="ElementData",mesh.data_sections))
-                @test data.external_node_tags[only(node_section.nodes)]==1006 && node_section.values==[3.25]
-                @test flat[only(cell_section.elements)]==1029 && cell_section.values==[42.]
+                # its data are views, which a file of the mesh does not repeat
+                @test isempty(mesh.data_sections)
+                @test A.view.get_model_data(0,0)[2:3]==([1006],[3.25]) && A.view.get_model_data(1,0)[2:3]==([1029],[42.])
                 # The section is an attribute of the model
                 @test occursin("\$Comments\nretained export receipt\n\$EndComments\n",read(path,String))
                 @test state()==before
             end
             # MSH 2.2 has no partition entities: a cell names its Volume, its
-            # part and the parts with a copy of it. Cells and nodes have new
-            # numbers, also in the rows of the views.
+            # part and the parts with a copy of it. Cells and nodes have new numbers.
             A.option("Mesh.MshFileVersion",2.2);A.option("Mesh.Binary",0);before=state();path=joinpath(directory,"parts.msh")
             A.write(path);lines=readlines(path)
             @test "3 4 4 0 1 1 1 5 6 7 8" in lines && "4 4 5 0 1 2 2 -1 5 7 6 9" in lines
-            @test "1 3.25" in lines && "4 42" in lines && state()==before
+            @test !any(contains("Data"),lines) && state()==before
         finally;A.finalize();end
     end
 end

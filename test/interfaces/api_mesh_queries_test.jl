@@ -169,7 +169,7 @@ end
         fill_arrays(G.get_jacobians(4, o)); fill_arrays(quality([3], "volume"))
         @test G.get_jacobian(3, o) == (J, [24], [0, 0, 0]) && quality([3], "volume") == [4]
         @test accepted(ArgumentError, Any[
-            [(quality, a) for a in ((1,), ([true],), ([1.0],), ([2, 1], "minIsotropy"), ([2], "unknown"), ([2], "volume", true, 1), ([2], "volume", 0, true), ([2], "volume", -1, 1), ([2], "volume", 0, 0))];
+            [(quality, a) for a in ((1,), ([true],), ([1.5],), ([2, 1], "minIsotropy"), ([2], "unknown"), ([2], "volume", true, 1), ([2], "volume", 0, true), ([2], "volume", -1, 1), ([2], "volume", 0, 0))];
             [(G.get_jacobians, a) for a in ((true, o), (999, o), (4, [0, 0]), (4, [NaN, 0, 0]), (4, Any[true, 0, 0]), (4, o, 0), (4, [0, 0], -1, 1, 2), (4, o, -1, -1, 1), (4, o, -1, 0, 0), (4, o, -1, true, 1))];
             [(G.get_jacobian, a) for a in ((true, o), (1, [Inf, 0, 0]))]]) == []
         for t in (0, 5)

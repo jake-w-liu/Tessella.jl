@@ -10094,6 +10094,21 @@ end
     return updated,(updated-total)-adjusted
 end
 
+# The angle of a triangle about an edge that it has, from that of triangle `first_face`.
+function _model_angles_about(coordinates,faces,edge,first_face)
+    a,b=coordinates[edge[1]],coordinates[edge[2]];axis=_b3unit(_b3(b,a))
+    function across(face)
+        corner=faces[face][findfirst(node->!(node in edge),faces[face])]
+        w=_b3(coordinates[corner],a)
+        return _b3(w,_b3mul(axis,_b3dot(w,axis)))
+    end
+    x=_b3unit(across(first_face));y=_b3cross(axis,x)
+    return ((face,_),)->(w=across(face);angle=atan(_b3dot(w,y),_b3dot(w,x));
+                         face==first_face ? 0.0 : angle<0 ? angle+2π : angle)
+end
+
+const NO_NEIGHBORS=Tuple{Int32,Bool}[]
+
 # Appends to `volumes` what each connected shell of a Surface Loop encloses.
 # Returns the size of the terms added up, the scale of their rounding error.
 function _model_shell_volumes!(volumes::Vector{Float64},
@@ -10126,6 +10141,7 @@ function _model_shell_volumes!(volumes::Vector{Float64},
     end
     neighbors=Vector{Tuple{Int32,Bool}}(undef,3count)
     filled=zeros(UInt8,count)
+    pinched=Dict{Int32,Vector{Tuple{Int32,Bool}}}()
     position=1
     @inbounds while position<=length(records)
         key=records[position][1];stop=position
@@ -10134,9 +10150,20 @@ function _model_shell_volumes!(volumes::Vector{Float64},
         end
         if stop-position+1!=2
             edge=(reinterpret(Int32,UInt32(key>>32)),reinterpret(Int32,UInt32(key&0xffffffff)))
-            throw(ArgumentError(
+            isodd(stop-position+1) && throw(ArgumentError(
                 "$caller: Surface Loop[$shell] triangle edge $edge has " *
                 "incidence $(stop-position+1); expected 2"))
+            # The solid is pinched along this edge: one face and the next around it
+            # bound the solid or the space outside, so they wind as two alone would.
+            around=[direction(Int(records[k][2])) for k in position:stop]
+            sort!(around;by=_model_angles_about(coordinates,faces,edge,first(around[1])))
+            for (one,next) in zip(around,@view around[2:end])
+                same=one[2]==next[2]
+                push!(get!(()->Tuple{Int32,Bool}[],pinched,one[1]),(next[1],same))
+                push!(get!(()->Tuple{Int32,Bool}[],pinched,next[1]),(one[1],same))
+            end
+            position=stop+1
+            continue
         end
         first_cell,first_direction=direction(Int(records[position][2]))
         second_cell,second_direction=direction(Int(records[stop][2]))
@@ -10145,7 +10172,8 @@ function _model_shell_volumes!(volumes::Vector{Float64},
         neighbors[3(second_cell-1)+(filled[second_cell]+=0x01)]=(first_cell,same_direction)
         position=stop+1
     end
-    adjacency(cell)=view(neighbors,3(cell-1)+1:3(cell-1)+Int(filled[cell]))
+    adjacency(cell)=Iterators.flatten((view(neighbors,3(cell-1)+1:3(cell-1)+Int(filled[cell])),
+        isempty(pinched) ? NO_NEIGHBORS : get(pinched,cell,NO_NEIGHBORS)))
     piece=zeros(Int32,length(faces));flipped=falses(length(faces))
     pieces=Int32(0);stack=Int32[]
     for seed in eachindex(faces)
