@@ -30,6 +30,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
     N=length(solids)
     mixed=!all(isvol)   # a sheet among the operands
     coinc=NTuple{4,Int}[]
+    touches=Tuple{Int,Int,Int,Int,NTuple{3,Float64}}[]
     sections=NamedTuple[]
     touched=falses(N)
     trim_cache=IdDict()
@@ -52,6 +53,8 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                 continue
             end
             (apart || _brep_faces_apart(Si,fI,Sj,fJ,trim_cache)) && continue
+            P=_brep_touch_point(fI.sg,fJ.sg)
+            P===nothing || (push!(touches,(i,fi,j,fj,P));continue)
             for s in _brep_face_sections(fI,fJ,caller;Sa=Si,Sb=Sj)
                 spansI=_brep_trim_section(Si,fI,s.pcA,s.closed,tol;
                                           scrv=s.curve)
@@ -109,7 +112,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
             isempty(ps) || (es[eidx]=sort!(ps))
         end
     end
-    contacts=_brep_vertex_contacts!(touched,esplits,solids,coinc,boxes,beside,reach,tol)
+    contacts=_brep_vertex_contacts!(touched,esplits,solids,coinc,touches,boxes,beside,reach,tol)
     _brep_snap_touch_pierces!(esplits,solids,sections)
     # coincident face pairs imprint each partner's boundary onto the other
     sec_cuts=Dict{Int,Vector{Float64}}()

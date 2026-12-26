@@ -84,6 +84,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   the reason when it is first changed.
 - Pointed cones cannot be meshed with `Mesh.MeshSizeFromCurvature`, as in
   Gmsh: the curvature at the apex has no bound.
+- A Boolean that cuts an imported part along one of its edges is refused when the
+  file places that edge more than about 1e-6 of the part's size beside its faces.
 
 ## Existing meshes and scripts
 
@@ -130,6 +132,13 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   connectors with dielectric sleeves and torus bends therefore fragment
   and fuse as in OpenCASCADE. A ball of the cylinder radius on its axis
   and sections through both poles of a sphere are also supported.
+- Bodies and sheets may touch without crossing: circles, ellipses and lines
+  in one plane, parallel or crossing cylinders, spheres, and planes on a
+  torus. The contact becomes a shared vertex or edge. A solid may be pinched
+  along such an edge, as the wall between two cylinders that touch inside.
+- The curve in which two curved walls meet lies on both within 1e-9 of their
+  size (1e-7 before), with fewer poles. A face that ends at such a curve can be
+  extruded, revolved, swept and lofted.
 - Section tolerances follow the size of the intersecting features rather
   than the distance from the origin. Small components far from the
   origin keep their sections, masses and centroids. Solid measures of

@@ -1815,13 +1815,10 @@ end
 # the contour's correction direction is ∇f with ∇f=⟨(S_u,S_v),∇dist⟩.
 # Returns (u,v,on_level).
 function _brep_level_refine(sg,fld,grd,u,v,ftol,ulo,uhi,vlo,vhi)
-    ok=false
     for _ in 1:50
         p,du,dv=_occ_surface_d1(sg,u,v)
         f=fld(p)
-        if abs(f)<=ftol
-            ok=true;break
-        end
+        abs(f)<=1e-4*ftol && break          # one step more costs little
         n=grd(p)
         gu=_b3dot(du,n);gv=_b3dot(dv,n)
         g2=gu*gu+gv*gv
@@ -2196,191 +2193,139 @@ end
 _brep_unwrap_u!(pts,uper)=_brep_unwrap_axis!(pts,uper,1)
 _brep_unwrap_v!(pts,vper)=_brep_unwrap_axis!(pts,vper,2)
 
-# Contour tangent direction on the tensor domain at (u,v): the level
-# field's parameter-space gradient is ⟨S_u,n⟩·∂u + ⟨S_v,n⟩·∂v with n the
-# partner field gradient at S(u,v) — the contour runs perpendicular.
-# Returns a NaN pair where the gradient vanishes (tangent intersection)
-# so the caller's Hermite fit falls back to a secant slope there.
-function _brep_contour_tangent(sg,grd,u,v)
-    p,du,dv=_occ_surface_d1(sg,u,v)
-    n=grd(p)
-    fu=_b3dot(du,n);fv=_b3dot(dv,n)
-    l=hypot(fu,fv)
-    l<=eps() && return (NaN,NaN)
-    return (-fv/l,fu/l)
-end
-
-# Joint cubic `spl2d` fit of one traced component in BOTH operand domains.
-# The tensor-side trace is chord-timed in (u,v); each refined tensor-side
-# sample lifts to the partner-domain uv exactly — the two interpolants
-# share the section parameter, so pcA(t) and pcB(t) always name the same
-# contour point (required for the engine's shared-parameter section
-# convention). Both sides fit Hermite cubics on EXACT contour tangents —
-# the estimated pchip slopes only converge ~O(h²) and cannot reach
-# `tolfit` inside the point cap on a strongly curved trace. The tensor
-# side's tangent comes from `_brep_contour_tangent`; the partner side's
-# is the same 3-D contour velocity pushed through the partner
-# parametrization (J_B⁺·J_A·dA), which keeps the shared-parameter
-# contract exact at every knot. Intervals are split where the
-# interpolants' midpoints fail to refine back onto the level set within
-# `tolfit`. On u-periodic partners the pcB samples are unwrapped by
-# `_brep_unwrap_u!` so the fit never interpolates across the seam.
-# Returns (ts, pta, ptb, fitA, fitB) with fitA/fitB the (knots,deg,cps)
-# triples. `tuper`/`tvper` are the TRACE domain's chart periods — the
-# pca samples are unwrapped by them so a contour crossing the trace
-# domain's own seam interpolates in the unwrapped chart.
-function _brep_fit_section_pcs(sg,sgB,fld2,refine,grd,verts,closed,
-                              ftol,tolfit,ulo,uhi,vlo,vhi,caller;
-                              tuper=0.0,tvper=0.0)
-    # drop consecutive near-duplicate vertices (below parameter resolution)
-    pta=NTuple{2,Float64}[verts[1]]
+# The section of two surfaces along the traced chain `verts` on `sg`, as a trace on each
+# over one parameter, its length in space: C2 quintic pieces that take the section's
+# point, tangent and curvature at their ends, halved until the two traces name points
+# within `tolfit` of each other. Tangent and curvature follow from the two surfaces:
+# the tangent is normal to both normals, and the curvature has the normal curvature of
+# each surface along it. The pieces end at vertices of the chain, then at points between
+# them that `refine` puts on both surfaces. `tuper` and `tvper` are the periods of the
+# chart of `sg`. Returns `(ts, uvA, uvB, traceA, traceB)`.
+function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.0,tvper=0.0)
+    chain=NTuple{2,Float64}[verts[1]]
     for q in verts
-        hypot(q[1]-pta[end][1],q[2]-pta[end][2])>1e-14 &&
-            push!(pta,q)
+        hypot(q[1]-chain[end][1],q[2]-chain[end][2])>1e-14 && push!(chain,q)
     end
-    closed || length(pta)>=2 || return nothing
-    closed && length(pta)<4 && return nothing
-    _brep_unwrap_u!(pta,tuper)
-    _brep_unwrap_v!(pta,tvper)
-    function chords(ws)
-        out=Float64[0.0]
-        for i in 2:length(ws)
-            push!(out,out[end]+hypot(ws[i][1]-ws[i-1][1],
-                                     ws[i][2]-ws[i-1][2]))
-        end
-        return out
+    length(chain)>=(closed ? 4 : 2) || return nothing
+    _brep_unwrap_v!(_brep_unwrap_u!(chain,tuper),tvper)
+    n=length(chain);places=[_brep_surface_eval(sg,q...) for q in chain]
+    travelled=cumsum([0.0;[_b3dist(places[i],places[i+1]) for i in 1:n-1]])
+    periods=((tuper,tvper),(_brep_uperiod(sgB),_brep_vperiod(sgB)))
+    lift(q,ref,per)=ntuple(k->per[k]>0 ? q[k]+per[k]*round((ref[k]-q[k])/per[k]) : q[k],2)
+    # the velocity in a chart that gives `V` in space
+    function chart_velocity(Su,Sv,V)
+        a,b,c=_b3dot(Su,Su),_b3dot(Su,Sv),_b3dot(Sv,Sv);det=a*c-b*b
+        det>1e-12*a*c || return nothing
+        r1,r2=_b3dot(V,Su),_b3dot(V,Sv)
+        return ((c*r1-b*r2)/det,(a*r2-b*r1)/det)
     end
-    ts=chords(pta)
-    ts[end]<=0.0 && return nothing
-    uper=_brep_uperiod(sgB)
-    vper=_brep_vperiod(sgB)
-    ptb=_brep_unwrap_v!(_brep_unwrap_u!(NTuple{2,Float64}[
-        _brep_surface_uv(sgB,_brep_surface_eval(sg,q...)) for q in pta],
-        uper),vper)
-    _brep_pole_longitude!(ptb,sgB)
-    # The point budget below bounds the refinement, not a pass count.
-    # Near a point where the contour turns sharply each pass halves only
-    # the worst interval: the mm-scale torus x fill-cylinder section of a
-    # coax bend needed more than 30 passes to reach 1e-7 of its extent.
-    for it in 1:256
-        n=length(pta)
-        n>=2 || return nothing
-        # exact contour tangents on the tensor side, oriented along the
-        # chain and scaled by the local chord speed so they read as
-        # d(uv)/dt under the chord parameter
-        # Consecutive tangents are compared as 3-D velocities: a chart's
-        # metric can be far from isometric (a cylinder's u is an angle, its
-        # v a length), and a contour turning tightly in (u,v) — the end of
-        # a narrow oval where a torus tube pierces a cylinder wall — turns
-        # its uv tangent by more than a right angle between samples while
-        # the 3-D velocity turns smoothly. A uv comparison then reversed
-        # every later tangent and the Hermite fit never converged.
-        duv=Vector{NTuple{2,Float64}}(undef,n)
-        prev=(NaN,NaN,NaN)
-        for i in 1:n
-            dir=_brep_contour_tangent(sg,grd,pta[i][1],pta[i][2])
-            if isnan(dir[1])
-                duv[i]=dir;continue
+    bend(d,S)=ntuple(i->S[4][i]*d[1]^2+2S[6][i]*d[1]*d[2]+S[5][i]*d[2]^2,3)
+    # a point of the section with the first two derivatives in space and in both
+    # charts, `nothing` where a chart is singular; `along` tells the way
+    function node(q,ref,along)
+        A=_occ_surface_d2(sg,q[1],q[2]);p=A[1]
+        b=_brep_surface_uv(sgB,p);ref===nothing || (b=lift(b,ref,periods[2]))
+        B=_occ_surface_d2(sgB,b[1],b[2])
+        nA,nB=_brep_surface_normal(sg,q[1],q[2]),_brep_surface_normal(sgB,b[1],b[2])
+        T=_b3cross(nA,nB);sine=_b3norm(T);K=(0.0,0.0,0.0)
+        dA=dB=nothing
+        if sine>1e-9
+            T=_b3mul(T,copysign(1/sine,_b3dot(T,along)))
+            dA,dB=chart_velocity(A[2],A[3],T),chart_velocity(B[2],B[3],T)
+            if dA!==nothing && dB!==nothing
+                a,c,e=_b3dot(bend(dA,A),nA),_b3dot(bend(dB,B),nB),_b3dot(nA,nB)
+                K=_b3add(_b3mul(nA,(a-e*c)/sine^2),_b3mul(nB,(c-e*a)/sine^2))
             end
-            _,su,sv=_occ_surface_d1(sg,pta[i][1],pta[i][2])
-            V=(fma(dir[1],su[1],dir[2]*sv[1]),fma(dir[1],su[2],dir[2]*sv[2]),
-               fma(dir[1],su[3],dir[2]*sv[3]))
-            if i>1 && !isnan(prev[1]) && _b3dot(V,prev)<0.0
-                dir=(-dir[1],-dir[2]);V=_b3mul(V,-1.0)
-            elseif i==1 && n>1
-                sx,sy=pta[2][1]-pta[1][1],pta[2][2]-pta[1][2]
-                if dir[1]*sx+dir[2]*sy<0.0
-                    dir=(-dir[1],-dir[2]);V=_b3mul(V,-1.0)
-                end
-            end
-            prev=V
-            lo=i==1 ? 1 : i-1; hi=i==n ? n : i+1
-            h=ts[hi]-ts[lo]
-            mag=h>0.0 ?
-                hypot(pta[hi][1]-pta[lo][1],pta[hi][2]-pta[lo][2])/h : 1.0
-            duv[i]=(dir[1]*mag,dir[2]*mag)
+        else                                    # the surfaces touch here
+            T=_b3unit(along)
+            dA,dB=chart_velocity(A[2],A[3],T),chart_velocity(B[2],B[3],T)
         end
-        if closed && n>=2
-            # the ring's two ends are the same contour point — force the
-            # shared tangent so the clamped spline closes C1 instead of
-            # bulging off the level set at the last interval
-            duv[n]=duv[1]
+        second(d,S)=d===nothing ? nothing : chart_velocity(S[2],S[3],_b3(K,bend(d,S)))
+        return (;p,T,K,uv=(NTuple{2,Float64}(q),NTuple{2,Float64}(b)),d=(dA,dB),dd=(second(dA,A),second(dB,B)))
+    end
+    # A chart without a direction at one end of a piece (a pole, a tip): the cubic
+    # through that end that agrees with the other end's derivatives.
+    function ends(x,y,k,h)
+        p,q=x.uv[k],y.uv[k];u,v,s,w=x.d[k],x.dd[k],y.d[k],y.dd[k]
+        zero2=(0.0,0.0);chord=(q.-p)./h
+        if u===nothing && s===nothing
+            u=s=chord;v=w=zero2
+        elseif u===nothing
+            e=(chord.-s.+(h/2).*w)./h^2
+            u,v=s.-h.*w.+(3h^2).*e,w.-(6h).*e
+        elseif s===nothing
+            e=(chord.-u.-(h/2).*v)./h^2
+            s,w=u.+h.*v.+(3h^2).*e,v.+(6h).*e
         end
-        # partner-side tangents: push each tensor-side velocity through
-        # the partner parametrization — duvB solves J_B·duvB = J_A·duvA
-        # (the same 3-D contour velocity), so pcB'(t) is exact wherever
-        # the partner chart is regular
-        duvB=Vector{NTuple{2,Float64}}(undef,n)
-        for i in 1:n
-            dA=duv[i]
-            if isnan(dA[1])
-                duvB[i]=dA;continue
-            end
-            _,au,av=_occ_surface_d1(sg,pta[i][1],pta[i][2])
-            V=(fma(dA[1],au[1],dA[2]*av[1]),
-               fma(dA[1],au[2],dA[2]*av[2]),
-               fma(dA[1],au[3],dA[2]*av[3]))
-            _,bu,bv=_occ_surface_d1(sgB,ptb[i][1],ptb[i][2])
-            a=_b3dot(bu,bu);b=_b3dot(bu,bv);c=_b3dot(bv,bv)
-            det=a*c-b*b
-            # singular partner chart (pole/apex): at a sphere pole the
-            # Gram determinant is a rounding residue, and its 1e15 slope
-            # held a section through the poles off its fit
-            if !(det>eps()*a*c) || _brep_uv_singular(sgB,ptb[i],1e-7)
-                duvB[i]=(NaN,NaN);continue
-            end
-            r1=_b3dot(V,bu);r2=_b3dot(V,bv)
-            duvB[i]=((c*r1-b*r2)/det,(a*r2-b*r1)/det)
+        return p,u,v,q,s,w
+    end
+    function len(x,y)
+        c=_b3dist(x.p,y.p)
+        return c*(1+(_b3dot(x.K,x.K)+_b3dot(y.K,y.K))*c^2/48)
+    end
+    way(i)=_b3(places[i==n ? (closed ? 2 : n) : i+1],places[i==1 ? (closed ? n-1 : 1) : i-1])
+    # At a pole or a tip the longitude is that of the direction in which the
+    # section leaves it.
+    function at_end(x,other,sense)
+        uv=map(1:2,(sg,sgB)) do k,S
+            _brep_uv_singular(S,x.uv[k],1e-7) || return x.uv[k]
+            size=S.occ===:sphere ? S.radius : max(S.r1,S.r2)
+            turned=_brep_surface_uv(S,_b3add(x.p,_b3mul(x.T,sense*0.01*size)))
+            (lift((turned[1],x.uv[k][2]),other.uv[k],periods[k])[1],x.uv[k][2])
         end
-        closed && n>=2 && (duvB[n]=duvB[1])
-        pca=_hermite_bspline_2d(ts,pta,duv)
-        pcb=_hermite_bspline_2d(ts,ptb,duvB)
-        bad=Int[]
-        badt=Float64[]
-        wf=wg=0.0;wfi=wgi=0
-        for i in 1:n-1
-            for frac in (0.3,0.5,0.7)
-                tm=fma(ts[i+1]-ts[i],frac,ts[i])
-                # tensor side: the interpolant's midpoint must land on the
-                # partner within `tolfit` — |f| IS the 3-D distance to it
-                uvm=_occ_spl2d_eval(pca[1],pca[2],pca[3],tm)
-                rA=abs(fld2(uvm[1],uvm[2]))
-                rA>wf && (wf=rA;wfi=i)
-                rA>tolfit && (push!(bad,i);push!(badt,tm);break)
-                # partner side: pcB(t) must name the SAME contour point as
-                # pcA(t) (the shared-parameter contract) — compare the
-                # lifted partner point to the tensor-side eval directly
-                bvm=_occ_spl2d_eval(pcb[1],pcb[2],pcb[3],tm)
-                Q=_brep_surface_eval(sgB,bvm[1],bvm[2])
-                rB=_b3dist(Q,_brep_surface_eval(sg,uvm[1],uvm[2]))
-                rB>wg && (wg=rB;wgi=i)
-                rB>tolfit && (push!(bad,i);push!(badt,tm);break)
+        return merge(x,(uv=(uv[1],uv[2]),))
+    end
+    first_node=node(chain[1],nothing,way(1))
+    nodes=Any[first_node];marks=Int[1]
+    segments=min(8,n-1)
+    for j in 1:segments
+        i=1+div(j*(n-1),segments)
+        push!(nodes,node(chain[i],nodes[end].uv[2],way(i)));push!(marks,i)
+    end
+    k=1;hs=Float64[]
+    while k<length(nodes)
+        x,y=nodes[k],nodes[k+1]
+        k==1 && !closed && (x=nodes[1]=at_end(x,y,1))
+        k+1==length(nodes) && !closed && (y=nodes[k+1]=at_end(y,x,-1))
+        h=len(x,y);i,j=marks[k],marks[k+1]
+        fits=h>0
+        # the piece runs the way of the chain between its ends
+        i>0 && j>0 && j>i+1 && (fits&=abs(travelled[j]-travelled[i]-h)<=0.05h)
+        if fits
+            A=_quintic_poles(h,ends(x,y,1,h)...);B=_quintic_poles(h,ends(x,y,2,h)...)
+            fits=all((0.3,0.5,0.7)) do s
+                _b3dist(_brep_surface_eval(sg,_quintic_point(A,s)...),
+                        _brep_surface_eval(sgB,_quintic_point(B,s)...))<=tolfit
             end
         end
-        isempty(bad) && return ts,pta,ptb,pca,pcb
-        length(pta)+length(bad)>6000 && throw(ArgumentError(
-            "$caller: tensor×analytic section trace did not converge to " *
-            "the pcurve fit tolerance"))
-        for k in length(bad):-1:1
-            i=bad[k];tm=badt[k]
-            uvm=_occ_spl2d_eval(pca[1],pca[2],pca[3],tm)
-            u2,v2,ok=refine(uvm[1],uvm[2])
+        if fits
+            push!(hs,h);k+=1
+            continue
+        end
+        length(nodes)>3000 && throw(ArgumentError("$caller: the section of two surfaces " *
+            "could not be followed to $(tolfit)"))
+        if i>0 && j>i+1
+            m=(i+j)÷2;q=chain[m];along=way(m)
+        else
+            m=0;ref=(x.uv[1].+y.uv[1])./2
+            u,v,ok=refine(ref...)
             ok || throw(ArgumentError(
-                "$caller: tensor×analytic section trace is singular " *
-                "(no local level-set point)"))
-            splice!(pta,i+1:i,[(u2,v2)])
-            splice!(ptb,i+1:i,
-                [_brep_surface_uv(sgB,_brep_surface_eval(sg,u2,v2))])
-            splice!(ts,i+1:i,[tm])
+                "$caller: tensor×analytic section trace is singular (no local level-set point)"))
+            q=lift((u,v),ref,periods[1]);along=_b3(y.p,x.p)
         end
-        _brep_unwrap_v!(_brep_unwrap_u!(ptb,uper),vper)
-        _brep_pole_longitude!(ptb,sgB)
-        _brep_unwrap_v!(_brep_unwrap_u!(pta,tuper),tvper)
-        ts=chords(pta)
+        insert!(nodes,k+1,node(q,x.uv[2],along));insert!(marks,k+1,m)
     end
-    throw(ArgumentError(
-        "$caller: tensor×analytic section trace did not converge to " *
-        "the pcurve fit tolerance"))
+    ts=cumsum([0.0;hs])
+    traces=map(1:2) do side
+        p=NTuple{2,Float64}[x.uv[side] for x in nodes]
+        d1=NTuple{2,Float64}[(0.0,0.0) for _ in nodes];d2=copy(d1)
+        for k in eachindex(hs)
+            _,d1[k],d2[k],_,d1[k+1],d2[k+1]=ends(nodes[k],nodes[k+1],side,hs[k])
+        end
+        knots,poles=_quintic_spline(ts,p,d1,d2)
+        (knots,5,poles)
+    end
+    return ts,NTuple{2,Float64}[x.uv[1] for x in nodes],NTuple{2,Float64}[x.uv[2] for x in nodes],traces...
 end
 
 # Generic section-builder for a level-set trace: the zero contour of the
@@ -2477,12 +2422,10 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
         (comps=_brep_msq_clip(ts,sgB,refine,comps,ftol,uper,vper))
     comps=_brep_msq_ring_start(ts,sgB,sgB_is_b,refine,comps,ulo,uper,vlo,vper)
     out=NamedTuple[]
-    tolfit=100ftol
     fldT=isT ? nothing : _brep_partner_field(ts)[1]
     for (verts,closed) in comps
         length(verts)<2 && continue
-        res=_brep_fit_section_pcs(ts,sgB,fld2,refine,grd,verts,closed,
-                                  ftol,tolfit,ulo,uhi,vlo,vhi,caller;
+        res=_brep_fit_section_pcs(ts,sgB,refine,verts,closed,ftol,caller;
                                   tuper=uper,tvper=vper)
         res===nothing && continue
         ts_,pta,ptb,(knotsA,pdegA,cpsA),(knotsB,pdegB,cpsB)=res
@@ -2495,13 +2438,12 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
              uv->fldT(_brep_surface_eval(sgB,uv[1],uv[2]))
         pca=(spl2d=(knotsA,pdegA,cpsA),lvl2d=lvlA)
         pcb=(spl2d=(knotsB,pdegB,cpsB),lvl2d=lvlB)
-        # degree-1 seed polyline through the refined contour points: supplies
+        # degree-1 seed polyline through points of the section: supplies
         # the NURBSCurve hull (knots/controls for panels, bounds, bbox) while
         # evaluation itself composes surface∘pcurve exactly
-        pknots=Float64[ts_[1],ts_[1]]
-        append!(pknots,ts_[2:end-1])
-        push!(pknots,ts_[end],ts_[end])
-        poly=NURBS.NURBSCurve(1,pknots,seeds_pt)
+        stops=sort!(unique!(Float64[a+(b-a)*s for (a,b) in zip(ts_,@view ts_[2:end]) for s in (0.0,0.25,0.5,0.75,1.0)]))
+        poly=NURBS.NURBSCurve(1,[stops[1];stops;stops[end]],NTuple{3,Float64}[
+            _brep_surface_eval(ts,_brep_pc_eval(pca,t)...) for t in stops])
         # against a plane the curve is the plane's lift of its own pcurve:
         # it lies in the plane exactly (the plane face is meshed only when
         # its boundary is coplanar) and off the traced face by the fit
@@ -3358,6 +3300,8 @@ end
 #     the oval is r(θ) along rays from it; r solves a monotone scalar
 #     equation and its derivative follows by implicit differentiation.
 #   d below R−r — two closed curves around the tube, α = ±acos(d/ρ(v)).
+#   d equal to R−r — these two meet where the plane touches the inside of the
+#     tube, (α,v)=(0,π), and cross there: each is a loop from that point back to it.
 function _brep_sec_spiric(pl,to,plane_is_a,caller)
     R=to.r1;r=to.r2
     Yt=hasproperty(to,:Y) ? to.Y : _b3cross(to.axis,to.X)
@@ -3368,9 +3312,8 @@ function _brep_sec_spiric(pl,to,plane_is_a,caller)
     out=NamedTuple[]
     # a plane that touches the outside does so in a point and cuts nothing
     d>=R+r-_BREP_TOL && return out
-    abs(d-(R-r))<=_BREP_TOL &&
-        throw(ArgumentError(
-            "$caller: tangent plane×torus contact is unsupported"))
+    touches=abs(d-(R-r))<=_BREP_TOL
+    touches && (d=R-r)
     if d>R-r
         function oval(θ)
             sθ,cθ=_gm_sincos(θ)
@@ -3401,12 +3344,14 @@ function _brep_sec_spiric(pl,to,plane_is_a,caller)
             function loop(v)
                 sv,cv=_gm_sincos(v)
                 ρ=R+r*cv
-                x=d/ρ
-                return ((φ+sgn*acos(x),v),
-                        (-sgn*(d*r*sv/(ρ*ρ))/sqrt(1-x*x),1.0))
+                x=min(d/ρ,1.0)
+                slope=1-x*x>1e-12 ? -(d*r*sv/(ρ*ρ))/sqrt(1-x*x) :
+                    copysign(sqrt(r/d),2π-v)
+                return ((φ+sgn*acos(x),v),(sgn*slope,1.0))
             end
-            sec=_brep_sec_exact_trace(pl,to,plane_is_a,loop,0.0,
-                                      _OCC_TWO_PI,true)
+            start=touches ? Float64(π) : 0.0
+            sec=_brep_sec_exact_trace(pl,to,plane_is_a,loop,start,
+                                      start+_OCC_TWO_PI,true)
             sec===nothing && return nothing
             push!(out,sec)
         end
@@ -3522,12 +3467,11 @@ function _brep_sec_plane_torus(pl,to,plane_is_a,caller)
     if abs(abs(dot)-1.0)<_BREP_TOL
         h=_b3dot(_b3(pl.center,to.center),to.axis)
         abs(h)>to.r2+_BREP_TOL && return out
-        abs(abs(h)-to.r2)<=_BREP_TOL && throw(ArgumentError(
-            "$caller: tangent plane×torus contact is unsupported"))
         v1=asin(clamp(h/to.r2,-1.0,1.0))
         c=_b3add(to.center,_b3mul(to.axis,h))
         y=_b3cross(to.axis,to.X)
-        for v in (v1,π-v1)
+        # it touches the top of the tube along one circle
+        for v in (abs(h)>=to.r2-_BREP_TOL ? (copysign(π/2,h),) : (v1,π-v1))
             ρ=to.r1+to.r2*cos(v)
             ρ<=_BREP_TOL && continue
             curve=(kind=:circle,c=c,n=to.axis,x=to.X,y=y,r=ρ)
@@ -3566,12 +3510,11 @@ function _brep_sec_sphere_sphere(sa,sb,caller)
             "$caller: coincident spheres (same-domain) are not yet supported"))
         return NamedTuple[]
     end
+    # apart, one in the other, or touching in a point (`_brep_touch_point`)
     (dist>sa.radius+sb.radius-_BREP_TOL ||
      dist<abs(sa.radius-sb.radius)+_BREP_TOL) && return NamedTuple[]
     a=(sa.radius^2-sb.radius^2+dist^2)/(2dist)
     h2=sa.radius^2-a^2
-    h2<=_BREP_TOL && throw(ArgumentError(
-        "$caller: tangent sphere×sphere contact is unsupported"))
     n=_b3mul(d,1/dist)
     c=_b3add(sa.center,_b3mul(n,a))
     r=sqrt(h2)
@@ -3625,8 +3568,12 @@ function _brep_sec_cylinder_sphere(cy,sp,cy_is_a,caller)
     for sgn in sgns
         c=_b3add(cy.center,_b3mul(cy.axis,axial+sgn*dz))
         _brep_sphere_pc_ok(sp,c,cy.axis,cy.radius) && continue
-        tangent && throw(ArgumentError(
-            "$caller: tangent cylinder×sphere contact is unsupported"))
+        if tangent
+            curve=(kind=:circle,c=c,n=cy.axis,x=cy.X,y=cy.Y,r=cy.radius)
+            fit=_brep_fit_conic_pc(sp,cy,curve)
+            fit===nothing || return _brep_sec_entries(curve,true,
+                NamedTuple[_brep_pc_circ_on_cylinder(cy,c,cy.axis,cy.X,cy.radius)],NamedTuple[fit],cy_is_a)
+        end
         return _brep_sec_msq(cy,sp,cy_is_a,caller)
     end
     out=NamedTuple[]
@@ -3709,18 +3656,20 @@ function _brep_sec_cylinder_cylinder(ca,cb,caller)
             return NamedTuple[]
         end
         # parallel off-axis: the section is axial lines where the
-        # lateral fields meet — the generic trace finds them; a
-        # single-line tangent contact is a degenerate root the trace
-        # cannot certify. Axes farther apart than the radii's sum, or
+        # lateral fields meet — the generic trace finds them. One line
+        # where the cylinders touch is a double root that it cannot follow.
+        # Axes farther apart than the radii's sum, or
         # nearer than their difference, never meet: a plate drilled with
         # 60 equal holes traced all 1,770 pairs of them on a 97×97 grid,
         # 4.2 GiB and most of the cut's time for no section at all.
         (rd>ca.radius+cb.radius+_BREP_TOL ||
          rd<abs(ca.radius-cb.radius)-_BREP_TOL) && return NamedTuple[]
-        (abs(rd-(ca.radius+cb.radius))<=_BREP_TOL ||
-         abs(rd-abs(ca.radius-cb.radius))<=_BREP_TOL) &&
-            throw(ArgumentError(
-                "$caller: tangent cylinder×cylinder contact is unsupported"))
+        beside=abs(rd-(ca.radius+cb.radius))<=_BREP_TOL
+        if beside || abs(rd-abs(ca.radius-cb.radius))<=_BREP_TOL
+            o=_b3add(ca.center,_b3mul(proj,(beside || ca.radius>cb.radius ? 1 : -1)*ca.radius/rd))
+            return [(curve=(kind=:line,o=o,d=ca.axis),closed=false,
+                pcA=_brep_pc_line_on_cylinder(ca,o,ca.axis),pcB=_brep_pc_line_on_cylinder(cb,o,ca.axis))]
+        end
         return _brep_sec_msq(ca,cb,true,caller)
     end
     # Equal radii and intersecting axes (boolean.geo's three crossed
@@ -3900,7 +3849,13 @@ function _brep_pc_intersect_of(sec_pc,edge_pc,et0,et1,tol;
                           ptol=_brep_position_tol(sec_crv,sec_pc.circ2d))
     elseif hasproperty(sec_pc,:circ2d) && hasproperty(edge_pc,:circ2d)
         _brep_ix_circ_circ(sec_pc.circ2d,edge_pc.circ2d,et0,et1,tol)
-    elseif _brep_pc_run_along(sec_pc,edge_pc,tol)
+    elseif hasproperty(sec_pc,:lin2d) && hasproperty(edge_pc,:ellips2d)
+        line,circle,scale=_brep_ellipse_as_circle(sec_pc.lin2d,edge_pc.ellips2d)
+        _brep_ix_lin_circ(line,circle,et0,et1,tol;ptol=_brep_position_tol(edge_crv,edge_pc.ellips2d[[1,2,3]])/scale)
+    elseif hasproperty(sec_pc,:ellips2d) && hasproperty(edge_pc,:lin2d)
+        line,circle,scale=_brep_ellipse_as_circle(edge_pc.lin2d,sec_pc.ellips2d)
+        _brep_ix_circ_lin(circle,line,et0,et1,tol;ptol=_brep_position_tol(sec_crv,sec_pc.ellips2d[[1,2,3]])/scale)
+    elseif _brep_pc_run_along(sec_pc,edge_pc,tol,pu,pv)
         Float64[]                  # like two parallel lines they cross nowhere
     elseif hasproperty(edge_pc,:lin2d)
         # generic trace × line-pcurve edge: solve on the section's own
@@ -3922,9 +3877,17 @@ function _brep_pc_intersect_of(sec_pc,edge_pc,et0,et1,tol;
     return nsec ? .-out : out
 end
 
+# A line and an ellipse in the plane where the ellipse is the unit circle, both over
+# their parameters, and the ellipse's smaller radius.
+function _brep_ellipse_as_circle(line,ellipse)
+    (o,d),(c,x,a,b)=line,ellipse
+    map2(p)=((p[1]*x[1]+p[2]*x[2])/a,(p[2]*x[1]-p[1]*x[2])/b)
+    return (map2((o[1]-c[1],o[2]-c[2])),map2(d)),((0.0,0.0),(1.0,0.0),1.0),min(abs(a),abs(b))
+end
+
 # Whether one of two traces lies on the other all the way: a line has no end.
-_brep_pc_run_along(a,b,tol)=any(((a,b),(b,a))) do (x,y)
-    !hasproperty(x,:lin2d) && _brep_pc_same_carrier(x,y,tol)
+_brep_pc_run_along(a,b,tol,pu,pv)=any(((a,b),(b,a))) do (x,y)
+    !hasproperty(x,:lin2d) && _brep_pc_same_carrier(x,y,tol,pu,pv)
 end
 
 # snap a circle parameter into [lo,hi] modulo 2π; nothing when out of range.
@@ -4120,11 +4083,14 @@ end
 function _brep_ix_circ_circ(sc,ec,et0,et1,tol)
     c1,x1,r1=sc;c2,x2,r2=ec
     d=(c2[1]-c1[1],c2[2]-c1[2]);dist=sqrt(d[1]^2+d[2]^2)
-    (dist>r1+r2-tol || dist<abs(r1-r2)+tol || dist<tol) && return Float64[]
+    # how far each circle reaches past the other's near and far side
+    beside=r1+r2-dist;within=dist-abs(r1-r2)
+    (beside<-tol || within<-tol || dist<tol) && return Float64[]
     a=(r1*r1-r2*r2+dist*dist)/(2dist)
-    h2=r1*r1-a*a
-    h2<0 && return Float64[]
-    h=sqrt(max(0.0,h2))
+    h=sqrt(max(0.0,r1*r1-a*a))
+    if min(beside,within)<=tol              # they touch in one point
+        a=beside<=tol || r1>r2 ? r1 : -r1;h=0.0
+    end
     ux=(d[1]*x1[1]+d[2]*x1[2])/dist
     uy=(d[2]*x1[1]-d[1]*x1[2])/dist
     out=Float64[]
@@ -4137,6 +4103,7 @@ function _brep_ix_circ_circ(sc,ec,et0,et1,tol)
         cy=(uv[2]-c2[2])*x2[1]-(uv[1]-c2[1])*x2[2]
         θ=_brep_snap_theta(atan(cy,cx),lo,hi,tol)
         θ===nothing || push!(out,mod(t,_OCC_TWO_PI))
+        h==0.0 && break
     end
     return out
 end
@@ -4397,7 +4364,7 @@ function _brep_uv_on_wire(edges,face,spc,uv,tol)
     for wire in face.wires,(eidx,_,epc) in wire
         e=edges[eidx]
         e.curve.kind===:degenerate && continue
-        _brep_pc_same_carrier(spc,epc,tol) || continue
+        _brep_pc_same_carrier(spc,epc,tol,_brep_uperiod(face.sg),_brep_vperiod(face.sg)) || continue
         elo,ehi=minmax(e.t0,e.t1)
         _brep_pc_param(epc,uv,elo,ehi,tol)===nothing || return true
     end
@@ -5664,11 +5631,13 @@ function _brep_pc_split_all_useams(pc,t0,t1,period,ulo,tol)
         amp=hypot(A,B)
         amp<tol && return [(t0,t1)]
         φ=atan(B,A)
+        umin,umax=_brep_pc_urange(pc,t0,t1)
         kmin=floor(Int,(C-amp-ulo)/period)-1
         kmax=ceil(Int,(C+amp-ulo)/period)+1
         for k in kmin:kmax
+            # a face's own wire touches the seam, where the chart begins
+            umin+tol<ulo+k*period<umax-tol || continue
             v=(ulo+k*period-C)/amp
-            abs(v)<=1.0 || continue
             δ=acos(clamp(v,-1.0,1.0))
             for γ in (φ-δ,φ+δ)
                 for j in -2:2
@@ -5685,6 +5654,7 @@ function _brep_pc_split_all_useams(pc,t0,t1,period,ulo,tol)
         kmax=floor(Int,(umax-ulo)/period)+1
         lo,hi=minmax(t0,t1)
         for k in kmin:kmax
+            umin+tol<ulo+k*period<umax-tol || continue
             append!(cuts,_brep_spl_linear_roots(
                 t->_brep_pc_eval(pc,t)[1]-ulo-k*period,pc,0,
                 1.0,0.0,-(ulo+k*period),lo,hi,tol;tangents=false))
@@ -6048,25 +6018,33 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;join
     return regions,arcs,cycles
 end
 
-# A uv point strictly inside the region's outer cycle and outside its holes:
-# midpoint of the longest outer arc, nudged toward the interior (left of
-# travel for a CCW outer cycle).
+# A point well inside a region, where neither its rim nor what touches its rim makes
+# the question on which side of another body it lies a matter of rounding: inside the
+# widest stretch of a line across the region. Lines and points are off the middle,
+# where contacts of symmetric bodies are.
 function _brep_region_sample(arcs,cycles,region,tol,caller)
     outer=cycles[region[1]]
-    # domain scale from arc endpoints
-    umin=vmin=Inf;umax=vmax=-Inf
-    for cy in region,(i,fwd) in cycles[cy]
-        ar=arcs[i]
-        for t in (ar.t0,ar.t1)
-            uv=_brep_pc_eval(ar.pc,t)
-            umin=min(umin,uv[1]);vmin=min(vmin,uv[2])
-            umax=max(umax,uv[1]);vmax=max(vmax,uv[2])
+    inside(uv)=_brep_cycle_inside(arcs,outer,uv,tol) &&
+        !any(c->_brep_cycle_inside(arcs,cycles[c],uv,tol),@view region[2:end])
+    ulo,uhi,vlo,vhi=_brep_cycle_range(arcs,outer)
+    best=nothing;width=0.0
+    for f in (0.4321,0.6180,0.2718,0.7853,0.1234,0.9012)
+        v=vlo+f*(vhi-vlo);line=(lin2d=((0.0,v),(1.0,0.0)),);cuts=Float64[]
+        for cy in region,(i,_) in cycles[cy]
+            append!(cuts,_brep_pc_intersect(line,arcs[i].pc,arcs[i].t0,arcs[i].t1,tol))
         end
+        sort!(cuts)
+        for (a,b) in zip(cuts,@view cuts[2:end])
+            uv=(a+0.4567*(b-a),v)
+            b-a>width && inside(uv) && (best=uv;width=b-a)
+        end
+        width>0.2*(uhi-ulo) && return best
     end
-    ds=max(1e-3,umax-umin,vmax-vmin)
+    best===nothing || width<=100tol || return best
+    # a sliver: beside the middle of its longest arc
+    ds=max(uhi-ulo,vhi-vlo)
     order=sortperm([abs(arcs[i].t1-arcs[i].t0) for (i,fwd) in outer],rev=true)
-    for oi in order
-        i,fwd=outer[oi]
+    for (i,fwd) in outer[order]
         ar=arcs[i]
         tm=(ar.t0+ar.t1)/2
         uv=_brep_pc_eval(ar.pc,tm)
@@ -6075,16 +6053,12 @@ function _brep_region_sample(arcs,cycles,region,tol,caller)
         l=sqrt(d[1]*d[1]+d[2]*d[2])
         l<eps() && continue
         left=(-d[2]/l,d[1]/l)
-        for scale in (1e-3,1e-4,1e-5,1e-6,1e-7)
+        for scale in (1e-3,1e-4,1e-5,1e-6,1e-7,-1e-3,-1e-4,-1e-5,-1e-6,-1e-7)
             cand=(uv[1]+left[1]*scale*ds,uv[2]+left[2]*scale*ds)
-            _brep_cycle_inside(arcs,outer,cand,tol) || continue
-            ok=true
-            for c in region[2:end]
-                _brep_cycle_inside(arcs,cycles[c],cand,tol) && (ok=false;break)
-            end
-            ok && return cand
+            inside(cand) && return cand
         end
     end
+    best===nothing || return best
     throw(ErrorException(
         "$caller: could not place a sample point inside a Boolean face region"))
 end
@@ -6519,8 +6493,9 @@ function _brep_flip_pc(pc,caller)
 end
 
 # same carrier test: collinear lines or coincident conics — generic records
-# decide by sampling one operand's trace and projecting onto the other
-function _brep_pc_same_carrier_of(a,b,tol)::Bool
+# decide by sampling one operand's trace and projecting onto the other, on any
+# lift of a chart with the periods `pu` and `pv`
+function _brep_pc_same_carrier_of(a,b,tol,pu=0.0,pv=0.0)::Bool
     a,_=_brep_pc_unneg(a);b,_=_brep_pc_unneg(b)
     if hasproperty(a,:lin2d) && hasproperty(b,:lin2d)
         (o1,d1),(o2,d2)=a.lin2d,b.lin2d
@@ -6545,12 +6520,15 @@ function _brep_pc_same_carrier_of(a,b,tol)::Bool
             return true
         return abs(x1[1]*x2[1]+x1[2]*x2[2])>1-100tol
     end
+    lifts=vec([(i*pu,j*pv) for i in (pu>0 ? (0,1,-1) : 0:0), j in (pv>0 ? (0,1,-1) : 0:0)])
     # a spline lies on a line if its poles do
     line,other=hasproperty(b,:lin2d) ? (b,a) : (a,b)
     if hasproperty(line,:lin2d) && hasproperty(other,:spl2d)
         o,d=line.lin2d;n=hypot(d[1],d[2])
-        return n>=tol && all(other.spl2d[3]) do q
-            abs((q[1]-o[1])*d[2]-(q[2]-o[2])*d[1])<=10tol*max(1.0,abs(q[1]),abs(q[2]))*n
+        return n>=tol && any(lifts) do (δu,δv)
+            all(other.spl2d[3]) do q
+                abs((q[1]+δu-o[1])*d[2]-(q[2]+δv-o[2])*d[1])<=10tol*max(1.0,abs(q[1]),abs(q[2]))*n
+            end
         end
     end
     # mismatched kinds or splines: seven samples of a's locus must each lie
@@ -6567,7 +6545,7 @@ function _brep_pc_same_carrier_of(a,b,tol)::Bool
     for i in 0:6
         t=fma(dhi-dlo,mod((i+1)*0.6180339887498949,1.0),dlo)
         uv=_brep_pc_eval(a,t)
-        _brep_pc_project(b,uv,blo,bhi,tol)===nothing && return false
+        any(δ->_brep_pc_project(b,uv.+δ,blo,bhi,tol)!==nothing,lifts) || return false
     end
     return true
 end
@@ -8395,7 +8373,7 @@ end
 # Embed in the new Surface `st` the edges and vertices of other operands that
 # lie inside it, as OpenCASCADE keeps them as internal ones. `curve_of` gives
 # the Curve of an arc, `vertices` are the Points of the result; a vertex that is
-# none of them becomes a new Point.
+# none of them becomes a new Point, and one of them for the next face.
 function _brep_embed_contacts!(m,st,spec,points,curve_of,vertices,tol3)
     inner=NTuple{2,Int}[]
     for ar in get(spec,:emb,())
@@ -8407,7 +8385,7 @@ function _brep_embed_contacts!(m,st,spec,points,curve_of,vertices,tol3)
         any(q->_b3dist(P,q)<tol3,ends) && continue
         k=findfirst(p->_b3dist(P,m.points[p])<tol3,vertices)
         if k===nothing
-            p=_add_occ_point!(m,P);push!(points,p)
+            p=_add_occ_point!(m,P);push!(points,p);push!(vertices,p)
             delete!(m.point_size,p);delete!(m.point_w,p)
         else
             p=vertices[k]
@@ -8451,6 +8429,41 @@ _brep_spec_rep(kept,fis) =
     _brep_vertex_eval(kept[fis[1]].wires[1][1].crv,
                       kept[fis[1]].wires[1][1].vt0)
 
+# The point where two surfaces touch from outside each other or from inside, and do
+# not cross; `nothing` where there is none.
+function _brep_touch_point(a,b)
+    b.occ===:sphere && a.occ!==:sphere && ((a,b)=(b,a))
+    b.occ===:plane && a.occ===:torus && ((a,b)=(b,a))
+    near(x,y)=abs(x-y)<=_BREP_TOL
+    if a.occ===:sphere
+        c=a.center;r=a.radius
+        if b.occ===:plane
+            d=_b3dot(_b3(b.center,c),b.axis)
+            return near(abs(d),r) ? _b3add(c,_b3mul(b.axis,d)) : nothing
+        elseif b.occ===:sphere || b.occ===:cylinder
+            to=_b3(b.center,c)
+            b.occ===:cylinder && (to=_b3(to,_b3mul(b.axis,_b3dot(to,b.axis))))
+            d=_b3norm(to)
+            d<=_BREP_TOL && return nothing
+            near(d,r+b.radius) && return _b3add(c,_b3mul(to,r/d))
+            near(d,b.radius-r) && return _b3add(c,_b3mul(to,-r/d))
+            b.occ===:sphere && near(d,r-b.radius) && return _b3add(c,_b3mul(to,r/d))
+        end
+    elseif a.occ===:cylinder && b.occ===:cylinder
+        m=_b3cross(a.axis,b.axis);l=_b3norm(m)
+        l<=_BREP_TOL && return nothing
+        w=_b3(b.center,a.center);d=_b3dot(w,m)/l
+        near(abs(d),a.radius+b.radius) || return nothing
+        # the foot of the axes' common normal on a's axis
+        s=_b3dot(_b3cross(w,b.axis),m)/(l*l)
+        return _b3add(_b3add(a.center,_b3mul(a.axis,s)),_b3mul(m,copysign(a.radius,d)/l))
+    elseif a.occ===:plane && b.occ===:torus && abs(_b3dot(a.axis,b.axis))<=_BREP_TOL
+        d=_b3dot(_b3(a.center,b.center),a.axis)
+        near(abs(d),b.r1+b.r2) && return _b3add(b.center,_b3mul(a.axis,d))
+    end
+    return nothing
+end
+
 # OpenCASCADE's interferences of a vertex of one operand with an edge or a face
 # of another: the pole of a sphere resting on a box, the tip of a cone on a
 # wall, the corner of a rectangle on a cylinder. An edge is split there. A face
@@ -8458,9 +8471,28 @@ _brep_spec_rep(kept,fis) =
 # Either way the operand is modified: the box of `fuse(box, resting sphere)`
 # comes back from Gmsh 4.15.2 as volume 3 with faces 8 to 13. Coincident faces
 # imprint their own vertices on each other. Returns the points inside faces by
-# (operand, face).
-function _brep_vertex_contacts!(touched,esplits,solids,coinc,boxes,beside,reach,tol)
+# (operand, face). `touches` are the points in which two faces touch, as (operand,
+# face, operand, face, point): vertices of both.
+function _brep_vertex_contacts!(touched,esplits,solids,coinc,touches,boxes,beside,reach,tol)
     contacts=Dict{Tuple{Int,Int},Vector{NTuple{3,Float64}}}()
+    for (i,fi,j,fj,P) in touches
+        # an end of an edge of the face, a point in one, or one inside the face
+        places=map(((i,fi),(j,fj))) do (k,fk)
+            S=solids[k];f=S.faces[fk]
+            at=[(e,_brep_edge_param_at(S.edges[e],P,tol)) for e in unique!(Int[e for w in f.wires for (e,_,_) in w])]
+            filter!(x->x[2]!==nothing,at)
+            isempty(at) || return at
+            ends=(_brep_vertex_eval(S.edges[e].curve,t) for w in f.wires for (e,_,_) in w
+                for t in (S.edges[e].t0,S.edges[e].t1))
+            return any(q->_b3dist(P,q)<=tol,ends) ? at : _brep_point_inside_face(S,f,P,tol) ? true : nothing
+        end
+        any(isnothing,places) && continue
+        for ((k,fk),place) in zip(((i,fi),(j,fj)),places)
+            touched[k]=true
+            place===true ? push!(get!(Vector{NTuple{3,Float64}},contacts,(k,fk)),P) :
+                foreach(((e,t),)->push!(get!(Vector{Float64},esplits[k],e),t),place)
+        end
+    end
     corners(S,f)=(_brep_vertex_eval(S.edges[e].curve,t) for w in f.wires
         for (e,_,_) in w for t in (S.edges[e].t0,S.edges[e].t1))
     for i in eachindex(solids), j in beside[i]
@@ -9262,6 +9294,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             ptag[i]=_add_occ_point!(m,p)
             push!(points,ptag[i])
         end
+        known_points=[ptag;kept_points]
         # same convention as the OCC primitive materializers: result
         # vertices carry no explicit mesh-size constraint
         for p in points
@@ -9336,7 +9369,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             end
             _brep_embed_contacts!(m,st,spec,points,
                 ar->haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] : ctag[emap[ar.key]],
-                [ptag;kept_points],tol3)
+                known_points,tol3)
         end
         # shells per piece component — the shell entry sign is the spec's use
         # sign for this piece's cell

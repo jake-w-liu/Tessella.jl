@@ -2031,28 +2031,24 @@ function _surface_loop_fault(m::GeoModel,surfaces)
     isempty(curve_incidence) &&
         all(s->!haskey(m.surfaces,s) && haskey(m.discrete,(2,s)),unsigned) && return nothing
     isempty(curve_incidence) && return "a surface loop must contain boundary curves"
-    # Two incidence patterns extend the planar-manifold rule for OCC-style
-    # solids: a periodic face's seam curve occurs twice on its own surface in
-    # opposite directions, and a degenerate pole/apex edge occurs once. Both
-    # curve kinds only arise from materialized primitive construction.
+    # Each curve is used by two surfaces, by four or more where the solid is pinched
+    # along it (a bore that touches the outer wall). The seam of a periodic surface
+    # is used twice by that surface, once in each direction, and the degenerate edge
+    # at a pole or a tip only once.
     for curve in sort!(collect(keys(curve_incidence)))
         count=curve_incidence[curve]
         owners=curve_owners[curve]
-        count==2 && length(owners)==2 && continue
         if haskey(m.curves,curve)
             a,b=m.curves[curve]
             _curve_type(m,curve)==:degenerate && a==b && continue
         end
-        if count==2 && length(owners)==1 && haskey(m.surfaces,only(owners)) &&
-                _surface_type(m,only(owners))!=:plane
-            surface=only(owners)
-            signs=Int[]
-            for loop in m.surfaces[surface], signed in m.loops[loop]
-                abs(signed)==curve && push!(signs,sign(signed))
-            end
-            sort!(signs)==[-1,1] && continue
-        end
-        return (
+        closed=iseven(count) && (count==length(owners) || all(owners) do surface
+            haskey(m.surfaces,surface) || return false
+            signs=Int[sign(signed) for loop in m.surfaces[surface] for signed in m.loops[loop]
+                if abs(signed)==curve]
+            length(signs)==1 || _surface_type(m,surface)!=:plane && sort!(signs)==[-1,1]
+        end)
+        closed || return (
             "Curve[$curve] must occur once on each of two distinct " *
             "surfaces (found $count occurrences on $(length(owners)) surfaces)")
     end
@@ -2071,7 +2067,8 @@ end
 Add closed shells of existing surfaces: one, or several that share no Curve
 (as in Gmsh, two cavities may come in one loop). Signed surface tags
 are retained for entity-boundary metadata. Every shell curve must be shared by
-exactly two distinct surfaces; open, branched or repeated shells
+two distinct surfaces, or by an even number of them where the shell touches itself;
+open, branched or repeated shells
 are rejected before the model is changed. Two OCC-style exceptions are allowed:
 a periodic (non-plane) face may carry a seam curve twice in opposite
 directions, and a degenerate pole/apex edge may occur once — both patterns only

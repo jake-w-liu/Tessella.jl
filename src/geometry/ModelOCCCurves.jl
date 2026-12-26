@@ -465,6 +465,27 @@ function _model_occ_section_d2(face,pc,parameter::Float64)
     return result
 end
 
+# The quintic spline that takes the points `p` and the derivatives `d1` and `d2` at the
+# parameters `ts`: C2, with knots of multiplicity three. Returns its knots and poles.
+_quintic_poles(h,p,u,v,q,x,y)=(p,p.+(h/5).*u,p.+(2h/5).*u.+(h*h/20).*v,
+    q.-(2h/5).*x.+(h*h/20).*y,q.-(h/5).*x,q)
+function _quintic_point(poles,s)
+    r=1-s;w=(r^5,5r^4*s,10r^3*s^2,10r^2*s^3,5r*s^4,s^5)
+    return ntuple(i->sum(w[j]*poles[j][i] for j in 1:6),length(poles[1]))
+end
+function _quintic_spline(ts,p,d1,d2)
+    n=length(ts)-1
+    piece(k)=_quintic_poles(ts[k+1]-ts[k],p[k],d1[k],d2[k],p[k+1],d1[k+1],d2[k+1])
+    now=piece(1);controls=eltype(p)[now[1],now[2],now[3]]
+    for k in 1:n-1                              # the poles are blossoms of the pieces
+        next=piece(k+1);s=(ts[k]-ts[k+1])/(ts[k+2]-ts[k+1])
+        push!(controls,now[4],next[2].+s.*(next[3].-next[2]),next[3])
+        now=next
+    end
+    push!(controls,now[4],now[5],now[6])
+    return [fill(Float64(ts[1]),6);repeat(Float64.(ts[2:n]);inner=3);fill(Float64(ts[end]),6)],controls
+end
+
 # A spline along `d2(t)`, which gives a curve's point and two derivatives, over the
 # curve's own parameter: quintic Hermite pieces that join C2, halved until their
 # middles and quarters are within `tol` of the curve.
@@ -472,12 +493,7 @@ function _occ_hermite_spline(d2,t0::Float64,t1::Float64,tol::Float64)
     isfinite(t1-t0) && t1>t0 || throw(ArgumentError(
         "OCC Curve: the section needs a finite, positive parameter interval"))
     knots=Float64[t0,t1];ends=[d2(t0),d2(t1)]
-    shift(p,a,u,b,v)=p.+a.*u.+b.*v
-    function poles(k)
-        h=knots[k+1]-knots[k];(p,u,v),(q,x,y)=ends[k],ends[k+1]
-        return (p,shift(p,h/5,u,0.0,v),shift(p,2h/5,u,h*h/20,v),
-            shift(q,-2h/5,x,h*h/20,y),shift(q,-h/5,x,0.0,y),q)
-    end
+    poles(k)=_quintic_poles(knots[k+1]-knots[k],ends[k]...,ends[k+1]...)
     function off(k,fraction)
         h=knots[k+1]-knots[k]
         t=knots[k]+fraction*h
@@ -505,15 +521,8 @@ function _occ_hermite_spline(d2,t0::Float64,t1::Float64,tol::Float64)
             k+=1
         end
     end
-    # the poles over knots of multiplicity three, as blossoms of the pieces
-    n=length(knots)-1;first=poles(1);controls=NTuple{3,Float64}[first[1:3]...]
-    for j in 1:n-1
-        next=poles(j+1);s=(knots[j]-knots[j+1])/(knots[j+2]-knots[j+1])
-        push!(controls,poles(j)[4],next[2].+s.*(next[3].-next[2]),next[3])
-    end
-    append!(controls,poles(n)[4:6])
-    return NURBS.NURBSCurve(5,[fill(t0,6);repeat(knots[2:n];inner=3);fill(t1,6)],controls,
-        ones(length(controls)))
+    flat,controls=_quintic_spline(knots,getindex.(ends,1),getindex.(ends,2),getindex.(ends,3))
+    return NURBS.NURBSCurve(5,flat,controls,ones(length(controls)))
 end
 
 # An edge's record with a spline for the intersection of two surfaces, which is known

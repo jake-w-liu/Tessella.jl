@@ -2606,7 +2606,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             c=_brep_add_result_curve!(m,crv,ptag[va],ptag[vb],e.t0,e.t1,caller)
             ctag[i]=c;push!(curves,c)
         end
-        stag=zeros(Int,length(kept))
+        stag=zeros(Int,length(kept));known_points=[ptag;kept_points]
         function emit_spec(spec)
             pcdict=Dict{Int,NamedTuple}()
             loop_tags=Int[]
@@ -2653,7 +2653,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             push!(surfaces,st)
             _brep_embed_contacts!(m,st,spec,points,
                 ar->haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] : ctag[emap[ar.key]],
-                [ptag;kept_points],tol3)
+                known_points,tol3)
             face=m.surface_geometry[st]
             for wire in spec.wires, ar in wire
                 c=haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] :
