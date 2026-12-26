@@ -232,4 +232,21 @@ end
     g.finalize(); rm(path)
 end
 
+# The numbers are Gmsh 4.15.2's: every shape gets a new one, also a healthy one.
+@testset "HealShapes in a script" begin
+    g = Tessella.gmsh; box(tag, x=0) = "Box($tag) = {$x, 0, 0, 1, 1, 1}; "
+    halves = "Rectangle(4) = {0, 0, 0, 1, 1}; Rectangle(7) = {1, 0, 0, 1, 1}; "
+    for (text, counts, bodies) in (
+            (box(5) * "HealShapes;", [8, 12, 6, 1], [1]), (box(5) * "HealShapes; " * box(9, 3), [16, 24, 12, 2], [1, 9]),
+            ("HealShapes; " * box(3), [8, 12, 6, 1], [3]),
+            (box(5) * "HealShapes; " * box(9, 3) * "HealShapes; BooleanUnion{ Volume{1}; Delete; }{ Volume{2}; Delete; }", [16, 24, 12, 2], [1, 2]),
+            ("Geometry.OCCSewFaces = 1; " * halves * "HealShapes;", [6, 7, 2, 0], Int[]),
+            ("Sphere(5) = {0, 0, 0, 1}; HealShapes; Mesh.MeshSizeMax = 0.5; Mesh 3;", [2, 3, 1, 1], [1]))
+        path = joinpath(mktempdir(), "heal.geo"); write(path, "SetFactory(\"OpenCASCADE\"); " * text)
+        g.initialize(); g.option.setNumber("General.Terminal", 0); g.open(path)
+        @test [length(g.model.getEntities(d)) for d in 0:3] == counts && last.(g.model.getEntities(3)) == bodies
+        @test all(v -> g.model.occ.getMass(3, v) ≈ (startswith(text, "Sphere") ? 4π / 3 : 1), bodies)
+        g.finalize()
+    end
+end
 end

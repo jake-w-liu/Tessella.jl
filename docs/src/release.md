@@ -53,6 +53,15 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - Edges and faces keep their mesh when only attributes such as sizes or
   groups change.
 - Hexahedra, prisms, pyramids and trihedra can be partitioned.
+- MSH 1, 3 and 4.0 files are read and written besides 2.2 and 4.1. The parts of
+  a partitioned mesh are kept only by 4.1 (and, for each cell, by 2.2).
+- STEP files give their parts names and colors (`Geometry.OCCImportLabels`).
+  Small edges and faces are left out, faces sewn and closed shells made solid
+  under `Geometry.OCCFixSmallEdges`, `OCCFixSmallFaces`, `OCCSewFaces` and
+  `OCCMakeSolids`, and in a script by `HealShapes`.
+- Curves and points inside a face follow its extrusion. Layers of tetrahedra
+  around an axis fill the volume.
+- A script sees the views of the mesh files that it merges.
 - MSH files keep the attributes of a model (`model.set_attribute`). `open`
   and `merge` read unknown sections of a file as attributes, unless
   `Mesh.IgnoreUnknownSections` is set.
@@ -89,6 +98,10 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 
 ## Existing meshes and scripts
 
+- Entities can be given as `[[2, 1], [2, 2]]` or `[2, 1, 2, 2]` besides
+  `[(2, 1), (2, 2)]`, and a float without a fraction counts as an integer.
+- A Boolean whose result does not fit the requested tag raises an error when
+  `General.AbortOnError` is at least 2, the default of the API.
 - A `MathEvalAniso` field whose matrix is not positive definite is an
   error that names the point and the formula. Entries that are not set
   have Gmsh's default `F2 + Sin(z)`, so set all six.

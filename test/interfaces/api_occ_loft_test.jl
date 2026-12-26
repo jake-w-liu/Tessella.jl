@@ -315,7 +315,7 @@ end
         ("Frenet", [0.0714422428539, 1.48174676463, 1.82100039578]),
         ("bogus", [0.215369881318, 1.10789507778, 1.9133995838]))
     for by_option in (false, true)
-        fresh(); A.logger.start(); said = length(A.logger.get())
+        fresh(); A.logger.start()
         by_option && A.option_string("Geometry.PipeDefaultTrihedron", name)
         f = occ.add_rectangle(-0.2, -0.1, 0, 0.4, 0.2)
         s = occ.add_spline([point(x...) for x in ((0, 0, 0), (0, 0, 0.5), (0.5, 0.2, 1), (0.8, 0.9, 1.2), (0.2, 1.3, 1.8))])
@@ -325,7 +325,8 @@ end
         along = A.model.get_derivative(1, s, [0.0])
         @test mass(3, v) ≈ 0.08 * mass(1, s) * along[3] / sqrt(sum(abs2, along)) rtol = 2e-5
         @test minimum(maximum(abs, A.model.get_value(0, t, Float64[]) - corner) for (_, t) in A.model.get_entities(0)) < 1e-10
-        @test (name == "bogus") == any(contains("Unknown trihedron mode"), A.logger.get()[said+1:end])
+        @test (name == "bogus") == any(contains("Unknown trihedron mode"), A.logger.get())
+        A.logger.stop()
         A.option_string("Geometry.PipeDefaultTrihedron", "DiscreteTrihedron")
     end
 end

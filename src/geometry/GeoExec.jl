@@ -34,7 +34,7 @@ operand geometry. `Delete` also removes the operand's native encoding, target
 embeddings, and Physical memberships; a group and its name are removed when no
 members remain. Macros (`Macro`/`Function` with `Call`), extrusions and
 OpenCASCADE fillets execute natively; a statement without a native
-implementation, such as `HealShapes` or a periodic OpenCASCADE `BSpline`,
+implementation, such as a periodic OpenCASCADE `BSpline`,
 reports an explicit error instead of an approximation.
 """
 module GeoExec
@@ -9579,16 +9579,12 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             "ShapeFromFile only available with OpenCASCADE geometry kernel")
         return
     elseif match(r"^HealShapes\b",line)!==nothing
-        # Under OpenCASCADE `healShapes` unbinds every entity and rebinds the
-        # healed compound with automatic tags (Box(5) and Box(9) come back as
-        # Volumes 1 and 2), even with every healing option off. That
-        # renumbering is not reproduced, so the statement is an explicit
-        # blocker rather than a silent no-op.
-        allocator_state!==nothing && allocator_state.factory===:opencascade &&
-            throw(ArgumentError("execute_geo: HealShapes is not implemented " *
-                "(Gmsh rebinds every OpenCASCADE entity with new tags)"))
-        _geo_yyerror!(context,
-            "HealShapes only available with OpenCASCADE geometry kernel")
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            _geo_heal_shapes!(m,context,allocator_state)
+        else
+            _geo_yyerror!(context,
+                "HealShapes only available with OpenCASCADE geometry kernel")
+        end
         return
     elseif match(
             r"^Boolean(?:Difference|Union|Intersection|Fragments|Section|Fuse|Coherence|Common|Cut)\s*\{",
@@ -14110,6 +14106,32 @@ function _occ_import_repair(option)
     small=on("OCCFixSmallEdges") || on("OCCFixSmallFaces")
     small || on("OCCSewFaces") || on("OCCMakeSolids") || return nothing
     return StepExport._Repair(option("Tolerance"),small,on("OCCSewFaces"),on("OCCMakeSolids"))
+end
+
+# `HealShapes;`: every shape is repaired as in an imported file and gets a new number,
+# from 1, also when nothing has to be repaired (Box(5) becomes Volume 1).
+function _geo_heal_shapes!(m::GeoModel,context,allocator_state)
+    caller="execute_geo: HealShapes"
+    _geo_mark_unbound_occ!(m,allocator_state)
+    _geo_occ_bind_unbound!(m,caller)
+    kernel=m.occ_kernel
+    isempty(kernel.bindings) && return nothing
+    option(name)=_geo_option_number(context,"Geometry",0,name)
+    repair=something(_occ_import_repair(option),StepExport._Repair(option("Tolerance"),false,false,false))
+    old=GeoModel();old.occ_kernel=Model._model_occ_kernel_copy(kernel)
+    text=StepExport.repaired_shapes(old,repair)
+    new=GeoModel();new.occ_kernel.fast_unbind=kernel.fast_unbind
+    mktempdir() do dir
+        path=joinpath(dir,"healed.step");write(path,text)
+        Model._model_occ_import_repaired(new,path,repair.solids;caller,highest_dim_only=false,
+            labels=old.occ_kernel.labels)
+    end
+    for id in collect(values(kernel.bindings))
+        Model._model_occ_unbind_all!(kernel,id,UInt64[])
+    end
+    Base.inferencebarrier(_geo_occ_finish!)(m,context)
+    m.occ_kernel=new.occ_kernel
+    return Base.inferencebarrier(_geo_occ_finish!)(m,context)
 end
 
 # Scale the shapes that are not in `present` about the origin. They keep their
