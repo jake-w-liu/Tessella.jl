@@ -75,7 +75,11 @@ function metric_at(f::_AdaptVolumeMetric,x,y,z)
     m isa Metric3 || throw(ArgumentError("3-D metric adaptation: metric_at must return Metric3"))
     bound=f.bound
     bound===nothing && return m
-    return _adapt_volume_bound(m,isotropic_metric(_adapt_surface_size(bound,(x,y,z),1,Inf)))
+    # Only a size below the field's own matters; the search skips the others.
+    isotropic=m.m11==m.m22==m.m33 && m.m12==0 && m.m13==0 && m.m23==0
+    own=isotropic ? 1/sqrt(m.m11) : Inf
+    size=_adapt_surface_size(bound,(x,y,z),1,own)
+    return size<own ? _adapt_volume_bound(m,isotropic_metric(size)) : m
 end
 
 function _adapt_volume_boundary(T,tags,exterior,m,protected_faces,protected_edges)
