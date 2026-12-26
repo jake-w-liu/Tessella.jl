@@ -1,7 +1,12 @@
 import PrecompileTools
 
-function _precompile_meshing_workload()
-    Base.Experimental.@force_compile
+# Common calls, compiled into the package image. The driver itself runs interpreted:
+# compiling it took a tenth of the installation, and nobody calls it.
+module _Workload
+Base.Experimental.@compiler_options compile=min infer=false
+using ..Tessella: API, CLI, BRep, Mesh3D, execute_geo
+
+function run()
     mktempdir() do directory
         for (name, source) in (
             ("transfinite.geo", """
@@ -299,4 +304,13 @@ function _precompile_meshing_workload()
     return nothing
 end
 
+end
+
+_precompile_meshing_workload()=_Workload.run()
+
+# Julia writes the package image with several threads, and each holds its own copy of
+# the code. With less than 24 GB one thread does it: slower, but without swapping.
+if ccall(:jl_generating_output,Cint,())!=0 && Sys.total_memory()<24*2^30
+    get!(ENV,"JULIA_IMAGE_THREADS","1")
+end
 PrecompileTools.@compile_workload _precompile_meshing_workload()
