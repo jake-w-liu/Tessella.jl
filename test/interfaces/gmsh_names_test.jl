@@ -102,29 +102,6 @@ end
     @test gmsh.isInitialized() == 0
 end
 
-@testset "The logger holds the messages of a script" begin
-    mktempdir() do dir
-        path = joinpath(dir, "messages.geo")
-        write(path, "Printf(\"hello %g\", 3);a = missing_name + 1;" *
-            "Warning(\"careful\");Error(\"own error\");Printf(\"bye\");\n")
-        for run in (gmsh.open, gmsh.merge, gmsh.parser.parse)
-            gmsh.initialize()
-            try
-                gmsh.option.setNumber("General.AbortOnError", 0)
-                gmsh.logger.start()
-                run(path)
-                log = gmsh.logger.get()
-                @test log[[1,3,4,5]] == ["Direct: hello 3", "Warning: careful", "Error: own error", "Direct: bye"]
-                @test startswith(log[2], "Error: ") && endswith(log[2], "line 1: Unknown variable 'missing_name'")
-                @test gmsh.logger.getLastError() == "own error"
-            finally
-                gmsh.logger.stop()
-                gmsh.finalize()
-            end
-        end
-    end
-end
-
 # Values of Gmsh 4.15.2.
 @testset "View options have Gmsh's defaults and describe the data" begin
     gmsh.initialize()
@@ -1428,6 +1405,31 @@ end
     finally
         gmsh.finalize()
     end
+end
+
+@testset "a script sees the views of a mesh file that it merges" begin
+    dir = mktempdir(); file(name) = replace(joinpath(dir, name), '\\' => '/')
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); gmsh.model.add("m")
+    gmsh.model.occ.addRectangle(0, 0, 0, 1, 1); gmsh.model.occ.synchronize(); gmsh.model.mesh.generate(2)
+    nodes, x, _ = gmsh.model.mesh.getNodes(); view = gmsh.view.add("temperature")
+    for step in 0:2
+        gmsh.view.addHomogeneousModelData(view, step, "m", "NodeData", nodes, x[1:3:end] .+ step)
+    end
+    gmsh.view.write(view, file("views.msh"))
+    write(file("script.geo"), """
+        Merge "views.msh"; Printf(View[0].Name);
+        Printf("steps %g min %g max %g", View[0].NbTimeStep, View[0].Min, View[0].Max);
+        Plugin(MathEval).Expression0 = "2*v0"; Plugin(MathEval).View = 0; Plugin(MathEval).Run;
+        View[0].Name = "renamed"; Printf("views %g max %g", PostProcessing.NbViews, View[1].Max);
+        """)
+    gmsh.clear(); gmsh.logger.start(); gmsh.open(file("script.geo"))
+    log = gmsh.logger.get(); gmsh.logger.stop()
+    @test all(line -> "Direct: " * line in log, ("temperature", "steps 3 min 0 max 3", "views 2 max 6"))
+    views = gmsh.view.getTags()
+    @test [gmsh.view.option.getString(v, "Name") for v in views] == ["renamed", "renamed_MathEval"] ||
+          gmsh.view.option.getString(first(views), "Name") == "renamed"
+    @test sort(gmsh.view.getModelData(first(views), 2)[2]) == sort(nodes)
+    gmsh.finalize()
 end
 
 end

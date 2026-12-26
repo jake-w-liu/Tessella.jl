@@ -720,6 +720,20 @@ function _geo_import_msh_file!(m,context,file,caller;switch_tags::Bool)
     return nothing
 end
 
+# The views of a mesh file that a script merges join the views of the script.
+function _geo_view_mesh_file!(m,context,file)
+    authority=m.meshing.mesh_authority
+    mesh=authority===nothing ? nothing : authority.mesh
+    (mesh===nothing || isempty(mesh.data_sections)) && return nothing
+    api=getfield(parentmodule(@__MODULE__),:API)
+    store=get!(_GEO_EXEC_VIEWS,context,Any[])
+    for view in Base.invokelatest(api._geo_mesh_file_views,m,mesh,context,file)
+        push!(store,_GeoSessionView(_geo_next_view_tag!(context),view))
+    end
+    empty!(mesh.data_sections)
+    return nothing
+end
+
 function _geo_file_is_msh2(file)
     open(file) do io
         for line in eachline(io)

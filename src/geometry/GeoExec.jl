@@ -14166,7 +14166,8 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         # mesh as well. `read_mixed_msh` keeps every element family plus the
         # MSH2 elementary / MSH4 entity classification the simplex `read_msh`
         # folds away.
-        return _geo_import_mesh_file!(m,context,file,caller)
+        _geo_import_mesh_file!(m,context,file,caller)
+        return _geo_view_mesh_file!(m,context,file)
     end
     if ext in io_mod._CAD_EXTENSIONS
         # `GModel::readOCCSTEP`, `readOCCIGES` and `readOCCBREP` always
