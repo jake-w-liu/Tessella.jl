@@ -346,6 +346,17 @@ end
     @test all(k -> isapprox(box(3, k)[1:3], corners[k]; atol=1e-9), eachindex(corners))
 end
 
+# The axes among the items of a part place it, unless an assembly refers to them. Then they are
+# the frame from which the assembly places the part, a sheet like a solid.
+@testset "a part with axes of its own: $name" for (name, corners) in (
+        ("brep_occ_box.step", [2, 1, 0, 3, 2, 1]),
+        ("occ_step_sphere_surface.step", [0.3, 1.3, 2.3, 1.7, 2.7, 3.7]),
+        ("occ_step_plate_periodic_bspline_hole.step", [-1, 0, 0, 1, 3, 0]))
+    result = load(edited(text(name), "#11 = AXIS2_PLACEMENT_3D('',#12,#13,#14);" => "#11 = AXIS2_PLACEMENT_3D('',#99100,#13,#99101);",
+        "ENDSEC;\nEND-ISO" => "#99100 = CARTESIAN_POINT('',(3.,1.,0.));\n#99101 = DIRECTION('',(0.,1.,0.));\nENDSEC;\nEND-ISO"))
+    @test box(result[1]...) ≈ corners atol = 1e-6
+end
+
 # A file can hold faces, loops and edges that run against the rest of their solid. Reading
 # STEP turns them as OpenCASCADE does: volumes are positive and normals look outwards.
 @testset "a solid with turned parts: $name" for (name, volume) in (

@@ -1487,7 +1487,7 @@ end
 # the `importShapes`/`_multiBind` surface-tier behavior when a STEP file
 # holds no transferable solids. `d`/`st`/`curvekinds` are shared across
 # roots so faces meeting at a common edge dedupe to one result curve.
-function _occ_import_step_surfaces!(m,entities,out,caller,factors,parts)
+function _occ_import_step_surfaces!(m,entities,out,caller,factors,parts,sheets)
     kernel=m.occ_kernel
     # every number that stands for the faces from place `from` on
     note!(from,numbers...)=for face in @view(out[from:end]), number in numbers; push!(parts,(number,face)); end
@@ -1529,8 +1529,11 @@ function _occ_import_step_surfaces!(m,entities,out,caller,factors,parts)
     for e in sort!([e for e in values(entities)
                     if e.kind=="SHELL_BASED_SURFACE_MODEL"];by=e->e.id)
         geometry=_occ_step_geometry(entities,factors,e.id)
-        for a in e.args[2:end]
+        for place in get(sheets,e.id,(nothing,)), a in e.args[2:end]
             items=a isa Vector ? a : Any[a]
+            # a placed model has edges of its own
+            start=length(out)+1
+            place===nothing || ((d,st)=(_OCCImportDedupe(),_OCCImportStructural()))
             for item in items
                 se=BRep._deref_entity(entities,item)
                 se===nothing && throw(ArgumentError(
@@ -1542,12 +1545,13 @@ function _occ_import_step_surfaces!(m,entities,out,caller,factors,parts)
                         "$caller: SHELL_BASED_SURFACE_MODEL #$(e.id) " *
                         "references $(se.kind) #$(se.id) where a shell " *
                         "was expected"))
-                se.id in done_shells && continue
+                place===nothing && se.id in done_shells && continue
                 push!(done_shells,se.id);from=length(out)+1
                 append!(out,_occ_import_step_shell_faces(
                     m,d,st,kernel,geometry,se,curvekinds,caller,parts))
                 note!(from,e.id,se.id)
             end
+            place===nothing || _occ_step_place_roots!(m,out[start:end],place,caller)
         end
     end
     # orphan shells (not owned by any solid or surface model)
@@ -1805,6 +1809,33 @@ struct _OCCStepOccurrence
     name::String
 end
 
+# The placement of its own that each representation has among its items, by the numbers of the
+# other items: OpenCASCADE moves by it what a part shows that stands in no assembly. A
+# placement to which an assembly refers does not count, and the last one does.
+function _occ_step_own_placements(entities,factors,caller)
+    referred=Set{Int}()
+    for e in values(entities)
+        e.kind=="ITEM_DEFINED_TRANSFORMATION" && length(e.args)==4 || continue
+        for item in (BRep._deref_entity(entities,e.args[3]),BRep._deref_entity(entities,e.args[4]))
+            item===nothing || push!(referred,item.id)
+        end
+    end
+    placed=Dict{Int,_OCCStepOccurrence}()
+    for rep in values(entities)
+        endswith(rep.kind,"SHAPE_REPRESENTATION") && length(rep.args)>=2 && rep.args[2] isa Vector || continue
+        items=filter(!isnothing,[BRep._deref_entity(entities,ref) for ref in rep.args[2]])
+        own=nothing
+        for item in items
+            item.kind=="AXIS2_PLACEMENT_3D" && !(item.id in referred) || continue
+            a,z,x,y=_occ_import_placement(_occ_step_geometry(entities,factors,rep.id),item,caller)
+            R=ntuple(i->(x[i],y[i],z[i]),3)
+            (R,a)==BRep._STEP_OCCURRENCE_IDENTITY || (own=_OCCStepOccurrence(rep,R,a,""))
+        end
+        own===nothing || foreach(item->placed[item.id]=own,items)
+    end
+    return placed
+end
+
 # The rigid placement of a child representation in its parent's coordinates
 # from two frames, `item1` in the child and `item2` in the parent, as OpenCASCADE's
 # reader computes it (gp_Trsf::SetTransformation from item 2 to item 1):
@@ -1829,7 +1860,7 @@ end
 # order of their usages, as OpenCASCADE's STEP reader lays them out. A MAPPED_ITEM
 # places the solids of another representation in the same way. `nothing`
 # when the file has no such placements (plain parts import as they are).
-function _occ_step_assembly_occurrences(entities,representation_factors)
+function _occ_step_assembly_occurrences(entities,representation_factors,own)
     placements=BRep.StepEntity[]
     for e in values(entities)
         e.kind=="CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" && push!(placements,e)
@@ -1934,7 +1965,7 @@ function _occ_step_assembly_occurrences(entities,representation_factors)
         # Gmsh names a part instance by its XCAF label path:
         # Shapes/<root product>/<usage>/<product>/...
         _occ_step_place!(occurrences,entities,children,related,representation_factors,root,
-                         identity[1],identity[2],"Shapes/"*get(parent_names,root,""),0)
+                         identity[1],identity[2],"Shapes/"*get(parent_names,root,""),0,own)
     end
     isempty(occurrences) && return nothing
     return occurrences
@@ -1952,7 +1983,7 @@ function _occ_step_product_name(entities,reference)
     return name isa AbstractString ? String(name) : ""
 end
 
-function _occ_step_place!(occurrences,entities,children,related,factors,rep,R,t,path,depth)
+function _occ_step_place!(occurrences,entities,children,related,factors,rep,R,t,path,depth,own=nothing)
     depth>64 && throw(ArgumentError("OCC.importShapes: STEP assembly nesting exceeds 64"))
     for id in (rep,get(related,rep,Int[])...)
         entity=get(entities,id,nothing)
@@ -1961,14 +1992,17 @@ function _occ_step_place!(occurrences,entities,children,related,factors,rep,R,t,
         for ref in entity.args[2]
             item=BRep._deref_entity(entities,ref)
             item===nothing && continue
+            moved=own===nothing ? nothing : get(own,item.id,nothing)
+            Ri,ti=moved===nothing ? (R,t) : _occ_step_compose(R,t,moved.rotation,moved.translation)
             if item.kind=="MAPPED_ITEM"
                 source,Rm,tm=_occ_step_mapped_item(entities,item,id,factors)
                 _occ_step_place!(occurrences,entities,children,related,factors,source,
-                    _occ_step_compose(R,t,Rm,tm)...,path,depth+1)
-            elseif item.kind in BRep._STEP_BREP_SOLID_KINDS || _occ_step_curve_set(item.kind)
+                    _occ_step_compose(Ri,ti,Rm,tm)...,path,depth+1)
+            elseif item.kind in BRep._STEP_BREP_SOLID_KINDS || _occ_step_curve_set(item.kind) ||
+                    item.kind=="SHELL_BASED_SURFACE_MODEL"
                 length(occurrences)<BRep._BREP_MAX_SURFACE_NODES || throw(ArgumentError(
                     "OCC.importShapes: STEP assembly expansion exceeds the import limit"))
-                push!(occurrences,_OCCStepOccurrence(item,R,t,path))
+                push!(occurrences,_OCCStepOccurrence(item,Ri,ti,path))
             end
         end
     end
@@ -2068,22 +2102,26 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,l
             entities,representations,NTuple{2,Float64}) do units
         (units["LENGTH_UNIT"].factor,get(units,"PLANE_ANGLE_UNIT",(factor=1.0,)).factor)
     end
-    occurrences=_occ_step_assembly_occurrences(entities,representation_factors)
+    own=_occ_step_own_placements(entities,representation_factors,caller)
+    occurrences=_occ_step_assembly_occurrences(entities,representation_factors,own)
     colors=labels ? _occ_step_colors(entities) : Dict{Int,NTuple{2,Union{Nothing,NTuple{4,Int}}}}()
     names,together=labels ? _occ_step_part_names(entities) : (Dict{Int,String}(),Set{Int}())
     # free curve and point sets with their placement (`nothing`: unplaced)
     curve_sets=Tuple{BRep.StepEntity,Union{Nothing,_OCCStepOccurrence}}[]
+    # the placements of a surface model
+    sheets=Dict{Int,Vector{_OCCStepOccurrence}}()
     if occurrences===nothing
         for brep in breps
             geometry=_occ_step_geometry(entities,factors,brep.id)
             parts=Tuple{Int,Tuple{Int,Int}}[]
             solids=_occ_import_step_solid(m,brep,geometry,caller;parts,colors)
+            haskey(own,brep.id) && _occ_step_place_roots!(m,solids,own[brep.id],caller)
             append!(out,solids)
             labels && _occ_step_label!(m,only(solids),brep.id,get(names,brep.id,""),colors,parts)
         end
         for e in sort!([e for e in values(entities) if _occ_step_curve_set(e.kind)];
                        by=e->e.id)
-            push!(curve_sets,(e,nothing))
+            push!(curve_sets,(e,get(own,e.id,nothing)))
         end
     else
         # an assembly: every placed instance of a part is a solid of its own,
@@ -2092,6 +2130,8 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,l
         for occ in occurrences
             if _occ_step_curve_set(occ.brep.kind)
                 push!(curve_sets,(occ.brep,occ)); continue
+            elseif occ.brep.kind=="SHELL_BASED_SURFACE_MODEL"
+                push!(get!(sheets,occ.brep.id,_OCCStepOccurrence[]),occ); continue
             end
             geometry=_occ_step_geometry(entities,factors,occ.brep.id)
             parts=Tuple{Int,Tuple{Int,Int}}[]
@@ -2111,7 +2151,10 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,l
     # is consumed for it either.
     if !(highest_dim_only && !isempty(out))
         parts=Tuple{Int,Tuple{Int,Int}}[]
-        _occ_import_step_surfaces!(m,entities,out,caller,factors,parts)
+        for (id,place) in own
+            occurrences===nothing && (sheets[id]=[place])
+        end
+        _occ_import_step_surfaces!(m,entities,out,caller,factors,parts,sheets)
         labels && _occ_step_label_faces!(m,names,colors,parts)
     end
     # Free curves, then free points: `_multiBind`'s edge and vertex tiers,
