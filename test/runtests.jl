@@ -127,12 +127,12 @@ function run_pool(files)
     return queue, rows, time() - started
 end
 
-# On GitHub the first failures of a file also become an annotation, which can be read
-# without the log.
+# On GitHub the first failures of a file, or the start of a crash, also become an
+# annotation, which can be read without the log.
 function annotate(path, text)
     haskey(ENV, "GITHUB_ACTIONS") || return nothing
     lines = split(text, '\n')
-    starts = findall(l -> occursin(r"Test Failed at|Error During Test at|^ERROR", l), lines)
+    starts = findall(l -> occursin(r"Test Failed at|Error During Test at|^ERROR|signal \(?\d+|EXCEPTION_", l), lines)
     isempty(starts) && (starts = [max(1, length(lines) - 30)])
     picked = [join(lines[i:min(i + 9, end)], '\n') for i in first(starts, 3)]
     message = replace(first(join(picked, "\n...\n"), 3000), '%' => "%25", '\r' => "", '\n' => "%0A")
