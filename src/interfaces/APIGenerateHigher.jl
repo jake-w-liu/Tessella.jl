@@ -274,9 +274,14 @@ function _higher_assembly_authority(assembly,m,done;ranks=nothing,carrier=nothin
         Vector{Int32}[copy(block) for block in owners],tags,owners,true)
     rank=ranks===nothing ? UInt64.(kept) :
         UInt64[ranks[assembly.nodes[row].tag] for row in kept]
+    # A discrete Curve or Surface with a geometry keeps the nodes of the mesh it came
+    # with until the end.
+    remeshed=isempty(m.discrete) ? () : Set{Tuple{Int,Int32}}(owner for owner in done
+        if owner[1] in (1,2) && haskey(m.discrete,(Int(owner[1]),Int(owner[2]))) &&
+            !_dim01_fully_discrete(m,(Int(owner[1]),Int(owner[2]))))
     return carrier===nothing ? Model._model_mesh_authority(mesh,done;
-        caller=assembly.caller,private_rank=rank) : Model._model_mesh_authority(mesh,done;
-        caller=assembly.caller,private_rank=rank,carrier,carrier_rows)
+        caller=assembly.caller,private_rank=rank,remeshed) : Model._model_mesh_authority(mesh,done;
+        caller=assembly.caller,private_rank=rank,carrier,carrier_rows,remeshed)
 end
 
 function _higher_append_surface_source_nodes!(assembly,mesh,production)

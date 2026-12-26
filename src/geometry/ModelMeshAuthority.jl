@@ -419,7 +419,8 @@ end
 function _model_mesh_authority(mesh::MixedMesh,done=();caller="mesh authority",
                                private_rank=collect(UInt64,1:nnodes(mesh)),
                                carrier=mesh,carrier_rows=collect(Int32,1:nnodes(mesh)),
-                               carrier_cells=nothing)
+                               carrier_cells=nothing,remeshed=())
+    # `remeshed` names entities whose nodes without a cell are those of their old mesh.
     data=mesh.entity_data
     data===nothing && throw(ArgumentError("$caller: actual mesh needs entity metadata"))
     length(data.node_entities)==nnodes(mesh) &&
@@ -478,7 +479,8 @@ function _model_mesh_authority(mesh::MixedMesh,done=();caller="mesh authority",
     work=zeros(Int32,nnodes(mesh))
     for (owner,selected) in selections
         products[owner]=_model_mesh_owner_product(mesh,owner,
-            get(owned_rows,owner,Int32[]),selected,private_rank,caller;work)
+            owner in remeshed ? Int32[] : get(owned_rows,owner,Int32[]),
+            selected,private_rank,caller;work)
     end
     completed=Set{Tuple{Int,Int32}}((Int(dim),Int32(tag)) for (dim,tag) in done)
     bindings=_model_mesh_carrier_cell_tags(mesh,carrier,carrier_cells,caller)

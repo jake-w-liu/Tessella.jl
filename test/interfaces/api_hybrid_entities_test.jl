@@ -148,6 +148,8 @@ end
             @test length(tags[1]) == cells
             @test measure(3) ≈ volume atol=1e-6
             @test all(>(0),gmsh.model.mesh.getElementQualities(tags[1],"volume"))
+            # Every node has a cell. The old nodes of a remeshed face have no copies.
+            @test length(gmsh.model.mesh.getNodes()[1]) == (geometry ? recombine ? 392 : 294 : 20)
         finally
             gmsh.finalize()
         end
