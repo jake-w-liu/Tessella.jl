@@ -1040,22 +1040,56 @@ end
 
 # The walls and the top of a layer have no parametrization in Gmsh, so their cells of
 # higher order stay straight. They were bent to the faces the layer starts from, and
-# set_order(2) refused them.
-@testset "second order cells of boundary layers are straight" begin
+# set_order(2) refused them. A layer on a curved face is bent on that side only: the
+# middle of its quadrangles follows the nodes on their edges, and no cell folds.
+@testset "second order cells of boundary layers" begin
+    api=Tessella.API
+    for (solid,faces,curved) in (("Box(1)={0,0,0,1,1,1}","1:6",false),
+                                 ("Cylinder(1)={0,0,0,0,0,1,0.4}","1:3",true))
+        api.initialize()
+        try
+            api.option("General.Terminal",0)
+            path=joinpath(mktempdir(),"layers.geo")
+            write(path,"""SetFactory("OpenCASCADE"); $solid; SetFactory("Built-in");
+                Extrude{Surface{$faces}; Layers{{1,1},{0.03,0.08}}; Recombine;}
+                Mesh.MeshSizeMax=0.25;
+                """)
+            api.open(path)
+            api.mesh.generate(3)
+            worst()=minimum(api.mesh.get_element_qualities(reduce(vcat,api.mesh.get_elements(3)[2]),"minSJ"))
+            straight=worst()
+            api.mesh.set_order(2)
+            @test curved ? worst()>0.45 : worst()≈straight
+            # the cells on both sides of the wall over the seam share its nodes
+            _,points,_=api.mesh.get_nodes()
+            @test allunique(NTuple{3,Float64}[Tuple(round.(p;digits=9)) for p in
+                eachcol(reshape(points,3,:))])
+        finally
+            api.finalize()
+        end
+    end
+end
+
+# Prisms between the walls of a quarter tube, Gmsh 4.15.2: minSJ 0.45675, mean 0.81429.
+@testset "middle nodes of prisms beside curved faces" begin
     api=Tessella.API
     api.initialize()
     try
         api.option("General.Terminal",0)
-        path=joinpath(mktempdir(),"layers.geo")
-        write(path,"""SetFactory("OpenCASCADE"); Box(1)={0,0,0,1,1,1}; SetFactory("Built-in");
-            Extrude{Surface{1:6}; Layers{{1,1},{0.03,0.08}};}
-            Mesh.MeshSizeMax=0.3;
+        path=joinpath(mktempdir(),"tube.geo")
+        write(path,"""SetFactory("OpenCASCADE");
+            Rectangle(1)={0.5,0,0,0.12,1};
+            Extrude{{0,1,0},{0,0,0},Pi/2} { Surface{1}; Layers{3}; Recombine; }
+            Transfinite Curve{:}=4; Mesh.MeshSizeMax=0.6;
             """)
         api.open(path)
         api.mesh.generate(3)
         api.mesh.set_order(2)
-        cells=reduce(vcat,api.mesh.get_elements(3)[2])
-        @test minimum(api.mesh.get_element_qualities(cells,"minSJ"))≈1
+        cells=only(api.mesh.get_elements(3)[2])
+        quality=api.mesh.get_element_qualities(cells,"minSJ")
+        @test length(cells)==30
+        @test minimum(quality)≈0.45675 atol=1e-5
+        @test sum(quality)/length(quality)≈0.81429 atol=1e-5
     finally
         api.finalize()
     end
