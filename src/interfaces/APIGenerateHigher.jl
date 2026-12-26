@@ -1074,7 +1074,6 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}();face_conflicts=Set{NTuple{3,Int32}}();quad_conflicts=Set{NTuple{4,Int32}}()
     owners=Dict{Int,Vector{Int32}}()
     for (msh,cells,_) in _cache_native_blocks(mesh)
         isempty(cells) && continue
@@ -1082,7 +1081,7 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
             "$caller: ordinary Layers producer mixes cell dimensions"))
         cell_owners=fill(Int32(tag),size(cells,2))
         append!(get!(()->Int32[],owners,msh),cell_owners)
-        _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,msh,cells,cell_owners)
+        _api_support_cells!(edges,faces,quads,msh,cells,cell_owners)
     end
     expected_edges=Set{NTuple{2,Int32}}()
     lower_lines=Set{Tuple{Tuple{Int,Int32},NTuple{2,Int32}}}()
@@ -1157,7 +1156,7 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
                     push!(target,face)
                 end
             end
-            _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+            _api_support_cells!(edges,faces,quads,
                 Int(block.msh),mapped,fill(owner[2],size(mapped,2)))
         end
     end
@@ -1185,7 +1184,6 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
         bind_source(only(rows)) in used || throw(ArgumentError(
             "$caller: ordinary Layers embedded Point[$point] is absent from emitted cells"))
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     if dimension==2
         boundary,actual_edges=Model._surface_boundary_topology(mesh,caller)
         expected_edges==actual_edges || throw(ArgumentError(
@@ -2920,9 +2918,6 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
     owners=Dict{Int,Vector{Int32}}()
     # A transfinite block of hexahedra is a lattice: its boundary faces and
     # its edges follow from where each row sits in it, without tabulating the
@@ -2940,9 +2935,7 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
     lattice_out===nothing || (lattice_out[]=lattice)
     # With a lattice, the edge table is built when first read: the lattice
     # edges (owned by this Volume) followed by every later support insertion,
-    # replayed in order. `edges` then holds the later insertions alone, for
-    # the eager conflict check: a lattice edge's dimension-3 owner never
-    # conflicts with the lower cells, which always replace it.
+    # replayed in order.
     lattice_edges=false
     replays=Tuple{Int,Matrix{Int32},Vector{Int32}}[]
     for (msh,cells,_) in _cache_native_blocks(mesh)
@@ -2958,7 +2951,7 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
             lattice_edges=true
         else
             lattice_edges && push!(replays,(Int(msh),Matrix{Int32}(cells),cell_owners))
-            _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+            _api_support_cells!(edges,faces,quads,
                                 msh,cells,cell_owners)
         end
     end
@@ -3015,11 +3008,10 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
             end
             lower_owners=fill(owner[2],size(mapped,2))
             lattice_edges && push!(replays,(Int(block.msh),mapped,lower_owners))
-            _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+            _api_support_cells!(edges,faces,quads,
                                 Int(block.msh),mapped,lower_owners)
         end
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     # The shell is the lattice's sides exactly when every expected face is a
     # side quadrangle and there are as many as sides; the side faces are
     # listed only when that fails or embedded faces must be checked.
@@ -3085,11 +3077,10 @@ end
 function (build::_LatticeEdgeBuild)()
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     _higher_lattice_edges!(edges,build.rows,build.counts,build.owner)
-    conflicts=Set{NTuple{2,Int32}}()
-    faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}();face_conflicts=Set{NTuple{3,Int32}}()
-    quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}();quad_conflicts=Set{NTuple{4,Int32}}()
+    faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
+    quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
     for (msh,cells,owners) in build.replays
-        _api_support_cells!(edges,conflicts,faces,face_conflicts,quads,quad_conflicts,
+        _api_support_cells!(edges,faces,quads,
                             msh,cells,owners)
     end
     return edges
@@ -3159,12 +3150,11 @@ function _higher_hybrid_volume_input_classification(assembly,m,production,input,
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}();face_conflicts=Set{NTuple{3,Int32}}();quad_conflicts=Set{NTuple{4,Int32}}()
     owners=Dict{Int,Vector{Int32}}()
     for block in mesh.blocks
         block.msh in (4,7) || throw(ArgumentError("$caller: hybrid Volume has a foreign cell family"))
         ids=fill(Int32(tag),size(block.nodes,2));owners[Int(block.msh)]=ids
-        _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+        _api_support_cells!(edges,faces,quads,
             Int(block.msh),block.nodes,ids)
     end
     inner=Model._model_compound_inner_curves(m,caller)
@@ -3183,12 +3173,10 @@ function _higher_hybrid_volume_input_classification(assembly,m,production,input,
                 end
             end
             cells=all(keep) ? mapped : mapped[:,keep]
-            _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+            _api_support_cells!(edges,faces,quads,
                 Int(block.msh),cells,fill(owner[2],size(cells,2)))
         end
     end
-    _higher_settle_compound_edges!(edge_conflicts,edges,m)
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     boundaries=Dict(owner=>Int32[abs(boundary) for boundary in data.entities[owner].boundaries] for owner in closure)
     return _mixed_classification(mesh,primary,sort!(collect(closure)),node_entities,boundaries,owners;
         edge_entities=edges,face_entities=faces,quad_entities=quads,node_parametric=parameters)
@@ -3247,7 +3235,6 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}();face_conflicts=Set{NTuple{3,Int32}}();quad_conflicts=Set{NTuple{4,Int32}}()
     owners=Dict{Int,Vector{Int32}}(1=>Int32[],2=>Int32[])
     if mesh isa Mesh
         tetrahedra=fill(Int32(tag),ntets(mesh))
@@ -3259,8 +3246,8 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
         for block in mesh.blocks
             block isa ElementBlock && msh_dimension(Int(block.msh))==3 || continue
             block_owners=fill(Int32(tag),size(block.nodes,2))
-            _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,
-                quads,quad_conflicts,Int(block.msh),block.nodes,block_owners)
+            _api_support_cells!(edges,faces,
+                quads,Int(block.msh),block.nodes,block_owners)
             owners[Int(block.msh)]=block_owners
         end
     end
@@ -3272,8 +3259,8 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
             owner[1]==1 ? get(boundary_writeback.curves,Int(owner[2]),nothing) : nothing
         if wb_cells!==nothing
             for (msh,conn,_) in wb_cells
-                _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,
-                    quads,quad_conflicts,msh,reshape(conn,length(conn),1),
+                _api_support_cells!(edges,faces,
+                    quads,msh,reshape(conn,length(conn),1),
                     Int32[owner[2]])
             end
             continue
@@ -3294,12 +3281,10 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
                 end
             end
             cells=all(keep) ? mapped : mapped[:,keep]
-            _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+            _api_support_cells!(edges,faces,quads,
                 Int(block.msh),cells,fill(owner[2],size(cells,2)))
         end
     end
-    _higher_settle_compound_edges!(edge_conflicts,edges,m)
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     boundaries=Dict(owner=>Int32[abs(boundary) for boundary in data.entities[owner].boundaries] for owner in closure)
     return _mixed_classification(mesh,primary,sort!(collect(closure)),node_entities,boundaries,owners;
         edge_entities=edges,face_entities=faces,quad_entities=quads,node_parametric=parameters)

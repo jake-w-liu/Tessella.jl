@@ -47,16 +47,6 @@ function _dim01_compound_curves!(assembly,m,options,first_nodes;done=nothing,
     return nothing
 end
 
-# An edge between cells of two members of a compound lies on no Curve. It stays
-# with the first of them.
-function _higher_settle_compound_edges!(conflicts,edges,m)
-    isempty(conflicts) || isempty(m.meshing.compounds) || filter!(conflicts) do edge
-        dimension,tag=edges[edge]
-        return !(dimension==2 && Model._model_compound_face(m,Int(tag))!==nothing)
-    end
-    return nothing
-end
-
 # The groups of these entities have changed.
 function _dim01_renew_physicals!(assembly,m,dimension,tags)
     memo=_dim01_physical_memo()

@@ -242,25 +242,9 @@ end
 # Line/Triangle/Quadrangle associations into their children before a later
 # order conversion; endpoint classification and model closure are insufficient
 # after a caller merges nodes classified on different Point entities.
-function _mixed_refine_check_support_conflicts!(edges,edge_conflicts,face_conflicts,
-                                               quad_conflicts)
-    # Raw surface/volume cells can share an edge without declaring a Curve.
-    # Such a body tie has no certified lower carrier: leave it uncatalogued
-    # and preserve the existing node associations and per-cell fallback.
-    for key in edge_conflicts
-        edges[key][1]>=2 && delete!(edges,key)
-    end
-    # Entities can share whole cells too. The lowest tag then has the new nodes, as in Gmsh.
-    foreach(empty!,(edge_conflicts,face_conflicts,quad_conflicts))
-    return nothing
-end
-
 function _mixed_refine_parent_supports(mesh,class)
     edges=copy(class.edge_entities);faces=copy(class.face_entities)
     quads=copy(class.quad_entities)
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
     capacity=length(edges);face_capacity=length(faces);quad_capacity=length(quads)
     for (msh,cells,_) in _cache_native_blocks(mesh)
         family=msh_family(msh)
@@ -270,10 +254,9 @@ function _mixed_refine_parent_supports(mesh,class)
     end
     sizehint!(edges,capacity);sizehint!(faces,face_capacity);sizehint!(quads,quad_capacity)
     for (msh,_,_,cells,owners) in _cache_catalog(mesh,class)
-        _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+        _api_support_cells!(edges,faces,quads,
             Int(msh),cells,owners)
     end
-    _mixed_refine_check_support_conflicts!(edges,edge_conflicts,face_conflicts,quad_conflicts)
     return edges,faces,quads
 end
 
@@ -316,22 +299,22 @@ function _mixed_refine_support_nodes(linear,quadratic)
     return mids,centers
 end
 
-@inline function _mixed_refine_insert_face!(edges,edge_conflicts,faces,face_conflicts,
+@inline function _mixed_refine_insert_face!(edges,faces,
                                           a,b,c,owner)
-    _api_support_insert!(faces,face_conflicts,_api_support_face(a,b,c),owner)
-    _api_support_insert!(edges,edge_conflicts,minmax(a,b),owner)
-    _api_support_insert!(edges,edge_conflicts,minmax(b,c),owner)
-    _api_support_insert!(edges,edge_conflicts,minmax(c,a),owner)
+    _api_support_insert!(faces,_api_support_face(a,b,c),owner)
+    _api_support_insert!(edges,minmax(a,b),owner)
+    _api_support_insert!(edges,minmax(b,c),owner)
+    _api_support_insert!(edges,minmax(c,a),owner)
     return nothing
 end
 
-@inline function _mixed_refine_insert_quad!(edges,edge_conflicts,quads,quad_conflicts,
+@inline function _mixed_refine_insert_quad!(edges,quads,
                                           a,b,c,d,owner)
-    _api_support_insert!(quads,quad_conflicts,_api_support_quad(a,b,c,d),owner)
-    _api_support_insert!(edges,edge_conflicts,minmax(a,b),owner)
-    _api_support_insert!(edges,edge_conflicts,minmax(b,c),owner)
-    _api_support_insert!(edges,edge_conflicts,minmax(c,d),owner)
-    _api_support_insert!(edges,edge_conflicts,minmax(d,a),owner)
+    _api_support_insert!(quads,_api_support_quad(a,b,c,d),owner)
+    _api_support_insert!(edges,minmax(a,b),owner)
+    _api_support_insert!(edges,minmax(b,c),owner)
+    _api_support_insert!(edges,minmax(c,d),owner)
+    _api_support_insert!(edges,minmax(d,a),owner)
     return nothing
 end
 
@@ -343,9 +326,6 @@ function _mixed_refine_child_supports(linear,class,quadratic,blocks,owners;
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
     capacity=2length(parent_edges)+9length(parent_faces)+12length(parent_quads)
     for block in blocks
         capacity+=length(_api_support_edges(msh_family(block.msh)))*size(block.nodes,2)
@@ -354,26 +334,26 @@ function _mixed_refine_child_supports(linear,class,quadratic,blocks,owners;
     sizehint!(quads,4length(parent_quads))
     for ((a,b),owner) in parent_edges
         middle=mids[(a,b)]
-        _api_support_insert!(edges,edge_conflicts,minmax(a,middle),owner)
-        _api_support_insert!(edges,edge_conflicts,minmax(middle,b),owner)
+        _api_support_insert!(edges,minmax(a,middle),owner)
+        _api_support_insert!(edges,minmax(middle,b),owner)
     end
     for ((a,b,c),owner) in parent_faces
         ab=mids[minmax(a,b)];bc=mids[minmax(b,c)];ca=mids[minmax(c,a)]
         if tri_centers!==nothing
             # Split into quadrangles around the triangle's centre node.
             center=tri_centers[_api_support_face(a,b,c)]
-            _mixed_refine_insert_quad!(edges,edge_conflicts,quads,quad_conflicts,
+            _mixed_refine_insert_quad!(edges,quads,
                 a,ab,center,ca,owner)
-            _mixed_refine_insert_quad!(edges,edge_conflicts,quads,quad_conflicts,
+            _mixed_refine_insert_quad!(edges,quads,
                 ab,b,bc,center,owner)
-            _mixed_refine_insert_quad!(edges,edge_conflicts,quads,quad_conflicts,
+            _mixed_refine_insert_quad!(edges,quads,
                 ca,center,bc,c,owner)
             continue
         end
-        _mixed_refine_insert_face!(edges,edge_conflicts,faces,face_conflicts,a,ab,ca,owner)
-        _mixed_refine_insert_face!(edges,edge_conflicts,faces,face_conflicts,ab,b,bc,owner)
-        _mixed_refine_insert_face!(edges,edge_conflicts,faces,face_conflicts,ca,bc,c,owner)
-        _mixed_refine_insert_face!(edges,edge_conflicts,faces,face_conflicts,ab,bc,ca,owner)
+        _mixed_refine_insert_face!(edges,faces,a,ab,ca,owner)
+        _mixed_refine_insert_face!(edges,faces,ab,b,bc,owner)
+        _mixed_refine_insert_face!(edges,faces,ca,bc,c,owner)
+        _mixed_refine_insert_face!(edges,faces,ab,bc,ca,owner)
     end
     # A sorted quadrangle support does not retain its perimeter. Read the
     # actual parent cell's face cycle, never infer adjacency from node numbers.
@@ -388,13 +368,13 @@ function _mixed_refine_child_supports(linear,class,quadratic,blocks,owners;
             owner=parent_quads[key]
             ab=mids[minmax(a,b)];bc=mids[minmax(b,c)]
             cd=mids[minmax(c,d)];da=mids[minmax(d,a)];center=centers[key]
-            _mixed_refine_insert_quad!(edges,edge_conflicts,quads,quad_conflicts,
+            _mixed_refine_insert_quad!(edges,quads,
                 a,ab,center,da,owner)
-            _mixed_refine_insert_quad!(edges,edge_conflicts,quads,quad_conflicts,
+            _mixed_refine_insert_quad!(edges,quads,
                 ab,b,bc,center,owner)
-            _mixed_refine_insert_quad!(edges,edge_conflicts,quads,quad_conflicts,
+            _mixed_refine_insert_quad!(edges,quads,
                 center,bc,c,cd,owner)
-            _mixed_refine_insert_quad!(edges,edge_conflicts,quads,quad_conflicts,
+            _mixed_refine_insert_quad!(edges,quads,
                 da,center,cd,d,owner)
         end
     end
@@ -403,10 +383,9 @@ function _mixed_refine_child_supports(linear,class,quadratic,blocks,owners;
     # Actual child lower-dimensional cells also certify their carriers;
     # remaining body edges inherit their actual parent cell's entity.
     for block in blocks
-        _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+        _api_support_cells!(edges,faces,quads,
             Int(block.msh),block.nodes,owners[Int(block.msh)])
     end
-    _mixed_refine_check_support_conflicts!(edges,edge_conflicts,face_conflicts,quad_conflicts)
     return edges,faces,quads
 end
 

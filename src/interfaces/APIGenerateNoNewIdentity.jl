@@ -167,15 +167,14 @@ function _higher_quadtri_bind_rows(assembly,m,mesh,input,dimension,tag,caller,
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}();face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}();cell_owners=Dict{Int,Vector{Int32}}()
+    cell_owners=Dict{Int,Vector{Int32}}()
     for (msh,cells,_) in _cache_native_blocks(mesh)
         isempty(cells) && continue
         msh_dimension(msh)==dimension || throw(ArgumentError(
             "$caller: unmerged NoNew constructor mixes cell dimensions"))
         values=fill(Int32(tag),size(cells,2))
         append!(get!(()->Int32[],cell_owners,msh),values)
-        _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,msh,cells,values)
+        _api_support_cells!(edges,faces,quads,msh,cells,values)
     end
     lower_edges=Set{NTuple{2,Int32}}();lower_faces=Set{Tuple}()
     for (dim,entity) in lower
@@ -204,7 +203,7 @@ function _higher_quadtri_bind_rows(assembly,m,mesh,input,dimension,tag,caller,
                     push!(lower_faces,face)
                 end
             end
-            _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+            _api_support_cells!(edges,faces,quads,
                 Int(block.msh),mapped,fill(Int32(entity),size(mapped,2)))
         end
     end
@@ -230,12 +229,11 @@ function _higher_quadtri_bind_rows(assembly,m,mesh,input,dimension,tag,caller,
                     edge[1]!=edge[2] && edge in actual_edges || throw(ArgumentError(
                         "$caller: unmerged NoNew actual Curve support is absent from the Region"))
                     get(edges,edge,(4,Int32(0)))[1]>1 &&
-                        _api_support_insert!(edges,edge_conflicts,edge,(1,Int32(curve)))
+                        _api_support_insert!(edges,edge,(1,Int32(curve)))
                 end
             end
         end
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     if dimension==2
         boundary_rows,boundary_edges=Model._surface_boundary_topology(mesh,caller)
         lower_edges==boundary_edges || throw(ArgumentError(
@@ -254,9 +252,8 @@ function _higher_quadtri_bind_rows(assembly,m,mesh,input,dimension,tag,caller,
             for (facet,surface) in proof.facet_surfaces
                 facet[4]==0 || continue
                 key=(facet[1],facet[2],facet[3])
-                _api_support_insert!(faces,face_conflicts,key,(2,Int32(surface)))
+                _api_support_insert!(faces,key,(2,Int32(surface)))
             end
-            _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
         else
             lower_faces==typed_faces || throw(ArgumentError(
                 "$caller: unmerged NoNew actual Surface cells do not cover the typed Region boundary"))

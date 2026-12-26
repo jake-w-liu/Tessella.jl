@@ -2161,29 +2161,18 @@ end
     return ()
 end
 
-# A lower-dimensional actual cell certifies a stronger support than an
-# incident higher-dimensional cell. Same-dimension ties remain unresolved
-# until all lower-dimensional cells have been visited.
+# The side of a cell belongs to the entity of lowest dimension that has it, and of
+# several, such as two Surfaces with one edge away from their Curves, to the lowest
+# tag: as in Gmsh, that entity gets the nodes a refinement or a higher order puts there.
 # Nearly every call finds either no entry or the entry it would write (an edge
-# of a cell is shared by the cells around it), so the table is probed once:
-# `get!` returns what is stored or stores `owner`. A key that was absent
-# cannot be in `conflicts`, which only ever holds keys of the table.
-function _api_support_insert!(owners::Dict{K,Tuple{Int,Int32}},
-                              conflicts::Set{K},key::K,owner) where K
+# of a cell is shared by the cells around it), so the table is probed once.
+function _api_support_insert!(owners::Dict{K,Tuple{Int,Int32}},key::K,owner) where K
     candidate=(Int(owner[1]),Int32(owner[2]))
-    previous=get!(owners,key,candidate)
-    if candidate[1]<previous[1]
-        owners[key]=candidate
-        isempty(conflicts) || delete!(conflicts,key)
-    elseif candidate[1]==previous[1] && candidate!=previous
-        # Of entities that share the side, the lowest tag comes first, as in Gmsh.
-        candidate[2]<previous[2] && (owners[key]=candidate)
-        push!(conflicts,key)
-    end
+    candidate<get!(owners,key,candidate) && (owners[key]=candidate)
     return nothing
 end
 
-function _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+function _api_support_cells!(edges,faces,quads,
                              msh::Int,cells,owners)
     family=msh_family(msh)
     dimension=msh_dimension(msh)
@@ -2194,14 +2183,14 @@ function _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,qua
         owner=(dimension,owners[column])
         for (i,j) in _api_support_edges(family)
             key=minmax(cells[i+1,column],cells[j+1,column])
-            _api_support_insert!(edges,edge_conflicts,key,owner)
+            _api_support_insert!(edges,key,owner)
         end
         if family===:tri
             key=_api_support_face(cells[1,column],cells[2,column],cells[3,column])
-            _api_support_insert!(faces,face_conflicts,key,owner)
+            _api_support_insert!(faces,key,owner)
         elseif family===:qua
             key=_api_support_quad(cells[1,column],cells[2,column],cells[3,column],cells[4,column])
-            _api_support_insert!(quads,quad_conflicts,key,owner)
+            _api_support_insert!(quads,key,owner)
         end
     end
     return nothing
@@ -2249,20 +2238,10 @@ function _api_support_uniform_tets!(edges::Dict{NTuple{2,Int32},Tuple{Int,Int32}
     return edges
 end
 
-function _api_check_support_conflicts(edges,faces,quads)
-    (isempty(edges) && isempty(faces) && isempty(quads)) || throw(ArgumentError(
-        "API mesh classification: an actual primary support has ambiguous " *
-        "entity ownership; a classified lower-dimensional cell is required"))
-    return nothing
-end
-
 function _api_projected_support_entities(mesh::MixedMesh)
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
     edge_capacity=0;face_capacity=0;quad_capacity=0
     for block in mesh.blocks
         family=msh_family(block.msh)
@@ -2273,27 +2252,21 @@ function _api_projected_support_entities(mesh::MixedMesh)
     sizehint!(edges,edge_capacity);sizehint!(faces,face_capacity)
     sizehint!(quads,quad_capacity)
     for (index,block) in enumerate(mesh.blocks)
-        _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
+        _api_support_cells!(edges,faces,quads,
             Int(block.msh),block.nodes,mesh.entity_data.block_entities[index])
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     return edges,faces,quads
 end
 
-# With `shared`, a side of cells on several entities belongs to the lowest tag.
-function _api_mesh_support_entities(mesh::Mesh,segs,tris,tets;shared::Bool=false)
+function _api_mesh_support_entities(mesh::Mesh,segs,tris,tets)
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
     sizehint!(edges,nsegs(mesh)+3ntris(mesh)+6ntets(mesh))
     sizehint!(faces,ntris(mesh))
     for (msh,cells,owners) in ((1,mesh.segs,segs),(2,mesh.tris,tris),(4,mesh.tets,tets))
-        _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,msh,cells,owners)
+        _api_support_cells!(edges,faces,quads,msh,cells,owners)
     end
-    shared || _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     return edges,faces,quads
 end
 
@@ -2308,9 +2281,8 @@ function _api_remap_support_entities(class,mesh,primary_map=nothing)
     edges=edges_unbuilt ?
         _LazySupportTable(_RemapEdgeBuild(class.edge_entities,mesh,primary_map)) :
         _api_remap_edge_supports(class.edge_entities,mesh,primary_map)
-    faces,face_conflicts=_api_remap_supports(class.face_entities,mesh,primary_map,_api_support_faces,_api_support_face)
-    quads,quad_conflicts=_api_remap_supports(class.quad_entities,mesh,primary_map,_api_support_quads,_api_support_quad)
-    _api_check_support_conflicts(Set{NTuple{2,Int32}}(),face_conflicts,quad_conflicts)
+    faces=_api_remap_supports(class.face_entities,mesh,primary_map,_api_support_faces,_api_support_face)
+    quads=_api_remap_supports(class.quad_entities,mesh,primary_map,_api_support_quads,_api_support_quad)
     return edges,faces,quads
 end
 
@@ -2335,12 +2307,12 @@ function _api_remap_supports(table::Dict{NTuple{N,Int32},Tuple{Int,Int32}},mesh,
             _api_supports_present!(present,wanted,on_support,cells,sides(msh_family(msh)),canonical)
         end
     end
-    result=Dict{NTuple{N,Int32},Tuple{Int,Int32}}();conflicts=Set{NTuple{N,Int32}}()
+    result=Dict{NTuple{N,Int32},Tuple{Int,Int32}}()
     sizehint!(result,length(present))
     for (side,owner) in moved
-        side in present && _api_support_insert!(result,conflicts,side,owner)
+        side in present && _api_support_insert!(result,side,owner)
     end
-    return result,conflicts
+    return result
 end
 function _api_supports_present!(present,wanted,on_support,cells,sides,canonical::C) where {C}
     for column in axes(cells,2),slots in sides
@@ -2354,10 +2326,8 @@ end
 
 # The edge part of `_api_remap_support_entities`.
 function _api_remap_edge_supports(table,mesh,primary_map)
-    edges,conflicts=_api_remap_supports(table isa _LazySupportTable ? _support_table(table) : table,
+    return _api_remap_supports(table isa _LazySupportTable ? _support_table(table) : table,
         mesh,primary_map,family->map(((i,j),)->(i+1,j+1),_api_support_edges(family)),minmax)
-    _api_check_support_conflicts(conflicts,(),())
-    return edges
 end
 
 struct _RemapEdgeBuild
@@ -6067,19 +6037,16 @@ function _inherit_refined_classification(class::_MeshClassification,
     midpoint_ids=Dict(edge=>Int32(compact_nodes+index) for (index,edge) in pairs(edges))
     parent_edges,parent_faces,parent_quads=isempty(class.edge_entities) ?
         _api_mesh_support_entities(mesh,class.seg_entities,class.tri_entities,
-            class.tet_entities;shared=true) :
+            class.tet_entities) :
         (class.edge_entities,class.face_entities,class.quad_entities)
     edge_entities=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     face_entities=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quad_entities=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
     for (msh,cells,owners) in ((1,refined.segs,seg_entities),
                              (2,refined.tris,tri_entities),
                              (4,refined.tets,tet_entities))
-        _api_support_cells!(edge_entities,edge_conflicts,face_entities,
-                            face_conflicts,quad_entities,quad_conflicts,msh,cells,owners)
+        _api_support_cells!(edge_entities,face_entities,
+                            quad_entities,msh,cells,owners)
     end
     for (key,owner) in parent_edges
         a,b=remap[key[1]],remap[key[2]]
@@ -6087,8 +6054,8 @@ function _inherit_refined_classification(class::_MeshClassification,
         midpoint=get(midpoint_ids,minmax(a,b),Int32(0))
         midpoint==0 && continue
         node_entities[midpoint]=owner
-        _api_support_insert!(edge_entities,edge_conflicts,minmax(a,midpoint),owner)
-        _api_support_insert!(edge_entities,edge_conflicts,minmax(midpoint,b),owner)
+        _api_support_insert!(edge_entities,minmax(a,midpoint),owner)
+        _api_support_insert!(edge_entities,minmax(midpoint,b),owner)
     end
     for (key,owner) in parent_faces
         a,b,c=remap[key[1]],remap[key[2]],remap[key[3]]
@@ -6098,10 +6065,10 @@ function _inherit_refined_classification(class::_MeshClassification,
         mca=get(midpoint_ids,minmax(c,a),Int32(0))
         (mab==0 || mbc==0 || mca==0) && continue
         for face in ((a,mab,mca),(mab,mbc,mca),(mab,b,mbc),(mca,mbc,c))
-            _api_support_insert!(face_entities,face_conflicts,
+            _api_support_insert!(face_entities,
                 _api_support_face(face...),owner)
             for (i,j) in ((1,2),(2,3),(3,1))
-                _api_support_insert!(edge_entities,edge_conflicts,minmax(face[i],face[j]),owner)
+                _api_support_insert!(edge_entities,minmax(face[i],face[j]),owner)
             end
         end
     end
