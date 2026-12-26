@@ -1827,6 +1827,7 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
     # the target on a converting entity would need the general order path's
     # downward transition, which this pass does not implement.
     entity_orders=Dict{Tuple{Int,Int32},Int}()
+    folded=Dict{Int,Int}()
     for cell in assembly.cells
         cell.owner[1]>0 || continue
         only_visible && model_entity_visibility(m,cell.owner[1],Int(cell.owner[2]))==0 && continue
@@ -2007,7 +2008,11 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
         cell.tag=_dim01_next_tag!(assembly,false)
         (!linear && _dim01_captured_curve_p2(assembly,m,cell)) ||
             _dim01_native_constructed_cell_receipt(assembly,native_supports,cell,closures) ||
-            _api_p2_constructed_cell_certify(assembly.nodes,cell,assembly.caller)
+            _api_p2_constructed_cell_certify(assembly.nodes,cell,assembly.caller) ||
+            (folded[cell.msh]=get(folded,cell.msh,0)+1)
+    end
+    for (msh,count) in sort!(collect(folded))
+        _api_p2_warn_folded(assembly.caller,msh,count)
     end
     return true
 end

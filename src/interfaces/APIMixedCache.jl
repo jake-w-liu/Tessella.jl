@@ -577,12 +577,14 @@ end
 function _mixed_quadratic_geometry_certify(mesh,model,node_entities,parameters,owners,caller;linear)
     for block in mesh.blocks
         if block.msh==8 && model!==nothing && !linear
+            folded=0
             for column in axes(block.nodes,2)
                 owner=(1,owners[8][column])
                 _mixed_captured_curve_p2(mesh,model,block,column,owner,node_entities,parameters,caller) && continue
                 vertices=ntuple(node->ntuple(axis->mesh.coords[axis,block.nodes[node,column]],3),3)
-                _api_p2_cell_certify(vertices,Val(8),caller;coords=mesh.coords,cells=block.nodes,column)
+                folded+=!_api_p2_cell_certify(vertices,Val(8),caller;coords=mesh.coords,cells=block.nodes,column)
             end
+            _api_p2_warn_folded(caller,8,folded)
         else
             _api_p2_block_certify(mesh.coords,block.nodes,Int(block.msh),caller)
         end
