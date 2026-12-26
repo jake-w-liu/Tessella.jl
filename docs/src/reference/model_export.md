@@ -78,9 +78,8 @@ The filename extension is case insensitive. [Import](model_import.md) and
 PLOT3D (`.p3d`) files have the structured grids of the transfinite Surfaces
 and Volumes. The request fails if there are none. CELUM (`.celum`) makes two
 files: `<name>.celum_f` with the triangles, and `<name>.celum_s` with their
-nodes, normals and principal curvatures, which need a geometry. Unsupported
-extensions fail before writing, including `.msh1`, `.msh3`, `.msh40`, `.ply`,
-`.iges` and `.brep`.
+nodes, normals and principal curvatures, which need a geometry. Other
+extensions, such as `.ply` and `.iges`, fail before writing.
 
 ## Select elements
 
