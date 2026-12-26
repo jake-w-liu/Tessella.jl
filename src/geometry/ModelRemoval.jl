@@ -1,7 +1,7 @@
 function _model_removal_dim_tags(dim_tags,caller::AbstractString)
     result=Tuple{Int,Int}[]
-    sizehint!(result,length(dim_tags))
-    for pair in _dim_tag_pairs(dim_tags,caller)
+    pairs=_dim_tag_pairs(dim_tags,caller);sizehint!(result,length(pairs))
+    for pair in pairs
         dimension=_dimension(pair[1],caller)
         entity_tag=_tag(pair[2],caller,dimension)
         entity_tag>0 || throw(ArgumentError(

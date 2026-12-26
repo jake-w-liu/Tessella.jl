@@ -83,8 +83,8 @@ end
 function _model_topology_dim_tags(dim_tags,caller::AbstractString,
                                   m::Union{Nothing,GeoModel}=nothing)
     normalized=Tuple{Int,Int}[]
-    sizehint!(normalized,length(dim_tags))
-    for pair in _dim_tag_pairs(dim_tags,caller)
+    pairs=_dim_tag_pairs(dim_tags,caller);sizehint!(normalized,length(pairs))
+    for pair in pairs
         dimension=_dimension(pair[1],caller)
         value=pair[2]
         value isa Integer || throw(ArgumentError(
