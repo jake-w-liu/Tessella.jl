@@ -1127,7 +1127,6 @@ function _dist_encoded_contains(m::GeoModel,tag::Int,q::NTuple{3,Float64},
             ext=_current_box_extents(m,tag,ext)
             ext===nothing && return nothing  # test the explicit shell
             x0,y0,z0,dx,dy,dz=ext
-            scale=max(abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
             corners=NTuple{3,Float64}[
                 (x0+ix*dx,y0+iy*dy,z0+iz*dz)
                 for ix in (0,1),iy in (0,1),iz in (0,1)]
@@ -1135,7 +1134,7 @@ function _dist_encoded_contains(m::GeoModel,tag::Int,q::NTuple{3,Float64},
                    for point in _model_volume_owned_points(m,tag)]
             length(owned)>8 && unique!(owned)  # coincident Duplicata endpoints
             (length(owned)==8 && all(
-                corner->any(p->_points_close(p,corner,1e-9*scale),owned),
+                corner->any(p->_box_corner_matches(p,corner,(dx,dy,dz)),owned),
                 corners)) || throw(ErrorException(
                     "$caller: $entity has inconsistent box encoding and " *
                     "shell topology; rebuild the model"))

@@ -57,6 +57,27 @@ end
     end
 end
 
+@testset "A translation cannot turn a sheared volume into a box" begin
+    A=_ENTITY_STATE_API
+    for x0 in (0.,1e7,-1e7)
+        A.initialize()
+        try
+            v=A.model.add_box(x0,0,0,1,1,1)
+            for t in 5:8
+                x,y,z=A.model.get_value(0,t,Float64[])
+                A.model.set_coordinates(t,x,y+0.005,z)
+            end
+            for sync in (false,true)
+                sync && A.model.occ.synchronize()
+                @test A.model.is_inside(3,v,[x0+0.75,0.001,0.5])==0
+                @test A.model.is_inside(3,v,[x0+0.75,0.006,0.5])==1
+            end
+        finally
+            A.finalize()
+        end
+    end
+end
+
 @testset "synchronized API entity state" begin
     _ENTITY_STATE_API.finalize()
     try

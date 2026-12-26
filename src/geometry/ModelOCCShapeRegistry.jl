@@ -382,7 +382,7 @@ function _model_occ_synchronize!(m::GeoModel)
             haskey(geo_enc,:booleans) && (m.booleans[tag]=geo_enc.booleans)
             if haskey(geo_enc,:box)
                 owned=sort!(collect(_model_volume_owned_points(m,tag)))
-                new=_volume_box_extents(m,owned,geo_enc.box)
+                new=_volume_box_extents(m,owned)
                 new===nothing || (m.box_extents[tag]=new)
             end
         end
@@ -400,7 +400,7 @@ function _model_occ_synchronize!(m::GeoModel)
     for tag in again
         haskey(m.box_extents,tag) || continue
         owned=sort!(collect(_model_volume_owned_points(m,tag)))
-        new=_volume_box_extents(m,owned,m.box_extents[tag])
+        new=_volume_box_extents(m,owned)
         new===nothing ? delete!(m.box_extents,tag) : (m.box_extents[tag]=new)
     end
     empty!(moved)
