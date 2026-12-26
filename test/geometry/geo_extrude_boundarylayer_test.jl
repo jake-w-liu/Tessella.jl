@@ -1023,6 +1023,11 @@ end
             # the nodes of a layer face have no parameters, as in Gmsh
             nodes,_,parameters=api.mesh.get_nodes(2,walls[1],false,true)
             @test !isempty(nodes) && isempty(parameters)
+            # and its box is that of its nodes: the layer lies beside the face it grew from
+            all_nodes,xyz,parameters=api.mesh.get_nodes(2,walls[1],true)
+            @test parameters==zeros(2(length(all_nodes)-length(nodes)))
+            xyz=reshape(xyz,3,:)
+            @test collect(api.model.get_bounding_box(2,walls[1]))≈vec([minimum(xyz;dims=2);maximum(xyz;dims=2)]) atol=1e-12
             # the entity record of the file
             file=joinpath(dirname(path),"layers.msh")
             api.write(file)

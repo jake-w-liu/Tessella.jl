@@ -287,6 +287,11 @@ function _model_entity_bounding_box(
     end
     haskey(entities,tag) || throw(ArgumentError(
         "$caller: unknown entity ($dimension,$tag)"))
+    # The place of a boundary-layer entity follows from the mesh, and so does its box.
+    if dimension in (1,2) && _model_boundary_layer_entity(m,dimension,tag)
+        box=get(boxes===nothing ? _model_discrete_boxes(m) : boxes,(dimension,tag),nothing)
+        box===nothing || return box
+    end
     selected()=(Base.inferencebarrier(_model_entity_bounding_box_selected)(m,
         dimension==0 ? Val(0) : dimension==1 ? Val(1) : dimension==2 ? Val(2) : Val(3),
         tag,caller))::NTuple{6}
@@ -385,7 +390,7 @@ function model_bounding_box(m::GeoModel,dim,tag)
         isempty(entities) && throw(ArgumentError(
             "$caller: the model has no entities"))
         bounds=_MODEL_EMPTY_BOUNDS
-        boxes=isempty(m.discrete) ? nothing : _model_discrete_boxes(m)
+        boxes=isempty(m.discrete) && isempty(m.meshing.point_bl) ? nothing : _model_discrete_boxes(m)
         for (dimension,entity_tag) in entities
             if boxes!==nothing && haskey(m.discrete,(dimension,entity_tag)) &&
                     !haskey(_model_entity_dictionary(m,dimension),entity_tag)
@@ -395,7 +400,7 @@ function model_bounding_box(m::GeoModel,dim,tag)
                 continue
             end
             bounds=_model_bounds_union(bounds,_model_entity_bounding_box(
-                m,dimension,entity_tag,caller))
+                m,dimension,entity_tag,caller;boxes))
         end
         # As in Gmsh, the nodes count too, but not those of an OCC entity.
         bindings=m.occ_kernel.bindings

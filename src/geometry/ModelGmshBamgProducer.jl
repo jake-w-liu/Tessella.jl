@@ -68,7 +68,8 @@ function (metric::_BamgSurfaceMetric)(start,u::Float64,v::Float64)
     if options.from_curvature>0 && metric.curvatures!==nothing
         defined,largest,smallest,first,last=metric.curvatures(u,v)
         if defined
-            sizes=(_model_curvature_size(largest,options),_model_curvature_size(smallest,options))
+            sizes=(_model_curvature_size(largest,options,dimension,tag),
+                _model_curvature_size(smallest,options,dimension,tag))
             options.curvature_isotropic && (sizes=(minimum(sizes),minimum(sizes)))
             weights=scale./sizes.^2
             along=(_b3dot(first,du),_b3dot(last,du));across=(_b3dot(first,dv),_b3dot(last,dv))

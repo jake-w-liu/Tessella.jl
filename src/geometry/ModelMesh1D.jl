@@ -47,11 +47,13 @@ struct _ModelMesh1DOptions
     random_factor::Float64        # Mesh.RandomFactor, of the chart diagonal
     smooth_ratio::Float64         # Mesh.SmoothRatio
     curvature_isotropic::Bool     # Mesh.MeshSizeFromCurvatureIsotropic
+    chord::Any                    # (dim,tag) -> distance from the shape allowed, or nothing
 end
 
 # The options after the message sinks have Gmsh's defaults.
 _ModelMesh1DOptions(args::Vararg{Any,19}) = _ModelMesh1DOptions(args...,
     Ref(UInt32(1)),1e-12,1,0.3,0,1e33,1e-9,1.8,false)
+_ModelMesh1DOptions(args::Vararg{Any,28}) = _ModelMesh1DOptions(args...,nothing)
 
 # A copy of the options with some of them replaced.
 _mesh1d_options_with(o::_ModelMesh1DOptions;changes...)=
@@ -555,9 +557,14 @@ function _model_curve_l2(m::GeoModel,curve::Integer,u::Float64,ne::Float64;
     return curvature>0 ? 2π/curvature/ne : GMSH_MAX_SIZE
 end
 
-# The size that `metric_based_on_surface_curvature` takes for a curvature.
-_model_curvature_size(curvature,options)=
-    clamp(2π/(abs(curvature)*max(options.from_curvature,1.0)),options.lc_min,options.lc_max)
+# The size that `metric_based_on_surface_curvature` takes for a curvature of an entity. A
+# chord of length h is h^2*curvature/8 off.
+function _model_curvature_size(curvature,options,dimension,tag)
+    size=2π/(abs(curvature)*max(options.from_curvature,1.0))
+    options.chord===nothing ||
+        (size=min(size,sqrt(8*Float64(options.chord(dimension,tag))/abs(curvature))))
+    return clamp(size,options.lc_min,options.lc_max)
+end
 
 # `LC_MVertex_CURV_ANISO` for an edge, of which `base` is the isotropic metric
 # it is intersected with: along the edge its own curvature, and along the edge
@@ -577,11 +584,12 @@ function _model_curve_curvature_metric(m::GeoModel,curve::Int,u::Float64,base::F
     norm=hypot(normal...);across=ntuple(i->normal[i]/norm,3)
     frame=(along,across,_b3cross(along,across))
     curvature=abs(_model_curve_own_curvature(m,curve,u,native_producer,native_geometry))
-    own=curvature*max(options.from_curvature,1.0)/2π
+    own=options.chord===nothing ? curvature*max(options.from_curvature,1.0)/2π :
+        1/_model_curvature_size(curvature,options,1,curve)
     floor=inv(base*base)
     density=Ref((own>0 ? max(floor,own*own) : floor,floor,floor))
     _model_curve_surface_curvatures(m,curve,u) do largest,smallest,first,last
-        sizes=(_model_curvature_size(largest,options),_model_curvature_size(smallest,options))
+        sizes=(_model_curvature_size(largest,options,1,curve),_model_curvature_size(smallest,options,1,curve))
         options.curvature_isotropic && (sizes=(minimum(sizes),minimum(sizes)))
         normal=_b3cross(first,last)
         density[]=map(density[],frame) do value,direction

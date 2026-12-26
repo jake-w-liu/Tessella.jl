@@ -117,6 +117,12 @@ end
         @test cells(6)==top && cells(5)==bottom
         link=A.mesh.get_periodic_nodes(2,6)
         @test link.master_entity==5 && isempty(link.slave_nodes)
+        # the relation goes to a file and comes back, also without pairs
+        mktempdir() do dir
+            A.write(joinpath(dir,"own.msh"));A.open(joinpath(dir,"own.msh"))
+            link=A.mesh.get_periodic_nodes(2,6)
+            @test link.master_entity==5 && isempty(link.slave_nodes) && !isempty(A.mesh.get_periodic_nodes(0,5).slave_nodes)
+        end
         @test sum(sum(A.mesh.get_element_qualities(tags,"volume")) for tags in A.mesh.get_elements(3)[2])≈1
     finally
         A.finalize()

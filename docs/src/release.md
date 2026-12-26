@@ -37,6 +37,9 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - `Mesh.RefineSteps`, `Mesh.SmoothRatio`, `Mesh.RandomFactor`,
   `Mesh.CheckSurfaceNormalValidity` and
   `Mesh.MeshSizeFromCurvatureIsotropic` take effect.
+- `mesh.importStl` meshes the curves and faces of a CAD model within
+  `Mesh.StlLinearDeflection` and `Mesh.StlAngularDeflection`. The faces share
+  their nodes, which Gmsh leaves to `mesh.removeDuplicateNodes`.
 - Extruded and revolved OpenCASCADE faces report the parameters, boxes and
   types of OpenCASCADE. Skew lines and tilted circles can be revolved.
 - Boolean operations return tags and image maps in Gmsh's order. They take

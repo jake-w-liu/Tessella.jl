@@ -4339,6 +4339,10 @@ function _mesh_entity_parameters(model::GeoModel,mesh::Union{Mesh,MixedMesh,P2Tr
                                  indices::Vector{Int})
     (dim==1 || dim==2) || return Float64[]
     class=mesh isa Union{Mesh,MixedMesh} ? _cached_classification_locked(mesh) : nothing
+    # A boundary-layer Surface has no parametrization. Gmsh gives zeros for the nodes on its
+    # Curves, and nothing for its own.
+    class!==nothing && dim==2 && Model._model_boundary_layer_entity(model,2,tag) &&
+        return zeros(2count(index->class.node_entities[index]!=(2,Int32(tag)),indices))
     if class!==nothing
         values=Float64[]
         # Nodes of other entities on a native carrier take parameters computed
@@ -8058,35 +8062,50 @@ function _records_max_tag(m::GeoModel,field::Symbol)
     return result
 end
 
+# `importStl`: the triangulation of the shapes as the mesh of the model. Segments and
+# triangles stay within `Mesh.StlLinearDeflection` of their curve or face (times its size,
+# with `Mesh.StlLinearDeflectionRelative`) and turn by at most `Mesh.StlAngularDeflection`
+# from one to the next. In Gmsh each face has nodes of its own; here faces share those of
+# their curves. Discrete entities keep the mesh that they are.
 function _import_stl()
-    caller="API.mesh.import_stl"
     return lock(STATE_LOCK) do
         m=_model_locked()
-        file=MODEL_FILE_NAME[]
-        (isempty(file) || !isfile(file)) && return nothing
-        lowercase(last(splitext(file)))==".stl" || return nothing
-        stl=read_stl(file)
-        ntris(stl)==0 && return nothing
-        tag=1
-        while _model_entity_known(m,2,tag)
-            tag+=1
+        shapes=[entity for entity in model_entities(m) if !haskey(m.discrete,entity)]
+        any(entity->entity[1] in (1,2),shapes) || return nothing
+        linear,angle=OPTIONS["Mesh.StlLinearDeflection"],OPTIONS["Mesh.StlAngularDeflection"]
+        linear>0 && angle>0 || throw(ArgumentError(
+            "API.mesh.import_stl: Mesh.StlLinearDeflection and Mesh.StlAngularDeflection must be positive"))
+        relative=!iszero(OPTIONS["Mesh.StlLinearDeflectionRelative"])
+        chords=Dict{NTuple{2,Int},Float64}()
+        chord(entity...)=get!(chords,entity) do
+            box=relative ? model_bounding_box(m,entity...) : (0.0,0.0,0.0,1.0,1.0,1.0)
+            # triangles inside a face can be longer than the size asked for
+            return linear*maximum(box[k+3]-box[k] for k in 1:3)/entity[1]
         end
-        add_discrete_entity!(m,2,tag)
-        cached=LAST_MESH[]
-        node_base=cached===nothing ? 0 : nnodes(cached)
-        node_base=max(node_base,_records_max_tag(m,:node_tags))
-        element_base=0
-        if cached!==nothing
-            _,_,element_base=_mesh_element_offsets(cached)
+        # BAMG sizes by the curvature in each direction: a cylinder gets no nodes along its
+        # axis. A plane needs those of its curves only.
+        changed=Dict("Mesh.Algorithm"=>7.0,"Mesh.MeshSizeFromCurvature"=>2π/angle,
+            "Mesh.MeshSizeFromCurvatureIsotropic"=>0.0,"Mesh.MeshSizeFromPoints"=>0.0,
+            "Mesh.MeshSizeExtendFromBoundary"=>0.0,"Mesh.MeshSizeMin"=>0.0,
+            "Mesh.MeshSizeMax"=>SizeField.GMSH_MAX_SIZE,"Mesh.MeshSizeFactor"=>1.0,
+            "Mesh.ElementOrder"=>1.0,"Mesh.RecombineAll"=>0.0)
+        options=Dict(name=>OPTIONS[name] for name in keys(changed))
+        algorithms,field,callback=copy(m.meshing.algorithm),BACKGROUND_FIELD[],m.meshing.size_callback
+        try
+            merge!(OPTIONS,changed);BACKGROUND_FIELD[]=0;m.meshing.size_callback=nothing
+            _STL_CHORD[]=chord
+            for entity in shapes
+                entity[1]==2 || continue
+                flat=Model._model_entity_type_name(m,entity...)=="Plane"
+                m.meshing.algorithm[entity]=flat ? 3 : 7
+            end
+            _clear_mesh(sort!(shapes;rev=true))
+            _generate(2)
+        finally
+            merge!(OPTIONS,options);BACKGROUND_FIELD[]=field;_STL_CHORD[]=nothing
+            m=_model_locked();m.meshing.size_callback=callback
+            merge!(empty!(m.meshing.algorithm),algorithms)
         end
-        element_base=max(element_base,_records_max_tag(m,:element_tags))
-        add_discrete_nodes!(m,2,tag,
-                            collect(node_base+1:node_base+nnodes(stl)),
-                            vec(stl.coords))
-        add_discrete_elements!(m,2,tag,[2],
-                               [collect(element_base+1:
-                                        element_base+ntris(stl))],
-                               [vec(stl.tris) .+ Int32(node_base)])
         return nothing
     end
 end
@@ -11563,8 +11582,11 @@ function _session_mesh1d_options(m::GeoModel,caller::AbstractString)
         OPTIONS["Mesh.OptimizeThreshold"],Int(OPTIONS["Mesh.OptimizeNetgen"]),
         OPTIONS["Mesh.AnisoMax"],OPTIONS["Mesh.RandomFactor"],
         OPTIONS["Mesh.SmoothRatio"],
-        !iszero(OPTIONS["Mesh.MeshSizeFromCurvatureIsotropic"]))
+        !iszero(OPTIONS["Mesh.MeshSizeFromCurvatureIsotropic"]),_STL_CHORD[])
 end
+
+# How far `importStl` lets the mesh be from the shape, while it runs.
+const _STL_CHORD=Ref{Any}(nothing)
 
 # Decode the public blocked-coordinate layout through the same checked owned
 # list adapter used for POS export. `postview_field` applies Gmsh's

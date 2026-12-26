@@ -58,22 +58,32 @@ let api=Tessella.API
         occ.synchronize()
         @test (2,os) in api.model.get_entities(2)
 
-        # mesh.import_stl adds one discrete Surface per retained STL file to
-        # the session model at the lowest free tag.
-        mktempdir() do dir
-            stl=joinpath(dir,"tri.stl")
-            open(stl,"w") do io
-                print(io,"solid t\nfacet normal 0 0 1\nouter loop\n",
-                    "vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n")
-            end
+        # mesh.import_stl meshes the shapes within the deflections of STL files. Gmsh gives
+        # a cylinder 26 segments per circle for 0.01 and 0.5; at least 13 are needed.
+        for (chord,relative,angle,least) in ((0.01,0,0.5,13),(1e-3,0,0.5,50),(1e-3,1,0.3,50),(1.0,0,0.1,63))
             api.initialize()
-            api.open(stl)
-            first_surfaces=sort!([t for (d,t) in api.model.get_entities(2)])
-            @test !isempty(first_surfaces)
-            api.mesh.import_stl()
-            after=sort!([t for (d,t) in api.model.get_entities(2)])
-            @test length(after)==length(first_surfaces)+1
+            occ=api.model.occ;occ.add_cylinder(0,0,0,0,0,3,0.5);occ.synchronize()
+            api.option("Mesh.StlLinearDeflection",chord);api.option("Mesh.StlAngularDeflection",angle)
+            api.option("Mesh.StlLinearDeflectionRelative",relative);api.option("Mesh.MeshSizeMax",0.7)
+            api.mesh.generate(3);api.mesh.import_stl()
+            segments(curve)=length(only(api.mesh.get_elements(1,curve)[2]))
+            @test segments(1)==segments(3) && least<=segments(1)<=1.1least+2 && segments(2)==1
+            tags,xyz,_=api.mesh.get_nodes();point=Dict(t=>xyz[3i-2:3i] for (i,t) in enumerate(tags))
+            _,cells,nodes=api.mesh.get_elements(2)
+            deflection=relative==1 ? chord*3 : chord
+            @test length(only(api.mesh.get_elements(2,1)[2]))<=12segments(1)
+            @test all(Iterators.partition(only(api.mesh.get_elements(2,1)[3]),3)) do cell
+                all(((1,2),(2,3),(3,1))) do (a,b)
+                    x,y,_=(point[cell[a]]+point[cell[b]])/2;0.5-hypot(x,y)<=1.05deflection
+                end
+            end
+            # one closed surface: nodes - edges + triangles = 2
+            @test length(tags)-3length(only(cells))/2+length(only(cells))==2
+            @test isempty(api.mesh.get_elements(3)[1]) && api.option("Mesh.MeshSizeMax")==0.7
         end
+        api.initialize();occ=api.model.occ;occ.add_box(0,0,0,1,2,3);occ.synchronize()
+        api.mesh.import_stl()
+        @test length(api.mesh.get_nodes()[1])==8 && length(only(api.mesh.get_elements(2)[2]))==12
 
         # Transfinite-automatic on a unit quad with explicit corner sizes:
         # each chord takes its target node count (5 at size 0.25) raised to

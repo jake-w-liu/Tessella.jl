@@ -1245,8 +1245,17 @@ end
         @test mesh.getBarycenters(2,-1,false,true) ≈ centres && mesh.getJacobians(2,[1/3,1/3,0])[3] ≈ centres
         by_type = mesh.getNodesByElementType(2)
         @test by_type[1] == all_nodes && reshape(by_type[2],3,:) == reduce(hcat,[place[n] for n in all_nodes])
-        for task in 0:2     # tasks take parts of the same list
-            @test mesh.getElementsByType(2,-1,task,3)[1] == all_tags[task*length(all_tags)÷3+1:(task+1)*length(all_tags)÷3]
+        # Tasks take parts of the same arrays, which keep their length: zeros stand for the
+        # rest. The sum over the tasks is the whole, also with more tasks than elements.
+        for (n, part, whole) in ((3,1:length(all_tags)÷3,all_tags),(2length(all_tags),1:0,all_tags))
+            first_task = mesh.getElementsByType(2,-1,0,n)[1]
+            @test length(first_task) == length(whole) && first_task[part] == whole[part] && count(!iszero,first_task) == length(part)
+            for f in ((t...) -> mesh.getElementsByType(2,-1,t...)[2], (t...) -> mesh.getJacobians(2,[1/3,1/3,0],-1,t...)[1],
+                    (t...) -> mesh.getBarycenters(2,-1,false,true,t...), (t...) -> mesh.getElementEdgeNodes(2,-1,false,t...),
+                    (t...) -> mesh.getElementFaceNodes(2,3,-1,false,t...), (t...) -> mesh.getElementQualities(all_tags,"gamma",t...),
+                    (t...) -> mesh.getBasisFunctionsOrientation(2,"HcurlLegendre1",-1,t...))
+                @test sum(f(task,n) for task in 0:n-1) ≈ f(0,1)
+            end
         end
     finally
         gmsh.finalize()

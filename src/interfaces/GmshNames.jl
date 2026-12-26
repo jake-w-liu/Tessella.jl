@@ -28,6 +28,25 @@ module gmsh
         extra = ntuple(i -> names[i] => args[npos + i], length(args) - npos)
         return f(args[1:npos]...; extra..., kwargs...)
     end
+    # Gmsh gives each of several tasks arrays of full length, with zeros outside its part of
+    # the `count(args...)` elements. `API` gives the part alone. The task and the number of
+    # tasks are the last two of `all` arguments.
+    function _task_part(f, all::Int, count, args...; kwargs...)
+        length(args) == all && args[end] > 1 || return f(args...; kwargs...)
+        task, tasks = args[end-1:end]
+        n = count(args...)
+        first, stop = task * n ÷ tasks, min((task + 1) * n ÷ tasks, n)
+        # a task without elements: the lengths are those of the whole
+        first < stop || return map(zero, f(args[1:end-2]...; kwargs...))
+        function pad(part)
+            width = length(part) ÷ (stop - first)
+            return copyto!(zeros(eltype(part), width * n), width * first + 1, part, 1, length(part))
+        end
+        part = f(args...; kwargs...)
+        return part isa Tuple ? map(pad, part) : pad(part)
+    end
+    _count_by_type(type, tag, _...) = length(API.mesh.get_elements_by_type(type, tag)[1])
+    _count_by_third(type, _, tag, _...) = _count_by_type(type, tag)
     """
         initialize(argv=String[], readConfigFiles=true, run=false; interruptible=true)
 
@@ -75,7 +94,7 @@ module gmsh
     end # module option
     module model
         import ..API
-        import .._forward
+        import .._forward, .._task_part, .._count_by_type, .._count_by_third
         add(args...; kwargs...) = API.model.add(args...; kwargs...)
         remove() = API._model_remove(;keep_empty=true)
         list(args...; kwargs...) = API.model.list(args...; kwargs...)
@@ -192,7 +211,7 @@ module gmsh
         const remove_attribute = removeAttribute
         module mesh
             import ..API
-            import .._forward
+            import .._forward, .._task_part, .._count_by_type, .._count_by_third
             generate(dim=3) = (API.mesh.generate(dim); nothing)
             partition(args...; kwargs...) = API.mesh.partition(args...; kwargs...)
             unpartition(args...; kwargs...) = API.mesh.unpartition(args...; kwargs...)
@@ -251,11 +270,11 @@ module gmsh
             const get_element_type = getElementType
             getElementProperties(args...; kwargs...) = API.mesh.get_element_properties(args...; kwargs...)
             const get_element_properties = getElementProperties
-            getElementsByType(args...; kwargs...) = API.mesh.get_elements_by_type(args...; kwargs...)
+            getElementsByType(args...; kwargs...) = _task_part(API.mesh.get_elements_by_type, 4, _count_by_type, args...; kwargs...)
             const get_elements_by_type = getElementsByType
             getMaxElementTag(args...; kwargs...) = API.mesh.get_max_element_tag(args...; kwargs...)
             const get_max_element_tag = getMaxElementTag
-            getElementQualities(args...; kwargs...) = API.mesh.get_element_qualities(args...; kwargs...)
+            getElementQualities(args...; kwargs...) = _task_part(API.mesh.get_element_qualities, 4, (tags, _...) -> length(tags), args...; kwargs...)
             const get_element_qualities = getElementQualities
             addElements(args...; kwargs...) = API.mesh.add_elements(args...; kwargs...)
             const add_elements = addElements
@@ -263,13 +282,13 @@ module gmsh
             const add_elements_by_type = addElementsByType
             getIntegrationPoints(args...; kwargs...) = API.mesh.get_integration_points(args...; kwargs...)
             const get_integration_points = getIntegrationPoints
-            getJacobians(args...; kwargs...) = API.mesh.get_jacobians(args...; kwargs...)
+            getJacobians(args...; kwargs...) = _task_part(API.mesh.get_jacobians, 5, _count_by_third, args...; kwargs...)
             const get_jacobians = getJacobians
             getJacobian(args...; kwargs...) = API.mesh.get_jacobian(args...; kwargs...)
             const get_jacobian = getJacobian
             getBasisFunctions(args...; kwargs...) = API.mesh.get_basis_functions(args...; kwargs...)
             const get_basis_functions = getBasisFunctions
-            getBasisFunctionsOrientation(args...; kwargs...) = API.mesh.get_basis_functions_orientation(args...; kwargs...)
+            getBasisFunctionsOrientation(args...; kwargs...) = _task_part(API.mesh.get_basis_functions_orientation, 5, _count_by_third, args...; kwargs...)
             const get_basis_functions_orientation = getBasisFunctionsOrientation
             getBasisFunctionsOrientationForElement(args...; kwargs...) = API.mesh.get_basis_functions_orientation_for_element(args...; kwargs...)
             const get_basis_functions_orientation_for_element = getBasisFunctionsOrientationForElement
@@ -299,11 +318,11 @@ module gmsh
             const get_number_of_keys = getNumberOfKeys
             getKeysInformation(args...; kwargs...) = API.mesh.get_keys_information(args...; kwargs...)
             const get_keys_information = getKeysInformation
-            getBarycenters(args...; kwargs...) = API.mesh.get_barycenters(args...; kwargs...)
+            getBarycenters(args...; kwargs...) = _task_part(API.mesh.get_barycenters, 6, _count_by_type, args...; kwargs...)
             const get_barycenters = getBarycenters
-            getElementEdgeNodes(args...; kwargs...) = API.mesh.get_element_edge_nodes(args...; kwargs...)
+            getElementEdgeNodes(args...; kwargs...) = _task_part(API.mesh.get_element_edge_nodes, 5, _count_by_type, args...; kwargs...)
             const get_element_edge_nodes = getElementEdgeNodes
-            getElementFaceNodes(args...; kwargs...) = API.mesh.get_element_face_nodes(args...; kwargs...)
+            getElementFaceNodes(args...; kwargs...) = _task_part(API.mesh.get_element_face_nodes, 6, _count_by_third, args...; kwargs...)
             const get_element_face_nodes = getElementFaceNodes
             getGhostElements(args...; kwargs...) = API.mesh.get_ghost_elements(args...; kwargs...)
             const get_ghost_elements = getGhostElements

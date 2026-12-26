@@ -1698,8 +1698,8 @@ end
     @test count(e->e.dim==2,values(entities))==5
     @test entities[(3,1)].boundaries==Int32[1,2,3,4,5]
 
-    # Periodic boundary surfaces still emit the affine node links through
-    # quad faces on a recombined volume.
+    # A periodic Surface with a transfinite mesh of its own is no copy: the
+    # relation stays without pairs of nodes, as in Gmsh 4.15.2.
     execution=_execute_constraint_source(_GEO_BOX * raw"""
         Periodic Surface 2 {5,6,7,8} = 1 {1,2,3,4};
         Transfinite Curve{:} = 4;
@@ -1715,7 +1715,7 @@ end
     @test length(surface_links)==1
     @test only(surface_links).slave_entity==2
     @test only(surface_links).master_entity==1
-    @test length(only(surface_links).slave_nodes)==16
+    @test isempty(only(surface_links).slave_nodes)
 
     # The retained recombined surfaces keep their quad blocks in the
     # geometry carrier across the two-pass rebuild.

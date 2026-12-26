@@ -244,12 +244,13 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller;geo
     links=_model_export_periodic(source,node_map,caller)
     _model_export_corner_pairs!(links,model,blocks,length(rows))
     _model_export_discrete_periodic!(links,model,metadata.external_node_tags)
-    declared=Set((Int(link.dim),Int(link.slave_entity)) for link in links)
-    for ((dim,slave),_) in model.periodic
-        dim==3 && continue
-        (dim,slave) in declared || throw(ArgumentError(
-            "$caller: declared periodic entity lacks an actual retained mesh link"))
+    # A relation between entities whose meshes do not correspond has no pairs.
+    linked=Set((Int(link.dim),Int(link.slave_entity)) for link in links)
+    for ((dim,slave),relation) in model.periodic
+        dim==3 || (dim,slave) in linked || push!(links,Elements.MixedPeriodicLink(dim,slave,
+            relation.master_entity,Int32[],Int32[];affine=relation.affine))
     end
+    length(links)>length(linked) && sort!(links;by=link->(link.dim,link.slave_entity))
     sections=_model_export_data_sections(source,node_map,cell_map,caller)
     ancillary=source isa MixedMesh ? source.ancillary_sections : Elements.MshAncillarySection[]
     parametrizations=geometry && version==4.1 ? Model._model_parametrizations(model) : nothing

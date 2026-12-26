@@ -7345,6 +7345,7 @@ function _model_projection_periodic_surface_links(
     for constraint in constraints
         slave=Int(constraint.slave_entity)
         master=Int(constraint.master_entity)
+        haskey(m.meshing.transfinite_surfaces,slave) && continue
         mapping=surface_cells===nothing ?
             _model_periodic_surface_nodes(m,mesh,constraint) :
             _model_periodic_surface_nodes_2d(
@@ -7358,6 +7359,13 @@ function _model_projection_periodic_surface_links(
             2,constraint.slave_entity,constraint.master_entity,
             mapping.slave_nodes,mapping.master_nodes;
             affine=constraint.affine))
+    end
+    # A Surface with a transfinite mesh of its own keeps the relation without pairs.
+    for ((dim,slave),constraint) in sort!(collect(m.periodic);by=first)
+        dim==2 && haskey(m.meshing.transfinite_surfaces,slave) || continue
+        haskey(surface_nodes,slave) && haskey(surface_nodes,Int(constraint.master_entity)) &&
+            push!(links,MixedPeriodicLink(2,slave,constraint.master_entity,Int32[],Int32[];
+                affine=constraint.affine))
     end
     return links
 end

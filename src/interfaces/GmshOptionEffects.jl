@@ -69,8 +69,8 @@ const _SILENT_OPTIONS=Dict{String,Vector{String}}(
         AngleSmoothNormals Clip ColorCarousel DrawSkinOnly Dual Explode Hexahedra LabelSampling
         LabelType Light LightLines LightTwoSide LineLabels LineWidth Lines NodeLabels NodeSize
         NodeType Nodes Normals NumSubEdges Prisms Pyramids Quadrangles QualityInf QualitySup
-        QualityType RadiusInf RadiusSup SmoothNormals StlAngularDeflection StlLinearDeflection
-        StlLinearDeflectionRelative SurfaceEdges SurfaceFaces SurfaceLabels Tangents Tetrahedra
+        QualityType RadiusInf RadiusSup SmoothNormals SurfaceEdges SurfaceFaces SurfaceLabels
+        Tangents Tetrahedra
         Triangles Trihedra VolumeEdges VolumeFaces VolumeLabels Voronoi
         HighOrderSkipQualityCheck PartitionCreatePhysicals Reproducible
         HighOrderFastCurvingNewAlgo QuadqsRemeshingBoldness SmoothCrossField ZoneDefinition"""))

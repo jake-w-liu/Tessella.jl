@@ -50,6 +50,19 @@ end
     @test all(isapprox.(last(model_entity_properties(model,2,3)),expected[3];
                        rtol=4eps(Float64),atol=0.0))
 
+    # Gmsh 4.15.2 for OpenCASCADE faces, by a tag of each
+    occ=Tessella.API.model.occ;Tessella.API.initialize()
+    occ.add_box(0,0,0,1,1,1);occ.add_cone(3,0,0,0,0,2,1,0.4);occ.add_sphere(7,0,0,1);occ.add_torus(0,6,0,1,0.3)
+    occ.add_cylinder(5,5,5,1,1,1,0.5);occ.synchronize()
+    s=1/sqrt(3)
+    for (tag,expected) in (1=>[1,0,0,0],2=>[1,0,0,-1],7=>[3,0,0,0,0,1,1,-0.2914567944778671],
+            10=>[7,0,0,1],11=>[0,6,0,0,0,1,1,0.3],12=>[5,5,5,s,s,s,0.5],13=>[s,s,s,-18s])
+        integers,reals=Tessella.API.model.get_entity_properties(2,tag)
+        @test isempty(integers)
+        @test reals≈expected atol=1e-14
+    end
+    Tessella.API.finalize()
+
     model_set_tag!(model,2,4,40)
     @test model_entity_properties(model,2,40)==(Int[],[-1.0,0.0,0.0,0.0])
     @test_throws ArgumentError model_entity_properties(model,2,4)

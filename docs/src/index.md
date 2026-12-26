@@ -188,9 +188,10 @@ set by `geo.setMaxTag` use dimensions -1 and -2 for curve and surface loops.
 
 The OCC adapters accept positional options such as
 `gmsh.model.occ.fillet([volume], [edge], [radius], false)`, which retains
-the source solid. `addSurfaceFilling` uses Tessella's default construction,
-`addBSplineFilling` and `addBezierFilling` give Gmsh's patches of three or
-four curves in the styles "Stretch", "Coons" and "Curved".
+the source solid. `addSurfaceFilling` lays a plate through any closed wire, as
+Gmsh does. A flat wire gets a plane face, where Gmsh has a spline patch that is
+larger than the face. `addBSplineFilling` and `addBezierFilling` give Gmsh's
+patches of three or four curves in the styles "Stretch", "Coons" and "Curved".
 `gmsh.model.occ.addTrimmedSurface(surface, [outer, hole])` uses the first
 wire as the exterior and any following wires as holes. By default the
 wire coordinates are surface parameters. Pass `wire3D=true` to project

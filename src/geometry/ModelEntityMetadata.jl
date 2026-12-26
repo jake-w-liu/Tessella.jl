@@ -170,18 +170,38 @@ _model_plane_properties(m::GeoModel,tag::Int,caller::AbstractString)=
 """
     model_entity_properties(model, dim, tag) -> (Vector{Int}, Vector{Float64})
 
-Return detached native geometry properties for an existing entity. For a `Plane`,
-the real vector is `[a,b,c,d]` with a unit normal and equation
-`a*x+b*y+c*z=d`, oriented by the exterior boundary loop. Visible `Point`, `Line`,
-and `Volume` entities have empty property vectors.
+Return the numbers that describe an entity, as `gmsh.model.getEntityProperties` does.
+Only Surfaces have some, all of them real:
+
+- a `Plane` has `[a,b,c,d]` with a unit normal. The equation is `a*x+b*y+c*z=d` for a
+  Plane of the built-in kernel, oriented by its exterior loop, and `a*x+b*y+c*z+d=0` for
+  one of the OpenCASCADE kernel,
+- a `Sphere` has its center and radius,
+- a `Cylinder`, `Cone` or `Torus` has a point and the direction of its axis. The radius of
+  the cylinder, the radius at the point and the half angle of the cone, or the two radii of
+  the torus follow.
 """
 function model_entity_properties(m::GeoModel,dim,tag)
     dimension,entity_tag=_model_metadata_entity(
         m,dim,tag,"model_entity_properties")
     dimension==2 || return Int[],Float64[]
-    properties=_model_plane_properties(
-        m,entity_tag,"model_entity_properties")
-    return Int[],collect(properties)
+    g=get(m.surface_geometry,entity_tag,nothing)
+    kind=g isa NamedTuple ? get(g,:occ,nothing) : nothing
+    reals=if kind===:sphere
+        [g.center...,g.radius]
+    elseif kind===:cylinder
+        [g.center...,g.axis...,g.radius]
+    elseif kind===:cone
+        [g.center...,g.axis...,g.r1,atan((g.r2-g.r1)/g.height)]
+    elseif kind===:torus
+        [g.center...,g.axis...,g.r1,g.r2]
+    elseif _surface_type(m,entity_tag)===:plane
+        a,b,c,d=_model_plane_properties(m,entity_tag,"model_entity_properties")
+        [a,b,c,haskey(m.occ_kernel.bindings,(2,entity_tag)) ? -d : d]
+    else
+        Float64[]
+    end
+    return Int[],Float64[reals...]
 end
 
 """
