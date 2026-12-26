@@ -9919,20 +9919,18 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         algorithm=_normal_surface_mesh_algorithm(m,t,caller)
         produce(algorithm,mesher)=mesher(m,t,options,_mesh_input,_mesh_node_high_water,
             caller;algorithm,size_field,element_high_water=_mesh_element_high_water)
-        production=if !_gmsh_periodic_face(m,t)
-            produce(algorithm,_gmsh_native_occ_surface)
-        else
-            # `meshGeneratorPeriodic` does not take it.
-            fullquad && throw(ArgumentError(
-                "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
-                "on curved Surface[$t] requires a nonperiodic B-spline or Bezier patch " *
-                "with a boundary wire"))
-            made=produce(algorithm,_gmsh_native_periodic_surface)
-            # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
-            # whose Delaunay-family mesh fails isMeshValid is remeshed with
-            # MeshAdapt (a cone with top radius 1e-3: 11 triangles reversed).
-            made===:invalid ? produce(1,_gmsh_native_periodic_surface) : made
-        end
+        periodic=_gmsh_periodic_face(m,t)
+        # `meshGeneratorPeriodic` does not take it.
+        fullquad && periodic && throw(ArgumentError(
+            "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
+            "on curved Surface[$t] requires a nonperiodic B-spline or Bezier patch " *
+            "with a boundary wire"))
+        mesher=periodic ? _gmsh_native_periodic_surface : _gmsh_native_occ_surface
+        production=produce(algorithm,mesher)
+        # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
+        # whose Delaunay-family mesh fails isMeshValid is remeshed with
+        # MeshAdapt (a cone with top radius 1e-3: 11 triangles reversed).
+        production===:invalid && (production=produce(1,mesher))
         _surface_cell_count(production.mesh)>0 || throw(ErrorException(
             "$caller: Surface[$t] produced no cells"))
         return _finish_occ_surface(m,t,production,options,caller,_return_surface_production)
