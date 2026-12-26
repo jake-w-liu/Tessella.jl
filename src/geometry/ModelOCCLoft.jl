@@ -2114,12 +2114,18 @@ function _model_occ_chamfer_build(m::GeoModel,volume_tags,curve_tags,
     vts,vids,groups=_occ_blend_groups(kernel,volume_tags,curve_tags,caller)
     plans=Any[]
     for (vt,vid,g) in zip(vts,vids,groups)
-        push!(plans,isempty(g) ? nothing : _occ_chamfer_plan(kernel,vid,vt,
-            curve_tags[g],surface_tags[g],pairs[g],caller))
+        push!(plans,isempty(g) ? nothing : try
+            _occ_chamfer_plan(kernel,vid,vt,curve_tags[g],surface_tags[g],pairs[g],caller)
+        catch e
+            e isa _OCCBlendRefusal || rethrow()
+            _occ_blend_wanted(kernel,vid,vt,curve_tags[g],surface_tags[g],pairs[g],caller)
+        end)
     end
     orders=Any[]
     for p in plans
-        push!(orders,p===nothing ? nothing : _occ_chamfer_apply!(m,kernel,p,caller))
+        push!(orders,p===nothing ? nothing : p isa _OCCBlendWanted ?
+            _occ_blend_with_tools!(m,kernel,p.vid,p.vt,p.edges,caller) :
+            _occ_chamfer_apply!(m,kernel,p,caller))
     end
     firsts=Int[isempty(g) ? 0 : first(g) for g in groups]
     return _occ_blend_retag!(m,kernel,vts,vids,firsts,orders,caller)
@@ -2143,7 +2149,7 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         for (fid,_) in kernel.shapes[shell_id].geometry.uses
             fg=kernel.shapes[fid].geometry
             get(fg.geometry,:occ,nothing)!==:plane &&
-                throw(ArgumentError(
+                throw(_OCCBlendRefusal(
                     "$caller: chamfer needs planar faces (got " *
                     "occ=$(get(fg.geometry,:occ,nothing)))"))
             push!(face_ids,fid)
@@ -2172,7 +2178,7 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         hi=maximum(x->_dot3(n,x)-b,corner_pts)
         lo=minimum(x->_dot3(n,x)-b,corner_pts)
         if hi>tol
-            lo< -tol && throw(ArgumentError(
+            lo< -tol && throw(_OCCBlendRefusal(
                 "$caller: chamfer needs a convex solid (Volume[$vt])"))
             n=(.-n); b=-b
         end
@@ -2238,7 +2244,7 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
             _dot3(nc,x)>bc+tol || continue
             any(e->_occ_modulus(_occ3_sub(e,x))<=tol,ends) &&
                 continue
-            throw(ArgumentError(
+            throw(_OCCBlendRefusal(
                 "$caller: chamfer on Curve[$et] overruns a " *
                 "neighboring corner of Volume[$vt]"))
         end
@@ -2648,7 +2654,7 @@ function _occ_fillet_meridian(pA,pB,R,ρ,et,caller)
     end
     best===nothing && throw(ArgumentError(
         "$caller: Curve[$et] fillet radius $ρ does not fit the rim " *
-        "notch — concave or over-running fillets are unsupported"))
+        "notch"))
     return best
 end
 
@@ -2739,7 +2745,7 @@ end
 # filleted rim is known).
 function _occ_fillet_circle_plan(kernel,eg,eid,fids,frev_of,vert_pos,
                                  et,r,caller)
-    abs(eg.t1-eg.t0-_OCC_TWO_PI)<1e-6 || throw(ArgumentError(
+    abs(eg.t1-eg.t0-_OCC_TWO_PI)<1e-6 || throw(_OCCBlendRefusal(
         "$caller: fillet Curve[$et] must be a full 2π circle edge — " *
         "partial rims are unsupported"))
     axis=_occ_dir(eg.n); o=eg.center; R=eg.r
@@ -3314,7 +3320,7 @@ function _occ_fillet_sweep_stations(kernel,o,axis,X,Y,eg,R,ρ,infoA,
         for (info,P,u,v) in ((infoA,TA,uA,vA),(infoB,TB,uB,vB))
             _,Su,Sv=_occ_surface_d1(info.sg,u,v)
             n_in=_occ3_scale(_occ_cross(Su,Sv),-info.σ)
-            _dot3(_arc_sub(C,P),n_in)>0.0 || throw(ArgumentError(
+            _dot3(_arc_sub(C,P),n_in)>0.0 || throw(_OCCBlendRefusal(
                 "$caller: Curve[$et] fillet centre sits outside the " *
                 "material notch — concave fillets are unsupported"))
         end
@@ -3465,7 +3471,7 @@ end
 # computation until the caller's rebuild phase mutates the kernel.
 function _occ_fillet_sweep_plan(kernel,eg,eid,fids,frev_of,vert_pos,
                                 wires_of,et,r,caller;N=_OCC_FILLET_SWEEP_N)
-    abs(eg.t1-eg.t0-_OCC_TWO_PI)<1e-6 || throw(ArgumentError(
+    abs(eg.t1-eg.t0-_OCC_TWO_PI)<1e-6 || throw(_OCCBlendRefusal(
         "$caller: fillet Curve[$et] must be a full 2π circle edge — " *
         "partial rims are unsupported"))
     axis=_occ_dir(eg.n); o=eg.center; R=eg.r
@@ -4028,8 +4034,12 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
     vts,vids,groups=_occ_blend_groups(kernel,volume_tags,curve_tags,caller)
     plans=Any[]
     for (vt,vid,g) in zip(vts,vids,groups)
-        push!(plans,isempty(g) ? nothing :
-            _occ_fillet_plan(kernel,vid,vt,curve_tags[g],rs[g],g,caller))
+        push!(plans,isempty(g) ? nothing : try
+            _occ_fillet_plan(kernel,vid,vt,curve_tags[g],rs[g],g,caller)
+        catch e
+            e isa _OCCBlendRefusal || rethrow()
+            _occ_blend_wanted(kernel,vid,vt,curve_tags[g],zeros(Int,length(g)),tuple.(rs[g]),caller)
+        end)
     end
     # A same-face seam edge is skipped per-edge (OCC `Add` treats it as
     # unsuitable); when nothing requested was suitable, OCC reports "no
@@ -4038,10 +4048,11 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
         "$caller: no valid edges to fillet"))
     orders=Any[]
     for p in plans
-        push!(orders,p===nothing ? nothing :
+        push!(orders,p===nothing ? nothing : p isa _OCCBlendWanted ?
+            _occ_blend_with_tools!(m,kernel,p.vid,p.vt,p.edges,caller) :
             _occ_fillet_apply!(m,kernel,p,caller))
     end
-    firsts=Int[p===nothing ? 0 : p.first for p in plans]
+    firsts=Int[p===nothing ? 0 : p isa _OCCBlendWanted ? first(g) : p.first for (p,g) in zip(plans,groups)]
     return _occ_blend_retag!(m,kernel,vts,vids,firsts,orders,caller)
 end
 
@@ -4089,14 +4100,10 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
     # region, so the check (and the inward-flip retry) stays limited
     # to the all-planar case it was designed for.
     if all(values(isplane))
-        overs=_occ_halfspace_verts(planes,bs)
-        if isempty(overs)
-            planes=[(.-n) for n in planes]; bs=(.-bs)
-            fnormals=Dict(k=>(.-v) for (k,v) in fnormals)
-            overs=_occ_halfspace_verts(planes,bs)
-            isempty(overs) && throw(ArgumentError(
-                "$caller: Volume[$vt] faces bound an empty body"))
-        end
+        # (both are empty in a solid with a recess: its normals stay)
+        isempty(_occ_halfspace_verts(planes,bs)) &&
+            !isempty(_occ_halfspace_verts([(.-n) for n in planes],.-bs)) &&
+            (fnormals=Dict(k=>(.-v) for (k,v) in fnormals))
     end
     fil_verts=Set{UInt64}()
     circ_verts=Set{UInt64}()
@@ -4152,7 +4159,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
         first_used==0 && (first_used=ranks[k])
         if eocc===:circle
             for vv in unique(kernel.shapes[eid].children)
-                vv in fil_verts && throw(ArgumentError(
+                vv in fil_verts && throw(_OCCBlendRefusal(
                     "$caller: filleted edges share a vertex — " *
                     "corner blends are unsupported"))
                 push!(fil_verts,vv); push!(circ_verts,vv)
@@ -4167,6 +4174,9 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
             kB=get(kernel.shapes[fids[2]].geometry.geometry,:occ,
                    nothing)
             if anal(kA) && anal(kB)
+                _occ_blend_turn(kernel,_occ_blend_body(kernel,vid),eid,
+                    first(kernel.shapes[eid].children),caller)===false &&
+                    throw(_OCCBlendRefusal("$caller: Curve[$et] is a concave rim"))
                 circ_specs[eid]=_occ_fillet_circle_plan(
                     kernel,eg,eid,fids,frev_of,vert_pos,et,r,
                     caller)
@@ -4188,7 +4198,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
         fA,fB=fids
         for f in (fA,fB)
             focc=get(kernel.shapes[f].geometry.geometry,:occ,nothing)
-            isplane[f] || throw(ArgumentError(
+            isplane[f] || throw(_OCCBlendRefusal(
                 "$caller: Curve[$et] touches a non-planar face " *
                 "(occ=$focc) — surface blends (ChFi3d) are unsupported"))
         end
@@ -4213,7 +4223,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
             used===nothing && continue
             inward=_occ_cross(kernel.shapes[f].geometry.geometry.axis,
                               used ? _occ3_scale(t,-1.0) : t)
-            _dot3(inward,fnormals[o])<0.0 || throw(ArgumentError(
+            _dot3(inward,fnormals[o])<0.0 || throw(_OCCBlendRefusal(
                 "$caller: Curve[$et] is a concave edge — " *
                 "concave fillets are unsupported"))
         end
@@ -4228,7 +4238,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
         _dot3(uA, nB) > 0 && (uA = .-uA)
         _dot3(uB, nA) > 0 && (uB = .-uB)
         for vv in (va,vb)
-            vv in circ_verts && throw(ArgumentError(
+            vv in circ_verts && throw(_OCCBlendRefusal(
                 "$caller: filleted edges share a vertex — " *
                 "corner blends are unsupported"))
         end
@@ -4240,7 +4250,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
             for s in vert_edges[vv]
                 s!=eid && !(s in sibs) && push!(sibs,s)
             end
-            length(sibs)>=2 || throw(ArgumentError(
+            length(sibs)>=2 || throw(_OCCBlendRefusal(
                 "$caller: Curve[$et] endpoint is not a simple " *
                 "corner ($(length(sibs)) sibling edges)"))
             iA=findfirst(s->fA in edge_faces[s],sibs)
@@ -4249,8 +4259,15 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
                 ArgumentError(
                 "$caller: broken corner topology on Curve[$et]"))
             sA=sibs[iA]; sB=sibs[iB]
+            # each tangent line ends on the neighbouring edge, which must
+            # run into its face: around a corner of the face it runs away
+            for (sx,ux) in ((sA,uA),(sB,uB))
+                far=only(c for c in kernel.shapes[sx].children if c!=vv)
+                _dot3(_occ3_sub(vert_pos[far],pv),ux)>0 || throw(_OCCBlendRefusal(
+                    "$caller: Curve[$et] ends at a corner of its face"))
+            end
             fC=only(f for f in edge_faces[sA] if f!=fA)
-            isplane[fC] || throw(ArgumentError(
+            isplane[fC] || throw(_OCCBlendRefusal(
                 "$caller: Curve[$et] corner touches a non-planar " *
                 "face — surface blends (ChFi3d) are unsupported"))
             nC=fnormals[fC]
@@ -4294,12 +4311,12 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
                 # between two cylinders, sphere among three)
                 for (sx,fx) in ((sA,filA),(sB,filB))
                     fx || continue
-                    line_req[sx]==r || throw(ArgumentError(
+                    line_req[sx]==r || throw(_OCCBlendRefusal(
                         "$caller: corner blend of different radii at " *
                         "Curve[$et] is unsupported"))
                 end
                 (abs(_dot3(dA,dB))<1e-9 && abs(_dot3(dA,ue))<1e-9 &&
-                 abs(_dot3(dB,ue))<1e-9) || throw(ArgumentError(
+                 abs(_dot3(dB,ue))<1e-9) || throw(_OCCBlendRefusal(
                     "$caller: corner blend at a non-orthogonal corner " *
                     "of Curve[$et] is unsupported"))
                 kind=filA && filB ? :triple : :pair
@@ -4371,6 +4388,12 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
                 wires_of,et,caller)
         end
     end
+    # a face cannot be rewritten for straight and for round edges at once
+    rewritten(fid)=any(wid->any(((u,_),)->haskey(tangent,(fid,u)) ||
+        any(c->haskey(trunc,(u,c)) || haskey(arc_at,(fid,c)) || haskey(ell_gap,(fid,c)),
+            kernel.shapes[u].children),kernel.shapes[wid].geometry.uses),wires_of[fid])
+    any(s->rewritten(s.fA) || rewritten(s.fB),Iterators.flatten((values(circ_specs),values(sweep_specs)))) &&
+        throw(_OCCBlendRefusal("$caller: straight and round edges on one face"))
     snap=_occ_explorer_snapshot(kernel,vid)
     # the blended edges in request order (a corner's pivot is its first)
     blended=sort!(collect(keys(fillet_of)),by=e->line_rank[e])
@@ -4599,18 +4622,6 @@ function _occ_fillet_apply!(m::GeoModel,kernel,plan,caller)
             push!(face_wires,_occ_wire_from_uses!(m,wuses,caller))
         end
         new_face[fid]=_model_occ_add_plane_surface!(m,face_wires)
-    end
-    # Circle-edge fillets: conflict with the planar line-edge rebuild
-    # is a shared dirty face — reject loudly rather than tangle.
-    for (eid,s) in circ_specs, fid in (s.fA,s.fB)
-        haskey(new_face,fid) && throw(ArgumentError(
-            "$caller: fillet mixes line and circle edges on one " *
-            "face — unsupported"))
-    end
-    for (eid,s) in sweep_specs, fid in (s.fA,s.fB)
-        haskey(new_face,fid) && throw(ArgumentError(
-            "$caller: fillet mixes line and circle edges on one " *
-            "face — unsupported"))
     end
     new_face2=Dict{UInt64,Tuple{UInt64,Bool}}()
     _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,

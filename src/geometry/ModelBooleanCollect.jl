@@ -60,6 +60,11 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                                           scrv=s.curve)
                 spansJ=_brep_trim_section(Sj,fJ,s.pcB,s.closed,tol;
                                           scrv=s.curve)
+                # a section along an edge ends where the edge does, and its trace may
+                # be a line that runs on around the chart
+                hasproperty(s,:range) && !s.closed && (spansI=NTuple{2,Float64}[
+                    (max(a,s.range[1]),min(b,s.range[2])) for (a,b) in spansI
+                    if min(b,s.range[2])-max(a,s.range[1])>tol])
                 merged=_brep_intersect_spans(spansI,spansJ,s.closed,s.pcA,tol,caller)
                 isempty(merged) && continue
                 # a traced section running along an operand's own edge is
@@ -208,6 +213,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                 p1=_brep_curve_eval(sec.curve,sa)
                 p2=_brep_curve_eval(sec.curve,sb)
                 wlo,whi=minmax(ta,tb)
+                whi-wlo>eptol || continue              # they share an end only
                 push!(get!(Vector{Float64},esplits[w],weidx),wlo,whi)
                 touched[w]=true
                 for (k2,oe) in zip(owners,owned)
@@ -417,11 +423,12 @@ end
 # `sheet_out` lists the faces that bound no solid. `touched` marks the operands
 # that are modified (OpenCASCADE keeps the tags of the others), `paired` the sheets
 # that coincide with a face, or a piece of one, of another operand, and `merged`
-# tells whether `join` joined any faces or edges of the solids. `ranks` are the
+# tells whether `join` joined any faces or edges of the solids (`:added` joins what
+# the tools bring to the faces of the first operand, which stay apart). `ranks` are the
 # places of the kept faces in the walks of `_brep_block_ranks`, which also pass the
 # faces that a cut or a common drops.
 function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller;
-                       join::Bool=op===:union)
+                       join::Union{Bool,Symbol}=op===:union)
     tol=_BREP_TOL
     N=length(solids);bits=_brep_bit.(1:N);none=_BrepMask(0)
     (;esplits,secs_pf,sec_edges,sec_ops,imps,extra_arcs,coinc_by_face,contacts,
@@ -669,12 +676,13 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
     # what goes on in one another is joined (`Geometry.OCCBooleanSimplify`)
     op===:union && (sheet_out=weld_rims!(sheet_out))
     merged=false
-    if join
+    if join!==false
         names(faces)=Set(ar.key for s in faces for w in s.wires for ar in w)
         before=(length(kept),names(kept))
         shells=op===:union ? [_brep_shell_bfs(cf,kept) for cf in
             _brep_face_shells(kept,collect(eachindex(kept)),fi->kept[fi].uses[1][2])] : nothing
-        kept=_brep_unify_union(kept,tol,caller;same_uses=op!==:union,shells)
+        added=join===:added
+        kept=_brep_unify_union(kept,tol,caller;same_uses=op!==:union && !added,shells,added)
         merged=(length(kept),names(kept))!=before
         _brep_touch_merged_sheets!(touched,sheet_out,tol)
         sheet_out=_brep_unify_union(sheet_out,tol,caller)
@@ -717,10 +725,10 @@ end
 
 # The kept faces of a Boolean of volumes.
 _brep_collect_volumes(m::GeoModel,op::Symbol,tags::Vector{Int},sides,caller;listing=nothing,
-                      join::Bool=op===:union)=
+                      join::Union{Bool,Symbol}=op===:union)=
     _brep_with_span_layouts() do
         solids=_BrepSolid[_brep_extract(m,t,caller;listing) for t in tags]
-        if op===:union && join && length(tags)>=3 && isodd(length(tags))
+        if op===:union && join===true && length(tags)>=3 && isodd(length(tags))
             tube=Base.inferencebarrier(_brep_swept_tube)(solids)
             tube===nothing || return (kept=tube,touched=trues(length(tags)),merged=true,
                                       ranks=Dict{Int,Int}[])

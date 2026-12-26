@@ -54,7 +54,7 @@ function _occ_fillet_plane_end(kernel,vv,pv,eid,fA,fB,sA,sB,ue,s,r,leg,uA,
                                line_req,et,caller)
     other(x,f)=only(g for g in edge_faces[x] if g!=f)
     for x in vert_edges[vv]
-        x!=eid && haskey(line_req,x) && throw(ArgumentError(
+        x!=eid && haskey(line_req,x) && throw(_OCCBlendRefusal(
             "$caller: a blend meeting other blends on oblique end faces " *
             "(Curve[$et]) is unsupported"))
     end
@@ -76,7 +76,7 @@ function _occ_fillet_plane_end(kernel,vv,pv,eid,fA,fB,sA,sB,ue,s,r,leg,uA,
     faces[end] in edge_faces[sB] || throw(ArgumentError(
         "$caller: broken corner topology on Curve[$et]"))
     for f in faces
-        isplane[f] || throw(ArgumentError(
+        isplane[f] || throw(_OCCBlendRefusal(
             "$caller: Curve[$et] ends on a non-planar face — surface blends " *
             "are unsupported"))
     end
@@ -188,7 +188,7 @@ function _occ_chamfer_corners!(kernel,vchamfers,face_plane,vert_degree,
     for v in sort!(collect(keys(vchamfers)))
         list=vchamfers[v]
         length(list)==3 || continue
-        get(vert_degree,v,0)==3 || throw(ArgumentError(
+        get(vert_degree,v,0)==3 || throw(_OCCBlendRefusal(
             "$caller: three chamfers meeting at a vertex of more than " *
             "three edges are unsupported"))
         pv=kernel.shapes[v].geometry.point
@@ -202,7 +202,7 @@ function _occ_chamfer_corners!(kernel,vchamfers,face_plane,vert_degree,
         for a in 1:3, b in a+1:3
             fs=UInt64[f for f in (list[a][3],list[a][4])
                       if f in (list[b][3],list[b][4])]
-            length(fs)==1 || throw(ArgumentError(
+            length(fs)==1 || throw(_OCCBlendRefusal(
                 "$caller: the chamfers at a corner do not meet pairwise " *
                 "on common faces — unsupported"))
             ia,ib,iF=list[a][2],list[b][2],face_plane[fs[1]]

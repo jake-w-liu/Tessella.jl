@@ -1223,10 +1223,11 @@ _model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,tag,removeObject,
                    removeTool,caller;
                    msg_out::Union{Nothing,AbstractVector{String}}=nothing,
                    warn_out::Union{Nothing,AbstractVector{String}}=nothing,
-                   simplify::Int=1,preserve::Bool=true)=
+                   simplify::Int=1,preserve::Bool=true,
+                   join::Union{Bool,Symbol}=simplify>=(op===:union ? 1 : 2))=
     _brep_with_span_layouts(()->_model_occ_boolean_impl(
         m,op,objects,tools,tag,removeObject,removeTool,caller;msg_out,warn_out,
-        rules=(;join=simplify>=(op===:union ? 1 : 2),preserve)))
+        rules=(;join,preserve)))
 function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
                                  tag,removeObject,removeTool,caller;
                                  msg_out::Union{Nothing,AbstractVector{String}}=
@@ -1300,7 +1301,7 @@ end
 
 # The operation on solids and faces, whatever they hold.
 function _model_occ_boolean_upper(m::GeoModel,op::Symbol,in_dt,objects,tools,caller;
-                                  msg_out=nothing,join::Bool=op===:union)
+                                  msg_out=nothing,join::Union{Bool,Symbol}=op===:union)
     kernel=m.occ_kernel
     any(e->e[1]!=3,in_dt) && return _model_occ_boolean_mixed(m,op,in_dt,objects,tools,caller;join)
     in_tags=Int[t for (_,t) in in_dt]

@@ -15,7 +15,7 @@ _occ_boolean_plan(shapes,tags,explorer,tops,images;stays=Int[],itself=Int[],merg
     (;shapes,tags,explorer,tops,images,stays=collect(Int,stays),itself=collect(Int,itself),merged)
 
 function _model_occ_boolean_plan(m::GeoModel,op::Symbol,in_dt,objects,tools,caller;
-                                 msg_out=nothing,join::Bool=op===:union)
+                                 msg_out=nothing,join::Union{Bool,Symbol}=op===:union)
     kernel=m.occ_kernel
     if length(in_dt)==1                                # an operand and itself
         ids=op===:difference ? UInt64[] : UInt64[kernel.bindings[in_dt[1]]]
@@ -43,7 +43,7 @@ function _model_occ_boolean_plan(m::GeoModel,op::Symbol,in_dt,objects,tools,call
 end
 
 function _model_occ_boolean_staged(m::GeoModel,op::Symbol,in_dt,objects,tools,caller;
-                                   msg_out=nothing,join::Bool=op===:union)
+                                   msg_out=nothing,join::Union{Bool,Symbol}=op===:union)
     kernel=m.occ_kernel                                # a copy
     upper=Int[i for (i,e) in enumerate(in_dt) if e[1]>=2]
     first_dt=in_dt[upper]

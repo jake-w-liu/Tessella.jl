@@ -1443,7 +1443,14 @@ end
 # the conic runs through a chart singularity or the fit does not converge —
 # the caller then falls back to the level-set tracer.
 function _brep_fit_conic_pc(sg,partner,curve)
-    fld,_=_brep_partner_field(partner)
+    # The distance to the conic's plane tells its two sides on the surface. That to the
+    # partner is zero along the second conic of the pair too (equal cylinders cross in
+    # two ellipses), and an edge there was cut wherever rounding turned its sign. Only a
+    # plane that touches the surface along the conic has no sides.
+    normal=_brep_partner_field(sg)[2]
+    across=all(θ->_b3norm(_b3cross(normal(_brep_curve_eval(curve,θ)),curve.n))>1e-3,
+               (0.0,1.0,2.0,4.0))
+    fld,_=_brep_partner_field(across ? (occ=:plane,center=curve.c,axis=curve.n) : partner)
     uper=_brep_uperiod(sg);vper=_brep_vperiod(sg)
     c=curve.c
     # Translating the model should not loosen the fit beyond the
@@ -3457,13 +3464,14 @@ function _brep_sec_plane_torus(pl,to,plane_is_a,caller)
         v1=asin(clamp(h/to.r2,-1.0,1.0))
         c=_b3add(to.center,_b3mul(to.axis,h))
         y=_b3cross(to.axis,to.X)
+        u,turn=_brep_circle_u(to,to.axis,to.X)     # a chart may be left-handed
         # it touches the top of the tube along one circle
         for v in (abs(h)>=to.r2-_BREP_TOL ? (copysign(π/2,h),) : (v1,π-v1))
             ρ=to.r1+to.r2*cos(v)
             ρ<=_BREP_TOL && continue
             curve=(kind=:circle,c=c,n=to.axis,x=to.X,y=y,r=ρ)
             emit(curve,_brep_pc_circ_on_plane(pl,c,to.axis,to.X,ρ),
-                 (lin2d=((0.0,mod(v,_OCC_TWO_PI)),(1.0,0.0)),))
+                 (lin2d=((u,mod(v,_OCC_TWO_PI)),(turn,0.0)),))
         end
         return out
     end
@@ -3471,7 +3479,7 @@ function _brep_sec_plane_torus(pl,to,plane_is_a,caller)
             abs(_b3dot(_b3(to.center,pl.center),pl.axis))<_BREP_TOL
         e=_b3unit(_b3cross(to.axis,pl.axis))
         for x in (e,_b3mul(e,-1.0))
-            u=atan(_b3dot(x,_b3cross(to.axis,to.X)),_b3dot(x,to.X))
+            u=atan(_b3dot(x,_occ_frame_y(to)),_b3dot(x,to.X))
             u<0 && (u+=_OCC_TWO_PI)
             c=_b3add(to.center,_b3mul(x,to.r1))
             n=_b3cross(x,to.axis)
@@ -3556,7 +3564,7 @@ function _brep_sec_cylinder_sphere(cy,sp,cy_is_a,caller)
         c=_b3add(cy.center,_b3mul(cy.axis,axial+sgn*dz))
         _brep_sphere_pc_ok(sp,c,cy.axis,cy.radius) && continue
         if tangent
-            curve=(kind=:circle,c=c,n=cy.axis,x=cy.X,y=cy.Y,r=cy.radius)
+            curve=(kind=:circle,c=c,n=cy.axis,x=cy.X,y=_b3cross(cy.axis,cy.X),r=cy.radius)
             fit=_brep_fit_conic_pc(sp,cy,curve)
             fit===nothing || return _brep_sec_entries(curve,true,
                 NamedTuple[_brep_pc_circ_on_cylinder(cy,c,cy.axis,cy.X,cy.radius)],NamedTuple[fit],cy_is_a)
@@ -3568,7 +3576,7 @@ function _brep_sec_cylinder_sphere(cy,sp,cy_is_a,caller)
         z0=axial+sgn*dz
         c=_b3add(cy.center,_b3mul(cy.axis,z0))
         n=cy.axis
-        x,y=cy.X,cy.Y
+        x=cy.X;y=_b3cross(n,x)                 # the chart may be left-handed
         curve=(kind=:circle,c=c,n=n,x=x,y=y,r=cy.radius)
         pc_cy=_brep_pc_circ_on_cylinder(cy,c,n,x,cy.radius)
         for pc_sp in _brep_sphere_section_pcs(sp,c,n,x,y,cy.radius,caller)
@@ -4466,26 +4474,27 @@ function _brep_trim_section(solid,face,pc,closed,tol;scrv=nothing)
         return out
     end
     dlo,dhi=_brep_pc_domain(pc)
-    # A latitude circle is a line in the cylindrical chart. Limit its
+    # A parallel, and a meridian of a torus, is a line around the chart. Limit its
     # parameter to one turn. Probing beyond both ends of the line can
     # wrap onto a kept half-rim and incorrectly extend it to a full rim.
     on_rim=false
-    if closed && face.sg.occ===:cylinder && hasproperty(pc,:lin2d)
+    if closed && hasproperty(pc,:lin2d)
         o,d=pc.lin2d
-        if d[2]==0 && abs(d[1])==1
-            dlo,dhi=minmax((ulo-o[1])/d[1],(ulo+uper-o[1])/d[1])
-            # At the axial limit a horizontal ray runs along the rim.
+        for (k,base,period,range) in ((1,ulo,uper,_brep_pc_vrange),(2,vlo,vper,_brep_pc_urange))
+            (period>0 && d[3-k]==0 && abs(d[k])==1) || continue
+            dlo,dhi=minmax((base-o[k])/d[k],(base+period-o[k])/d[k])
+            # At the limit of the face the line runs along the rim.
             # Roundoff at a fitted endpoint can flip its parity, so only
             # the intervals covered by a real rim edge can be retained.
-            vmin,vmax=Inf,-Inf
+            least,most=Inf,-Inf
             coincident=false
             for (eidx,_,epc) in face.wires[1]
                 e=solid.edges[eidx]
                 coincident |= _brep_pc_same_carrier(pc,epc,tol)
-                lo,hi=_brep_pc_vrange(epc,e.t0,e.t1)
-                vmin=min(vmin,lo);vmax=max(vmax,hi)
+                lo,hi=range(epc,e.t0,e.t1)
+                least=min(least,lo);most=max(most,hi)
             end
-            on_rim=coincident && (abs(o[2]-vmin)<=tol || abs(o[2]-vmax)<=tol)
+            on_rim=coincident && (abs(o[3-k]-least)<=tol || abs(o[3-k]-most)<=tol)
         end
     end
     if isfinite(dlo) && isfinite(dhi)
@@ -4585,7 +4594,8 @@ function _brep_edge_face_params(solid,e,face,tol)
         append!(params,_brep_without_stretches(sg,curve,
             _brep_edge_pierce_tensor(sg,curve,minmax(e.t0,e.t1)...,tol),minmax(e.t0,e.t1)...,tol))
     elseif curve.kind===:line
-        append!(params,_brep_line_surface(sg,curve))
+        roots=_brep_line_surface(sg,curve)
+        append!(params,sg.occ in (:cone,:torus) ? _brep_touch_params(sg,curve,roots,tol) : roots)
     elseif curve.kind===:circle && sg.occ===:plane
         append!(params,_brep_circle_plane(sg,curve))
     elseif curve.kind===:ellipse && sg.occ===:plane
@@ -7844,13 +7854,35 @@ function _brep_face_groups(kept,tol;same_uses::Bool=false)
     return group
 end
 
+# Groups for `:added`: a face that another operand brings goes to a face of the first
+# operand on its surface that it reaches over shared edges. The others stay alone.
+function _brep_split_groups(kept,group)
+    edges=[Set(ar.key for w in s.wires for ar in w) for s in kept]
+    out=[kept[f].oi==1 ? f : 0 for f in eachindex(kept)]
+    grown=true
+    while grown
+        grown=false
+        for f in eachindex(kept)
+            out[f]==0 || continue
+            to=findfirst(h->out[h]!=0 && group[h]==group[f] && !isdisjoint(edges[f],edges[h]),
+                         eachindex(kept))
+            to===nothing || (out[f]=out[to];grown=true)
+        end
+    end
+    return [g==0 ? f : g for (f,g) in enumerate(out)]
+end
+
 # Join what goes on in one another. A union has `shells`, the faces of each of its
-# shells in order, which decide the order of the result.
-function _brep_unify_union(kept,tol,caller;same_uses::Bool=false,shells=nothing)
+# shells in order, which decide the order of the result. With `added` the first
+# operand keeps its faces and edges, and the others are joined to them.
+function _brep_unify_union(kept,tol,caller;same_uses::Bool=false,shells=nothing,
+                           added::Bool=false)
     kept=_brep_axial_rechart(kept,tol)
     group=_brep_face_groups(kept,tol;same_uses)
+    added && (group=_brep_split_groups(kept,group))
     shells===nothing && (shells=[collect(eachindex(kept))])
     kept=_brep_unify_shells(kept,group,shells,tol,caller)
+    added && return kept
     T=_brep_edge_table(kept)
     return _brep_join_runs(kept,T,_brep_edge_runs(T,kept,tol),tol,caller)
 end
@@ -7965,6 +7997,8 @@ function _brep_imprint_contacts_n!(solids,si,fidx,oi,eOidx,mpc,neg,slo,shi,
     S=solids[si];O=solids[oi]
     es_S=esplits[si];es_O=esplits[oi]
     f=S.faces[fidx]
+    # two traces of one curve may be whole turns of the chart apart
+    turns=(pu=_brep_uperiod(f.sg),pv=_brep_vperiod(f.sg))
     s2t(s)=neg ? -s : s
     function inrange(s)
         if _brep_pc_iscirc(mpc)
@@ -7976,13 +8010,13 @@ function _brep_imprint_contacts_n!(solids,si,fidx,oi,eOidx,mpc,neg,slo,shi,
         e2=S.edges[eidx2]
         e2.curve.kind===:degenerate && continue
         lo2,hi2=minmax(e2.t0,e2.t1)
-        for t in _brep_pc_intersect(epc2,mpc,slo,shi,tol)
+        for t in _brep_pc_intersect(epc2,mpc,slo,shi,tol;turns...)
             # Mirrored conics report an equivalent negative angle. Store
             # its lift in the actual edge domain so the shared wire is split.
             cut=_brep_pc_iscirc(epc2) ? _brep_snap_theta(t,lo2,hi2,tol) : t
             cut===nothing || push!(get!(Vector{Float64},es_S,eidx2),cut)
         end
-        for s in _brep_pc_intersect(mpc,epc2,lo2,hi2,tol)
+        for s in _brep_pc_intersect(mpc,epc2,lo2,hi2,tol;turns...)
             ss=inrange(s)
             ss===nothing ||
                 push!(get!(Vector{Float64},es_O,eOidx),s2t(ss))
@@ -8008,11 +8042,11 @@ function _brep_imprint_contacts_n!(solids,si,fidx,oi,eOidx,mpc,neg,slo,shi,
         _brep_imprint_ellipses!(sec_cuts,nsi,sec,es_O,eOidx,O.edges[eOidx].curve,
                                  minmax(s2t(slo),s2t(shi))...,tol) && continue
         nlifts=_brep_pc_iscirc(spc) ? (-1,0,1) : (0,)
-        for t in _brep_pc_intersect(spc,mpc,slo,shi,tol), k in nlifts
+        for t in _brep_pc_intersect(spc,mpc,slo,shi,tol;turns...), k in nlifts
             push!(get!(Vector{Float64},sec_cuts,nsi),t+k*_OCC_TWO_PI)
         end
         for span in sec.spans
-            for s in _brep_pc_intersect(mpc,spc,span[1],span[2],tol)
+            for s in _brep_pc_intersect(mpc,spc,span[1],span[2],tol;turns...)
                 ss=inrange(s)
                 ss===nothing ||
                     push!(get!(Vector{Float64},es_O,eOidx),s2t(ss))

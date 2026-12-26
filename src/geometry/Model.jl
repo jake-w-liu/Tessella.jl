@@ -1296,6 +1296,7 @@ include("ModelOCCLoft.jl")
 include("ModelOCCThruSections.jl")
 include("ModelOCCPlateFilling.jl")
 include("ModelOCCFilletCorners.jl")
+include("ModelOCCBlendTools.jl")
 include("ModelOCCExplorerOrder.jl")
 include("ModelOCCImport.jl")
 include("ModelOCCIGES.jl")
@@ -2670,7 +2671,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         caller::AbstractString="boolean_volumes_multi!",
         image_out::Union{Nothing,Vector{Vector{Int}}}=nothing,
         msg_out::Union{Nothing,AbstractVector{String}}=nothing,
-        listing=nothing,stored_out=nothing,join::Bool=op===:union,
+        listing=nothing,stored_out=nothing,join::Union{Bool,Symbol}=op===:union,
         sides=_brep_sides(length(objects)),merged_out=nothing,fresh_floor::Int=0)
     op in (:union,:intersection,:difference,:fragments) || throw(ArgumentError(
         "$caller: op must be :union, :intersection, :difference, or :fragments"))
