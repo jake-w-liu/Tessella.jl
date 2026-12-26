@@ -1324,7 +1324,9 @@ function (g::_GreenRows)(u::Float64,v::Float64)
     ub,vb=g.ubreaks,g.vbreaks
     u==ub[1] && return _GREEN_ZERO
     column=clamp(searchsortedlast(ub,u),1,length(ub)-1)
-    total=_green_span(g.rec,g.origin,ub[column],u,v)
+    # beyond the patch its evaluator decides
+    total=ub[1]<=u<=ub[end] && vb[1]<=v<=vb[end] && !_model_nurbs_reparametrized(g.rec) ?
+        _green_part_span(g,column,u,v) : _green_span(g.rec,g.origin,ub[column],u,v)
     column==1 && return total
     row=clamp(searchsortedlast(vb,v),1,length(vb)-1)
     lo,hi=vb[row],vb[row+1]
@@ -1352,6 +1354,25 @@ function _green_span(rec,origin,a,b,v)
     return total
 end
 
+# The same from the start of a span of u to `b`. All its points lie on one line of the
+# patch, whose poles are taken once.
+function _green_part_span(g::_GreenRows,column,b,v)
+    s=g.rec.patch.surface;p=s.degree_u;first=g.poles[column]
+    poles,across=_green_line(g.rec,v,first:first+p)
+    N,D,lower=zeros(p+1),zeros(p+1),zeros(p+1)
+    nodes,weights=_occ_natural_gauss_rule(_OCC_GREEN_INNER)
+    a=g.ubreaks[column];total=_GREEN_ZERO;h=(b-a)/2;mid=(a+b)/2
+    @inbounds for i in eachindex(nodes),side in (-1,1)
+        _green_basis!(N,D,lower,s.knots_u,p,first+p,mid+side*h*nodes[i])
+        P=Pu=Pv=(0.0,0.0,0.0,0.0)
+        for r in 1:p+1
+            P=P.+N[r].*poles[r];Pu=Pu.+D[r].*poles[r];Pv=Pv.+N[r].*across[r]
+        end
+        total=total.+(weights[i]*h).*_green_homogeneous(P,Pu,Pv,g.origin)
+    end
+    return total
+end
+
 function _green_row_table(g::_GreenRows,lo,hi)
     spans=length(g.ubreaks)-1;table=Matrix{_GreenFields}(undef,spans+1,16)
     bent=_model_nurbs_reparametrized(g.rec)
@@ -1370,20 +1391,20 @@ end
 
 # The curve v=const of a patch and the derivative across it: its poles
 # (weighted, with their weights) contracted over v once for all its points.
-function _green_line(rec,v)
-    s=rec.patch.surface;q=s.degree_v;V=s.knots_v;n,m=size(s.controls)
+function _green_line(rec,v,rows=axes(rec.patch.surface.controls,1))
+    s=rec.patch.surface;q=s.degree_v;V=s.knots_v;m=size(s.controls,2)
     span=clamp(searchsortedlast(V,v),q+1,m)
     while span>q+1 && V[span]==V[span+1];span-=1;end
     N,D=_green_basis(V,q,span,v)
-    poles=Vector{NTuple{4,Float64}}(undef,n);across=similar(poles)
-    @inbounds for i in 1:n
+    poles=Vector{NTuple{4,Float64}}(undef,length(rows));across=similar(poles)
+    @inbounds for (index,i) in enumerate(rows)
         P=Q=(0.0,0.0,0.0,0.0)
         for r in 0:q
             w=s.weights[i,span-q+r];c=s.controls[i,span-q+r]
             h=(c[1]*w,c[2]*w,c[3]*w,w)
             P=P.+N[r+1].*h;Q=Q.+D[r+1].*h
         end
-        poles[i]=P;across[i]=Q
+        poles[index]=P;across[index]=Q
     end
     return poles,across
 end
@@ -1411,7 +1432,12 @@ end
 
 # Values and first derivatives of the `p+1` B-splines that live on a span.
 function _green_basis(knots,p,span,x)
-    N=zeros(p+1);N[1]=1.0;lower=copy(N)
+    N,D=zeros(p+1),zeros(p+1)
+    return _green_basis!(N,D,zeros(p+1),knots,p,span,x)
+end
+
+function _green_basis!(N,D,lower,knots,p,span,x)
+    N[1]=1.0;lower[1]=1.0
     for j in 1:p
         j==p && copyto!(lower,N)
         saved=0.0
@@ -1422,7 +1448,7 @@ function _green_basis(knots,p,span,x)
         end
         N[j+1]=saved
     end
-    D=zeros(p+1)
+    fill!(D,0.0)
     for r in 0:p
         r>0 && (D[r+1]+=p*lower[r]/(knots[span+r]-knots[span+r-p]))
         r<p && (D[r+1]-=p*lower[r+1]/(knots[span+r+1]-knots[span+r+1-p]))
@@ -1478,7 +1504,8 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     inner=_GreenRows(rec,NTuple{3,Float64}(origin))
     ubreaks,vbreaks=inner.ubreaks,inner.vbreaks
     g16=_occ_natural_gauss_rule(16)
-    patch_d1(u,v)=_occ_surface_d1(rec,u,v)
+    scratch=_model_nurbs_scratch(rec.patch)
+    patch_d1(u,v)=_occ_quadrature_d1(rec,u,v,scratch)
     boundary_uv(eg,pc,t)=_occ_green_boundary_uv(patch_d1,eg,pc,t)
     function panel(eg,pc,a,b)
         acc=_GREEN_ZERO
