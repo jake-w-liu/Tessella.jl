@@ -713,9 +713,9 @@ function _gmsh_edge_count(metric_total::Float64, minimum::Int,
      count_value <= prevfloat(Float64(typemax(Int)))) ||
         throw(ArgumentError(
             "$caller: requested edge count exceeds the platform Int limit; use a larger size field"))
-    # meshGEdge uses N = int(a + 1.99), with N counting both endpoints.
-    candidate = max(0, trunc(Int, count_value) - 1)
-    nedge = max(minimum, candidate)
+    # meshGEdge uses N = int(a + 1.99), with N counting both endpoints. A curve much
+    # shorter than its size, such as a tiny arc, is one segment.
+    nedge = max(1, minimum, trunc(Int, count_value) - 1)
     nedge <= maximum || throw(ArgumentError(
         "$caller: requested $nedge edges exceeds max_edges=$maximum"))
     return nedge

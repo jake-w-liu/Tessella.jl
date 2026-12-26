@@ -150,4 +150,19 @@ end
     @test fill_store()
     @test (@elapsed fill_store()) < 2
 end
+
+# An arc much shorter than the mesh size is one segment, as in Gmsh.
+@testset "a tiny arc" begin
+    gmsh = Tessella.gmsh; gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0); gmsh.option.setNumber("Mesh.MeshSizeMax", 0.2)
+        arc = gmsh.model.occ.addCircle(0, 0, 0, 0.5, -1, 0, 0.0025)
+        gmsh.model.occ.addPoint(9, 0, 0); gmsh.model.occ.synchronize()    # the model is large, so its size is
+        gmsh.model.mesh.generate(1)
+        @test length(gmsh.model.mesh.getElements(1, arc)[2][1]) == 1
+        @test isempty(gmsh.model.mesh.getNodes(1, arc)[1])
+    finally
+        gmsh.finalize()
+    end
+end
 end
