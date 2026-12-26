@@ -82,6 +82,10 @@ end
 # Magnitude Σ|a_k b_k| that bounds the rounding of `_dot3(a,b)`.
 @inline _occ_dot_magnitude(a,b)=abs(a[1]*b[1])+abs(a[2]*b[2])+abs(a[3]*b[3])
 
+# Share of the coordinates' own size in the magnitude below: a distance from `origin`
+# keeps the rounding of the coordinates, 64 ulps of them at the tolerance 1e-12.
+const _OCC_NATURAL_COORDINATE_NOISE=64*eps(Float64)/1e-12
+
 # The divergence integrals (`volume`, `div_first`, `div_second`) are about `origin`,
 # the others about the global origin.
 function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
@@ -107,7 +111,9 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
             # value: a face in a plane through the origin has p·n = 0 up to
             # that noise. |p||n| also bounds it but overflows for a solid
             # stretched along one axis whose own p·n stays of order one.
-            rm=weight*_occ_dot_magnitude(q,normal)
+            # In a plane through `origin` the differences are such noise too.
+            rm=weight*(_occ_dot_magnitude(q,normal)+_OCC_NATURAL_COORDINATE_NOISE*
+                (_occ_dot_magnitude(p,normal)+_occ_dot_magnitude(origin,normal)))
             area+=wa;volume+=rn/3
             first=_occ3_add(first,_occ3_scale(p,wa))
             div_first=_occ3_add(div_first,_occ3_scale(q,rn))
