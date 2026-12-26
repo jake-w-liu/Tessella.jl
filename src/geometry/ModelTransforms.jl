@@ -1254,7 +1254,7 @@ function _merge_curves!(m::GeoModel)
     # record, so the dropped tag maps to `-keep`. Group by the canonical
     # undirected key, then resolve each drop's sign from its direction.
     seen=Dict{Tuple{Symbol,Int,Vector{Int},Any,Int},Int}()
-    dir=Dict{Int,Vector{Int}}()
+    dir=Dict{Int,Tuple{Vector{Int},Int}}()
     mapping=Dict{Int,Int}()
     for tag in _coherence_tags(m,1,m.curves)
         cps=get(m.curve_control_points,tag,Int[])
@@ -1271,6 +1271,10 @@ function _merge_curves!(m::GeoModel)
         # geometry in too: two coincident closed circles sharing a seam vertex
         # only describe the same edge when center, axis, and radius agree.
         occ=_occ_geometry(m,tag)
+        ctype=_curve_type(m,tag)
+        # A layer's Curve is known by its source below: the copies of a circle that two
+        # faces grow in opposite directions are one Curve.
+        ctype===:boundary_layer && (occ=nothing)
         # An OCC ellipse's identity needs its major-axis direction as an
         # unsigned axis (rx≥ry → X) plus, for trimmed arcs, the parameter
         # span — complementary arcs on the same conic share both endpoints.
@@ -1283,24 +1287,21 @@ function _merge_curves!(m::GeoModel)
                        nothing,
                        occ.t1-occ.t0<_OCC_TWO_PI ? (occ.t0,occ.t1) : nothing) :
                   occ.occ===:line ? (occ.t0,occ.t1) : nothing
-        ctype=_curve_type(m,tag)
         # `CompareTwoCurves` separates `MSH_SEGM_BND_LAYER` records by
         # `abs(Extrude->geo.Source)` after the geometric comparison: two
         # boundary-layer duplicates with coincident controls stay distinct
         # when they name different source edges.
-        blsrc=ctype===:boundary_layer ?
-            begin
-                link=get(m.meshing.extrude_sources,(1,tag),nothing)
-                link===nothing ? 0 : abs(link[2])
-            end : 0
+        source=ctype===:boundary_layer ? get(m.meshing.extrude_sources,(1,tag),(1,0))[2] : 0
         ukey=(ctype,length(dkey),min(dkey,reverse(dkey)),
-              signature,blsrc)
+              signature,abs(source))
+        # The ends of a closed Curve do not tell its direction, the sign of its source does.
+        directed=(dkey,a==b ? sign(source) : 0)
         if haskey(seen,ukey)
             keep=seen[ukey]
-            mapping[tag]=dkey==dir[keep] ? keep : -keep
+            mapping[tag]=directed==dir[keep] ? keep : -keep
         else
             seen[ukey]=tag
-            dir[tag]=dkey
+            dir[tag]=directed
         end
     end
     isempty(mapping) && return mapping

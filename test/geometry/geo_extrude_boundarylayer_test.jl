@@ -984,3 +984,59 @@ end
     @test all(t->type(2,t)=="Boundary layer surface",(8,12))
     @test (type(0,1),type(1,1),type(2,1))==("Point","Line","Plane")
 end
+
+# The wall of a cylinder and a sphere close on themselves: the layer on their seam lies
+# inside the volume, two faces grow from each circle of the cylinder, and none grows from
+# a pole. Tags and volumes are those of Gmsh 4.15.2.
+@testset "boundary layers around closed OpenCASCADE faces" begin
+    api=Tessella.API
+    for (solid,faces,surfaces,volumes,total) in (
+            ("Cylinder(1)={0,0,0,0,0,1,0.4}","1:3",[1,2,3,12,16,20,25,32,39],1:4,0.8004),
+            ("Sphere(1)={0,0,0,0.6}","1",[1,10,15],1:2,1.2706)), recombine in ("","Recombine;")
+        path=joinpath(mktempdir(),"layers.geo")
+        write(path,"""SetFactory("OpenCASCADE"); $solid; SetFactory("Built-in");
+            Extrude{Surface{$faces}; Layers{{1,1},{0.03,0.08}}; $recombine}
+            Mesh.MeshSizeMax=0.25;
+            """)
+        api.initialize()
+        try
+            api.option("General.Terminal",0)
+            api.open(path)
+            api.mesh.generate(3)
+            @test [t for (_,t) in api.model.get_entities(2)]==surfaces
+            @test [t for (_,t) in api.model.get_entities(3)]==volumes
+            cells=reduce(vcat,api.mesh.get_elements(3)[2])
+            sizes=api.mesh.get_element_qualities(cells,"volume")
+            @test minimum(sizes)>0
+            @test sum(sizes)≈total rtol=5e-3
+            @test all(volumes) do v
+                !isempty(api.mesh.get_elements(3,v)[2])
+            end
+        finally
+            api.finalize()
+        end
+    end
+end
+
+# The walls and the top of a layer have no parametrization in Gmsh, so their cells of
+# higher order stay straight. They were bent to the faces the layer starts from, and
+# set_order(2) refused them.
+@testset "second order cells of boundary layers are straight" begin
+    api=Tessella.API
+    api.initialize()
+    try
+        api.option("General.Terminal",0)
+        path=joinpath(mktempdir(),"layers.geo")
+        write(path,"""SetFactory("OpenCASCADE"); Box(1)={0,0,0,1,1,1}; SetFactory("Built-in");
+            Extrude{Surface{1:6}; Layers{{1,1},{0.03,0.08}};}
+            Mesh.MeshSizeMax=0.3;
+            """)
+        api.open(path)
+        api.mesh.generate(3)
+        api.mesh.set_order(2)
+        cells=reduce(vcat,api.mesh.get_elements(3)[2])
+        @test minimum(api.mesh.get_element_qualities(cells,"minSJ"))≈1
+    finally
+        api.finalize()
+    end
+end

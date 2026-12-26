@@ -824,6 +824,7 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         node_numbers=nothing,node_high_water=nothing,
         native_storage_order::Bool=false,return_numbers::Bool=false,
         audit::Bool=true,validated::Bool=false,model_face_sizes=nothing,
+        vertex_sizes=nothing,
         smoothing::Int=1,max_iter_delaunay3d::Int=0,
         max_nodes::Int=PIPELINE_DEFAULT_MAX_NODES,
         max_tets::Int=PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=_GMSH3_MAX_ITERATIONS)
@@ -848,8 +849,11 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
     vertex_number=_gmsh3_birth_maximum(node_high_water,vertex_numbers,caller,"node")
     storage=native_storage_order ? NTuple{4,Int32}[
         ntuple(slot->mesh.tets[slot,column],4) for column in axes(mesh.tets,2)] : nothing
-    sizes,background=_gmsh3_initial_sizes(T,mesh,exterior,minimize_boundary,embedded_sizes;native_arithmetic=native_storage_order,
-        sheet_faces=protected_faces,model_face_sizes)
+    # `vertex_sizes`: the propagated and the requested size at every vertex, when the
+    # mesher of `mesh` knows them; its interior edges do not tell the sizes.
+    sizes,background=vertex_sizes===nothing ? _gmsh3_initial_sizes(T,mesh,exterior,minimize_boundary,
+        embedded_sizes;native_arithmetic=native_storage_order,
+        sheet_faces=protected_faces,model_face_sizes) : vertex_sizes
     # Every cell is offered to the queue once, when it is made, and the cells
     # made by an insertion all contain the new vertex: an offered cell is never
     # pending or refused already, and an entry is popped at most once. So the

@@ -30,7 +30,9 @@ advance. Its centroid, inward normal and local scalar size determine a
 candidate apex. An accepted apex replaces a cavity of open cells and
 closes the tetrahedron over the triangle. Its other faces advance the
 front. A collision can close the triangle with an existing vertex, so a
-thin region may need no interior points.
+thin region may need no interior points. Tetrahedra that are then still
+larger than the requested size get points at their circumcenters, as with
+`Mesh.Algorithm3D = 1`.
 
 The implementation runs in Julia. It uses an independent advancing-front
 algorithm, so point locations, connectivity, counts and numbering can

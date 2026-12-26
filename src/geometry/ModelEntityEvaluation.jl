@@ -473,7 +473,10 @@ function _ruled_sphere_center(m::GeoModel,tag::Int,gens::Vector{Int},
     end
     O=nothing; normals=NTuple{3,Float64}[]
     for (index,signed) in enumerate(Iterators.take(gens,4))
-        _curve_type(m,abs(signed))===:circle || return nothing
+        # Only an arc of the built-in kernel has control points; a circle of
+        # OpenCASCADE is not one, and a layer may be extruded from it.
+        _curve_type(m,abs(signed))===:circle &&
+            haskey(m.curve_control_points,abs(signed)) || return nothing
         frame=_ruled_arc_frame(m,signed,caller)
         if index==1
             O=frame.center

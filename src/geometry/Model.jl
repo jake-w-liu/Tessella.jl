@@ -1999,9 +1999,19 @@ function add_plane_surface!(m::GeoModel, loops; tag::Integer=0,
     return t
 end
 
+# The Surfaces that a loop lists once in each direction. They bound nothing: the layers
+# on a closed surface, such as the wall of a cylinder, meet themselves there.
+function _inner_walls(surfaces)
+    allunique(Iterators.map(abs,surfaces)) && return Set{Int}()
+    listed=Set{Int}(surfaces)
+    return Set{Int}(s for s in listed if s>0 && -s in listed)
+end
+
 # What keeps `surfaces` from being closed shells, one or several, or `nothing`.
 function _surface_loop_fault(m::GeoModel,surfaces)
-    unsigned=abs.(surfaces)
+    inner=_inner_walls(surfaces)
+    unsigned=Int[abs(s) for s in surfaces if !(abs(s) in inner)]
+    isempty(unsigned) && return "a surface loop must contain a Surface that bounds it"
     length(unique(unsigned))==length(unsigned) || return "a surface loop cannot repeat a Surface tag"
     curve_owners=Dict{Int,Set{Int}}()
     curve_incidence=Dict{Int,Int}()
@@ -7006,11 +7016,13 @@ function _model_volume_boundary_surfaces(
             end
         end
         shell_sign=orient_cavities && shell_index>1 ? -1 : 1
+        inner=_inner_walls(surfaces)
         for signed_surface in surfaces
             surface=abs(signed_surface)
             (haskey(m.surfaces,surface) || haskey(m.discrete,(2,surface))) ||
                 throw(ArgumentError(
                     "$caller: Surface Loop[$shell] references unknown Surface[$surface]"))
+            surface in inner && continue
             certify_shells && !unmerged && surface in seen && throw(ArgumentError(
                 "$caller: Surface[$surface] belongs to multiple Volume[$volume] shells"))
             push!(seen,surface)
@@ -11205,14 +11217,14 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             # below; here it would only repeat on an intermediate mesh. Nor is
             # the fill validated again when no recovery pass replaced it.
             audit=false,validated=mesh===filled && fill_validated[],
+            smoothing=max(0,m.meshing.native_smoothing),
+            max_iter_delaunay3d=m.meshing.native_max_iter_delaunay3d,
             model_face_sizes=receipt===nothing ? nothing :
                 _model_volume_model_face_sizes(m,t,mesh,receipt.node_tags,_mesh_input,
                     mode==2,caller))
         refined=m.meshing.algorithm_3d==4 ?
-            _refine_frontal3(mesh,background;settings...) :
-            _refine_gmsh_delaunay3(mesh,background;settings...,native_storage_order=receipt!==nothing,
-                smoothing=max(0,m.meshing.native_smoothing),
-                max_iter_delaunay3d=m.meshing.native_max_iter_delaunay3d)
+            _refine_frontal3(mesh,background;settings...,fill_large=true) :
+            _refine_gmsh_delaunay3(mesh,background;settings...,native_storage_order=receipt!==nothing)
         if receipt===nothing
             mesh=refined
         else

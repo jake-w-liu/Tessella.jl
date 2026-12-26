@@ -5329,7 +5329,9 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
     # the chapeau copies, their `geo.Source` links, and the lateral tag
     # sequence match a face whose hole wires canonicalize to the
     # reversed-negated traversal.
-    gen_loops=_geo_surface_generatrices(m,tag)
+    # No layer grows from a degenerate edge, the pole of a sphere or the apex of a cone.
+    gen_loops=[filter(c->Model._model_curve_degenerate_kind(m,abs(c))!=1,entries)
+               for entries in _geo_surface_generatrices(m,tag)]
     top_loops=[Int[_duplicate_curve!(m,abs(c),caller;reversed=c<0)
                    for c in entries] for entries in gen_loops]
     for (i,copies) in enumerate(top_loops)
