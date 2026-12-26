@@ -289,6 +289,21 @@ function Base.setproperty!(record::DiscreteEntity,name::Symbol,value)
     return setfield!(record,name,convert(fieldtype(DiscreteEntity,name),value))
 end
 
+# Gmsh keeps discrete entities in its built-in kernel too, so that new Curves can end
+# at discrete Points and new Surfaces and Volumes can lie on discrete Curves and
+# Surfaces (its tutorial x2). A discrete Point that is used so gets a place among the
+# Points of the model; the discrete entity keeps the node.
+function _use_discrete_point!(m,tag::Int)
+    haskey(m.points,tag) && return true
+    record=get(m.discrete,(0,tag),nothing)
+    record===nothing && return false
+    m.points[tag]=_discrete_place(record)
+    get!(m.point_size,tag,0.0)
+    return true
+end
+
+_curve_known(m,curve::Int)=haskey(m.curves,curve) || haskey(m.discrete,(1,curve))
+
 function _model_mesh_node_parameters(record::DiscreteEntity,position::Int)
     stored=get(record.node_native_params,record.node_tags[position],nothing)
     stored!==nothing && return isempty(stored) ? nothing : stored
@@ -1968,9 +1983,10 @@ function add_curve_loop!(m::GeoModel, curves; tag::Integer=0,
     caller="add_curve_loop!"
     ids=Int[_signed_curve_tag(c,caller) for c in curves]
     for id in ids
-        haskey(m.curves,abs(id)) || throw(ArgumentError("$caller: unknown Curve[$(abs(id))]"))
+        _curve_known(m,abs(id)) || throw(ArgumentError("$caller: unknown Curve[$(abs(id))]"))
     end
-    ordered=_sort_curve_loop(m,ids,caller)
+    # Gmsh takes a loop with a discrete Curve as it is given (`SortEdgesInLoop`).
+    ordered=any(id->haskey(m.discrete,(1,abs(id))),ids) ? ids : _sort_curve_loop(m,ids,caller)
     t=_alloc_curve_loop_tag(m,_tag(tag,caller,1),caller;
                             literal_zero=_zero_literal)
     _yield_derived_loop!(m,t)
@@ -2022,7 +2038,8 @@ function _surface_loop_fault(m::GeoModel,surfaces)
                 haskey(m.loops,loop) || return "Surface[$surface] references unknown Loop[$loop]"
                 for signed_curve in m.loops[loop]
                     curve=abs(signed_curve)
-                    haskey(m.curves,curve) || return "Loop[$loop] references unknown Curve[$curve]"
+                    haskey(m.curves,curve) || haskey(m.discrete,(1,curve)) ||
+                        return "Loop[$loop] references unknown Curve[$curve]"
                     curve_incidence[curve]=get(curve_incidence,curve,0)+1
                     push!(get!(Set{Int},curve_owners,curve),surface)
                 end
@@ -3233,8 +3250,9 @@ function _loop_points(m::GeoModel, loop_id::Int)
     curves=m.loops[loop_id]
     pts=Int[]
     for signed in curves
-        a,b=m.curves[abs(signed)]
-        signed>0 ? push!(pts,a) : push!(pts,b)
+        a,b=_model_curve_ends(m,abs(signed))
+        point=signed>0 ? a : b
+        point==0 || push!(pts,point)
     end
     return pts
 end
@@ -5716,6 +5734,12 @@ function _native_curve_plane_samples(m::GeoModel,surface::Int,
     tags=Int[]
     for loop in m.surfaces[surface], signed in m.loops[loop]
         curve=abs(signed)
+        if haskey(m.discrete,(1,curve))
+            nodes=_gmsh_native_curve_nodes(m,curve)
+            append!(samples,nodes)
+            append!(tags,fill(_model_curve_ends(m,curve)[1],length(nodes)))
+            continue
+        end
         _curve_type(m,curve)===:line && continue
         _occ_geometry_checked(m,curve,caller)!==nothing && continue
         t0,t1=_model_curve_param_bounds(m,curve,caller)
@@ -5743,13 +5767,14 @@ function _model_surface_plane(m::GeoModel,surface::Int,caller::AbstractString;
             "$caller: Surface[$surface] references unknown Loop[$loop]"))
         for signed_curve in m.loops[loop]
             curve=abs(signed_curve)
-            haskey(m.curves,curve) || throw(ArgumentError(
+            _curve_known(m,curve) || throw(ArgumentError(
                 "$caller: Loop[$loop] references unknown Curve[$curve]"))
-            a,b=m.curves[curve]
+            a,b=_model_curve_ends(m,curve)
             # Arc control points join the fit: the exact coplanarity check then
             # certifies the whole arc lies in the surface's plane.
             for point in Iterators.flatten(
                     ((a,b),get(m.curve_control_points,curve,Int[])))
+                point==0 && haskey(m.discrete,(1,curve)) && continue
                 haskey(m.points,point) || throw(ArgumentError(
                     "$caller: Curve[$curve] references unknown Point[$point]"))
                 push!(point_tags,point)

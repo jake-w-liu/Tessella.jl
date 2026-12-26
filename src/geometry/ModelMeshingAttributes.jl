@@ -607,6 +607,8 @@ function add_discrete_entity!(m::GeoModel,dim,tag=0,boundary=NTuple{2,Int}[])
     entity.boundary=pairs
     m.discrete[(dimension,value)]=entity
     m.next_tag[dimension+1]=max(m.next_tag[dimension+1],value)
+    # The built-in kernel numbers its own entities after it.
+    _native_geo_reserve_tag!(m.meshing.native_geo_kernel,dimension,value)
     return value
 end
 

@@ -1832,10 +1832,21 @@ function _model_native_plane_query_normal(m::GeoModel,tag::Int,plane,u,v,
     normal=plane.normal
     point=_model_plane_point(plane,u,v,caller,1)
     samples=10
+    # The Lines of a discrete Curve count as they are.
+    lines=0.0
+    for loop in m.surfaces[tag],signed_curve in m.loops[loop]
+        haskey(m.discrete,(1,abs(signed_curve))) || continue
+        places=_model_discrete_curve_places(m,abs(signed_curve),caller)
+        for index in 1:length(places)-1
+            step=_model_native_plane_angle(point,places[index],places[index+1],normal)
+            lines+=signed_curve>0 ? step : -step
+        end
+    end
     for attempt in 1:11
-        angle=0.0
+        angle=lines
         for loop in m.surfaces[tag],signed_curve in m.loops[loop]
             curve=abs(signed_curve)
+            haskey(m.discrete,(1,curve)) && continue
             segments=_curve_type(m,curve)===:line &&
                 length(get(m.curve_control_points,curve,Int[])) in (0,2) ? 1 : samples
             # InterpolateCurve's negative record maps 1-u onto the original

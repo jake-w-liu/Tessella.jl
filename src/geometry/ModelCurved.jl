@@ -468,7 +468,7 @@ function _verify_loop_closed(m::GeoModel, loop::Int,
                              owner::AbstractString)
     starts=Dict{Int,Int}(); ends=Dict{Int,Int}()
     for signed in m.loops[loop]
-        a,b=m.curves[abs(signed)]
+        a,b=_model_curve_ends(m,abs(signed))
         s,e=signed>0 ? (a,b) : (b,a)
         starts[s]=get(starts,s,0)+1
         ends[e]=get(ends,e,0)+1

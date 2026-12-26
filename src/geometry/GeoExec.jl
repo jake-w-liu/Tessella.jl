@@ -3264,11 +3264,13 @@ end
 # dropped from the stored list — the curve still lands in `Curves` with only
 # the resolved points.
 function _geo_curve_found_points!(m::GeoModel,context::_GeoNumericContext,
-                                  points,tag)
+                                  points,tag,allocator_state)
     found=Int[];sizehint!(found,length(points))
     ok=true;itag=trunc(Int,tag)
+    occ=allocator_state!==nothing && allocator_state.factory===:opencascade
     for p in points
-        if haskey(m.points,p)
+        # The built-in kernel knows discrete Points too.
+        if haskey(m.points,p) || (!occ && Model._use_discrete_point!(m,p))
             push!(found,p)
         else
             _geo_msg_error!(context,
@@ -8715,7 +8717,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         Base.inferencebarrier(_geo_line_tolerance_warn!)(m,context,found,t)
         occ=allocator_state!==nothing && allocator_state.factory===:opencascade
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;control_points=length(found)>2,
@@ -8791,7 +8793,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             Base.inferencebarrier(_geo_store_curve!)(m,t,points;kind=:circle,control_points=true,geometry)
             return
         end
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         n=Base.inferencebarrier(_arc_stored_normal)(normal,caller)
         ok=Base.inferencebarrier(_geo_arc_endcurve_ok!)(m,context,found,n,t;
                                  ellipse=false,
@@ -8879,7 +8881,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                 control_points=true,geometry)
             return
         end
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         n=Base.inferencebarrier(_arc_stored_normal)(normal,caller)
         ok=Base.inferencebarrier(_geo_arc_endcurve_ok!)(m,context,found,n,t;
                                  ellipse=true,
@@ -8912,7 +8914,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;kind=:spline,control_points=true)
         ok || _geo_yyerror!(context,"Could not add spline")
         return
@@ -8940,7 +8942,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;kind=:bspline,control_points=true)
         ok || _geo_yyerror!(context,"Could not add BSpline")
         return
@@ -8968,7 +8970,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;kind=:bezier,control_points=true)
         ok || _geo_yyerror!(context,"Could not add Bezier")
         return
@@ -9027,7 +9029,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         if isempty(knots)
             # An empty `Knots {}` builds the plain `MSH_SEGM_BSPLN` record.
             Base.inferencebarrier(_geo_store_curve!)(m,t,found;kind=:bspline,control_points=true)

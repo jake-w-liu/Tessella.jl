@@ -1061,9 +1061,7 @@ function _add_discrete_entity(dim,tag=0,boundary=())
             length(boundary)>=1 && known(boundary[1]) && push!(pairs,(0,Int(boundary[1])))
             length(boundary)>=2 && known(boundary[2]) && push!(pairs,(0,-Int(boundary[2])))
         end
-        assigned=add_discrete_entity!(model,dim,tag,pairs)
-        Model._native_geo_reserve_tag!(model.meshing.native_geo_kernel,dimension,assigned)
-        return assigned
+        return add_discrete_entity!(model,dim,tag,pairs)
     end
 end
 

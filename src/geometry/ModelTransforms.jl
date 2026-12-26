@@ -334,6 +334,8 @@ function transform_entities!(m::GeoModel, t::_AffineTransform,
     move=Int[]; seen=Set{Int}(); volumes=Int[]
     for (d,tg) in normalized
         for p in _entity_point_tags(m,d,tg,caller)
+            haskey(m.discrete,(0,p)) && throw(ArgumentError("$caller: $(_entity_label(d))[$tg] " *
+                "ends at the discrete Point[$p], which is not transformable"))
             p in seen || (push!(seen,p); push!(move,p))
         end
         d==3 && push!(volumes,tg)
@@ -1538,7 +1540,7 @@ function duplicate_entities!(m::GeoModel,
         # A negative tag is the Curve run backwards, and so is its copy.
         reversed=d==1 && tag<0
         tg=_tag(reversed ? -tag : tag,caller,d)
-        haskey(m.discrete,(d,tg)) && throw(ArgumentError(
+        haskey(m.discrete,(d,tg)) && !(d==0 && _use_discrete_point!(m,tg)) && throw(ArgumentError(
             "$caller: discrete $(_entity_label(d))[$tg] cannot be duplicated"))
         push!(out,(d,_duplicate_entity!(m,d,tg,caller,memo;reversed)))
     end
@@ -2089,7 +2091,7 @@ function _extrude_entities!(m::GeoModel,
         t==0 && throw(ArgumentError(
             "$caller: $(_entity_label(d)) tags must be nonzero"))
         tg=_tag(abs(t),caller,d)
-        haskey(m.discrete,(d,tg)) && throw(ArgumentError(
+        haskey(m.discrete,(d,tg)) && !(d==0 && _use_discrete_point!(m,tg)) && throw(ArgumentError(
             "$caller: discrete $(_entity_label(d))[$tg] cannot be extruded"))
         d==3 && throw(ArgumentError(
             "$caller: impossible to extrude Volume[$tg]"))
