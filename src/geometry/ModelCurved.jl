@@ -877,6 +877,52 @@ function _occ_spl2d_local(knots,p::Int,cps,t,order::Int)
     return (U,V)
 end
 
+# The basis functions at `u` in the knot span `s`: those of degree p and of the K
+# degrees below, which are the stages they come from.
+const _OCC_FIRST_ROW=(1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0)
+@inline function _occ_spl2d_rows(knots,p::Int,s::Int,u,::Val{K}) where {K}
+    rows=ntuple(_->_OCC_FIRST_ROW,Val(K+1));N=_OCC_FIRST_ROW
+    left=ntuple(_->0.0,8);right=left
+    @inbounds for j in 1:p
+        left=Base.setindex(left,u-knots[s-j+1],j)
+        right=Base.setindex(right,knots[s+j]-u,j)
+        saved=0.0
+        for r in 0:j-1
+            den=right[r+1]+left[j-r]
+            tmp=den>0.0 ? N[r+1]/den : 0.0
+            N=Base.setindex(N,saved+right[r+1]*tmp,r+1)
+            saved=left[j-r]*tmp
+        end
+        N=Base.setindex(N,saved,j+1)
+        p-j<=K && (rows=Base.setindex(rows,N,p-j+1))
+    end
+    return rows
+end
+
+# The spline with its first K derivatives: the values of `_occ_spl2d_local`, bit for
+# bit, whose knot span is the same for all of them. Where the end knots of a derivative
+# lie apart from the spline's, each is evaluated alone.
+function _occ_spl2d_jet(knots,p::Int,cps,t,::Val{K}) where {K}
+    u=clamp(t,knots[1],knots[end])
+    u==clamp(t,knots[1+K],knots[end-K]) || return ntuple(k->k<=p+1 && k<=length(cps) ?
+        _occ_spl2d_local(knots,p,cps,t,k-1) : (0.0,0.0),Val(K+1))
+    s=NURBS._span(p,knots,u)+1
+    rows=_occ_spl2d_rows(knots,p,s,u,Val(K))
+    return ntuple(k->_occ_spl2d_sum(knots,p,cps,s,rows[k],k-1),Val(K+1))
+end
+@inline function _occ_spl2d_sum(knots,p::Int,cps,s::Int,row,order::Int)
+    n=length(cps)-order;U=V=0.0
+    for r in 0:p-order
+        i=s-p+r
+        1<=i<=n || continue
+        b=row[r+1]
+        b==0.0 && continue
+        pole=_occ_spl2d_pole(knots,p,cps,i,order)
+        U+=b*pole[1]; V+=b*pole[2]
+    end
+    return (U,V)
+end
+
 # One derivative step: degree-p B-spline → degree-(p−1) with derived poles.
 _occ_spl2d_derive(knots,p,cps)=begin
     n=length(cps)
@@ -906,8 +952,8 @@ function _occ_pcurve_d1(pc,t::Float64)
         return (uu,_occ_fma(vs,s,v0)),(0.0,vs*ds)
     elseif hasproperty(pc,:spl2d)
         knots,p,cps=pc.spl2d
+        1<=p<=7 && return _occ_spl2d_jet(knots,Int(p),cps,t,Val(1))
         uv=_occ_spl2d_eval(knots,p,cps,t)
-        1<=p<=7 && return uv,_occ_spl2d_local(knots,Int(p),cps,t,1)
         k2,p2,cps2=_occ_spl2d_derive(knots,p,cps)
         return uv,_occ_spl2d_eval(k2,p2,cps2,t)
     else
@@ -961,12 +1007,8 @@ function _occ_pcurve_d2(pc,t::Float64)
         return (uu,_occ_fma(vs,s,v0)),(0.0,vs*ds),(0.0,vs*dds)
     elseif hasproperty(pc,:spl2d)
         knots,p,cps=pc.spl2d
+        1<=p<=7 && return _occ_spl2d_jet(knots,Int(p),cps,t,Val(2))
         uv=_occ_spl2d_eval(knots,p,cps,t)
-        if 1<=p<=7
-            d1=_occ_spl2d_local(knots,Int(p),cps,t,1)
-            d2=p>1 && length(cps)>2 ? _occ_spl2d_local(knots,Int(p),cps,t,2) : (0.0,0.0)
-            return uv,d1,d2
-        end
         k1,p1,cps1=_occ_spl2d_derive(knots,p,cps)
         d1=_occ_spl2d_eval(k1,p1,cps1,t)
         if p1>0 && length(cps1)>1

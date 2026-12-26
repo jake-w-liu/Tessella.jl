@@ -188,8 +188,11 @@ end
 # on a 33×33 net, where only the 4×4 controls of the point's span count.
 const _NURBS_WORK_KEY=:_tessella_nurbs_eval_work
 
+# Julia puts a list of this size on a cache line. A control that lies across two of
+# them doubles the time of an evaluation.
+_work_list()=Vector{NTuple{4,Float64}}(undef,64)
 function _nurbs_work(n::Int)
-    work=get!(()->NTuple{4,Float64}[],task_local_storage(),
+    work=get!(_work_list,task_local_storage(),
               _NURBS_WORK_KEY)::Vector{NTuple{4,Float64}}
     length(work)<n && resize!(work,n)
     return work

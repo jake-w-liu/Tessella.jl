@@ -64,6 +64,18 @@ function _model_occ_curve_d2(geometry::_ModelOCCNURBSCurve,parameter)
     return result
 end
 
+# The first of these alone, for many points of a curve.
+_model_occ_curve_point(geometry,parameter)=_model_occ_curve_d2(geometry,parameter)[1]
+function _model_occ_curve_point(geometry::_ModelOCCNURBSCurve,parameter)
+    value=_model_occ_curve_homogeneous(geometry,0,Float64(parameter))
+    isfinite(value[4]) && value[4]!=0.0 || throw(ArgumentError(
+        "OCC Curve: homogeneous weight must be finite and nonzero"))
+    point=(value[1]/value[4],value[2]/value[4],value[3]/value[4])
+    all(isfinite,point) || throw(ArgumentError(
+        "OCC Curve: evaluated derivatives must be finite"))
+    return point
+end
+
 function _model_occ_curve_bounds(geometry::_ModelOCCNURBSCurve)
     curve=geometry.curve
     return curve.knots[curve.degree+1],curve.knots[end-curve.degree]
@@ -415,6 +427,10 @@ function _model_occ_curve_d2(geometry::_ModelOCCReparamCurve,parameter)
             ntuple(axis->first[axis]*dds+second[axis]*ds*ds,3))
 end
 
+_model_occ_curve_point(geometry::_ModelOCCReparamCurve,parameter)=_model_occ_curve_point(
+    _ModelOCCNURBSCurve(geometry.family,geometry.curve,geometry.nets),
+    _occ_conic_reparam(geometry.reparam,Float64(parameter))[1])
+
 # The internal knot range equals the external parameter range numerically.
 _model_occ_curve_bounds(geometry::_ModelOCCReparamCurve)=
     _model_occ_curve_bounds(
@@ -486,6 +502,15 @@ function _model_occ_section_d2(face,pc,parameter::Float64)
     all(vector->all(isfinite,vector),result) || throw(ArgumentError(
         "OCC Curve: evaluated derivatives must be finite"))
     return result
+end
+
+_model_occ_curve_point(geometry::_ModelOCCSectionCurve,parameter)=
+    _model_occ_section_point(geometry.face,geometry.pc,Float64(parameter))
+function _model_occ_section_point(face,pc,parameter::Float64)
+    point=_occ_surface_point(face,_occ_pcurve_d0(pc,parameter)...)
+    all(isfinite,point) || throw(ArgumentError(
+        "OCC Curve: evaluated derivatives must be finite"))
+    return point
 end
 
 # The quintic spline that takes the points `p` and the derivatives `d1` and `d2` at the

@@ -2242,8 +2242,9 @@ end
 
 # `about` is the point about which its boundary is integrated, if it matters: the
 # parts of a solid whose faces leave gaps, as imported ones do, add up to it only
-# about one common point.
-function _model_occ_solid_measure(kernel,id;want_centroid=true,about=nothing)
+# about one common point. `fluxes` keeps what a face adds to a volume, for the next
+# solid with that face.
+function _model_occ_solid_measure(kernel,id;want_centroid=true,about=nothing,fluxes=nothing)
     shape=kernel.shapes[id]; g=shape.geometry
     if haskey(g,:sector)
         V,c,_=_occ_sector_stats(g.sector)
@@ -2283,13 +2284,14 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true,about=nothing)
             push!(uses,(face_id,rev))
         end
     end
-    return _model_occ_shell_uses_measure(kernel,uses;want_centroid,about)
+    return _model_occ_shell_uses_measure(kernel,uses;want_centroid,about,fluxes)
 end
 
 # Signed volume and centroid of the closed boundary `uses` (face id, used
 # reversed): the face uses of a solid's shells, or of one shell alone
 # (`ShapeFix_Solid` in `add_volume` orients a shell by its sign).
-function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=nothing)
+function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=nothing,
+                                       fluxes::Union{Nothing,Dict{UInt64,Float64}}=nothing)
     isempty(uses) && return 0.0,(0.0,0.0,0.0)
     if all(use->hasproperty(_occ_measure_record(kernel.shapes[use[1]].geometry.geometry),:natural_bounds),uses)
         stats=_model_occ_natural_solid_stats(kernel,uses;want_centroid)
@@ -2381,9 +2383,15 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=noth
         anchor===nothing || (origin=anchor)
     end
     V=0.0; M=(0.0,0.0,0.0)
+    use_flux(fid,σ)=_occ_use_flux(kernel,fid,
+        _occ_measure_record(kernel.shapes[fid].geometry.geometry),σ,origin,want_centroid)
     for (fid,rev) in uses
-        flux,moment=_occ_use_flux(kernel,fid,
-            _occ_measure_record(kernel.shapes[fid].geometry.geometry),rev ? -1.0 : 1.0,origin,want_centroid)
+        σ=rev ? -1.0 : 1.0
+        if fluxes!==nothing && !want_centroid
+            V+=σ*get!(()->first(use_flux(fid,1.0)),fluxes,fid)
+            continue
+        end
+        flux,moment=use_flux(fid,σ)
         V+=flux
         want_centroid && (M=_occ3_add(M,moment))
     end

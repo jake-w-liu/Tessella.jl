@@ -11,7 +11,7 @@ function _occ_record_point(g,t)
     kind===:line && return _occ_line_point(g,t)
     kind===:circle && return _occ_circle_point(g,t)
     kind===:ellipse && return _occ_ellipse_point(g,t)
-    kind===:copied_curve && return _model_occ_curve_d2(g.curve,t)[1]
+    kind===:copied_curve && return _model_occ_curve_point(g.curve,t)
     return nothing
 end
 
@@ -149,16 +149,16 @@ function _occ_unchanged!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,
     end
     turned=Dict{UInt64,Bool}()      # the old face points the other way
     for id in news(2)
-        sh=made[id];g=sh.geometry.geometry
-        traces(sh)===nothing || (g=merge(g,(pcurves=along_old(g.pcurves),)))
-        sh=made[id]=_ModelOCCShape(2,merge(sh.geometry,(geometry=g,),
-            haskey(sh.geometry,:internal) ? (internal=listed(sh),) : (;)),sh.children)
-        x=findfirst(get(around,rim(sh),UInt64[])) do x
+        was=made[id];g=was.geometry.geometry
+        traces(was)===nothing || (g=merge(g,(pcurves=along_old(g.pcurves),)))
+        sh=made[id]=_ModelOCCShape(2,merge(was.geometry,(geometry=g,),
+            haskey(was.geometry,:internal) ? (internal=listed(was),) : (;)),was.children)
+        k=findfirst(get(around,rim(sh),UInt64[])) do x
             o=kernel.shapes[x]
             get(o.geometry,:kind,nothing)===get(sh.geometry,:kind,nothing) && inner(o)==inner(sh)
         end
-        x===nothing && continue
-        x=around[rim(sh)][x];same[id]=x
+        k===nothing && continue
+        x=around[rim(sh)][k];same[id]=x
         turned[id]=_occ_faces_opposed(shape,sh,kernel.shapes[x])
     end
     for id in news(-2)
@@ -337,22 +337,22 @@ function _occ_finish_boolean!(m::GeoModel,plan,in_dt,places::Vector{Int},nobj::I
     same=_occ_unchanged!(kernel,made,tags,orders,operands;solids=!fused)
     _occ_wire_orders!(kernel,made,orders,operands)
     old(id)=get(same,id,id)
-    images=[unique!(UInt64[old(x) for x in image]) for image in images]
+    turned=[unique!(UInt64[old(x) for x in image]) for image in images]
     tops=unique!(UInt64[old(x) for x in tops])
     itself=Set{Int}(itself)
-    gone=[isempty(image) && !(i in stays) for (i,image) in enumerate(images)]
+    gone=[isempty(image) && !(i in stays) for (i,image) in enumerate(turned)]
     if fused && any(e->e[1]==3,in_dt)
         # A union builds its solids anew, whatever they are made of, and lists
         # none as the image of an operand. One that nothing touches stays, and is
         # replaced by itself if the union joined any faces or edges.
-        apart=[images[i]==[operands[i]] for i in eachindex(images)]
-        all(apart) || for i in eachindex(images)
-            apart[i] ? merged && push!(itself,i) : (empty!(images[i]);gone[i]=true)
+        apart=[turned[i]==[operands[i]] for i in eachindex(turned)]
+        all(apart) || for i in eachindex(turned)
+            apart[i] ? merged && push!(itself,i) : (empty!(turned[i]);gone[i]=true)
         end
     end
-    for (i,image) in enumerate(images)
+    for (i,image) in enumerate(turned)
         image==[operands[i]] && !(i in itself) && empty!(image)
     end
-    return _occ_bind_result!(m,(shapes=made,explorer=orders,shape_tags=tags),tops,images[places],
+    return _occ_bind_result!(m,(shapes=made,explorer=orders,shape_tags=tags),tops,turned[places],
         gone[places],in_dt[places],nobj,requested,removes,caller;preserve,msg_out)
 end

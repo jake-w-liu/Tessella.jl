@@ -56,11 +56,15 @@ end
     return @inbounds buffer[degree+1]
 end
 
-# Only degree_u+1 rows contribute, regardless of the number of knot spans.
+# Only degree_u+1 rows contribute, regardless of the number of knot spans: their values,
+# and the controls of one of them. A task keeps the two lists, so that an evaluation
+# allocates nothing; loops over many points ask for them once.
 function _model_nurbs_scratch(patch::_ModelNURBSSurface)
-    surface=patch.surface
-    return (Vector{NTuple{4,Float64}}(undef,surface.degree_u+1),
-            Vector{NTuple{4,Float64}}(undef,max(surface.degree_u,surface.degree_v)+1))
+    lists=get!(()->(NURBS._work_list(),NURBS._work_list()),task_local_storage(),
+        :tessella_nurbs_rows)::NTuple{2,Vector{NTuple{4,Float64}}}
+    n=max(patch.surface.degree_u,patch.surface.degree_v)+1
+    length(lists[1])<n && foreach(list->resize!(list,n),lists)
+    return lists
 end
 
 # The knot spans of a point. A net of derivatives has the knots of the patch less the

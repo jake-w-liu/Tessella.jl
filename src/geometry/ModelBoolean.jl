@@ -76,9 +76,8 @@ function _brep_curve_at(curve::NamedTuple,t::Float64)::NTuple{3,Float64}
     elseif curve.kind===:ellipse
         return _occ_ellipse_point(curve.g,t)
     elseif curve.kind===:bspline
-        # exact evaluator of the stored/copied OCC curve — homogeneous
-        # de Boor through `_model_occ_curve_d2`
-        return _model_occ_curve_d2(curve.curve,t)[1]
+        # exact evaluator of the stored/copied OCC curve
+        return _model_occ_curve_point(curve.curve,t)
     elseif curve.kind===:degenerate
         return curve.xyz
     end
@@ -271,7 +270,7 @@ end
 function _brep_pc_grid(pc,lo,hi;subs::Int=8)
     local bk
     if hasproperty(pc,:spl2d)
-        bk=unique(pc.spl2d[1])
+        bk=unique!(copy(pc.spl2d[1]))
     elseif hasproperty(pc,:tan2d)
         bk=pc.tan2d[1].knots
     elseif hasproperty(pc,:tan2dv)
@@ -5647,7 +5646,7 @@ function _brep_pc_arc_area(pc,ta,tb)
         m=(x0+x1)/2;s=0.0
         for j in 1:5
             t=m+h*gn[j]
-            uv=_brep_pc_eval(pc,t);d=_brep_pc_tangent(pc,t)
+            uv,d=_occ_trace_d1(pc,t)
             s+=gw[j]*(uv[1]*d[2]-uv[2]*d[1])
         end
         total+=h*s

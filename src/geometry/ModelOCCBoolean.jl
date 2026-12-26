@@ -127,14 +127,13 @@ function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)::_ModelOCCBoolean
         push!(planes,(g.center,n))
         push!(boxes,_model_occ_shape_box(pub.kernel,kid))
     end
-    # wider than any tolerance they are read with below
-    scale=maximum(p->maximum(abs,p),values(pub.sm.points);init=1.0)
     spans=map(lines) do (o,d,a,b,_)
         p=o.+a.*d;q=o.+b.*d
-        scale=max(scale,maximum(abs,p),maximum(abs,q))
         (min.(p,q),max.(p,q))
     end
-    reach=1e-8*scale
+    # wider than any tolerance they are read with below
+    reach=1e-8*max(maximum(p->maximum(abs,p),values(pub.sm.points);init=1.0),
+        maximum(s->max(maximum(abs,s[1]),maximum(abs,s[2])),spans;init=1.0))
     pub.carriers=_ModelOCCBooleanCarriers(lines,planes,boxes,Dict{Int,Float64}(),
         _BoxIndex(spans,reach),_BoxIndex(boxes,reach))
     return pub.carriers
@@ -744,14 +743,13 @@ function _occ_boolean_frame(operands)
     (isfinite(least) && isfinite(reach)) ||
         return _OCCBooleanFrame(1.0,(0.0,0.0,0.0),0.0)
     s=ldexp(1.0,min(-exponent(least),exponent(1e-9/eps(reach))-12))
-    # a multiple of a power of two above the operands' extent, so that the
-    # difference to a coordinate at least twice as large has no rounding error
-    q=ldexp(1.0,exponent(maximum(all_hi.-all_lo))+1)
-    origin=ntuple(3) do i
-        a,b=all_lo[i],all_hi[i]
-        (a>=2q || b<=-2q) ? q*round((a+b)/2q) : 0.0
-    end
-    return _OCCBooleanFrame(s,origin,s*reach)
+    return _OCCBooleanFrame(s,_occ_frame_origin(all_lo,all_hi),s*reach)
+end
+# A multiple of a power of two above the operands' extent, so that the
+# difference to a coordinate at least twice as large has no rounding error.
+function _occ_frame_origin(lo,hi)
+    q=ldexp(1.0,exponent(maximum(hi.-lo))+1)
+    return ntuple(i->lo[i]>=2q || hi[i]<=-2q ? q*round((lo[i]+hi[i])/2q) : 0.0,3)
 end
 
 # The map x -> s*x+loc of the shapes, for the record transforms.
@@ -917,11 +915,11 @@ function _occ_frame_record(g,ch::_OCCFrameChange)
         elseif name===:patch
             get!(memo,x) do
                 f=x.surface
-                y=NURBS.NURBSSurface(f.degree_u,f.degree_v,f.knots_u.*uv[1],
+                moved=NURBS.NURBSSurface(f.degree_u,f.degree_v,f.knots_u.*uv[1],
                     f.knots_v.*uv[2],map(p->_occ_trsf_apply(t,p),f.controls),
                     f.weights)
-                ch.back || (ch.knots[y]=1 ./uv)
-                _ModelNURBSSurface(x.family,y)
+                ch.back || (ch.knots[moved]=1 ./uv)
+                _ModelNURBSSurface(x.family,moved)
             end
         elseif name===:curve
             _occ_frame_curve(x,rate,ch)
@@ -1254,8 +1252,8 @@ function _model_occ_boolean_tags(kernel,pub::_ModelOCCBooleanPub)
 end
 
 # Volume of a kernel solid, NaN for one the kernel does not hold (id 0).
-_model_occ_boolean_measure(kernel,id)=id==0 ? NaN :
-    first(_model_occ_solid_measure(kernel,id;want_centroid=false,about=(0.0,0.0,0.0)))
+_model_occ_boolean_measure(kernel,id,fluxes=nothing)=id==0 ? NaN :
+    first(_model_occ_solid_measure(kernel,id;want_centroid=false,about=(0.0,0.0,0.0),fluxes))
 
 # Make the staged shapes of `pub` visible to shape measures; the caller
 # removes the returned ids again. Nothing is bound, so the model is
@@ -1296,8 +1294,8 @@ end
 function _model_occ_boolean_sanity(kernel,op,omass,objects,tools,out_ids,img_ids,
                                    caller;obounds=NTuple{6,Float64}[],within=()->obounds)
     all(isfinite,omass) || return nothing
-    measured=Dict{UInt64,Float64}()
-    vol(id)=get!(()->_model_occ_boolean_measure(kernel,id),measured,id)
+    measured=Dict{UInt64,Float64}();fluxes=Dict{UInt64,Float64}()
+    vol(id)=get!(()->_model_occ_boolean_measure(kernel,id,fluxes),measured,id)
     rmass=Float64[]
     for id in unique(out_ids)
         push!(rmass,vol(id))
@@ -1541,6 +1539,15 @@ function _brep_join_spans(spans,tol)
     return out
 end
 
+# The root of `x` in a union-find with parities, and the parity of the way to it.
+function _occ_rim_root!(uf,par,x)
+    if uf[x]!=x
+        r,p=_occ_rim_root!(uf,par,uf[x])
+        uf[x]=r;par[x]=par[x]⊻p
+    end
+    return uf[x],par[x]
+end
+
 # Relabel boundary arcs that trace the same 3-D segment in different
 # operand faces onto a shared canonical key. `_brep_unify_union` groups
 # merge components by `(:e,ctag)` keys, and `_brep_merge_union_faces`
@@ -1588,13 +1595,6 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         e===nothing || _point_index_add!(middles,between(e),x)
     end
     uf=collect(eachindex(locs));par=zeros(Int,length(locs))
-    function findr(x)
-        if uf[x]!=x
-            r,p=findr(uf[x])
-            uf[x]=r;par[x]=par[x]⊻p
-        end
-        return uf[x],par[x]
-    end
     beside=Int[]
     for x in eachindex(locs)
       ends[x]===nothing && continue
@@ -1626,7 +1626,7 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         # other (two splines need not reach theirs at one place)
         _b3dist(pm1,pm2)<1e-6*max(1.0,_b3norm(pm1)) || a2.crv.kind===:bspline &&
             _brep_curve_distance(a2.crv,pm1,minmax(a2.vt0,a2.vt1)...)<1e-6*max(1.0,_b3norm(pm1)) || continue
-        ra,pa=findr(x);rb,pb=findr(y)
+        ra,pa=_occ_rim_root!(uf,par,x);rb,pb=_occ_rim_root!(uf,par,y)
         ra!=rb && (uf[ra]=rb;par[ra]=pa⊻pb⊻d)
       end
     end
@@ -1637,7 +1637,7 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
     for (si,spec) in enumerate(specs)
         wires=map(enumerate(spec.wires)) do (wi,w)
             map(enumerate(w)) do (ai,ar)
-                li=idx[(si,wi,ai)];r,pi=findr(li)
+                r,pi=_occ_rim_root!(uf,par,idx[(si,wi,ai)])
                 ck=get(canon,r,nothing)
                 if ck===nothing
                     # first arc of the group becomes the canonical record —
@@ -2047,6 +2047,9 @@ end
 #                republished unchanged)
 #   face_image — ordered sm surface tags crediting each sheet operand,
 #                free faces first then shell-absorbed pieces
+# The first `f(x)` that is something, or `nothing`.
+_occ_first_of(f,xs)=(for x in xs;y=f(x);y===nothing || return y;end;nothing)
+
 function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         isvol::Vector{Bool},reps,kept,sheet_out,cells,uflat,touched,
         nops::Int,sides,caller;stored_out=Dict{Int,Vector{Int}}(),ranks=Dict{Int,Int}[])
@@ -2056,10 +2059,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         scale=max(scale,abs(p[1]),abs(p[2]),abs(p[3]))
     end
     tol3=1e-9*scale
-    volmask=_BrepMask(0)
-    for i in 1:nops
-        isvol[i] && (volmask|=_brep_bit(i))
-    end
+    volmask=reduce(|,(_brep_bit(i) for i in 1:nops if isvol[i]);init=_BrepMask(0))
     # emitted cells: volume membership that passes the op's keep rule
     emitted=NamedTuple[]
     cellof=Dict{Tuple{Int,Int},Int}()
@@ -2101,7 +2101,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     end
     # per cell: componentize members on shared result edges, then order the
     # components by the containment forest into volume groups (outer first)
-    pieces=NamedTuple[]   # (srcs,pseudo,comps,order,cell)
+    outer=NamedTuple[]   # (srcs,pseudo,comps,order,cell)
     for (ci,c) in enumerate(emitted)
         mem=get(member,ci,Tuple{Int,Int}[])
         isempty(mem) && continue
@@ -2131,22 +2131,22 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         for vg in _brep_volume_groups(inside,inside_count,caller)
             comps=[comp_faces[x] for x in vg]
             srcs=c.mask&volmask
-            push!(pieces,(srcs=srcs,pseudo=0,comps=comps,order=c.order,
-                          cell=ci,voids=Int[]))
+            push!(outer,(srcs=srcs,pseudo=0,comps=comps,order=c.order,
+                         cell=ci,voids=Int[]))
         end
     end
-    pieces=_occ_mixed_attach_voids!(pieces,kept,member,touched,scale,tol,caller)
+    parts=_occ_mixed_attach_voids!(outer,kept,member,touched,scale,tol,caller)
     vol_image=[Int[] for _ in 1:nops]
-    for (pi,p) in enumerate(pieces)
+    for (pi,p) in enumerate(parts)
         for i in 1:nops
             isvol[i] && (p.srcs&_brep_bit(i))!=0 && push!(vol_image[i],pi)
         end
     end
-    for (pi,p) in enumerate(pieces)
+    for (pi,p) in enumerate(parts)
         for i in 1:nops
             (p.srcs&_brep_bit(i))!=0 || continue
             if !touched[i] && vol_image[i]==[pi]
-                pieces[pi]=merge(p,(pseudo=i,));break
+                parts[pi]=merge(p,(pseudo=i,));break
             end
         end
     end
@@ -2154,8 +2154,8 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     # (`_brep_block_ranks`, as on the volume route): slicer.geo's slabs that
     # fall into two disjoint solids list both before the next slab, where
     # the lowest face index put the second one after every other slab
-    prank=Vector{Int}(undef,length(pieces))
-    for (pi,p) in enumerate(pieces)
+    prank=Vector{Int}(undef,length(parts))
+    for (pi,p) in enumerate(parts)
         o=trailing_zeros(p.srcs)+1
         rk=op===:union ? Dict{Int,Int}() : ranks[o]
         best=typemax(Int)
@@ -2164,10 +2164,9 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         end
         prank[pi]=best
     end
-    perm=sortperm(collect(eachindex(pieces));by=pi->(
-        trailing_zeros(pieces[pi].srcs),pieces[pi].srcs,prank[pi],
-        pieces[pi].order))
-    pieces=pieces[perm]
+    pieces=parts[sortperm(collect(eachindex(parts));by=pi->(
+        trailing_zeros(parts[pi].srcs),parts[pi].srcs,prank[pi],
+        parts[pi].order))]
     vol_image=[Int[] for _ in 1:nops]
     for (pi,p) in enumerate(pieces)
         for i in 1:nops
@@ -2289,11 +2288,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     # anchored section span ends materialize at the operand-edge pierce
     # eval — every fitted trace's endpoint sits a few ulps off it, which
     # would split one result vertex into two and dead-end the wire
-    sev=nothing
-    for spec in Iterators.flatten((kept,sheet_out))
-        hasproperty(spec,:sev) && spec.sev!==nothing &&
-            (sev=spec.sev;break)
-    end
+    sev=_occ_first_of(spec->get(spec,:sev,nothing),Iterators.flatten((kept,sheet_out)))
     emap_sev=Dict{Int,NamedTuple}()
     function scan_arcs(spec)
         for wire in spec.wires, ar in wire
@@ -2338,8 +2333,6 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     for spec in sheet_out
         verbatim(spec) || scan_arcs(spec)
     end
-    for (k,i) in emap
-    end
     # result vertices: a vertex is one wiring NODE shared by every arc that
     # ends there, not an independent evaluation per curve — a numerically
     # fitted section curve can terminate a fit-residual away from the wire
@@ -2357,7 +2350,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         end
         return x
     end
-    function umem(key,p;anchor::Int=0,pref::Int=0)
+    function umem(key,p,anchor::Int,pref::Int)
         i=get!(umk,key) do
             push!(upar,length(upar)+1);push!(upos,p)
             push!(upref,pref);push!(uanchor,anchor)
@@ -2387,8 +2380,8 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             qa,qb=m.points[ea],m.points[eb]
             sa=_b3dist(pa,qb)<_b3dist(pa,qa) ? 1 : 0
             sb=_b3dist(pb,qb)<_b3dist(pb,qa) ? 1 : 0
-            a0=umem((:c,c,sa),pa;anchor=sa==0 ? ea : eb,pref=3)
-            b0=umem((:c,c,sb),pb;anchor=sb==0 ? ea : eb,pref=3)
+            a0=umem((:c,c,sa),pa,sa==0 ? ea : eb,3)
+            b0=umem((:c,c,sb),pb,sb==0 ? ea : eb,3)
             return a0,b0
         end
         ei=get(emap,ar.key,0)
@@ -2403,8 +2396,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 fx.v1!==nothing && ar.vt1==fx.t1 && (pb=fx.v1)
             end
         end
-        return umem((:e,ei,0),pa;pref=pref),
-               umem((:e,ei,1),pb;pref=pref)
+        return umem((:e,ei,0),pa,0,pref),umem((:e,ei,1),pb,0,pref)
     end
     function wire_unions(spec)
         for wire in spec.wires
@@ -2446,8 +2438,8 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             fx.v0 : _brep_vertex_eval(e.curve,e.t0)
         p1=fx!==nothing && e.t1==fx.t1 && fx.v1!==nothing ?
             fx.v1 : _brep_vertex_eval(e.curve,e.t1)
-        i0=umem((:e,ei,0),p0;pref=2)
-        i1=umem((:e,ei,1),p1;pref=2)
+        i0=umem((:e,ei,0),p0,0,2)
+        i1=umem((:e,ei,1),p1,0,2)
         edge_verts[ei]=(group_vert(i0),group_vert(i1))
     end
     points=Int[];curves=Int[];loops=Int[];surfaces=Int[];shells=Int[]

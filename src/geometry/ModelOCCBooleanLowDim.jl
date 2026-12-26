@@ -431,36 +431,44 @@ function _ld_crossing_scan!(out::Vector{NTuple{3,Float64}},sm::GeoModel,p::Int,
         ds[i]<=2*max(i>1 ? hs[i-1] : 0.0,i<=K ? hs[i] : 0.0)+tol || continue
         t,d=_ld_refine_crossing(sm,p,q,ts[lo],ts[hi],lc,caller)
         d<=tol || continue
-        s,_=_ld_curve_param(sm,q,_ld_curve_point(sm,p,t,caller),caller)
-        t,s,y=_ld_polish_crossing(sm,p,q,t,s,caller)
-        x=_ld_curve_point(sm,p,t,caller)
-        _ld_dist(x,y)<=tol || continue
-        any(z->_ld_dist(x,z)<=tol || _ld_dist(y,z)<=tol,ends) && continue
-        (_ld_end_contact(sm,p,q,t,lc,tol,caller) ||
-         _ld_end_contact(sm,q,p,s,lc,tol,caller)) && continue
-        # A tangency parts from the other curve quadratically. Curves that
-        # stay together on one side of the contact part at the end of the
-        # stretch they share.
-        δ=(ts[hi]-ts[lo])/4
-        together(u)=dist(_ld_curve_point(sm,p,u,caller))<=tol
-        sides=Float64[t+σ*δ for σ in (-1,1) if min(t0,t1)<=t+σ*δ<=max(t0,t1)]
-        along=map(together,sides)
-        all(along) && continue
-        if any(along)
-            length(sides)==2 || continue
-            a,b=t,sides[along[1] ? 2 : 1]
-            for _ in 1:60
-                c=(a+b)/2
-                together(c) ? (a=c) : (b=c)
-            end
-            x=_ld_curve_point(sm,p,a,caller)
-            y=_ld_curve_point(sm,q,first(_ld_curve_param(sm,q,x,caller)),caller)
-            any(z->_ld_dist(x,z)<=tol || _ld_dist(y,z)<=tol,ends) && continue
-        end
-        pe=p==e ? x : y
+        met=_ld_crossing_at(sm,p,q,t,(ts[hi]-ts[lo])/4,ends,lc,tol,caller)
+        met===nothing && continue
+        pe=met[p==e ? 1 : 2]
         any(z->_ld_dist(z,pe)<=tol,out) || push!(out,pe)
     end
     return out
+end
+
+# The point of curve `p` and that of curve `q` where they meet near the parameter `near`
+# of `p`; `nothing` at one of their `ends`, and inside a stretch that they share.
+function _ld_crossing_at(sm::GeoModel,p::Int,q::Int,near::Float64,δ::Float64,ends,
+                         lc::Float64,tol::Float64,caller)
+    t,s,y=_ld_polish_crossing(sm,p,q,near,
+        first(_ld_curve_param(sm,q,_ld_curve_point(sm,p,near,caller),caller)),caller)
+    x=_ld_curve_point(sm,p,t,caller)
+    _ld_dist(x,y)<=tol || return nothing
+    at_end(x,y)=any(z->_ld_dist(x,z)<=tol || _ld_dist(y,z)<=tol,ends)
+    at_end(x,y) && return nothing
+    (_ld_end_contact(sm,p,q,t,lc,tol,caller) ||
+     _ld_end_contact(sm,q,p,s,lc,tol,caller)) && return nothing
+    # A tangency parts from the other curve quadratically. Curves that
+    # stay together on one side of the contact part at the end of the
+    # stretch they share.
+    together(u)=sqrt(first(_dist_curve_project(sm,q,_ld_curve_point(sm,p,u,caller),lc,caller)))<=tol
+    t0,t1=_ld_curve_range(sm,p)
+    sides=Float64[t+σ*δ for σ in (-1,1) if min(t0,t1)<=t+σ*δ<=max(t0,t1)]
+    along=map(together,sides)
+    all(along) && return nothing
+    any(along) || return x,y
+    length(sides)==2 || return nothing
+    a,b=t,sides[along[1] ? 2 : 1]
+    for _ in 1:60
+        c=(a+b)/2
+        together(c) ? (a=c) : (b=c)
+    end
+    last_=_ld_curve_point(sm,p,a,caller)
+    other=_ld_curve_point(sm,q,first(_ld_curve_param(sm,q,last_,caller)),caller)
+    return at_end(last_,other) ? nothing : (last_,other)
 end
 
 # Whether the contact at parameter `u` of curve `r` runs along curve `o` to
@@ -620,8 +628,8 @@ function _ld_replace_edge!(sm::GeoModel,e::Int,c::Int,caller)
     for (s,g) in collect(sm.surface_geometry)
         (hasproperty(g,:pcurves) && haskey(g.pcurves,e)) || continue
         crv,_,_=_brep_edge_curve(sm,c)
-        pc,neg=_brep_pc_on_surface(g,crv,c0,c1,_BREP_TOL,caller)
-        neg && (pc=_ld_turned_pc(pc))
+        direct,neg=_brep_pc_on_surface(g,crv,c0,c1,_BREP_TOL,caller)
+        pc=neg ? _ld_turned_pc(direct) : direct
         uper=_brep_uperiod(g);vper=_brep_vperiod(g)
         # on the same turn of a periodic chart as the trace it replaces
         function slot(old)
@@ -730,7 +738,7 @@ function _ld_divide_face!(sm::GeoModel,f::Int,net::Vector{Int},stored::Dict{Int,
         return Int[f],net
     end
     # an open network that meets the boundary in one point at most divides nothing
-    rep=_occ_sheet_rep(sm,f,caller);face=rep.faces[1];sg=face.sg;tol=_BREP_TOL
+    sheet=_occ_sheet_rep(sm,f,caller);sg=sheet.faces[1].sg;tol=_BREP_TOL
     uper=_brep_uperiod(sg);vper=_brep_vperiod(sg)
     lift(uv,near)=(uper>0 ? uv[1]+uper*round((near[1]-uv[1])/uper) : uv[1],
                    vper>0 ? uv[2]+vper*round((near[2]-uv[2])/vper) : uv[2])
@@ -744,23 +752,21 @@ function _ld_divide_face!(sm::GeoModel,f::Int,net::Vector{Int},stored::Dict{Int,
     end
     # a pole is an edge of the chart: a curve that runs into it cuts it there
     cuts=Dict{Int,Vector{Tuple{Float64,Int}}}()
-    for w in face.wires,(ei,_,pc) in w
-        e=rep.edges[ei]
+    for w in sheet.faces[1].wires,(ei,_,pc) in w
+        e=sheet.edges[ei]
         e.curve.kind===:degenerate || continue
         lo,hi=minmax(e.t0,e.t1)
         for tr in traces,(s,x) in ((tr.sa,tr.x),(tr.sb,tr.y))
-            x==rep.ptags[e.v1] || continue
+            x==sheet.ptags[e.v1] || continue
             t=_brep_pc_param(pc,lift(_brep_pc_eval(tr.pc,s),_brep_pc_eval(pc,(lo+hi)/2)),lo,hi,10tol)
             t===nothing || t<=lo+tol || t>=hi-tol ||
-                push!(get!(Vector{Tuple{Float64,Int}},cuts,rep.ctags[ei]),(t,x))
+                push!(get!(Vector{Tuple{Float64,Int}},cuts,sheet.ctags[ei]),(t,x))
         end
     end
-    if !isempty(cuts)
-        for (c,at) in cuts
-            _ld_split_curve!(sm,c,at,false)
-        end
-        rep=_occ_sheet_rep(sm,f,caller);face=rep.faces[1];sg=face.sg
+    for (c,at) in cuts
+        _ld_split_curve!(sm,c,at,false)
     end
+    rep=isempty(cuts) ? sheet : _occ_sheet_rep(sm,f,caller);face=rep.faces[1]
     corners=Dict{Int,Vector{NTuple{2,Float64}}}()
     for w in face.wires,(ei,_,pc) in w
         e=rep.edges[ei]
@@ -770,7 +776,7 @@ function _ld_divide_face!(sm::GeoModel,f::Int,net::Vector{Int},stored::Dict{Int,
     end
     # the vertex `x` in the chart, next to the end `uv` of a trace
     function place(x,uv)
-        spots=get(()->NTuple{2,Float64}[_brep_surface_uv(sg,sm.points[x])],corners,x)
+        spots=get(()->NTuple{2,Float64}[_brep_surface_uv(face.sg,sm.points[x])],corners,x)
         return argmin(q->hypot(q[1]-uv[1],q[2]-uv[2]),(lift(p,uv) for p in spots))
     end
     extras=NamedTuple[(pc=tr.pc,t0=tr.sa,t1=tr.sb,key=(:e,tr.c,tr.t0,tr.t1),crv=tr.crv,
@@ -843,6 +849,12 @@ function _ld_matmap!(sm::GeoModel,kernel,matmap,seen,d::Int,id::UInt64,caller)
 end
 
 # ── the embedding ───────────────────────────────────────────────────────────
+
+# The diagonal of the box of points, 1 for a single one.
+function _ld_extent(points)
+    lo,hi=_b3box(points);d=sqrt(sum(abs2,hi.-lo))
+    return d==0.0 ? 1.0 : d
+end
 
 function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
                                   lo::Vector{Tuple{Int,Int}},
@@ -952,14 +964,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     isolated=Set{Int}(p for p in loP
                       if !any(c->p in sm.curves[c.tag],curves))
     # scale
-    lc=0.0
-    let lo3=[Inf,Inf,Inf],hi3=[-Inf,-Inf,-Inf]
-        for p in values(sm.points), k in 1:3
-            lo3[k]=min(lo3[k],p[k]);hi3[k]=max(hi3[k],p[k])
-        end
-        lc=sqrt(sum(abs2,hi3.-lo3))
-        lc==0.0 && (lc=1.0)
-    end
+    lc=_ld_extent(values(sm.points))
     vcache=Dict{Int,Any}()
     ebox=Dict{Int,NTuple{6,Float64}}()
     for e in hostE
@@ -1301,7 +1306,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         filter!(((d,t),)->d==0 || t in inner,old_embeds)
         split_of[f]=newf
         k=findfirst(==(f),hostF)
-        hostF=vcat(hostF[1:k-1],newf,hostF[k+1:end])
+        splice!(hostF,k,newf)
         for nf in newf
             push!(touchedF,nf)
         end

@@ -99,7 +99,7 @@ function _brep_curve_descend(curve,P,t,a,b)
             next=(lo+hi)/2
         end
         moved=abs(next-t);t=next
-        moved<=2eps(Float64)*max(1.0,abs(t)) && (S=first(_model_occ_curve_d2(curve,t));break)
+        moved<=2eps(Float64)*max(1.0,abs(t)) && (S=_model_occ_curve_point(curve,t);break)
     end
     r=_b3(S,P)
     return t,S,_b3dot(r,r)
