@@ -200,11 +200,9 @@ function _edit_volumes(f,m,volume_tags,remove_volume,caller)
 end
 
 function _defeature_volumes(volume_tags,tags;removeVolume=true)
+    remove=Model._flag(removeVolume,"OCC.defeature","removeVolume")
     return _with_model() do m
-        _edit_volumes(m,volume_tags,removeVolume,"OCC.defeature") do stage,vols,mapped
-            faces=Int[mapped(2,t) for t in tags]
-            [(3,t) for t in Model._model_occ_defeature(stage,vols,faces)]
-        end
+        [(3,t) for t in Model._model_occ_defeature(m,volume_tags,tags;remove)]
     end
 end
 

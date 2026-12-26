@@ -657,9 +657,18 @@ function _occ_defeature_plan(m::GeoModel,in_dt,gone,caller)
         parts=[_brep_extract(sm,t,caller;listing) for t in tags]
         solids=[_occ_without_faces(S,gone,fresh,tol,caller) for S in parts]
         kept=_occ_solid_specs(solids,tol,caller)
+        # OpenCASCADE makes the solid anew from its first face that stays as it is on
+        whole=[Dict(f.stag=>f for f in S.faces) for S in parts]
+        same(s)=(f=get(whole[s.oi],s.stag,nothing);f!==nothing && s.names==Set(
+            (:e,parts[s.oi].ctags[e],minmax(parts[s.oi].edges[e].t0,parts[s.oi].edges[e].t1)...) for w in f.wires for (e,_,_) in w))
+        changed=[!same(s) for s in kept]
+        ranks=map(1:n) do i
+            mine=findall(s->any(u->u[1]==_brep_bit(i),s.uses),kept)
+            Dict(k=>r for (r,k) in enumerate(sort(mine;by=k->(changed[k],k))))
+        end
+        kept=[changed[k] ? merge(s,(oi=0,)) : s for (k,s) in enumerate(kept)]
         touched=[any(f->f.stag in gone,S.faces) for S in parts]
-        _brep_materialize_multi!(sm,:fragments,tags,kept,touched,n,n,caller;listing,stored_out=stored,
-            ranks=_brep_block_ranks(kept,n))
+        _brep_materialize_multi!(sm,:fragments,tags,kept,touched,n,n,caller;listing,stored_out=stored,ranks)
     end
     pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap;stored)
     tops=map(pieces) do p
@@ -680,12 +689,46 @@ function _occ_defeature_plan(m::GeoModel,in_dt,gone,caller)
         Vector{UInt64}[UInt64[tops[k] for k in im] for im in image])
 end
 
-# Take the Surfaces `remove_tags` off the volumes and close the gaps. As in Gmsh the volumes
-# give up their tags before the new ones and all that is below them get theirs. Returns the
-# new volumes.
+# Copies of the old shapes below `tops` for the plan of an operation whose result shares
+# nothing with its operands. An edge then lists its start first. Returns the new `tops`.
+function _occ_renew!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,tops)
+    shape(id)=get(()->kernel.shapes[id],made,id)
+    old=UInt64[];seen=Set{UInt64}();stack=collect(UInt64,tops)
+    while !isempty(stack)
+        id=pop!(stack)
+        id in seen && continue
+        push!(seen,id);haskey(made,id) || push!(old,id)
+        append!(stack,_model_occ_parts(shape(id)))
+    end
+    free=max(kernel.next_shape,maximum(keys(made);init=UInt64(0))+UInt64(1))
+    copies=Dict{UInt64,UInt64}(id=>free+UInt64(k-1) for (k,id) in enumerate(sort!(old)))
+    to(id)=get(copies,id,id);all_ids=Dict{UInt64,UInt64}(id=>to(id) for id in seen)
+    moved(sh)=_ModelOCCShape(sh.dimension,_model_occ_remap_uses(sh.geometry,all_ids),to.(sh.children))
+    for (id,sh) in collect(made)
+        id in seen && (made[id]=moved(sh))
+    end
+    foreach(((id,order),)->explorer[id]=to.(order),collect(explorer))
+    # the old records name curves and points by their tags, the plan by those in `tags`
+    names(d)=Dict{Int,Int}(last(kernel.shape_tags[id])=>last(tags[id]) for id in old
+        if haskey(kernel.shape_tags,id) && first(kernel.shape_tags[id])==d)
+    curves,points=names(1),names(0)
+    for id in old
+        sh=kernel.shapes[id];new=copies[id]
+        kernel.shapes[new]=moved(sh)
+        _model_occ_rekey_pcurves!(kernel,Dict(new=>kernel.shapes[new]),curves;tagmap0=points)
+        made[new]=kernel.shapes[new];delete!(kernel.shapes,new)
+        haskey(tags,id) && (tags[new]=pop!(tags,id))
+        sh.dimension!=1 && haskey(kernel.explorer,id) && (explorer[new]=to.(kernel.explorer[id]))
+    end
+    return to.(tops)
+end
+
+# Take the Surfaces `remove_tags` off the volumes and close the gaps. The new volumes share
+# nothing with the old ones, which with `remove` give up their tags first, as in Gmsh.
+# Returns the new volumes.
 _model_occ_defeature(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
     ()->_model_occ_defeature_build(m,args...;kwargs...),m)
-function _model_occ_defeature_build(m::GeoModel,volume_tags,remove_tags;caller="OCC.defeature")
+function _model_occ_defeature_build(m::GeoModel,volume_tags,remove_tags;remove::Bool=true,caller="OCC.defeature")
     kernel=m.occ_kernel
     tags=unique!(Int[abs(_model_occ_requested_tag(t,caller)) for t in volume_tags])
     faces=Set{Int}()
@@ -702,11 +745,19 @@ function _model_occ_defeature_build(m::GeoModel,volume_tags,remove_tags;caller="
         t in faces || throw(ArgumentError("$caller: Surface[$t] is not a face of " *
             (length(tags)==1 ? "Volume[$(tags[1])]" : "the volumes")))
     end
-    in_dt=Tuple{Int,Int}[(3,t) for t in tags]
+    in_dt=Tuple{Int,Int}[(3,t) for t in tags];n=length(tags)
     _model_occ_need_parts!(m,kernel,_model_occ_closure(kernel,UInt64[kernel.bindings[e] for e in in_dt]),caller)
     out,_=_occ_in_boolean_frame(m,in_dt) do
+        k=m.occ_kernel
         plan=Base.inferencebarrier(_occ_defeature_plan)(m,in_dt,gone,caller)
-        _occ_finish_boolean!(m,plan,in_dt,collect(eachindex(in_dt)),length(in_dt),0,(true,true),caller;preserve=false)
+        made=Dict{UInt64,_ModelOCCShape}(id=>sh for (id,sh) in plan.shapes if !haskey(k.shapes,id))
+        orders=Dict{UInt64,Vector{UInt64}}(id=>o for (id,o) in plan.explorer if haskey(made,id))
+        operands=UInt64[k.bindings[e] for e in in_dt]
+        same=_occ_unchanged!(k,made,plan.tags,orders,operands;solids=false)
+        _occ_wire_orders!(k,made,orders,operands)
+        tops=_occ_renew!(k,made,plan.tags,orders,UInt64[get(same,id,id) for id in plan.tops])
+        _occ_bind_result!(m,(shapes=made,explorer=orders,shape_tags=plan.tags),tops,
+            [UInt64[] for _ in 1:n],trues(n),in_dt,n,0,(remove,remove),caller;preserve=false)
     end
     return Int[t for (d,t) in out if d==3]
 end
