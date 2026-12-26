@@ -81,7 +81,8 @@ end
 
 function _model_high_order_arc_geometry(model::GeoModel,tag::Int,caller)
     @static if !Sys.iswindows()
-        return _arc_geometry(model,tag,caller)
+        frame=_arc_geometry(model,tag,caller)
+        return merge(frame,(tilt=_model_high_order_curve_sincos(frame.incl),))
     end
     controls=get(model.curve_control_points,tag,nothing)
     controls===nothing && throw(ArgumentError("$caller: Curve[$tag] has no arc control points"))
