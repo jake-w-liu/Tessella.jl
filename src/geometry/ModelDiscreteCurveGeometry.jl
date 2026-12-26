@@ -263,6 +263,16 @@ function _model_discrete_curve_places(m::GeoModel,curve::Int,caller)
     return NTuple{3,Float64}[places[node] for node in chain]
 end
 
+# The table that evaluates a discrete Curve: its geometry or, without one, its places at
+# the parameters 0, 1, 2 and so on, which createGeometry gives them.
+function _model_discrete_curve_table(m::GeoModel,curve::Int,caller)
+    geometry=_model_discrete_curve_geometry(m,curve)
+    geometry===nothing || return geometry
+    places=_model_discrete_curve_places(m,curve,caller)
+    length(places)>1 || throw(ArgumentError("$caller: discrete Curve[$curve] has no Lines"))
+    return _model_discrete_curve_snapshot(places,Float64.(0:length(places)-1))
+end
+
 # Where the nodes `wanted` of a discrete Curve are. They are its own or those of its end
 # Points, unless a mesh was given without classifying its nodes.
 function _model_discrete_curve_nodes(m::GeoModel,curve::Int,record::DiscreteEntity,wanted)

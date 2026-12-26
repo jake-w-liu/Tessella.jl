@@ -124,4 +124,68 @@ end
     end
 end
 
+# Gmsh gives the same tags, cells and volumes when it knows the boundary of the discrete
+# face (createTopology).
+@testset "layers on a discrete surface" begin
+    for (geometry,thickness,recombine,cells,volume) in ((false,-0.2,true,12,0.200306),
+            (true,-0.2,true,486,0.200776),(true,0.2,false,972,0.200775))
+        gmsh.initialize()
+        try
+            gmsh.model.add("square")
+            square!(;geometry)
+            layers=recombine ? 3 : 2
+            made=gmsh.model.geo.extrudeBoundaryLayer([(2,1)],[layers],[thickness],recombine)
+            @test made == [(2,26),(3,1),(2,13),(2,17),(2,21),(2,25)]
+            # They are listed after the synchronization.
+            @test counts() == [4,4,1,0]
+            gmsh.model.geo.synchronize()
+            @test counts() == [8,12,6,1]
+            @test gmsh.model.getType(2,26) == "Boundary layer surface"
+            gmsh.option.setNumber("Mesh.MeshSizeMax",0.4)
+            gmsh.model.mesh.generate(3)
+            types,tags,_=gmsh.model.mesh.getElements(3)
+            @test types == [recombine ? 6 : 4]
+            @test length(tags[1]) == cells
+            @test measure(3) ≈ volume atol=1e-6
+            @test all(>(0),gmsh.model.mesh.getElementQualities(tags[1],"volume"))
+        finally
+            gmsh.finalize()
+        end
+    end
+end
+
+@testset "layers inside a tube and the volume between them" begin
+    gmsh.initialize()
+    try
+        gmsh.model.add("tube")
+        occ,geo=gmsh.model.occ,gmsh.model.geo
+        tube=occ.addCylinder(0,0,0,0,0,2,0.5)
+        occ.remove([(3,tube)])
+        occ.remove([(2,2),(2,3)])
+        occ.synchronize()
+        gmsh.option.setNumber("Geometry.ExtrudeReturnLateralEntities",0)
+        made=geo.extrudeBoundaryLayer([(2,1)],[1,1,1],[-0.02,-0.06,-0.1],true)
+        @test made == [(2,25),(3,1)]
+        geo.synchronize()
+        rims=gmsh.model.getBoundary([(2,25)])
+        @test rims == [(1,5),(1,7)]
+        loops=geo.addCurveLoops(last.(rims))
+        @test length(loops) == 2
+        ends=[geo.addPlaneSurface([loop]) for loop in loops]
+        geo.addVolume([geo.addSurfaceLoop([25;ends])])
+        geo.synchronize()
+        @test gmsh.model.getBoundary([(2,ends[1])],false,false) == [(1,5)]
+        gmsh.option.setNumber("Mesh.MeshSizeMax",0.3)
+        gmsh.model.mesh.generate(3)
+        @test length.(gmsh.model.mesh.getElements(3)[2]) == [609,864]
+        @test measure(3) ≈ 0.976242+0.549979 atol=2e-6
+        # The rims of the layers and of the plane faces have the same nodes.
+        for (rim,face) in zip(last.(rims),ends)
+            @test issubset(gmsh.model.mesh.getNodes(1,rim,true)[1],gmsh.model.mesh.getNodes(2,face,true)[1])
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
 end

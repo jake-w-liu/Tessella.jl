@@ -4471,6 +4471,7 @@ function _model_projection_bbox(mesh,nodes,caller::AbstractString)
 end
 
 function _model_projection_surface_curves(m::GeoModel,surface::Int)
+    haskey(m.discrete,(2,surface)) && return sort(_discrete_face_curves(m,surface))
     curves=Int[]
     for loop in m.surfaces[surface],signed_curve in m.loops[loop]
         push!(curves,abs(signed_curve))

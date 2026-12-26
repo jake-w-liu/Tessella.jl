@@ -1639,8 +1639,8 @@ function _model_mesh_curve_births_read(authority,model,curve::Int,caller;used_on
     all(block->isempty(block.nodes),mesh.blocks) && return nothing
     all(block->block.msh==1,mesh.blocks) || throw(ArgumentError(
         "$caller: actual Curve[$curve] input must contain linear Line cells"))
-    endpoints=get(model.curves,curve,nothing)
-    endpoints===nothing && throw(ArgumentError("$caller: actual Curve[$curve] is not native"))
+    _curve_known(model,curve) || throw(ArgumentError("$caller: actual Curve[$curve] is unknown"))
+    endpoints=_model_curve_ends(model,curve)
     endpoints[1]!=endpoints[2] || throw(ArgumentError(
         "$caller: actual Curve[$curve] chain must be open"))
     data=mesh.entity_data

@@ -5342,7 +5342,7 @@ end
 function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
                                   context,caller)
     tag=abs(is)   # `ps = FindSurface(std::abs(is))`; the sign is invert metadata
-    haskey(m.surfaces,tag) || throw(ArgumentError(
+    haskey(m.surfaces,tag) || haskey(m.discrete,(2,tag)) || throw(ArgumentError(
         "$caller: unknown Surface[$tag]"))
     index=blmeta.boundary_layer_index
     # `CreateSurface(NEWSURFACE())` inside `DuplicateSurface` allocates the
@@ -5398,7 +5398,7 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
     laterals=Int[]
     for entries in gen_loops, c in entries
         src=abs(c)
-        closed=m.curves[src][1]==m.curves[src][2]
+        closed=allequal(Model._model_curve_ends(m,src))
         (chapeau,surf)=_geo_bl_curve_lateral!(m,c,params,closed,
             caller,blmeta)
         # The lateral's generatrices are `pc, CurveEnd, -chapeau, -CurveBeg`
@@ -5420,7 +5420,7 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
         # lists its copies reversed and negated so the next generatrix pass
         # reconstructs this canonical order from `m.loops[lt]`.
         m.loops[lt]=_geo_surface_loop_stored(copies,i,
-                                             sign(m.surfaces[tag][i]))
+            haskey(m.surfaces,tag) ? sign(m.surfaces[tag][i]) : 1)
         push!(m.derived_loops,lt)
         push!(loop_tags,lt)
     end
@@ -5515,10 +5515,10 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         if d==1
             c=e
             src=abs(c)
-            haskey(m.curves,src) || throw(ArgumentError(
+            Model._curve_known(m,src) || throw(ArgumentError(
                 "$caller: unknown Curve[$src]"))
-            a,b=m.curves[src]
-            (haskey(m.points,a) && haskey(m.points,b)) || throw(ArgumentError(
+            a,b=Model._model_curve_ends(m,src)
+            all(point->haskey(m.points,point) || Model._use_discrete_point!(m,point),(a,b)) || throw(ArgumentError(
                 "$caller: cannot extrude Curve[$src] with no begin or end point"))
             closed=a==b
             chain=_extrude_curve_nodes(working,src,caller)
@@ -5530,20 +5530,19 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
                 scale_last=params.scale_last,surf=0))
         elseif d==0
             src=abs(e)
-            haskey(m.points,src) || throw(ArgumentError(
+            haskey(m.points,src) || Model._use_discrete_point!(m,src) || throw(ArgumentError(
                 "$caller: unknown Point[$src]"))
             (curve,dest)=_geo_bl_point_extrude!(m,src,params,blmeta,
                                                context,caller)
             push!(point_out,(dest,curve))
         else
             src=abs(e)
-            haskey(m.surfaces,src) || throw(ArgumentError(
+            haskey(m.surfaces,src) || haskey(m.discrete,(2,src)) || throw(ArgumentError(
                 "$caller: unknown Surface[$src]"))
             push!(surf_made,(e,_geo_bl_surface_extrude!(
                 m,e,params,blmeta,context,caller)))
         end
     end
-    append!(walls,_extrude_bl_walls(working,caller))
     # Upstream resolves every boundary-layer copy's displaced position inside
     # `Mesh2DWithBoundaryLayers`; the eager field below only serves the
     # statement's own curve walls and any point-generatrix connector, so a
@@ -5568,6 +5567,7 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         return nothing
     end
     if !isempty(curve_entities) || pending_points
+        append!(walls,_extrude_bl_walls(working,caller))
         # `extrudeField` (`View[-5]`) reads the background field lazily inside
         # the pass — build it only when a wall actually selects that mode, so
         # a missing/undeclared field fails at the same point upstream queries it.
@@ -5619,8 +5619,8 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         spec=get(m.meshing.extrude_specs,(2,s2),nothing)
         spec===nothing && continue
         src=abs(c)
-        haskey(m.curves,src) || continue
-        a,b=m.curves[src]
+        Model._curve_known(m,src) || continue
+        a,b=Model._model_curve_ends(m,src)
         _extrude_bl_refresh!(m,spec,src,c,a==b,kernel,caller;
                              _params_model=working)
     end

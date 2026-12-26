@@ -1132,7 +1132,7 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
                 # A two-arc closed ring — a vertex generatrix swept
                 # through two levels — legitimately lists its only node
                 # pair once per arc; any other repeat is an overlap.
-                ring2=m.curves[Int(owner[2])][1]==m.curves[Int(owner[2])][2] &&
+                ring2=allequal(Model._model_curve_ends(m,Int(owner[2]))) &&
                       sum(b->size(b.nodes,2),blocks)==2
                 for column in axes(mapped,2)
                     edge=minmax(mapped[1,column],mapped[2,column])
@@ -2989,7 +2989,7 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
                     "$caller: transfinite Volume[$tag] requires actual linear Curve cells"))
                 # Two-arc closed rings list their single node pair once
                 # per arc; any other repeat is an overlap.
-                ring2=m.curves[Int(owner[2])][1]==m.curves[Int(owner[2])][2] &&
+                ring2=allequal(Model._model_curve_ends(m,Int(owner[2]))) &&
                       sum(b->size(b.nodes,2),product.blocks)==2
                 for column in axes(mapped,2)
                     edge=minmax(mapped[1,column],mapped[2,column])

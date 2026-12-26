@@ -1528,10 +1528,15 @@ function _gmsh_native_plane_samples(m::GeoModel,curves,caller)
     return samples
 end
 
-# The nodes that a discrete Curve has between its ends.
+# The nodes between the ends of a Curve that has no parametrization: those of a discrete
+# one and, once it is meshed, those of a copy on a layer.
 function _gmsh_native_curve_nodes(m::GeoModel,curve::Int)
     record=get(m.discrete,(1,curve),nothing)
-    record===nothing && return NTuple{3,Float64}[]
+    if record===nothing
+        params=_curve_type(m,curve)===:boundary_layer ? get(m.curve_params,curve,nothing) : nothing
+        return params===nothing ? NTuple{3,Float64}[] : NTuple{3,Float64}[
+            _model_curve_part_point(m,curve,u,"native GEO Plane constructor") for u in params[2:end-1]]
+    end
     return NTuple{3,Float64}[ntuple(axis->record.node_coords[axis,row],3)
         for row in axes(record.node_coords,2)]
 end

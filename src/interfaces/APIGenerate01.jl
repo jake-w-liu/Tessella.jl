@@ -1228,12 +1228,14 @@ function _dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
             # A consumer plan (a Surface producer's lower-dimensional input)
             # reuses the stored `GEdge::mesh_vertices` discretization
             # verbatim: `meshGFace` upstream never re-runs `meshGEdge`, so a
-            # retained `curve_params` entry is emitted, not regraded.
+            # retained `curve_params` entry is emitted, not regraded. A discrete
+            # Curve still has its old lines here, which that entry replaces.
+            stored=reuse_curve_params ? get(m.curve_params,curve,nothing) : nothing
             keep=_dim01_fully_discrete(m,(1,curve)) ||
                  Model._model_curve_degenerate_kind(m,curve)==1 ||
                  (options.mesh_only_visible && model_entity_visibility(m,1,curve)==0) ||
                  (options.mesh_only_empty && owner in have_cells) ||
-                 (reuse_curve_params && haskey(m.curve_params,curve))
+                 (stored!==nothing && !haskey(m.discrete,(1,curve)))
             if keep
                 if done!==nothing && !_dim01_fully_discrete(m,(1,curve)) &&
                    Model._model_curve_degenerate_kind(m,curve)==1
@@ -1269,7 +1271,8 @@ function _dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
             end
             refs=index<parallel_last || surface_forward!==nothing ?
                 _parallel_surface_param_refs(m) : nothing
-            result=work!==nothing && parallel_results[index]!==nothing ?
+            result=stored!==nothing ? stored :
+                work!==nothing && parallel_results[index]!==nothing ?
                 _parallel_curve_result(m,work,parallel_results[index],
                     parallel_dirty,options,assembly.caller) :
                 Model._model_mesh_curve!(m,curve,options,assembly.caller;

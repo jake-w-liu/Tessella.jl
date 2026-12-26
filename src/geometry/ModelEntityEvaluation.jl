@@ -1347,10 +1347,8 @@ function _model_curve_point(
     caller::AbstractString,
     index::Int=1
 )
-    if haskey(m.discrete,(1,tag))
-        _,frames=_discrete_eval_setup(m,1,tag,caller)
-        return _discrete_curve_point(frames,parameter,caller)
-    end
+    haskey(m.discrete,(1,tag)) && return _discrete_curve_point(
+        _model_discrete_curve_table(m,tag,caller).frames,parameter,caller)
     _curve_type(m,tag)===:boundary_layer &&
         # Upstream's `GEdge::point` is empty for a `BoundaryLayerCurve` —
         # the copy has no CAD; evaluate the extrude spec (the displaced

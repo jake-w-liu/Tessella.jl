@@ -1722,6 +1722,9 @@ end
 # caller can still group products back under Tessella's one-loop-per-wire
 # storage.
 function _geo_surface_generatrices(m::GeoModel, tag::Int)
+    # Gmsh lists the Curves of a discrete Surface forward, all wires in one.
+    record=get(m.discrete,(2,tag),nothing)
+    record===nothing || return [Int[abs(curve) for (dim,curve) in record.boundary if dim==1]]
     canon=Vector{Int}[]
     for (i,l) in enumerate(m.surfaces[tag])
         entries=m.loops[abs(l)]
@@ -1755,8 +1758,10 @@ _geo_surface_loop_stored(copies::AbstractVector{Int},i::Int,wire_sign::Int=1) =
 # end-to-begin (beg copy = copy of the source's end vertex).
 function _duplicate_curve!(m::GeoModel, src::Int, caller; reversed::Bool=false,
                            memo=nothing)
-    haskey(m.curves,src) || throw(ArgumentError("$caller: unknown Curve[$src]"))
-    a,b=m.curves[src]
+    _curve_known(m,src) || throw(ArgumentError("$caller: unknown Curve[$src]"))
+    a,b=_model_curve_ends(m,src)
+    all(point->haskey(m.points,point) || _use_discrete_point!(m,point),(a,b)) || throw(ArgumentError(
+        "$caller: Curve[$src] has no begin or end Point"))
     occ=_occ_geometry(m,src)
     # OCC copies share through `memo`; a reversed copy is a distinct edge.
     !reversed && occ!==nothing && memo!==nothing && haskey(memo[2],src) &&

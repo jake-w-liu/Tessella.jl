@@ -634,6 +634,15 @@ function _model_curve_param_bounds(m::GeoModel,curve::Integer,
     occ=get(m.curve_geometry,curve,nothing)
     (occ!==nothing && hasproperty(occ,:t0)) &&
         return Float64(occ.t0),Float64(occ.t1)
+    # The copy of a discrete Curve on a layer has the parameters of its source.
+    source=Int(curve)
+    link=_curve_type(m,source)===:boundary_layer ?
+        get(m.meshing.extrude_sources,(1,source),nothing) : nothing
+    link!==nothing && link[1]==1 && haskey(m.discrete,(1,abs(link[2]))) && (source=abs(link[2]))
+    if haskey(m.discrete,(1,source))
+        table=_model_discrete_curve_table(m,source,caller)
+        return table.t0,table.t1
+    end
     _curve_type(m,Int(curve))===:line && return 0.0,1.0
     lo,hi=model_parametrization_bounds(m,1,curve)
     return Float64(lo[1]),Float64(hi[1])
@@ -1136,6 +1145,8 @@ function _model_curve_extrude_params(m::GeoModel,curve::Integer,
     if src_params===nothing && haskey(m.discrete,(1,source))
         src_params=_model_discrete_curve_params(
             m,source,m.discrete[(1,source)],caller)
+        # One without a geometry keeps its nodes.
+        src_params===nothing && (src_params=_model_discrete_curve_table(m,source,caller).parameters)
     end
     src_params===nothing && return :pending
     interior=length(src_params)>2 ? src_params[2:end-1] : Float64[]
@@ -2352,7 +2363,7 @@ function _model_curve_part_point(m::GeoModel,curve::Integer,u::Float64,
         # `boundaryLayerVertices` miss.
         if spec===nothing && src[1]==1 &&
             _curve_type(m,Int(curve))===:boundary_layer &&
-            haskey(m.curves,abs(src[2]))
+            _curve_known(m,abs(src[2]))
             gen=abs(src[2]);usrc=u
             if src[2]<0
                 _,t1=_model_curve_param_bounds(m,curve,caller)
