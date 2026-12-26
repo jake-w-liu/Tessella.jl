@@ -7910,13 +7910,14 @@ end
 # with `parts` one file `<name>_<part>.msh` for each part
 # (`Mesh.PartitionSplitMeshFiles`). The rows of kept views are not divided
 # among these files. `first_tags` are the numbers of the first node and of the
-# first element where the file has new ones.
+# first element where the file has new ones. With `repeated_cells` a cell may
+# lie on several entities, as those of homology chains do.
 function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
                           version=4.1,binary=false,gmsh_compatible=true,
                           size_t_bytes=8,preserve_numbering=false,
                           parametric::Bool=false,topology::Bool=false,
                           ungrouped::Bool=false,parts::Int=0,partitions=nothing,
-                          first_tags=(1,1))
+                          first_tags=(1,1),repeated_cells::Bool=false)
     version isa Real || throw(ArgumentError(
         "write_mixed_msh: version must be real"))
     _elements_reject_bool(version,"write_mixed_msh: version")
@@ -7976,8 +7977,9 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
             "; use gmsh_compatible=false only for a Tessella-only round trip"))
     end
     # Distinct Point elements can share a vertex in every supported MSH format.
-    # Keep duplicate rejection for non-Point cells and all metadata checks.
-    diagnostic=validate(m;reject_duplicate_point_cells=false)
+    # Other cells must differ, unless the mesh is the one of a session.
+    diagnostic=validate(m;reject_duplicate_cells=!repeated_cells,
+        reject_duplicate_point_cells=false)
     diagnostic.ok || throw(ArgumentError(
         "write_mixed_msh: invalid mixed mesh: "*join(diagnostic.messages,"; ")))
     if gmsh_compatible && value==4.1
