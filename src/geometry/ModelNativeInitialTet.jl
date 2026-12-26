@@ -198,12 +198,16 @@ end
 # generate() call hands TetGen each face as the 2-D mesher left it. The
 # surface producer records here, per model being meshed, the faces whose
 # mesh that orientation reverses (an odd number of reversals); a later call
-# meshes a fresh working model and finds none.
-const _MODEL_ORIENTATION_FLIPS=WeakKeyDict{Any,Set{Int}}()
+# meshes a fresh working model and finds none. With a negative
+# Mesh.OptimizePyramids the tips of pyramids follow the normals of the faces,
+# and Generator.cpp orients the faces before Mesh3D: the record is `nothing`.
+const _MODEL_ORIENTATION_FLIPS=WeakKeyDict{Any,Union{Nothing,Set{Int}}}()
 const _MODEL_ORIENTATION_FLIPS_LOCK=ReentrantLock()
+_model_orient_faces_first!(m)=lock(()->(_MODEL_ORIENTATION_FLIPS[m]=nothing),_MODEL_ORIENTATION_FLIPS_LOCK)
 function _model_record_orientation_flip!(m,tag::Integer)
     lock(_MODEL_ORIENTATION_FLIPS_LOCK) do
         flips=get!(Set{Int},_MODEL_ORIENTATION_FLIPS,m)
+        flips===nothing && return
         Int(tag) in flips ? delete!(flips,Int(tag)) : push!(flips,Int(tag))
     end
     return nothing
@@ -228,9 +232,9 @@ end
 # on the live model before that model's Volumes read it.
 function _model_copy_orientation_flips!(target,source)
     lock(_MODEL_ORIENTATION_FLIPS_LOCK) do
-        flips=get(_MODEL_ORIENTATION_FLIPS,source,nothing)
-        flips===nothing ? delete!(_MODEL_ORIENTATION_FLIPS,target) :
-            (_MODEL_ORIENTATION_FLIPS[target]=copy(flips))
+        haskey(_MODEL_ORIENTATION_FLIPS,source) || return delete!(_MODEL_ORIENTATION_FLIPS,target)
+        flips=_MODEL_ORIENTATION_FLIPS[source]
+        _MODEL_ORIENTATION_FLIPS[target]=flips===nothing ? nothing : copy(flips)
     end
     return nothing
 end
@@ -248,6 +252,7 @@ function _model_apply_orientation_flips!(m,changes)
     isempty(changes) && return nothing
     lock(_MODEL_ORIENTATION_FLIPS_LOCK) do
         flips=get!(Set{Int},_MODEL_ORIENTATION_FLIPS,m)
+        flips===nothing && return
         for (tag,flipped) in changes
             flipped ? push!(flips,tag) : delete!(flips,tag)
         end

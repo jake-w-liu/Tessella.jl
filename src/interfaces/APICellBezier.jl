@@ -2,6 +2,8 @@
 # have their own numerical and enclosure contracts and do not use these helpers.
 using ..GmshLibm: _gm_pow
 
+import LinearAlgebra
+
 struct _NativeBezierSpace
     family::Symbol
     degree::Int
@@ -794,6 +796,18 @@ _ho_primary_orientation(v,family::Symbol)=
     family===:pri ? _api_p2_sign(-Model.orient3(v[1],v[2],v[3],v[4])) :
     family===:pyr ? _api_p2_sign(-Model.orient3(v[1],v[2],v[4],v[5])) : 1
 
+# This certificate is not one of Gmsh's numbers, so it can leave the products to BLAS.
+_ho_bezier_coefficients(space,values)=space.inverse===nothing ?
+    _native_bezier_coefficients(space,values) : space.inverse*values
+
+# How far the conversion to Bezier coefficients misses the coefficients of the constant 1.
+# It loses digits with the degree: 1e-6 for a tetrahedron of order 6, 0.2 at order 8, and
+# from order 9 on nothing is left.
+const _HO_CONVERSION_ERRORS=Dict{Tuple{Symbol,Int},Float64}()
+_ho_conversion_error(space)=space.inverse===nothing ? 0.0 : lock(_NATIVE_BEZIER_LOCK) do
+    get!(()->maximum(row->abs(sum(row)-1),eachrow(space.inverse)),_HO_CONVERSION_ERRORS,(space.family,space.degree))
+end
+
 function _ho_cell_jacobian_verdict(vertices,msh,caller)
     spec=msh_spec(msh)
     (spec.order<2 || spec.dim<2) && return (status=:unsupported,
@@ -816,7 +830,7 @@ function _ho_cell_jacobian_verdict(vertices,msh,caller)
     samples=length(rule.space.points)
     derivatives=ntuple(_->zeros(Float64,samples,3),3)
     for axis in 1:rule.dimension
-        _native_bezier_product!(derivatives[axis],rule.gradients[axis],coordinates)
+        LinearAlgebra.mul!(derivatives[axis],rule.gradients[axis],coordinates)
     end
     primary=zeros(Float64,3,3)
     for node in axes(rule.primary_gradients,2),axis in 1:3,coordinate in 1:3
@@ -846,7 +860,7 @@ function _ho_cell_jacobian_verdict(vertices,msh,caller)
                 values[sample]=axis==1 ? a2*b3-a3*b2 :
                     axis==2 ? a3*b1-a1*b3 : a1*b2-a2*b1
             end
-            _native_bezier_coefficients(rule.space,values)
+            _ho_bezier_coefficients(rule.space,values)
         end
         bounds=map(field->_native_bezier_extrema(rule.space,field),components)
         # The certified component is reported; otherwise the component whose
@@ -872,14 +886,69 @@ function _ho_cell_jacobian_verdict(vertices,msh,caller)
     orientation=_ho_primary_orientation(vertices,spec.family)
     orientation==0 && return (status=:degenerate,
         detail="has degenerate primary reference orientation",lower=NaN,upper=NaN)
-    coefficients=_native_bezier_coefficients(rule.space,values)
+    coefficients=_ho_bezier_coefficients(rule.space,values)
     lower,upper=_native_bezier_extrema(rule.space,coefficients)
     certified=orientation==1 ? lower>0.0 : upper<0.0
     certified && return (status=:certified,detail="",lower=lower,upper=upper)
+    # A bound that the error of the conversion explains proves no fold, where the
+    # determinants themselves all have the right sign.
+    noise=4*_ho_conversion_error(rule.space)*maximum(abs,values)
+    all(value->orientation*value>0,values) && (orientation==1 ? lower>-noise : upper<noise) &&
+        return (status=:unsupported,detail="has a Jacobian that double precision cannot judge",
+            lower=lower,upper=upper)
     return (status=:invalid,
         detail="lacks a whole-domain Jacobian certificate (bounds $lower, $upper)",
         lower=lower,upper=upper)
 end
+
+# The nodes of a complete tetrahedron in reference coordinates, and a bound of
+# Σᵢ Σₖ |∂φᵢ/∂ξₖ| over the whole cell. The shape function of the node (i₀,i₁,i₂,i₃) of
+# order p is the product of the factors ∏ₘ (pλ-m)/(i-m), m = 0:i-1, of its barycentric
+# coordinates λ in [0,1], where |pλ-m| ≤ max(m,p-m).
+const _HO_STRAIGHT_RULES=Dict{Int,Tuple{Vector{NTuple{3,Float64}},Float64}}()
+function _ho_straight_rule(spec)
+    lock(_NATIVE_BEZIER_LOCK) do
+        get!(_HO_STRAIGHT_RULES,spec.msh) do
+            p=spec.order
+            points=NTuple{3,Float64}[Tuple(point) for point in eachcol(_native_cell_reference_nodes(spec))]
+            size(n,skip=-1)=prod((max(m,p-m)/(n-m) for m in 0:n-1 if m!=skip);init=1.0)
+            slope(n)=sum((p/(n-l)*size(n,l) for l in 0:n-1);init=0.0)
+            bound=sum(points) do point
+                index=round.(Int,p.*(1-sum(point),point...))
+                part=ntuple(c->slope(index[c])*prod(size(index[k]) for k in 1:4 if k!=c),4)
+                3part[1]+part[2]+part[3]+part[4]
+            end
+            (points,bound)
+        end
+    end
+end
+
+# Whether a tetrahedron is so little curved that its Jacobian surely keeps the sign of
+# the straight one, without the Bézier bounds that cost most of the time of set_order.
+# With the straight Jacobian A and the displacements ηᵢ of the nodes from their straight
+# places in reference coordinates, the Jacobian is A(I+E), |E| ≤ max|ηᵢ| Σᵢₖ |∂φᵢ/∂ξₖ|,
+# and its determinant has the sign of det A while |E| < 1.
+function _ho_nearly_straight_tetrahedron(vertices,msh)
+    spec=msh_spec(msh)
+    spec.family===:tet && !spec.serendipity && all(v->all(isfinite,v),vertices) || return false
+    _ho_primary_orientation(vertices,:tet)==0 && return false
+    points,bound=_ho_straight_rule(spec)
+    o=vertices[1];a,b,c=(vertices[k].-o for k in 2:4)
+    inverse=(_native_cross(b,c),_native_cross(c,a),_native_cross(a,b))
+    determinant=sum(a.*inverse[1])
+    determinant!=0 || return false
+    # the rounding of the displacements grows with the condition of the straight cell
+    condition=maximum(row->sum(abs,row),inverse)/abs(determinant)*maximum(sum(abs,edge) for edge in (a,b,c))
+    moved=0.0
+    for (v,point) in zip(vertices,points)
+        r=v.-o
+        for k in 1:3
+            moved=max(moved,abs(sum(inverse[k].*r)/determinant-point[k]))
+        end
+    end
+    return (moved+64eps()*condition)*bound<0.5
+end
+_native_cross(a,b)=(a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1])
 
 # Whether a new cell of higher order keeps the sign of its Jacobian. Corners that span
 # nothing are an error; a folded cell is kept with a warning, as `_api_p2_cell_certify`
@@ -887,6 +956,7 @@ end
 function _ho_constructed_cell_certify(nodes,cell,caller)
     msh=Int(cell.msh)
     vertices=NTuple{3,Float64}[nodes[row].point for row in cell.nodes]
+    _ho_nearly_straight_tetrahedron(vertices,msh) && return true
     verdict=_ho_cell_jacobian_verdict(vertices,msh,caller)
     verdict.status===:degenerate && throw(ArgumentError(
         "$caller: newly constructed MSH $msh $(verdict.detail)"))

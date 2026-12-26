@@ -154,19 +154,20 @@ end
     end
 end
 
-@testset "periodic batch slave without actual copy events rejects atomically" begin
+@testset "periodic batch slave with its own transfinite mesh keeps it" begin
     A.initialize()
     try
         A.option("General.Terminal",0)
         A.option("Mesh.OptimizePyramids",0.)
         two_cubes(;copy_second=false)
-        # The transfinite slave was never produced by the periodic copy
-        # path, so no actual UID events exist for the certificate to bind.
+        # The transfinite slave is no copy: its nodes are not paired, as in Gmsh.
         A.mesh.generate(2)
         A.option("Mesh.MeshOnlyEmpty",1)
-        before=snapshot()
-        @test_throws ArgumentError A.mesh.generate(3)
-        @test snapshot()==before
+        A.mesh.generate(3)
+        @test all(region->!isempty(A.mesh.get_elements(3,region)[2]),last.(A.model.get_entities(3)))
+        @test sum(sum(A.mesh.get_element_qualities(tags,"volume")) for tags in A.mesh.get_elements(3)[2])≈2
+        pairs=[length(A.mesh.get_periodic_nodes(2,Int(face)).slave_nodes) for (_,face) in A.model.get_entities(2) if haskey(A._with_model(m->m.periodic),(2,Int(face)))]
+        @test 0 in pairs && any(>(0),pairs)
     finally
         A.finalize()
     end

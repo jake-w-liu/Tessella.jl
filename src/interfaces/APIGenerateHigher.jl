@@ -4102,12 +4102,14 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
     meshed=_higher_volume_mesh_tags(m,entities,options,have)
     # Without cells on any of its Surfaces a Region stays empty: they were
     # skipped, are hidden, or gave their cells to a partition. So does a Region
-    # with a hole in its boundary, which `clear` and `remove_elements` can leave in a
-    # Surface that was meshed before; the rims of closed boundaries cancel.
+    # with a hole in its boundary: its Surfaces do not close, as those of a loft with
+    # a bent end, or `clear` and `remove_elements` left the hole in a Surface that
+    # was meshed before. The rims of closed boundaries cancel.
     made=Set((2,Int32(part[1])) for part in surface_parts)
     faces_of=Dict(tag=>[(2,Int32(abs(face))) for (_,face) in
         model_boundary(m,[(3,tag)],false,false,false)] for tag in meshed)
-    changed=Set(tag for tag in meshed if Model._extrude_gate(m,3,tag)===nothing && !all(in(made),faces_of[tag]))
+    changed=Set(tag for tag in meshed if Model._extrude_gate(m,3,tag)===nothing && (!all(in(made),faces_of[tag]) ||
+        !isempty(model_boundary(m,[(2,Int(face)) for (_,face) in faces_of[tag]],true,false,false))))
     rims=_higher_rims(assembly,Set(face for tag in changed for face in faces_of[tag]))
     filter!(meshed) do tag
         faces=faces_of[tag]
@@ -5413,6 +5415,8 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
     # merge can throw before returning the jobs intended for the next phase.
     volume_spawns=Any[]
     curve_node_max=UInt64(0)
+    optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0))
+    optimize_pyramids<0 && Model._model_orient_faces_first!(m)
     try
         try
             if phases.one
@@ -5439,7 +5443,7 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
                     geometry_parts=surface_parts,dimension,geometry_cells,
                     geometry_birth,geometry_alternates,curve_births,periodic_pairs,native_orphan_births,native_recombine_events,
                     surface_constructor_inputs,surface_forward,
-                    optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)))
+                    optimize_pyramids)
             end
         catch crossed
             crossed isa Model._CrossedCurves || rethrow()
@@ -5459,7 +5463,7 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
                         size_field,source_nodes=length(high_order),ranks,old_supports=high_order,
                         geometry_parts,surface_parts,geometry_cells,geometry_birth,native_orphan_births,
                         periodic_surface_pairs=periodic_pairs,
-                        optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)),
+                        optimize_pyramids,
                         retained_surfaces,certified_volumes,sorted_surfaces,
                         surface_constructor_inputs,volume_forward)
                 end

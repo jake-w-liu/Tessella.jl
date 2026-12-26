@@ -63,8 +63,7 @@ API and in a GEO file.
 
 A negative value needs plane quadrangles whose face is oriented into the volume.
 The faces of OpenCASCADE solids point out of them, so the tips would lie
-outside, and the call is refused. Generate the surfaces with
-`A.mesh.generate(2)` first, then the volume.
+outside, and the call is refused.
 
 ## Periodic faces
 
@@ -78,6 +77,7 @@ A.mesh.generate(3)
 
 The map can be a translation, a rotation, a reflection or a scaling, and a
 volume can have pairs in several directions. The two faces can belong to
-different volumes. Each periodic face copies the mesh of the other one: a
-copy that also has a transfinite mesh of its own is refused. For several
-volumes with periodic faces, leave `Mesh.OptimizePyramids` at 0.
+different volumes. Each periodic face copies the mesh of the other one. A face
+that also has a transfinite mesh of its own keeps that mesh, and its nodes are
+then not paired. For several volumes with periodic faces, leave
+`Mesh.OptimizePyramids` at 0.

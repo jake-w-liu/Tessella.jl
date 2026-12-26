@@ -324,6 +324,29 @@ end
     end
 end
 
+# The tips of a negative factor follow the normals of the faces, and Gmsh 4.15.2 orients the
+# faces before it fills the volume then: one call gives the cells of two. Its counts.
+@testset "fixed tips, algorithm $algorithm" for (algorithm, numbers) in ((5, [585, 96]), (6, [822, 127]), (8, [590, 96]))
+    cells = map(((3,), (2, 3))) do calls
+        session() do
+            p = [A.model.add_point(x, y, z; meshSize=0.3) for z in (0, 1) for y in (0, 1) for x in (0, 1)]
+            lines = Dict{Tuple{Int,Int},Int}()
+            line(a, b) = haskey(lines, (b, a)) ? -lines[(b, a)] : get!(() -> A.model.add_line(p[a], p[b]), lines, (a, b))
+            inward = ((1,2,4,3), (5,7,8,6), (1,5,6,2), (3,4,8,7), (1,3,7,5), (2,6,8,4))
+            faces = [A.model.add_plane_surface([A.model.add_curve_loop([line(q[i], q[mod1(i + 1, 4)]) for i in 1:4])]) for q in inward]
+            A.model.add_volume([A.model.add_surface_loop(faces)])
+            foreach(face -> A.mesh.set_recombine(2, face), faces)
+            A.option("Mesh.Algorithm", algorithm); A.option("Mesh.OptimizePyramids", -0.1)
+            foreach(A.mesh.generate, calls)
+            _, tags, nodes = A.mesh.get_elements(3)
+            @test length.(tags) == numbers
+            @test sum(sum(A.mesh.get_element_qualities(t, "volume")) for t in tags) ≈ 1
+            nodes
+        end
+    end
+    @test cells[1] == cells[2]
+end
+
 @testset "the OptimizePyramids option" begin
     session() do
         @test A.option("Mesh.OptimizePyramids") == 0

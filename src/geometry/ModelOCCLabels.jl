@@ -141,7 +141,7 @@ function _occ_step_curve_parts!(parts,entities,d,st,kernel,colors)
             hit=get(d.edge,minmax(d.ptag[ends[1]],d.ptag[ends[2]]),nothing)
             hit===nothing && continue
         end
-        push!(parts,(number,kernel.shape_tags[first(hit)]))
+        append!(parts,[(number,kernel.shape_tags[piece]) for piece in _occ_import_pieces(st,first(hit))])
     end
     return parts
 end

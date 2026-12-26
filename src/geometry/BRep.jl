@@ -850,9 +850,8 @@ function _step_vertex_loop_sphere(entities,brep,caller;radius_scale=1.0)
     isfinite(r) && r>0 || throw(ArgumentError(
         "$caller: SPHERICAL_SURFACE #$(surf.id) radius must be finite and positive"))
     center,frame=_step_occurrence_frame(entities,surf.args[2])
-    delta=_brep_vsub(p,center)
-    any(sign->hypot(ntuple(i->delta[i]-sign*r*frame[3][i],3)...)<=1e-9*r,(-1,1)) ||
-        throw(ArgumentError("$caller: VERTEX_LOOP #$(loop.id) is not at a sphere pole"))
+    # The point says only that the face has no edges. Files put it at a pole or elsewhere.
+    all(isfinite,p) || throw(ArgumentError("$caller: malformed VERTEX_POINT #$(vertex.id)"))
     return center,frame,r
 end
 

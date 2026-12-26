@@ -152,11 +152,14 @@ end
     shell = "#345 = ORIENTED_CLOSED_SHELL('',*,#346,.F.);"
     for (edit, message) in ((shell => replace(shell, "#346" => "#999"), "references a missing shell"),
             (shell => replace(shell, ".F." => "\$"), "has no orientation flag"),
-            ("#346 = CLOSED_SHELL('',(#347));" => "#346 = OPEN_SHELL('',(#347));", "references OPEN_SHELL"),
-            ("#351 = CARTESIAN_POINT('',(1.,1.,0.5));" => "#351 = CARTESIAN_POINT('',(1.5,1.,1.));", "is not at a sphere pole"))
+            ("#346 = CLOSED_SHELL('',(#347));" => "#346 = OPEN_SHELL('',(#347));", "references OPEN_SHELL"))
         path = edited(text(name), edit)
         unchanged(message, () -> occ.import_shapes(path))
     end
+    # The point of a face without edges is not at a pole in every file.
+    load(edited(text(name), "#351 = CARTESIAN_POINT('',(1.,1.,0.5));" => "#351 = CARTESIAN_POINT('',(1.5,1.,1.));"))
+    @test counts() == [10, 15, 7, 1]
+    @test mass(3, 1) ≈ 8 - π / 6 rtol = 1e-12
 end
 
 # (`import_step` of such files: test/geometry/brep_step_sphere_functional_test.jl)
@@ -176,7 +179,13 @@ end
         @test sort([value(e...) for e in A.model.get_entities(0)]) ≈ [c - 2.5scale * axis, c + 2.5scale * axis] rtol = 1e-12
     end
     loop = "VERTEX_LOOP('',#22)"
-    for edit in (pole => "(2.,3.,1.6)", pole => "(2.,0.5,4.)", loop => "VERTEX_LOOP('',#25)", loop => "VERTEX_LOOP('',#9999)",
+    # the point can lie anywhere, and the face can have no bounds at all
+    for edit in (pole => "(2.,3.,1.6)", pole => "(2.,0.5,4.)", "('',(#18),#31,.T.)" => "('',(),#31,.T.)")
+        @test load(edited(source, edit)) == [(3, 1)]
+        @test counts() == [2, 3, 1, 1]
+        @test mass(3, 1) ≈ 4π * 2.5^3 / 3 rtol = 1e-12
+    end
+    for edit in (loop => "VERTEX_LOOP('',#25)", loop => "VERTEX_LOOP('',#9999)",
                  loop => "VERTEX_LOOP('',#22,#23)", "SPHERICAL_SURFACE('',#32,2.5)" => "SPHERICAL_SURFACE('',#32,-2.5)",
                  "('',(#18),#31,.T.)" => "('',(#18,#18),#31,.T.)", "CLOSED_SHELL('',(#17))" => "CLOSED_SHELL('',(#17,#17))")
         path = edited(source, edit)
@@ -300,6 +309,13 @@ end
         """
     A.open(place(extra))
     @test box(3, 1) ≈ [50, 0, 0, 51, 1, 1] && box(3, 2) ≈ [-1, 30, 10, 0, 31, 11]
+    # A representation for validation properties lists the solid again. It is no other part.
+    A.open(place(extra * """
+        #9060 = PROPERTY_DEFINITION('','Shape for Validation Properties',#4);
+        #9061 = SHAPE_REPRESENTATION('',(#15),#345);
+        #9062 = SHAPE_DEFINITION_REPRESENTATION(#9060,#9061);
+        """))
+    @test counts() == [16, 24, 12, 2]
     for (reference, message) in (("#10,#10", "cyclic STEP assembly"), ("#10,\$", "lacks a representation"))
         path = place(replace(extra, "#10,#9020" => reference))
         unchanged(message, () -> occ.import_shapes(path))
@@ -328,6 +344,95 @@ end
         ("brep_relationship_mixed_roots.step", ([10, 0, 0], [2, 0, 0], [5, 0, 0], [10, 3, 5], [20, 0, 0])))
     @test load(file(name)) == [(3, k) for k in eachindex(corners)]
     @test all(k -> isapprox(box(3, k)[1:3], corners[k]; atol=1e-9), eachindex(corners))
+end
+
+# The axes among the items of a part place it, unless an assembly refers to them. Then they are
+# the frame from which the assembly places the part, a sheet like a solid.
+@testset "a part with axes of its own: $name" for (name, corners) in (
+        ("brep_occ_box.step", [2, 1, 0, 3, 2, 1]),
+        ("occ_step_sphere_surface.step", [0.3, 1.3, 2.3, 1.7, 2.7, 3.7]),
+        ("occ_step_plate_periodic_bspline_hole.step", [-1, 0, 0, 1, 3, 0]))
+    result = load(edited(text(name), "#11 = AXIS2_PLACEMENT_3D('',#12,#13,#14);" => "#11 = AXIS2_PLACEMENT_3D('',#99100,#13,#99101);",
+        "ENDSEC;\nEND-ISO" => "#99100 = CARTESIAN_POINT('',(3.,1.,0.));\n#99101 = DIRECTION('',(0.,1.,0.));\nENDSEC;\nEND-ISO"))
+    @test box(result[1]...) ≈ corners atol = 1e-6
+end
+
+# A file can hold faces, loops and edges that run against the rest of their solid. Reading
+# STEP turns them as OpenCASCADE does: volumes are positive and normals look outwards.
+@testset "a solid with turned parts: $name" for (name, volume) in (
+        ("brep_occ_nurbs_bump_plate.step", 2 + 1 / 9), ("brep_occ_nurbs_rational_bump.step", 2.066041),
+        ("brep_occ_ellipse_hole_plate.step", 20 - π / 2),
+        ("brep_occ_cylinder.step", 4π), ("brep_occ_frustum.step", 7π))      # both rims run one way
+    @test load(file(name)) == [(3, 1)]
+    @test mass(3, 1) ≈ volume rtol = 1e-6
+    middle = center(3, 1)
+    for (_, f) in A.model.get_entities(2)
+        lo, hi = bounds(2, f); uv = (lo + hi) / 2
+        occursin("hole", name) && type(2, f) == "Unknown" && continue     # looks into the hole
+        @test dot(A.model.get_normal(f, uv), value(2, f, uv...) - middle) > 0
+    end
+end
+
+@testset "a box with turned faces, loops and edges" begin
+    solid = text("brep_occ_box.step")
+    turned(source, ids...) = foldl(ids; init=source) do s, id
+        line = match(Regex("(?m)^#$id = .*;"), s).match
+        i = last(collect(eachmatch(r"\.[TF]\.", line))).offset + 1
+        replace(s, line => line[1:i-1] * (line[i] == 'T' ? "F" : "T") * line[i+1:end])
+    end
+    boundary(d) = [[t for (_, t) in A.model.get_boundary([e], false, true)] for e in A.model.get_entities(d)]
+    load(file("brep_occ_box.step")); loops, ends = boundary(2), boundary(1)
+    # every face; the loop of a face; an edge from its end to its start along the same curve
+    for source in (turned(solid, 17, 137, 237, 284, 331, 338), turned(solid, 18),
+            turned(replace(solid, "#22,#24,#26,.T." => "#24,#22,#26,.F."), 20, 261))
+        @test source != solid
+        load(edited(source))
+        @test mass(3, 1) ≈ 1 rtol = 1e-12
+        @test boundary(2) == loops && boundary(1) == ends
+    end
+    for ids in ((17,), (237, 338))                             # some faces only
+        load(edited(turned(solid, ids...)))
+        @test counts() == [8, 12, 6, 1]
+        @test mass(3, 1) ≈ 1 rtol = 1e-12
+        @test center(3, 1) ≈ fill(0.5, 3)
+        A.option("Mesh.MeshSizeMax", 0.5); A.mesh.generate(3)
+        @test sum(A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]), "volume")) ≈ 1
+    end
+end
+
+# Faces whose loops leave out the seam and the pole edges, as many CAD systems write them:
+# a tube whose circles begin at angles of 0.4 and 2, a cone with its tip, a ball cut beside
+# its axis, a cap whose circle begins at an angle of 1, a whole torus and an elbow. Counts,
+# loops and points are those of Gmsh 4.15.2.
+@testset "faces without seams" begin
+    volumes = [2π, 2π / 3, 4π / 3 - 0.16π * 2.6 / 3, 0.49π * 2.3 / 3, π^2, π^2 / 4]
+    @test load(file("occ_step_no_seams.step")) == [(3, k) for k in 1:6]
+    @test counts() == [14, 20, 13, 6]
+    @test [mass(3, k) for k in 1:6] ≈ volumes rtol = 1e-9
+    loops(f) = [t for (_, t) in A.model.get_boundary([(2, f)], false, true)]
+    @test loops(1) == [1, 2, -3, -4, -2]                       # the upper circle is parted at the seam
+    @test loops(4) == [5, -6, 7, 6]
+    @test loops(8) == [12, 13, 14, -13, 15]
+    @test value(0, 2) ≈ [cos(0.4), sin(0.4), 2] atol = 1e-12
+    A.option("Mesh.MeshSizeMax", 0.3); A.mesh.generate(3)
+    for k in 1:6
+        cells = only(A.mesh.get_elements(3, k)[2])
+        @test sum(A.mesh.get_element_qualities(cells, "volume")) ≈ volumes[k] rtol = 0.05
+        @test minimum(A.mesh.get_element_qualities(cells, "gamma")) > 0.05
+    end
+end
+
+# A spline dome on a cylinder, and a sphere on a spline zone: closed by one circle, or with
+# the pole edge first in its loop. Gmsh's volumes are 2e-4 to 2e-3 off, as it changes the splines.
+@testset "a dome: $name" for (name, volume) in (("brep_occ_nurbs_cyl_dome.step", 5π / 3),
+        ("brep_occ_nurbs_sph_cap.step", 9π / 8), ("brep_occ_nurbs_sph_seam.step", 9π / 8))
+    @test load(file(name)) == [(3, 1)]
+    @test counts() == [3, 5, 3, 1]
+    @test mass(3, 1) ≈ volume rtol = 1e-9
+    A.option("Mesh.MeshSizeMax", 0.2); A.mesh.generate(3)
+    cells = only(A.mesh.get_elements(3)[2])
+    @test sum(A.mesh.get_element_qualities(cells, "volume")) ≈ volume rtol = 0.02
+    @test minimum(A.mesh.get_element_qualities(cells, "gamma")) > 0.1
 end
 
 # An elliptic cylinder of radii 2 and 1, a plate with a spline side, and a closed spline turned

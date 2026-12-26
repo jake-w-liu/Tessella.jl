@@ -6240,7 +6240,7 @@ function _geo_occ_fix_shape!(m::GeoModel,dim::Int,tag::Int,context::_GeoNumericC
     elseif Model._model_occ_shell_oriented(kernel,kernel.shapes[id].geometry.uses)
         UInt64[]
     else
-        uses=Model._model_occ_fix_shell_orientation(kernel,kernel.shapes[id].children)
+        uses=Model._model_occ_fix_shell_orientation(kernel,[(face,false) for face in kernel.shapes[id].children])
         kernel.shapes[id]=Model._ModelOCCShape(-2,(uses=uses,),UInt64[face for (face,_) in uses])
         UInt64[id]
     end

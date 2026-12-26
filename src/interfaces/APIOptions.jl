@@ -107,6 +107,10 @@ const _POSITIVE_OPTIONS=("Geometry.MatchMeshScaleFactor","Geometry.MatchMeshTole
     "Geometry.Tolerance","Mesh.AnisoMax","Mesh.LcIntegrationPrecision","Mesh.MeshSizeFactor",
     "Mesh.MshFileVersion","Mesh.OptimizeThreshold","Mesh.ScalingFactor")
 
+# The smallest size of a mesh. A script can set MeshSizeMin and MeshSizeMax in any order,
+# and as in Gmsh the largest size wins where it is below the smallest.
+_mesh_size_min()=min(OPTIONS["Mesh.MeshSizeMin"],OPTIONS["Mesh.MeshSizeMax"])
+
 # Values that Gmsh takes and that no mesh can follow. `given` is the name that
 # the caller used.
 function _check_option_value_locked(name,value,given)
@@ -114,12 +118,8 @@ function _check_option_value_locked(name,value,given)
         value>0 || throw(ArgumentError("API.option: $given must be positive"))
     elseif name=="Mesh.MeshSizeMin"
         value>=0 || throw(ArgumentError("API.option: MeshSizeMin must be nonnegative"))
-        value<=OPTIONS["Mesh.MeshSizeMax"] || throw(ArgumentError(
-            "API.option: MeshSizeMin must not exceed MeshSizeMax"))
     elseif name=="Mesh.MeshSizeMax"
         value>0 || throw(ArgumentError("API.option: MeshSizeMax must be positive"))
-        value>=OPTIONS["Mesh.MeshSizeMin"] || throw(ArgumentError(
-            "API.option: MeshSizeMax must not be below MeshSizeMin"))
     elseif name=="Mesh.TransfiniteTri"
         value in (0.0,1.0) || throw(ArgumentError("API.option: TransfiniteTri must be 0 or 1"))
     elseif name=="Mesh.ToleranceEdgeLength"

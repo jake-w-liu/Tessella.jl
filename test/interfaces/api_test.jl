@@ -68,14 +68,11 @@ end
         @test_throws ArgumentError _API.option("Mesh.MeshSizeMin",-1.0)
         @test_throws ArgumentError _API.option("Mesh.MeshSizeMax",0.0)
 
+        # the two sizes in any order, also crossing on the way
         @test _API.option("Mesh.MeshSizeMax",1.0)==1.0
-        @test_throws ArgumentError _API.option("Mesh.MeshSizeMin",2.0)
-        @test _API.option("Mesh.MeshSizeMin")==0.0
-        @test _API.option("Mesh.MeshSizeMax")==1.0
-        @test _API.option("Mesh.MeshSizeMin",0.5)==0.5
-        @test_throws ArgumentError _API.option("Mesh.MeshSizeMax",0.25)
-        @test _API.option("Mesh.MeshSizeMin")==0.5
-        @test _API.option("Mesh.MeshSizeMax")==1.0
+        @test _API.option("Mesh.MeshSizeMin",2.0)==2.0
+        @test _API.option("Mesh.MeshSizeMax",0.25)==0.25
+        @test _API.option("Mesh.MeshSizeMin")==2.0
 
         _API.initialize()
         @test _API.option("Mesh.MeshSizeMin")==0.0

@@ -2268,8 +2268,7 @@ function _gmsh_background(params::GeoParams,background::AbstractField,model_lc::
         "build_geo_size_field: Mesh.MeshSizeMax must be finite and positive"))
     (isfinite(factor)&&factor>0) || throw(ArgumentError(
         "build_geo_size_field: Mesh.MeshSizeFactor must be finite and positive"))
-    hmax>=hmin || throw(ArgumentError(
-        "build_geo_size_field: Mesh.MeshSizeMax must be at least Mesh.MeshSizeMin"))
+    hmin=min(hmin,hmax)      # as in Gmsh, the largest size wins
     isfinite(model_lc) && model_lc>0 || throw(ArgumentError(
         "build_geo_size_field: model characteristic length must be finite and positive"))
     isfinite(model_lc*factor) || throw(ArgumentError(
