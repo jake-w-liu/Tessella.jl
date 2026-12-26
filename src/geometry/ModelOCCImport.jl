@@ -1962,6 +1962,8 @@ function _occ_step_assembly_occurrences(entities,representation_factors)
     end
     # A part outside the assemblies, or a file of mapped items only, begins at its product.
     # Its representation can hold the axes alone and be related to the one with the solids.
+    # A representation that belongs to a property of a shape ("Shape for Validation
+    # Properties") shows the same solids again and is no part.
     related=Dict{Int,Vector{Int}}()
     for e in values(entities)
         e.kind=="SHAPE_REPRESENTATION_RELATIONSHIP" && length(e.args)==4 || continue
@@ -1971,6 +1973,10 @@ function _occ_step_assembly_occurrences(entities,representation_factors)
     end
     for e in values(entities)
         e.kind=="SHAPE_DEFINITION_REPRESENTATION" && length(e.args)==2 || continue
+        shape=BRep._deref_entity(entities,e.args[1])
+        shape!==nothing && shape.kind=="PRODUCT_DEFINITION_SHAPE" && length(shape.args)>=3 || continue
+        product=BRep._deref_entity(entities,shape.args[3])
+        product!==nothing && startswith(product.kind,"PRODUCT_DEFINITION") || continue
         rep=BRep._deref_entity(entities,e.args[2])
         rep===nothing || any(id->haskey(indegree,id),get(related,rep.id,Int[])) || get!(indegree,rep.id,0)
     end

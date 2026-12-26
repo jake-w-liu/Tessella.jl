@@ -300,6 +300,13 @@ end
         """
     A.open(place(extra))
     @test box(3, 1) ≈ [50, 0, 0, 51, 1, 1] && box(3, 2) ≈ [-1, 30, 10, 0, 31, 11]
+    # A representation for validation properties lists the solid again. It is no other part.
+    A.open(place(extra * """
+        #9060 = PROPERTY_DEFINITION('','Shape for Validation Properties',#4);
+        #9061 = SHAPE_REPRESENTATION('',(#15),#345);
+        #9062 = SHAPE_DEFINITION_REPRESENTATION(#9060,#9061);
+        """))
+    @test counts() == [16, 24, 12, 2]
     for (reference, message) in (("#10,#10", "cyclic STEP assembly"), ("#10,\$", "lacks a representation"))
         path = place(replace(extra, "#10,#9020" => reference))
         unchanged(message, () -> occ.import_shapes(path))
