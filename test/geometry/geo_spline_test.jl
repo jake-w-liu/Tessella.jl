@@ -77,10 +77,28 @@ end
     @test_throws ArgumentError add_nurbs!(m,[1,2],[1.0,0.0])
     @test_throws ArgumentError add_nurbs!(m,[1,2],[0.0,1.0])  # degree -1
     @test_throws ArgumentError add_nurbs!(m,[1,2],Bool[false,true])
+    # No finite, positive active span after the built-in kernel's rounding.
+    for upper in (0.0,1e-100,1e60)
+        @test_throws ArgumentError add_nurbs!(m,[1,2],[0,0,upper,upper];tag=50)
+        @test !haskey(m.curves,50)
+    end
     @test_throws ArgumentError add_spline!(m,[1,2];tag=-3)
     e=_spline_error("Point(1)={0,0,0};Point(2)={1,0,0};" *
                     "Spline(1)={1,2};Spline(1)={1,2};")
     @test e isa ArgumentError
+end
+
+@testset "Built-in Nurbs uses the nonempty endpoint spans" begin
+    m=_zigzag_model()
+    for (knots,u,v) in (([0,0,0,1,1,2,2],1.0,[2.,0.,0.]),
+                        ([-1,-1,0,0,1,1,1],0.0,[1.,1.,0.]))
+        tag=add_nurbs!(m,[1,2,3,4],knots)
+        @test model_value(m,1,tag,[u])==v
+        @test all(isfinite,model_derivative(m,1,tag,[u]))
+        @test all(isfinite,model_second_derivative(m,1,tag,[u]))
+        g=Tessella.Model._spline_geometry(m,tag,"test")
+        @test Tessella.Model._model_high_order_nurbs_point(g,u)==Tuple(v)
+    end
 end
 
 @testset "Catmull-Rom spline evaluation" begin

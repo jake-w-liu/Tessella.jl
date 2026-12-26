@@ -2518,6 +2518,11 @@ function _model_volume_owned_points(m::GeoModel,t::Int)
     return points
 end
 
+# Whether a curve of the volume ends at one of these points.
+_model_volume_has_point(m::GeoModel,t::Int,tags::Set{Int})=
+    any(shell->any(face->any(loop->any(curve->any(in(tags),m.curves[abs(curve)]),m.loops[loop]),
+        m.surfaces[abs(face)]),m.surface_loops[shell]),m.volumes[t])
+
 """
     translate_volume!(model, tag, offset) -> tag
 

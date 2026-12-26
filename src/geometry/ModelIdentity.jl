@@ -411,6 +411,8 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
             m,old_entity_tag,new_entity_tag,caller)
     end
     if dimension==0
+        moved=m.occ_kernel.moved_points
+        old_entity_tag in moved && push!(delete!(moved,old_entity_tag),new_entity_tag)
         m.points=dimension_state.points
         m.point_size=dimension_state.point_size
         m.point_w=dimension_state.point_w

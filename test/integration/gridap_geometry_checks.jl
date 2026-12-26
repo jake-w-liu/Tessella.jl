@@ -1,3 +1,19 @@
+@testset "Finite periodic tolerance on very wide meshes" begin
+    # The first span or the diagonal overflows, but the matching
+    # tolerance is finite. The endpoints correspond by reflection.
+    edges = ElementBlock(1,[1 2 3; 2 3 4])
+    for (a,b) in ((1e308,0.), (7e307,7e307))
+        x = [-a -0.5a 0.5a a; -b -0.5b 0.5b b; zeros(1,4)]
+        function line(sign)
+            link = MixedPeriodicLink(0,2,1,[4],[1];
+                affine=[sign 0 0 0; 0 sign 0 0; 0 0 1 0; 0 0 0 1])
+            MixedMesh(x,[edges]; periodic_links=[link])
+        end
+        @test G.num_cells(gridap_model(line(-1))) == 3
+        @test_throws "disagree with their affine map" gridap_model(line(1))
+    end
+end
+
 @testset "Periodic quadratic edge geometry" begin
     # Three unit squares, each split along its ascending diagonal. The
     # periodic map reflects y and translates x. Only corners are declared.

@@ -21,6 +21,17 @@ function pcurve_reference(knots, p, cps, t)
     return point, first, second
 end
 
+@testset "Imported pcurves use the active polynomial at a repeated end knot" begin
+    knots = Float64[0, 0, 0, 1, 1, 2, 2]
+    poles = [(0.0, 0.0), (1.0, 2.0), (2.0, 1.0), (8.0, 9.0)]
+    curve = (; kind=7, degree=2, periodic=false, knots, poles, weights=ones(4))
+    pc = M._occ_brep_pcurve(curve, "BREP")
+    # On [0,1], the trace is (2t, 4t - 3t²).
+    expected = ((2.0, 1.0), (2.0, -2.0), (0.0, -6.0))
+    @test M._occ_pcurve_d2(pc, 1.0) == expected
+    @test pcurve_reference(knots, 2, poles, 1.0) == expected
+end
+
 @testset "Spline pcurves evaluate locally with the dense values" begin
     rng = MersenneTwister(20261118)
     checked = 0

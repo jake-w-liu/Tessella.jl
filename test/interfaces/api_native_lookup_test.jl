@@ -27,6 +27,18 @@ const NONE = [Int[], Int[]]
 const MOVE = [1.0, 0, 0, 0.125, 0, 1, 0, 0, 0, 0, 1, 0]
 const STAY = [1.0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]
 
+@testset "unsigned coordinate and connectivity ranges" begin
+    session() do
+        A.model.add_discrete_entity(1, 1)
+        G.add_nodes(1, 1, UInt64[], UInt64(1):UInt64(6))
+        @test G.get_node(2)[1] == [4, 5, 6]
+        G.add_nodes(1, 1, UInt64[], UInt64(7):UInt64(9))
+        @test G.get_node(3)[1] == [7, 8, 9]
+        G.add_elements_by_type(1, 1, UInt64[], UInt64(2):UInt64(3))
+        @test G.get_element(1)[2] == [2, 3]
+    end
+end
+
 @testset "new elements are found after the catalogue is made anew" begin
     session(("General.AbortOnError", 0)) do
         # Name, call, and the triangles found then.

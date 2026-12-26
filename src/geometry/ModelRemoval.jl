@@ -19,10 +19,16 @@ end
 
 function _model_removal_surface_curves(
     m::GeoModel,surface::Int,caller::AbstractString)
+    curves=Int[]
+    _model_removal_visit_curves(curve->push!(curves,curve),m,surface,caller)
+    return curves
+end
+
+function _model_removal_visit_curves(
+    visit::V,m::GeoModel,surface::Int,caller::AbstractString) where {V}
     loops=get(m.surfaces,surface,nothing)
     loops===nothing && throw(ErrorException(
         "$caller: Surface[$surface] disappeared during removal planning"))
-    curves=Int[]
     for loop in loops
         signed_curves=get(m.loops,loop,nothing)
         signed_curves===nothing && throw(ErrorException(
@@ -33,18 +39,24 @@ function _model_removal_surface_curves(
             haskey(m.curves,curve) || throw(ErrorException(
                 "$caller: Loop[$loop] references missing Curve[$curve]; " *
                 "rebuild the model"))
-            push!(curves,curve)
+            visit(curve)
         end
     end
-    return curves
+    return nothing
 end
 
 function _model_removal_volume_surfaces(
     m::GeoModel,volume::Int,caller::AbstractString)
+    surfaces=Int[]
+    _model_removal_visit_surfaces(surface->push!(surfaces,surface),m,volume,caller)
+    return surfaces
+end
+
+function _model_removal_visit_surfaces(
+    visit::V,m::GeoModel,volume::Int,caller::AbstractString) where {V}
     shells=get(m.volumes,volume,nothing)
     shells===nothing && throw(ErrorException(
         "$caller: Volume[$volume] disappeared during removal planning"))
-    surfaces=Int[]
     for shell in shells
         signed_surfaces=get(m.surface_loops,shell,nothing)
         signed_surfaces===nothing && throw(ErrorException(
@@ -55,17 +67,19 @@ function _model_removal_volume_surfaces(
             haskey(m.surfaces,surface) || throw(ErrorException(
                 "$caller: Surface Loop[$shell] references missing " *
                 "Surface[$surface]; rebuild the model"))
-            push!(surfaces,surface)
+            visit(surface)
         end
     end
-    return surfaces
+    return nothing
 end
 
 # The entities whose boundary holds an entity of dimension `dimension`, by its
-# tag, before anything is removed.
-function _model_removal_owners(m::GeoModel,dimension::Int,caller::AbstractString)
+# tag, before anything is removed; of all tags, or of those in `wanted`.
+function _model_removal_owners(m::GeoModel,dimension::Int,caller::AbstractString,
+                               wanted::W=nothing) where {W}
     owners=Dict{Int,Vector{Tuple{Int,Int}}}()
-    own!(tag,owner)=push!(get!(Vector{Tuple{Int,Int}},owners,tag),owner)
+    own!(tag,owner)=(wanted===nothing || tag in wanted) &&
+        push!(get!(Vector{Tuple{Int,Int}},owners,tag),owner)
     # A discrete entity's declared boundary keeps its boundary entities owned.
     for (owner,entity) in m.discrete, (d,tag) in entity.boundary
         d==dimension && own!(abs(tag),owner)
@@ -79,15 +93,16 @@ function _model_removal_owners(m::GeoModel,dimension::Int,caller::AbstractString
             foreach(tag->own!(tag,(1,curve)),get(m.curve_control_points,curve,()))
         end
         for (surface,geometry) in m.surface_geometry
-            hasproperty(geometry,:sphere_center) && own!(geometry.sphere_center,(2,surface))
+            geometry isa @NamedTuple{sphere_center::Int} &&
+                own!(geometry.sphere_center,(2,surface))
         end
     elseif dimension==1
-        for surface in keys(m.surfaces), tag in _model_removal_surface_curves(m,surface,caller)
-            own!(tag,(2,surface))
+        for surface in keys(m.surfaces)
+            _model_removal_visit_curves(tag->own!(tag,(2,surface)),m,surface,caller)
         end
     elseif dimension==2
-        for volume in keys(m.volumes), tag in _model_removal_volume_surfaces(m,volume,caller)
-            own!(tag,(3,volume))
+        for volume in keys(m.volumes)
+            _model_removal_visit_surfaces(tag->own!(tag,(3,volume)),m,volume,caller)
         end
     end
     return owners
@@ -141,7 +156,11 @@ function _model_removal_plan(
     embedding=_model_removal_embedding_owners(m,caller)
     function attempt!(dimension::Int,tag::Int,recurse::Bool)
         _model_removal_exists(m,removed,dimension,tag) || return nothing
-        table=get!(()->_model_removal_owners(m,dimension,caller),owners,dimension)
+        table=get!(owners,dimension) do
+            # without recursion only the requested entities can go
+            _model_removal_owners(m,dimension,caller,recursive ? nothing :
+                Set{Int}(t for (d,t) in requested if d==dimension))
+        end
         live(owner)=_model_removal_exists(m,removed,owner...)
         (any(live,get(table,tag,())) || any(live,get(embedding,(dimension,tag),()))) &&
             return nothing
@@ -160,199 +179,111 @@ function _model_removal_plan(
     return removed
 end
 
-function _model_removal_state(
+# The loops that have a removed member. No surviving owner may have one of them.
+function _model_removal_dangling(loops,members,owners,removed_owners,owner,loop)
+    gone=Set{Int}()
+    isempty(members) && return gone
+    for (tag,list) in loops
+        any(member->abs(member) in members,list) && push!(gone,tag)
+    end
+    isempty(gone) && return gone
+    for (tag,list) in owners
+        tag in removed_owners || !any(in(gone),list) || throw(ErrorException(
+            "remove_entities!: surviving $owner[$tag] lost a $loop; " *
+            "rebuild the model"))
+    end
+    return gone
+end
+
+_model_forget!(keys,stores...)=foreach(stores) do store
+    isempty(store) || foreach(key->delete!(store,key),keys)
+end
+
+# Take the removed entities out of the model. Records that none of them concerns are
+# not touched, and lists that lose a member are replaced: others may hold them.
+function _model_remove_records!(
     m::GeoModel,removed::Set{Tuple{Int,Int}};
     keep_dangling_loops::Bool=false,
     keep_stale_physical::Bool=false)
-    removed_tags=ntuple(dimension->Set(
+    removed_tags=ntuple(dimension->Set{Int}(
         tag for (entity_dimension,tag) in removed
         if entity_dimension==dimension-1),4)
-
-    points=copy(m.points)
-    point_size=copy(m.point_size)
-    point_w=copy(m.point_w)
-    curves=copy(m.curves)
-    curve_control_points=copy(m.curve_control_points)
-    curve_types=copy(m.curve_types)
-    curve_geometry=copy(m.curve_geometry)
-    curve_params=copy(m.curve_params)
-    surfaces=copy(m.surfaces)
-    surface_types=copy(m.surface_types)
-    surface_geometry=copy(m.surface_geometry)
-    volumes=copy(m.volumes)
-    for tag in removed_tags[1]
-        delete!(points,tag);delete!(point_size,tag);delete!(point_w,tag)
-    end
-    for tag in removed_tags[2]
-        delete!(curves,tag)
-        delete!(curve_control_points,tag)
-        delete!(curve_types,tag)
-        delete!(curve_geometry,tag)
-        delete!(curve_params,tag)
-    end
-    for tag in removed_tags[3]
-        delete!(surfaces,tag)
-        delete!(surface_types,tag)
-        delete!(surface_geometry,tag)
-    end
-    for tag in removed_tags[4]
-        delete!(volumes,tag)
-    end
-
-    loops=copy(m.loops)
+    curve_loops=surface_loops=Set{Int}()
     if !keep_dangling_loops
-        for (loop,signed_curves) in m.loops
-            any(curve->abs(curve) in removed_tags[2],signed_curves) &&
-                delete!(loops,loop)
-        end
+        curve_loops=_model_removal_dangling(m.loops,removed_tags[2],
+            m.surfaces,removed_tags[3],"Surface","Curve Loop")
+        surface_loops=_model_removal_dangling(m.surface_loops,removed_tags[3],
+            m.volumes,removed_tags[4],"Volume","Surface Loop")
     end
-    surface_loops=copy(m.surface_loops)
-    if !keep_dangling_loops
-        for (loop,signed_surfaces) in m.surface_loops
-            any(surface->abs(surface) in removed_tags[3],signed_surfaces) &&
-                delete!(surface_loops,loop)
-        end
-        for (surface,surface_loops_used) in surfaces
-            all(loop->haskey(loops,loop),surface_loops_used) || throw(ErrorException(
-                "remove_entities!: surviving Surface[$surface] lost a Curve Loop; " *
-                "rebuild the model"))
-        end
-        for (volume,shells) in volumes
-            all(shell->haskey(surface_loops,shell),shells) || throw(ErrorException(
-                "remove_entities!: surviving Volume[$volume] lost a Surface Loop; " *
-                "rebuild the model"))
-        end
-    end
+    removed_uids=Set{UInt64}(uid for (owner,record) in
+        _discrete_mesh_records_model(m) if owner in removed for uid in record.node_tags)
 
-    entity_names=copy(m.entity_names)
-    entity_visibility=copy(m.entity_visibility)
-    entity_colors=copy(m.entity_colors)
-    for entity in removed
-        delete!(entity_names,entity)
-        delete!(entity_visibility,entity)
-        delete!(entity_colors,entity)
-    end
-
-    physical=Dict{Tuple{Int,Int},Vector{Int}}()
-    physical_names=copy(m.physical_names)
+    _model_forget!(removed_tags[1],m.points,m.point_size,m.point_w)
+    setdiff!(m.occ_kernel.moved_points,removed_tags[1])
+    _model_forget!(removed_tags[2],m.curves,m.curve_control_points,m.curve_types,
+        m.curve_geometry,m.curve_params)
+    _model_forget!(removed_tags[3],m.surfaces,m.surface_types,m.surface_geometry)
+    _model_forget!(removed_tags[4],m.volumes,m.box_extents,m.cylinders,m.spheres,m.cones,
+        m.booleans)
+    _model_forget!(curve_loops,m.loops)
+    _model_forget!(surface_loops,m.surface_loops)
     # The destroyed entities' signed physical tags die with them; surviving
     # entities keep theirs (`.geo` resurrects membership only at a resync of
     # the raw records, which `m.raw_physicals` retains).
-    entity_physicals=Dict{Tuple{Int,Int},Vector{Int}}()
-    for (entity_key,pnums) in m.entity_physicals
-        entity_key in removed && continue
-        entity_physicals[entity_key]=copy(pnums)
-    end
-    if keep_stale_physical
-        # `.geo` Delete keeps the physical-group records verbatim: Gmsh's
-        # internals retain the stale member integers, so a member tag that is
-        # deleted and later re-created resurrects its membership. Query paths
-        # filter to live entities; emptied groups stay (with their names).
-        for (key,members) in m.physical
-            physical[key]=copy(members)
-        end
-    else
-        for (key,members) in m.physical
-            retained=Int[member for member in members
-                         if !((key[1],member) in removed)]
-            if isempty(retained)
-                delete!(physical_names,key)
-            else
-                physical[key]=retained
-            end
+    _model_forget!(removed,m.entity_names,m.entity_visibility,m.entity_colors,
+        m.entity_physicals,m.embeds,m.discrete)
+    # `.geo` Delete keeps the physical-group records verbatim: Gmsh's
+    # internals retain the stale member integers, so a member tag that is
+    # deleted and later re-created resurrects its membership. Query paths
+    # filter to live entities; emptied groups stay (with their names).
+    keep_stale_physical || for (key,members) in collect(m.physical)
+        isempty(members) || any(member->(key[1],member) in removed,members) || continue
+        retained=Int[member for member in members if !((key[1],member) in removed)]
+        if isempty(retained)
+            delete!(m.physical,key);delete!(m.physical_names,key)
+        else
+            m.physical[key]=retained
         end
     end
-
-    embeds=Dict{Tuple{Int,Int},Vector{NTuple{2,Int}}}()
-    for (target,sources) in m.embeds
-        target in removed && continue
-        retained=NTuple{2,Int}[source for source in sources
-                               if !(source in removed)]
-        isempty(retained) || (embeds[target]=retained)
+    for (target,sources) in collect(m.embeds)
+        isempty(sources) || any(in(removed),sources) || continue
+        retained=NTuple{2,Int}[source for source in sources if !(source in removed)]
+        isempty(retained) ? delete!(m.embeds,target) : (m.embeds[target]=retained)
     end
-
-    periodic=Dict{Tuple{Int,Int},ModelPeriodicConstraint}()
-    for (key,constraint) in m.periodic
-        slave=(constraint.dim,Int(constraint.slave_entity))
-        master=(constraint.dim,Int(constraint.master_entity))
-        (slave in removed || master in removed) && continue
-        periodic[key]=constraint
+    filter!(m.periodic) do (_,constraint)
+        !((constraint.dim,Int(constraint.slave_entity)) in removed ||
+          (constraint.dim,Int(constraint.master_entity)) in removed)
     end
-
-    box_extents=copy(m.box_extents)
-    cylinders=copy(m.cylinders)
-    spheres=copy(m.spheres)
-    cones=copy(m.cones)
-    booleans=copy(m.booleans)
-    for tag in removed_tags[4]
-        for encoding in (box_extents,cylinders,spheres,cones,booleans)
-            delete!(encoding,tag)
-        end
-    end
-
-    discrete=Dict{Tuple{Int,Int},DiscreteEntity}()
-    for (key,entity) in m.discrete
-        key in removed && continue
-        retained=DiscreteEntity(
+    for (key,entity) in collect(m.discrete)
+        any(b->(b[1],abs(b[2])) in removed,entity.boundary) || continue
+        m.discrete[key]=DiscreteEntity(
             NTuple{2,Int}[b for b in entity.boundary
                           if !((b[1],abs(b[2])) in removed)],
-            copy(entity.node_tags),copy(entity.node_coords),
-            copy(entity.node_params),copy(entity.element_types),
-            copy(entity.element_tags),
-            Vector{UInt64}[copy(nodes) for nodes in entity.element_nodes],
-            Dict{UInt64,Vector{Float64}}(k=>copy(v) for (k,v) in
-                                        entity.aux_params),
-            copy(entity.node_native_params),
+            entity.node_tags,entity.node_coords,entity.node_params,
+            entity.element_types,entity.element_tags,entity.element_nodes,
+            entity.aux_params,entity.node_native_params,
             entity.geometry_parametrized,entity.place)
-        discrete[key]=retained
     end
 
     meshing=m.meshing
-    removed_uids=Set{UInt64}(uid for (owner,record) in
-        _discrete_mesh_records_model(m) if owner in removed for uid in record.node_tags)
     meshing.periodic_uid_history=_model_periodic_uid_retire(
         meshing.periodic_uid_history,removed_uids,removed)
     meshing.mesh_authority=_model_mesh_without_entities(meshing.mesh_authority,removed)
-    for tag in removed_tags[2]
-        delete!(meshing.native_geo_kernel.retired_point_curves,tag)
-        delete!(meshing.transfinite_curves,tag)
-        delete!(meshing.degenerated,tag)
-    end
-    for tag in removed_tags[3]
-        delete!(meshing.transfinite_surfaces,tag)
-        delete!(meshing.orientation_stl,tag)
-        delete!(meshing.orientation_geo_reverse,tag)
-        delete!(meshing.applied_surface_reverse,tag)
-        delete!(meshing.layer_nodes,tag)
-    end
-    for tag in removed_tags[4]
-        delete!(meshing.transfinite_volumes,tag)
-        delete!(meshing.outward_orientation,tag)
-        delete!(meshing.quad_tri,tag)
-    end
-    for entity in removed
-        entity[1]==0 && delete!(meshing.native_curve_endpoints,entity[2])
-        delete!(meshing.chain_entities,entity)
-        for store in (meshing.recombine,meshing.smoothing,meshing.reverse,
-                      meshing.algorithm,meshing.size_at_params,
-                      meshing.size_from_boundary,meshing.attached,
-                      meshing.extrude,meshing.extrude_sources,
-                      meshing.extrude_specs,meshing.imported_entities,
-                      meshing.imported_ghost_elements)
-            delete!(store,entity)
-        end
-    end
+    _model_forget!(removed_tags[1],meshing.native_curve_endpoints)
+    _model_forget!(removed_tags[2],meshing.native_geo_kernel.retired_point_curves,
+        meshing.transfinite_curves,meshing.degenerated)
+    _model_forget!(removed_tags[3],meshing.transfinite_surfaces,meshing.orientation_stl,
+        meshing.orientation_geo_reverse,meshing.applied_surface_reverse,meshing.layer_nodes)
+    _model_forget!(removed_tags[4],meshing.transfinite_volumes,meshing.outward_orientation,
+        meshing.quad_tri)
+    _model_forget!(removed,meshing.chain_entities,meshing.recombine,meshing.smoothing,
+        meshing.reverse,meshing.algorithm,meshing.size_at_params,meshing.size_from_boundary,
+        meshing.attached,meshing.extrude,meshing.extrude_sources,meshing.extrude_specs,
+        meshing.imported_entities,meshing.imported_ghost_elements)
     filter!(compound->!any(member->(compound.first,member) in removed,
                            compound.second),meshing.compounds)
 
-    return (;points,point_size,point_w,curves,curve_control_points,curve_types,
-            curve_geometry,curve_params,loops,surfaces,surface_types,
-            surface_geometry,
-            surface_loops,volumes,
-            entity_names,entity_visibility,entity_colors,physical,physical_names,
-            entity_physicals,
-            box_extents,cylinders,spheres,cones,booleans,
-            periodic,embeds,discrete)
+    return nothing
 end
 
 """
@@ -379,40 +310,11 @@ function remove_entities!(m::GeoModel,dim_tags,recursive=false)
     requested=_model_removal_dim_tags(dim_tags,caller)
     removed=_model_removal_plan(m,requested,recursive,caller)
     isempty(removed) && return 0
-    state=_model_removal_state(m,removed)
-
+    _model_remove_records!(m,removed)
     setdiff!(m.occ_kernel.unbound,removed)
-    m.points=state.points
-    m.point_size=state.point_size
-    m.point_w=state.point_w
-    m.curves=state.curves
-    m.curve_control_points=state.curve_control_points
-    m.curve_types=state.curve_types
-    m.curve_geometry=state.curve_geometry
-    m.curve_params=state.curve_params
-    m.loops=state.loops
-    m.surfaces=state.surfaces
-    m.surface_types=state.surface_types
-    m.surface_geometry=state.surface_geometry
-    m.surface_loops=state.surface_loops
-    intersect!(m.derived_loops,keys(m.loops))
-    intersect!(m.occ_kernel.face_loops,keys(m.loops))
-    intersect!(m.derived_surface_loops,keys(m.surface_loops))
-    m.volumes=state.volumes
-    m.entity_names=state.entity_names
-    m.entity_visibility=state.entity_visibility
-    m.entity_colors=state.entity_colors
-    m.physical=state.physical
-    m.entity_physicals=state.entity_physicals
-    m.physical_names=state.physical_names
-    m.box_extents=state.box_extents
-    m.cylinders=state.cylinders
-    m.spheres=state.spheres
-    m.cones=state.cones
-    m.booleans=state.booleans
-    m.periodic=state.periodic
-    m.embeds=state.embeds
-    m.discrete=state.discrete
+    filter!(loop->haskey(m.loops,loop),m.derived_loops)
+    filter!(loop->haskey(m.loops,loop),m.occ_kernel.face_loops)
+    filter!(loop->haskey(m.surface_loops,loop),m.derived_surface_loops)
     return length(removed)
 end
 
@@ -599,36 +501,9 @@ function _geo_delete_entities!(m::GeoModel,dim_tags;recursive::Bool=false)
         attempt!(Int(dimension),Int(tag))
     end
     isempty(removed) && return removed
-    state=_model_removal_state(m,inset;keep_dangling_loops=true,
-                               keep_stale_physical=true)
-
+    _model_remove_records!(m,inset;keep_dangling_loops=true,
+                           keep_stale_physical=true)
     setdiff!(m.occ_kernel.unbound,removed)
-    m.points=state.points
-    m.point_size=state.point_size
-    m.point_w=state.point_w
-    m.curves=state.curves
-    m.curve_control_points=state.curve_control_points
-    m.curve_types=state.curve_types
-    m.curve_geometry=state.curve_geometry
-    m.curve_params=state.curve_params
-    m.surfaces=state.surfaces
-    m.surface_types=state.surface_types
-    m.surface_geometry=state.surface_geometry
-    m.volumes=state.volumes
-    m.entity_names=state.entity_names
-    m.entity_visibility=state.entity_visibility
-    m.entity_colors=state.entity_colors
-    m.physical=state.physical
-    m.entity_physicals=state.entity_physicals
-    m.physical_names=state.physical_names
-    m.box_extents=state.box_extents
-    m.cylinders=state.cylinders
-    m.spheres=state.spheres
-    m.cones=state.cones
-    m.booleans=state.booleans
-    m.periodic=state.periodic
-    m.embeds=state.embeds
-    m.discrete=state.discrete
     _native_geo_kernel_forget!(m,removed)
     # loops/surface_loops intentionally untouched — records survive dangling.
     # Counter decrement happens per removal, in order (`if(tag==max) max--`).

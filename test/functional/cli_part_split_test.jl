@@ -88,6 +88,83 @@ end
 cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
                     for j in 1:_block_ncells(block))
 
+@testset "CLI partition files use the final destination stem" begin
+    mktempdir() do directory
+        source=joinpath(directory,"two_tets.msh")
+        write(source,TWO_TETS)
+        out=joinpath(directory,"sample.msh2")
+        @test Tessella.CLI.main([source,"-part","2","-format","msh4",
+            "-o",out,"-savePartTopology"])==out
+        @test startswith(read(out,String),"\$MeshFormat\n4.1 ")
+        @test occursin("D() = {1, 2};",read(joinpath(directory,"sample_topology.pro"),String))
+        # A split requested through an option can also act on imported parts.
+        out=mv(out,joinpath(directory,"sample.msh"))
+        split=joinpath(directory,"parts.dat")
+        flags=["-save","-setnumber","Mesh.PartitionSplitMeshFiles","1",
+               "-o",split,"-format","msh4","-part_topo_pro"]
+        first=joinpath(directory,"parts_1.msh")
+        second=joinpath(directory,"parts_2.msh")
+        write(first,"prior")
+        @test_throws "require a .geo" Tessella.CLI.main([out,"-save","-string",
+            "Mesh.PartitionSplitMeshFiles=1;","-o",split,"-format","msh4","-log",first])
+        @test read(first,String)=="prior"
+        @test_throws "alias" Tessella.CLI.main([out,flags...,"-log",first])
+        @test read(first,String)=="prior"
+        for (option,log) in (("Mesh[0].PartitionSplitMeshFiles",first),
+                             ("Mesh[-1].PartitionTopologyFile",joinpath(directory,"parts_topology.pro")))
+            write(log,"prior")
+            @test_throws "alias" Tessella.CLI.main([out,"-save","-setnumber",option,"1",
+                "-o",split,"-format","msh4","-log",log])
+            @test read(log,String)=="prior"
+        end
+        rm(first)
+        hardlink(out,second)
+        saved=read(out)
+        @test_throws "alias" Tessella.CLI.main([out,flags...])
+        @test read(out)==saved
+        @test !ispath(first)
+        rm(second)
+        flags[3]="Mesh[0].PartitionSplitMeshFiles"
+        @test Tessella.CLI.main([out,flags...])==split
+        @test !ispath(split)
+        @test all(isfile,(first,second))
+        @test occursin("D() = {1, 2};",read(joinpath(directory,"parts_topology.pro"),String))
+    end
+end
+
+@testset "GEO partition options cannot clobber logs or statistics" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"square.geo")
+        first=joinpath(dir,"square_1.msh")
+        topology=joinpath(dir,"square_topology.pro")
+        for (option,path) in (("PartitionSplitMeshFiles",first),("PartitionTopologyFile",topology))
+            assignment="Mesh.$option=1;"
+            for injected in (true,false),flag in ("-log","-statreport","-append_statreport")
+                write(geo,SQUARE*(injected ? "" : assignment))
+                args=injected ? ["-string",assignment] : String[]
+                write(path,"prior")
+                @test_throws "alias" Tessella.CLI.main([geo,"-2","-part","3",args...,flag,path])
+                @test read(path,String)=="prior"
+                @test !isfile(joinpath(dir,"square.msh"))
+            end
+        end
+        # With no CLI part count, the script can still issue PartitionMesh.
+        # A hard link with an unrelated basename must also be protected.
+        write(geo,SQUARE*"Mesh 2; Mesh.PartitionSplitMeshFiles=1; PartitionMesh(3);")
+        alias=joinpath(dir,"report.txt")
+        hardlink(first,alias)
+        for action in ("-2","-save")
+            @test_throws "alias" Tessella.CLI.main([geo,action,"-statreport",alias])
+            @test read(first,String)=="prior"
+        end
+        # An explicit count limits which names a GEO option can select.
+        write(geo,SQUARE*"Mesh.PartitionSplitMeshFiles=0; Printf(\"safe\");")
+        outside=joinpath(dir,"square_4.msh")
+        @test Tessella.CLI.main([geo,"-2","-part","3","-log",outside])==joinpath(dir,"square.msh")
+        @test occursin("safe",read(outside,String))
+    end
+end
+
 @testset "CLI -part_split/-oneFilePerPart/-part_split_files" begin
     mktempdir() do directory
         two_tets=joinpath(directory,"two_tets.msh");write(two_tets,TWO_TETS)

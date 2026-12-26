@@ -802,8 +802,8 @@ function _occ_pcurve_d0(pc,t::Float64)
     return _occ_ellips2d_eval(o,x,a,b,t)
 end
 
-# `Geom2d_BSplineCurve` on a trimmed surface — a clamped non-rational
-# B-spline sampled from the edge's surface projection. `cps` are uv poles.
+# `Geom2d_BSplineCurve` on a trimmed surface. Imported non-rational
+# B-splines can have unclamped end knots. `cps` are uv poles.
 function _occ_spl2d_eval(knots,p,cps,t)
     0<=p<=7 && return _occ_spl2d_local(knots,Int(p),cps,t,0)
     return _occ_spl2d_eval_dense(knots,p,cps,t)
@@ -812,7 +812,7 @@ end
 function _occ_spl2d_eval_dense(knots,p,cps,t)
     n=length(cps)
     u=clamp(t,knots[1],knots[end])
-    s=clamp(searchsortedlast(knots,u),p+1,length(knots)-p-1)
+    s=NURBS._span(p,knots,u)+1
     row=_loft_basis_row(knots,p,s,u,n)
     U=V=0.0
     @inbounds for i in 1:n
@@ -849,9 +849,8 @@ end
 function _occ_spl2d_local(knots,p::Int,cps,t,order::Int)
     q=p-order
     n=length(cps)-order
-    count=length(knots)-2order
     u=clamp(t,knots[1+order],knots[end-order])
-    s=clamp(searchsortedlast(@view(knots[1+order:end-order]),u),q+1,count-q-1)
+    s=NURBS._span(q,@view(knots[1+order:end-order]),u)+1
     left=ntuple(_->0.0,8);right=left
     N=Base.setindex(left,1.0,1)
     @inbounds for j in 1:q

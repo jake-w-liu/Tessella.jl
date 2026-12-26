@@ -466,6 +466,67 @@ function _model_occ_section_d2(face,pc,parameter::Float64)
     return result
 end
 
+# A spline along `d2(t)`, which gives a curve's point and two derivatives, over the
+# curve's own parameter: quintic Hermite pieces that join C2, halved until their
+# middles and quarters are within `tol` of the curve.
+function _occ_hermite_spline(d2,t0::Float64,t1::Float64,tol::Float64)
+    isfinite(t1-t0) && t1>t0 || throw(ArgumentError(
+        "OCC Curve: the section needs a finite, positive parameter interval"))
+    knots=Float64[t0,t1];ends=[d2(t0),d2(t1)]
+    shift(p,a,u,b,v)=p.+a.*u.+b.*v
+    function poles(k)
+        h=knots[k+1]-knots[k];(p,u,v),(q,x,y)=ends[k],ends[k+1]
+        return (p,shift(p,h/5,u,0.0,v),shift(p,2h/5,u,h*h/20,v),
+            shift(q,-2h/5,x,h*h/20,y),shift(q,-h/5,x,0.0,y),q)
+    end
+    function off(k,fraction)
+        h=knots[k+1]-knots[k]
+        t=knots[k]+fraction*h
+        # Use the parameter that was actually sampled. Near an endpoint
+        # the requested fraction can round to the endpoint itself.
+        s=(t-knots[k])/h
+        target=d2(t)[1]
+        b=(1.0,5.0,10.0,10.0,5.0,1.0);p=poles(k)
+        # A translation can put the requested tolerance below one ulp of
+        # a coordinate. Sum the residual locally, allowing for the rounding
+        # of that coordinate's poles and sample.
+        residual=ntuple(3) do i
+            delta=sum(b[j]*s^(j-1)*(1-s)^(6-j)*(p[j][i]-target[i]) for j in 1:6)
+            max(0.,abs(delta)-4eps(maximum(q->abs(q[i]),p)))
+        end
+        return hypot(residual...)
+    end
+    k=1
+    while k<length(knots)
+        width=knots[k+1]-knots[k]
+        mid=knots[k]+width/2
+        if knots[k]<mid<knots[k+1] && width>1e-6*(t1-t0) && any(s->off(k,s)>tol,(0.25,0.5,0.75))
+            insert!(knots,k+1,mid);insert!(ends,k+1,d2(mid))
+        else
+            k+=1
+        end
+    end
+    # the poles over knots of multiplicity three, as blossoms of the pieces
+    n=length(knots)-1;first=poles(1);controls=NTuple{3,Float64}[first[1:3]...]
+    for j in 1:n-1
+        next=poles(j+1);s=(knots[j]-knots[j+1])/(knots[j+2]-knots[j+1])
+        push!(controls,poles(j)[4],next[2].+s.*(next[3].-next[2]),next[3])
+    end
+    append!(controls,poles(n)[4:6])
+    return NURBS.NURBSCurve(5,[fill(t0,6);repeat(knots[2:n];inner=3);fill(t1,6)],controls,
+        ones(length(controls)))
+end
+
+# An edge's record with a spline for the intersection of two surfaces, which is known
+# as a trace on one of them.
+function _model_occ_splined(g)
+    g.occ===:copied_curve && get(g,:curve,nothing) isa _ModelOCCSectionCurve || return g
+    size=maximum(maximum(p[k] for p in g.curve.curve.controls)-
+        minimum(p[k] for p in g.curve.curve.controls) for k in 1:3)
+    return merge(g,(curve=_ModelOCCNURBSCurve(:bspline,_occ_hermite_spline(
+        t->_model_occ_curve_d2(g.curve,t),Float64(g.t0),Float64(g.t1),1e-9*size)),))
+end
+
 _model_occ_curve_bounds(geometry::_ModelOCCSectionCurve) =
     (geometry.curve.knots[geometry.curve.degree+1],
      geometry.curve.knots[end-geometry.curve.degree])

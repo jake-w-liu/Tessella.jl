@@ -6,6 +6,21 @@ import Tessella.Model as M
 import Tessella.NURBS as N
 const A = Tessella.API
 
+@testset "Projection and seam detection agree at a repeated active endpoint" begin
+    # The fourth row belongs to the cyclic extension after the active end.
+    knots = [0, 0, 0, 1, 1, 2, 2]
+    controls = [(i == 3 ? 1.0 : Float64(i), Float64(j), 0.0) for i in 1:4, j in 1:2]
+    surface = N.NURBSSurface(2, 1, knots, [0, 0, 1, 1], controls)
+    patch = M._ModelNURBSSurface(:bspline, surface)
+    cache = M._ModelNURBSProjectionEvaluator(patch)
+    point = N.nurbs_eval(surface, 1.0, 0.25)
+    @test point == (1.0, 1.25, 0.0)
+    @test M._model_nurbs_cache_evaluate(cache, 1.0, 0.25, 0) == point
+    @test M._model_nurbs_cache_evaluate(cache, 1.0, 0.25, 1) ==
+        (point, (-2.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+    @test M._model_nurbs_certified_seam_period((; patch), 1) == 1.0
+end
+
 # Projection onto a tensor patch follows OpenCASCADE's Extrema_GenExtPS and
 # evaluates the patch through a polynomial cache as BSplSLib does. Three things
 # keep their results while costing less: the evaluator works in fixed space,

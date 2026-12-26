@@ -96,21 +96,6 @@ function _model_high_order_ubs_point(cps::Vector{NTuple{3,Float64}},closed::Bool
     return _model_high_order_ubs_cubic(v,t,mat)
 end
 
-function _model_high_order_nurbs_findspan(u::Float64,deg::Int,n::Int,knots::Vector{Float64})
-    u>=knots[n+1] && return n-1
-    u<=knots[deg+1] && return deg
-    low=deg;high=n+1;mid=(low+high)÷2
-    while u<knots[mid+1] || u>=knots[mid+2]
-        if u<knots[mid+1]
-            high=mid
-        else
-            low=mid
-        end
-        mid=(low+high)÷2
-    end
-    return mid
-end
-
 function _model_high_order_nurbs_basisfuns(u::Float64,span0::Int,deg::Int,
                           knots::Vector{Float64})
     left=Vector{Float64}(undef,deg+1)
@@ -133,7 +118,7 @@ end
 
 function _model_high_order_nurbs_point(g,u::Float64)
     cps=g.cps;knots=g.knots;deg=g.deg
-    span0=_model_high_order_nurbs_findspan(u,deg,length(cps),knots)
+    span0=NURBS._span(deg,knots,u)
     N=_model_high_order_nurbs_basisfuns(u,span0,deg,knots)
     x=y=z=0.0
     for i in deg:-1:0

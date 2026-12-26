@@ -39,22 +39,11 @@ function _ModelNURBSSurface(family,surface::NURBS.NURBSSurface)
     return _ModelNURBSSurface(family,surface,(net,du,dv,duu,dvv,duv))
 end
 
-@inline function _model_nurbs_span(knots,degree,count,u)
-    span=clamp(searchsortedlast(knots,u)-1,degree,count-1)
-    # A periodic spline's active upper endpoint can precede repeated knots
-    # in its cyclic extension. Evaluate its last nonzero span, including a
-    # writer-rounded edge endpoint just beyond the active knot domain.
-    while span>degree && knots[span+1]==knots[span+2]
-        span-=1
-    end
-    return span
-end
-
 # De Boor's algorithm on homogeneous points. The caller supplies the active
 # span so all rows of a tensor patch share one knot search per direction.
 function _model_nurbs_deboor_h!(buffer::Vector{NTuple{4,Float64}},points,degree::Int,
                                 knots::AbstractVector{Float64},u::Float64,
-                                span::Int=_model_nurbs_span(knots,degree,length(points),u))
+                                span::Int=NURBS._span(degree,knots,u))
     @inbounds for j in 0:degree
         buffer[j+1]=points[span-degree+j+1]
     end
@@ -94,8 +83,8 @@ function _model_nurbs_homogeneous(patch::_ModelNURBSSurface,slot::Int,u::Float64
     U=@view surface.knots_u[1+ou:end-ou]
     V=@view surface.knots_v[1+ov:end-ov]
     pu,pv=surface.degree_u-ou,surface.degree_v-ov
-    su=_model_nurbs_span(U,pu,size(net,1),u)
-    sv=_model_nurbs_span(V,pv,size(net,2),v)
+    su=NURBS._span(pu,U,u)
+    sv=NURBS._span(pv,V,v)
     for i in 1:pu+1
         columns[i]=_model_nurbs_deboor_h!(buffer,@view(net[su-pu+i,:]),pv,V,v,sv)
     end

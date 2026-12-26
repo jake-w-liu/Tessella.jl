@@ -58,9 +58,13 @@ be saved as [STEP, BREP or XAO](model_export.md) without generating a mesh.
 ```sh
 tessella part.geo -0 -o part.step
 tessella part.geo -0 -format stp
+tessella part.geo -0 -format brep
+tessella part.geo -0 -format xao
 ```
 
-The second command writes `part.stp`. Inside a GEO file, `Save "part.step";`
+The last three commands write `part.stp`, `part.brep` and `part.xao`.
+BREP and XAO require OpenCASCADE geometry.
+Inside a GEO file, `Save "part.step";`
 writes the current geometry relative to the script. STEP coordinates are in
 millimetres. Only XAO files have physical groups.
 
@@ -74,6 +78,11 @@ CLI executes the script and returns its input path. To choose an output
 format, request generation or another action that writes a file. For
 example, `tessella file.msh -save -format msh2 -o copy.msh` converts an
 existing mesh without regenerating it.
+
+An explicit `-format` overrides the output suffix. For example,
+`tessella file.msh -part 2 -savePartTopology -format msh4 -o result.dat`
+writes an MSH 4.1 mesh to `result.dat` and the partition groups to
+`result_topology.pro`.
 
 | Flag | Meaning | Accepted values |
 | --- | --- | --- |
@@ -310,7 +319,14 @@ the reason before
 
 Use different paths for input files, output, `-log` and `-statreport`.
 The CLI checks aliases before opening a log or writing statistics.
-Partition files produced by `-part_split` must also leave inputs intact.
+This includes both CELUM files (`_f` and `_s`), the numbered mesh files
+requested by `-part_split` and the `_topology.pro` file requested by
+`-savePartTopology`. Unrolled geometry reserves `<output>.xao` for
+OpenCASCADE shapes. For MSH output from a GEO script, keep log and statistics
+paths clear of `<stem>_topology.pro` and `<stem>_<part>.msh` even when
+partition flags are absent. The script can enable these files after logging
+starts. A `-part` count greater than one limits the reserved part numbers
+to that count. The CLI checks the actual partition paths again before export.
 A repeated `-o` selects the last destination. A GEO script can still
 write files itself through commands such as `Save`.
 

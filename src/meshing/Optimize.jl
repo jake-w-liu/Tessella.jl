@@ -154,8 +154,10 @@ function smooth_laplacian(m::Mesh; iters::Integer=5, relax::Real=1.0)
     (isfinite(r) && 0 <= r <= 1) ||
         throw(ArgumentError("smooth_laplacian: relax must be finite and in [0, 1] (got $relax)"))
     _require_valid_tetmesh(m, "smooth_laplacian")
-    nn = nnodes(m); nt = ntets(m)
-    coords = copy(m.coords)
+    result = _copy_mesh(m)
+    (niters==0 || ntets(m)==0 || iszero(r)) && return result
+    nn = nnodes(m)
+    coords = result.coords
     isboundary = _boundary_nodes(m)
     neigh = _node_neighbours(m)
     inc = _node_tets(m)
@@ -188,8 +190,7 @@ function smooth_laplacian(m::Mesh; iters::Integer=5, relax::Real=1.0)
             ok || (coords[1,v]=ox; coords[2,v]=oy; coords[3,v]=oz)
         end
     end
-    return Mesh(coords; segs=m.segs, tris=m.tris, tets=m.tets,
-                seg_tag=m.seg_tag, tri_tag=m.tri_tag, tet_tag=m.tet_tag)
+    return result
 end
 
 """
@@ -209,8 +210,10 @@ it simply uses a different node target. Returns a new smoothed `Mesh`.
 function smooth_odt(m::Mesh; iters::Integer=5)
     niters = _opt_count(iters,"smooth_odt","iters")
     _require_valid_tetmesh(m, "smooth_odt")
+    result = _copy_mesh(m)
+    (niters==0 || ntets(m)==0) && return result
     nn = nnodes(m)
-    coords = copy(m.coords)
+    coords = result.coords
     isboundary = _boundary_nodes(m)
     inc = _node_tets(m)
     @inbounds for _ in 1:niters
@@ -262,8 +265,7 @@ function smooth_odt(m::Mesh; iters::Integer=5)
             ok || (coords[1,v]=ox; coords[2,v]=oy; coords[3,v]=oz)
         end
     end
-    return Mesh(coords; segs=m.segs, tris=m.tris, tets=m.tets,
-                seg_tag=m.seg_tag, tri_tag=m.tri_tag, tet_tag=m.tet_tag)
+    return result
 end
 
 """
@@ -295,7 +297,9 @@ function smooth_optimize(m::Mesh; iters::Integer=8, sliver_deg::Real=10.0,
     movable===nothing || length(movable)==nn || throw(ArgumentError(
         "smooth_optimize: movable mask length $(length(movable)) != " *
         "node count $nn"))
-    coords = copy(m.coords)
+    result = _copy_mesh(m)
+    (niters==0 || ntets(m)==0) && return result
+    coords = result.coords
     isboundary = _boundary_nodes(m)
     inc = _node_tets(m)
     thr = deg2rad(threshold)
@@ -326,8 +330,7 @@ function smooth_optimize(m::Mesh; iters::Integer=8, sliver_deg::Real=10.0,
             end
         end
     end
-    return Mesh(coords; segs=m.segs, tris=m.tris, tets=m.tets,
-                seg_tag=m.seg_tag, tri_tag=m.tri_tag, tet_tag=m.tet_tag)
+    return result
 end
 
 # Every quality/smoothing contract assumes a finite, positively oriented
@@ -552,7 +555,7 @@ function _boundary_nodes(m::Mesh)
     @inbounds for j in 1:size(m.tris,2), i in 1:3; isb[m.tris[i,j]]=true; end
     @inbounds for j in 1:size(m.segs,2), i in 1:2; isb[m.segs[i,j]]=true; end
     tags=m.tet_tag
-    if length(tags)==ntets(m) && any(!=(first(tags)),tags)
+    if !isempty(tags) && length(tags)==ntets(m) && any(!=(first(tags)),tags)
         owner=Dict{NTuple{3,Int32},Int32}()
         @inbounds for t in 1:ntets(m)
             v=(m.tets[1,t],m.tets[2,t],m.tets[3,t],m.tets[4,t])

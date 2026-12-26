@@ -218,8 +218,7 @@ end
 @inline function _model_nurbs_cache_spans(surface,u::Float64,v::Float64)
     pu,pv=surface.degree_u,surface.degree_v
     U,V=surface.knots_u,surface.knots_v
-    return (clamp(searchsortedlast(U,u),pu+1,length(U)-pu-1),
-            clamp(searchsortedlast(V,v),pv+1,length(V)-pv-1))
+    return (NURBS._span(pu,U,u)+1,NURBS._span(pv,V,v)+1)
 end
 
 # The Taylor polynomial of span `spans` (BSplSLib::BuildCache).

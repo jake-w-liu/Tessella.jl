@@ -15,6 +15,37 @@ const _FIX=joinpath(@__DIR__,"..","fixtures")
 _errtext(f)=(try;f();catch err;return sprint(showerror,err);end;"")
 _ueq(a,b,rt=1e-12)=all(abs.(collect(a).-collect(b)).<=rt*max(1.0,maximum(abs,collect(b))))
 
+@testset "A swept section fits its original parameter interval" begin
+    helix(t)=((cos(t),sin(t),t),(-sin(t),cos(t),1.),(-cos(t),-sin(t),0.))
+    fit=M._occ_hermite_spline(helix,0.,6.,1.e-9)
+    @test maximum(maximum(abs.(nurbs_eval(fit,t).-helix(t)[1]))
+                  for t in range(0.,6.;length=201)) <= 1.e-9
+
+    # Subdivision must make progress even when the interval is only
+    # one floating-point step wide. Bound the calls if this regresses.
+    calls=Ref(0)
+    function short_line(t)
+        calls[]+=1
+        calls[]<=10 || error("subdividing an interval without a midpoint")
+        return ((t-1.,0.,0.),(1.,0.,0.),(0.,0.,0.))
+    end
+    hi=nextfloat(1.)
+    segment=M._occ_hermite_spline(short_line,1.,hi,1.e-25)
+    @test nurbs_eval(segment,1.)==(0.,0.,0.)
+    @test nurbs_eval(segment,hi)==(hi-1.,0.,0.)
+
+    # Translating x far from zero must not force endless refinement of
+    # the other coordinates, whose precision remains unchanged.
+    calls[]=0
+    function distant(t)
+        calls[]+=1
+        calls[]<=100 || error("refining below coordinate precision")
+        return ((1.e9+0.123t,sin(t),0.),(0.123,cos(t),0.),(0.,-sin(t),0.))
+    end
+    translated=M._occ_hermite_spline(distant,0.,1.,1.e-9)
+    @test maximum(abs(nurbs_eval(translated,t)[2]-sin(t)) for t in 0:.01:1)<=1.e-9
+end
+
 @testset "Boolean edge extraction — ellipse and copied curves" begin
     A.initialize()
     try

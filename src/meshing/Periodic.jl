@@ -98,10 +98,10 @@ end
 function _periodic_output(mesh::Mesh,slaves::Vector{Int},
                           expected_coordinates::Vector{NTuple{3,Float64}},
                           caller::AbstractString)
-    coords=_periodic_snapped_coords(mesh,slaves,expected_coordinates)
-    out=Mesh(coords; segs=copy(mesh.segs), tris=copy(mesh.tris), tets=copy(mesh.tets),
-             seg_tag=copy(mesh.seg_tag), tri_tag=copy(mesh.tri_tag),
-             tet_tag=copy(mesh.tet_tag))
+    # Mesh already owns a copy of every input buffer.
+    out=Mesh(mesh.coords; segs=mesh.segs, tris=mesh.tris, tets=mesh.tets,
+             seg_tag=mesh.seg_tag, tri_tag=mesh.tri_tag, tet_tag=mesh.tet_tag)
+    _periodic_snap!(out.coords,slaves,expected_coordinates)
     diagnostic=validate(out)
     diagnostic.ok || throw(ErrorException(
         "$caller: invalid mesh — "*join(diagnostic.messages,"; ")))
@@ -113,7 +113,7 @@ end
 function _periodic_output(mesh::MixedMesh,slaves::Vector{Int},
                           expected_coordinates::Vector{NTuple{3,Float64}},
                           caller::AbstractString)
-    coords=_periodic_snapped_coords(mesh,slaves,expected_coordinates)
+    coords=_periodic_snap!(copy(mesh.coords),slaves,expected_coordinates)
     out=MixedMesh(coords,mesh.blocks;
                   physical_names=mesh.physical_names,
                   entity_data=mesh.entity_data,
@@ -128,10 +128,8 @@ function _periodic_output(mesh::MixedMesh,slaves::Vector{Int},
     return out
 end
 
-function _periodic_snapped_coords(mesh::Union{Mesh,MixedMesh},
-                                  slaves::Vector{Int},
-                                  expected_coordinates::Vector{NTuple{3,Float64}})
-    coords=copy(mesh.coords)
+function _periodic_snap!(coords::Matrix{Float64},slaves::Vector{Int},
+                         expected_coordinates::Vector{NTuple{3,Float64}})
     for i in eachindex(slaves)
         ib=slaves[i];expected=expected_coordinates[i]
         coords[1,ib]=expected[1];coords[2,ib]=expected[2];coords[3,ib]=expected[3]

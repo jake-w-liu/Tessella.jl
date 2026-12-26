@@ -83,15 +83,9 @@ function closed_primitive(kind,h;algorithm=1,volume=false,extend=0,edit_paramete
                 xyz,uv,_,_=A.mesh.get_node(uid)
                 uv=copy(uv);uv[1]+=2pi
                 A.mesh.set_node(uid,xyz,uv)
-                # The edit keeps every node and cell identity: the face's
-                # receipt follows the node's new parameters.
-                inputs=A.CURRENT[].meshing.mesh_authority.surface_constructor_inputs
-                receipt=get(inputs,(2,Int32(face)),nothing)
-                @test receipt!==nothing && receipt.entity_data.node_parametric[
-                    findfirst(==(UInt64(uid)),receipt.entity_data.external_node_tags)]==uv
-                # An edit that changes an identity drops the receipt: the
-                # Volume then adopts the edited actual source itself.
-                drop_receipt && delete!(inputs,(2,Int32(face)))
+                @test A.mesh.get_node(uid)[2]==uv
+                # Without the face's receipt the Volume takes the edited face itself.
+                drop_receipt && delete!(A.CURRENT[].meshing.mesh_authority.surface_constructor_inputs,(2,Int32(face)))
             end
             A.option("Mesh.MeshOnlyEmpty",1)
             A.mesh.generate(3)

@@ -12,12 +12,12 @@
 # transformed compound.
 function _model_occ_closure(kernel:: _ModelNativeOCCKernel, roots)
     order=UInt64[]; seen=Set{UInt64}()
-    stack=UInt64[reverse(collect(roots))...;]
+    stack=reverse!(collect(UInt64,roots))
     while !isempty(stack)
         id=pop!(stack)
         id in seen && continue
         push!(seen,id); push!(order,id)
-        append!(stack,Iterators.reverse(collect(_model_occ_parts(kernel.shapes[id]))))
+        append!(stack,Iterators.reverse(_model_occ_parts(kernel.shapes[id])))
     end
     return order
 end
@@ -470,6 +470,8 @@ function _model_occ_rebind_owned_vertex!(m::GeoModel,kernel,id,from,to,caller)
         kernel.mirrored_points[to]=point
     end
     if haskey(m.points,from)
+        moved=kernel.moved_points
+        from in moved && push!(delete!(moved,from),to)
         m.points[to]=m.points[from]
         haskey(m.point_size,from) && (m.point_size[to]=m.point_size[from])
         m.next_tag[1]=max(m.next_tag[1],to)
@@ -655,7 +657,7 @@ function _model_occ_tagged_closure(kernel,root::UInt64)
         id=pop!(stack)
         id in seen && continue
         push!(seen,id);push!(order,id)
-        append!(stack,Iterators.reverse(collect(_model_occ_tagged_parts(kernel.shapes,kernel.shapes[id]))))
+        append!(stack,Iterators.reverse(_model_occ_tagged_parts(kernel.shapes,kernel.shapes[id])))
     end
     return order
 end

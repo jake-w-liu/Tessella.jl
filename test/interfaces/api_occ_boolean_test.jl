@@ -53,6 +53,23 @@ const SOLIDS = (("overlap", :fuse, (UNIT, CORNER), 1, (;), [1], [[1], []], [1.87
     @test all(isempty(A.model.get_boundary(A.model.get_boundary([v], false, true), true, true)) for v in result[1])
 end
 
+@testset "a small solid can add or lose volume below the large solid's tolerance" begin
+    for (op,x,expected) in ((:fuse,2.,[1.e-9,1.]),
+                            (:fuse,0.9995,[1.0 + 5.e-10]),
+                            (:intersect,2.,Float64[]),
+                            (:intersect,0.9995,[5.e-10]))
+        fresh()
+        large=occ.add_box(UNIT...)
+        small=occ.add_box(x,0.3,0.4,0.001,0.001,0.001)
+        out,_=getproperty(occ,op)([(3,large)],[(3,small)])
+        occ.synchronize()
+        actual=sort([mass(e...) for e in out])
+        @test length(actual)==length(expected)
+        @test all(isapprox(a,b;rtol=1e-12) for (a,b) in zip(actual,expected))
+        @test all(isempty(A.model.get_boundary(A.model.get_boundary([v],false,true),true,true)) for v in out)
+    end
+end
+
 @testset "a result is an ordinary shape" begin
     fresh()
     occ.fuse([(3, occ.add_box(UNIT...))], [(3, occ.add_box(CORNER...))])

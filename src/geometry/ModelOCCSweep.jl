@@ -210,6 +210,7 @@ function _model_occ_sweep_generatrix(g,caller)
     end
     g.occ===:copied_curve && hasproperty(g,:curve) || throw(ArgumentError(
         "$caller: unsupported edge curve kind $(g.occ)"))
+    g=_model_occ_splined(g)
     angle=g.curve isa _ModelOCCNURBSCurve ? nothing : g.curve.reparam
     # The part of the curve under the edge: the knots of a closed spline run
     # past both ends. The map keeps its own knots.

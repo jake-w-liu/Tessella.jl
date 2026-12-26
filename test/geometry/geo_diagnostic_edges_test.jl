@@ -101,6 +101,22 @@ end
     @test haskey(ex.model.points,98)
 end
 
+# OpenCASCADE makes a wire of a `Curve Loop` at once: it must close, and Points at the
+# same place close it.
+@testset "Curve Loop under OpenCASCADE" begin
+    lines="SetFactory(\"OpenCASCADE\");Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,1,0};Point(4)={0,1,0};Point(5)={0,0,0};" *
+        "Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,5};"
+    for (curves,message) in (("1,7","Unknown OpenCASCADE curve with tag 7"),("1,2","Curve loop is not closed"),
+                             ("1,3","Could not create wire"),("","Could not create wire"))
+        ex=_execute_geo_source(lines*"Curve Loop(1)={$curves};Point(9)={9,9,9};")
+        @test ex.errors==[message,"Could not add curve loop"]
+        @test isempty(ex.model.loops) && haskey(ex.model.points,9)
+    end
+    ex=_execute_geo_source(lines*"Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};b()=Boundary{Surface{1};};")
+    @test isempty(ex.errors)
+    @test ex.lists["b"]==[1,2,3,5]
+end
+
 @testset "Physical GeoEntity{dim} declarations" begin
     # Upstream's `GeoEntity` nonterminal admits the `tGeoEntity '{' FExpr '}'`
     # dim form beside the kind words, so `Physical GeoEntity{d}(t) = {..}`

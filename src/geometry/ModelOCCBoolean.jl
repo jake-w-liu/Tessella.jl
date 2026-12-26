@@ -1359,13 +1359,16 @@ end
 
 # Volume of a kernel solid, NaN for one the kernel does not hold (id 0).
 _model_occ_boolean_measure(kernel,id)=id==0 ? NaN :
-    first(_model_occ_solid_measure(kernel,id;want_centroid=false))
+    first(_model_occ_solid_measure(kernel,id;want_centroid=false,about=(0.0,0.0,0.0)))
 
 # Make the staged shapes of `pub` visible to shape measures; the caller
 # removes the returned ids again. Nothing is bound, so the model is
 # unchanged.
 function _model_occ_boolean_show_staged!(kernel,pub)
-    added=UInt64[]
+    # Each planned tag tests membership below. A vector made that pass
+    # quadratic in the number of points, edges and faces of a fragment.
+    added=Set{UInt64}()
+    sizehint!(added,length(pub.staged))
     for (sid,sh) in pub.staged
         haskey(kernel.shapes,sid) && continue
         kernel.shapes[sid]=sh
@@ -1428,16 +1431,21 @@ function _model_occ_boolean_sanity(kernel,op,omass,objects,tools,out_ids,img_ids
         end
         good && M<=sum(omass)+tol && M>=maximum(omass)-tol
     end
-    # a fuse as large as one operand needs every other operand inside it, and an
-    # intersection as large as a group's only operand needs the other group
-    # around it: the one's box must hold the other's
+    # Only a result indistinguishable from one operand can imply containment.
+    # The integration tolerance above is much too large for that inference:
+    # a small second body or a thin cut may change the volume by less than
+    # one part per million. Compare at the scale of the two volumes involved.
     btol=1e-7*cbrt(scale)
     inbox(a,b)=all(a[k]>=b[k]-btol && a[k+3]<=b[k+3]+btol for k in 1:3)
-    if ok && length(obounds)==length(omass) &&
+    if ok && length(rmass)==1 && length(obounds)==length(omass) &&
             (op===:union || op===:intersection)
         for i in eachindex(omass)
-            abs(M-omass[i])<=tol || continue
+            same=64eps(max(abs(M),abs(omass[i])))
+            abs(M-omass[i])<=same || continue
             if op===:union
+                # A body below the precision of the sum cannot be tested
+                # for containment from the sum alone.
+                any(v->abs(v)<=same,omass) && continue
                 ok&=all(b->inbox(b,obounds[i]),obounds)
             else
                 own,other=i in objects ? (objects,tools) : (tools,objects)

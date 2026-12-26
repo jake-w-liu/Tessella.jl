@@ -16,6 +16,9 @@ const _Point=NTuple{3,Float64}
 const _Face=Vector{Vector{Int}}
 const _caller="CAD export"
 
+# GEO supplies this method for shapes that a script has yet to bind.
+function _bound_script_model end
+
 # Keep the original corner identities. Distinct occurrences of a point
 # in neighbouring faces must reference the same CARTESIAN_POINT.
 function _face(m,tag)
@@ -397,6 +400,9 @@ function write_shapes(path,m::Model.GeoModel,extension;name=m.name,header=Return
                       version=1,only_visible::Bool=false)
     m.occ_kernel.changed && throw(ArgumentError(
         "$_caller: call model.occ.synchronize() before exporting changed OCC geometry"))
+    if extension in (".brep",".xao") && !isempty(m.occ_kernel.unbound)
+        m=Base.invokelatest(_bound_script_model,m)
+    end
     visible=only_visible ? ((dim,tag)->Model.model_entity_visibility(m,dim,tag)!=0) : Returns(true)
     target,parent=_foreign_target(path,_caller)
     FilePublish.writer_mktemp(parent) do temporary,io
@@ -419,6 +425,7 @@ end
 Whether a model has OpenCASCADE entities only, so that an XAO file holds it.
 """
 only_shapes(m::Model.GeoModel)=!isempty(m.points) && isempty(m.discrete) &&
-    all(tag->haskey(m.occ_kernel.bindings,(0,tag)),keys(m.points))
+    all(tag->haskey(m.occ_kernel.bindings,(0,tag)) || (0,tag) in m.occ_kernel.unbound,
+        keys(m.points))
 
 end

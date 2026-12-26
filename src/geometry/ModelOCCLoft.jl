@@ -194,7 +194,12 @@ function _loft_edge_nc(geometry,rev,caller)
         throw(ArgumentError(
             "$caller: unsupported edge curve kind $(geometry.occ)"))
     end
-    s0,s1=nc.knots[1],nc.knots[end]
+    # Match opposite sides over their active edge domains. An unclamped
+    # extension would otherwise move a corner of the opposite boundary.
+    s0,s1=nc.knots[nc.degree+1],nc.knots[end-nc.degree]
+    if s0!=first(nc.knots) || s1!=last(nc.knots)
+        nc=_loft_nc_segment(nc,s0,s1)
+    end
     inv=1.0/(s1-s0)
     if rev
         nc=_loft_nc_reverse(nc)
@@ -977,7 +982,7 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
     end
     # A pole has no angle of its own: the trace has that of its next points.
     for (i,next,away) in ((1,2,1.0),(ns,ns-1,-1.0))
-        _occ_pole_side(face_g,_pipe_edge_point(m,g,etag,ts[i]))==0 && continue
+        _occ_pole_side(face_g,_model_occ_edge_point(m,g,etag,ts[i],caller))==0 && continue
         angle=_occ_pole_angle(face_g,g,ts[i],away)
         uvs[i]=(angle+_OCC_TWO_PI*round((uvs[next][1]-angle)/_OCC_TWO_PI),uvs[i][2])
     end

@@ -2257,20 +2257,7 @@ function _geo_boolean_apply!(m::GeoModel,op::Symbol,objects,tools;
             preserve=!iszero(something(_geo_option_number(context,"Geometry",0,
                 "OCCBooleanPreserveNumbering"),1))))
         Base.inferencebarrier(_geo_occ_finish!)(m,context)
-        # OCC recomputes its maxima after deleting the operands. Lazy .geo
-        # primitives allocate their boundary directly from m.next_tag, so
-        # they must see the same counters as the next kernel operation.
-        if objects.delete || tools.delete
-            for (i,store) in enumerate((m.points,m.curves,m.surfaces,m.volumes))
-                m.next_tag[i]=max(kernel.maxima[i+2],maximum(keys(store);init=0))
-            end
-            if allocator_state!==nothing
-                allocator_state.occ_point_floor=min(allocator_state.occ_point_floor,m.next_tag[1])
-                allocator_state.occ_curve_floor=min(allocator_state.occ_curve_floor,m.next_tag[2])
-                allocator_state.occ_surface_floor=min(allocator_state.occ_surface_floor,m.next_tag[3])
-                allocator_state.occ_volume_floor=min(allocator_state.occ_volume_floor,m.next_tag[4])
-            end
-        end
+        (objects.delete || tools.delete) && _geo_occ_lower_numbers!(m,allocator_state)
         out
     catch err
         err isa InterruptException && rethrow()
@@ -3570,6 +3557,52 @@ function _geo_occ_orient_loop(m::GeoModel,ids::Vector{Int})
     k=findfirst(c->abs(c)==start,chain)
     chain=vcat(chain[k:end],chain[1:k-1])
     return (chain,true)
+end
+
+# `OCC_Internals::addWire`: the kernel joins the curves at Points that are the same or
+# coincide. `closed` is for a `Curve Loop`, which must close.
+function _geo_occ_add_wire!(m::GeoModel,context::_GeoNumericContext,kernel,curves,tag,
+                            zero_literal,allocator_state,caller;closed::Bool=false)
+    what=closed ? "curve loop" : "wire"
+    _geo_dup_entity!(context,haskey(m.loops,tag) || haskey(kernel.bindings,(-1,tag)),
+        :curve_loop,what,tag,zero_literal,allocator_state) && return nothing
+    unknown=findfirst(c->!haskey(m.curves,abs(c)),curves)
+    if unknown!==nothing
+        _geo_msg_error!(context,
+            "Unknown OpenCASCADE curve with tag $(abs(curves[unknown]))")
+        _geo_yyerror!(context,"Could not add $what")
+        return nothing
+    end
+    allocated=try
+        for c in curves
+            Base.inferencebarrier(_geo_occ_pipe_edge!)(m,abs(c),kernel,caller)
+        end
+        Base.inferencebarrier(Model._model_occ_add_wire!)(m,curves;
+            tag=_geo_occ_requested_tag(tag,zero_literal),check_closed=closed)
+    catch err
+        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
+        _geo_occ_fail!(context,err,"Could not add $what")
+        return nothing
+    end
+    Base.inferencebarrier(_geo_occ_finish!)(m,context)
+    # `Plane Surface` and the like read the wire as a loop of curves
+    Base.inferencebarrier(_geo_occ_wire_geo_loop!)(m,allocated,kernel,caller)
+    return nothing
+end
+
+# Whether curves close by their Points, in whatever order they are listed.
+function _geo_loop_closes(m::GeoModel,curves)
+    isempty(curves) && return false
+    open=Set{Int}()
+    for c in curves
+        ends=get(m.curves,abs(c),nothing)
+        ends===nothing && return false
+        for p in ends
+            p in open ? delete!(open,p) : push!(open,p)
+        end
+    end
+    return isempty(open)
 end
 
 # A `Curve Loop` record: under OpenCASCADE `addWire` chains the curves in
@@ -6296,7 +6329,8 @@ end
 # `Could not add <what>` (or the operation-specific wording). Surface the
 # endpoint's own message first so both diagnostics appear.
 function _geo_occ_fail!(context::_GeoNumericContext,err,what::AbstractString)
-    _geo_msg_error!(context,sprint(showerror,err))
+    _geo_msg_error!(context,err isa ArgumentError ?
+        replace(String(err.msg),r"^OCC\.\w+: "=>"") : sprint(showerror,err))
     _geo_yyerror!(context,what)
     return nothing
 end
@@ -6537,26 +6571,7 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
         curves=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller curves";
             signed=true,allow_empty=true)
-        _geo_dup_entity!(context,
-            haskey(m.loops,tag)||haskey(kernel.bindings,(-1,tag)),
-            :curve_loop,"wire",tag,zero_literal,allocator_state) && return
-        allocated=try
-            for c in curves
-                Base.inferencebarrier(_geo_occ_pipe_edge!)(m,abs(c),kernel,caller)
-            end
-            Base.inferencebarrier(Model._model_occ_add_wire!)(m,curves;
-                tag=_geo_occ_requested_tag(tag,zero_literal))
-        catch err
-            err isa InterruptException && rethrow()
-            err isa ArgumentError || rethrow()
-            _geo_occ_fail!(context,err,"Could not add wire")
-            return
-        end
-        Base.inferencebarrier(_geo_occ_finish!)(m,context)
-        # A kernel wire doubles as a `.geo` curve-loop record — the same
-        # signed-traversal list `_geo_occ_wire_geo_loop!` materializes — so
-        # `Plane Surface`/`Surface`/`Volume` references see it.
-        Base.inferencebarrier(_geo_occ_wire_geo_loop!)(m,allocated,kernel,caller)
+        _geo_occ_add_wire!(m,context,kernel,curves,tag,zero_literal,allocator_state,caller)
         return
     end
     if (mm=match(
@@ -8262,6 +8277,39 @@ function _geo_exec_split_curve!(m::GeoModel,tail::AbstractString,
         m,curve_tag,point_tags,context,caller,allocator_state),rest)
 end
 
+# Forget the loops of removed Surfaces and Volumes that no other one uses.
+function _geo_drop_loops!(m::GeoModel,removed,surfaces,volumes)
+    for (dim,old,left,loops) in ((2,surfaces,m.surfaces,m.loops),(3,volumes,m.volumes,m.surface_loops))
+        any(e->first(e)==dim,removed) || continue
+        used=Set{Int}(abs(loop) for list in values(left) for loop in list)
+        for (d,tag) in removed
+            d==dim || continue
+            for loop in get(old,tag,())
+                abs(loop) in used || delete!(loops,abs(loop))
+            end
+        end
+    end
+    return nothing
+end
+
+# The highest numbers after OpenCASCADE's kernel has removed entities: those that are
+# still bound (`OCC_Internals::_recomputeMaxTag`). The entities that a script draws
+# without binding them take theirs from `m.next_tag`.
+function _geo_occ_lower_numbers!(m::GeoModel,allocator_state,dims=0:3)
+    for (i,store) in enumerate((m.points,m.curves,m.surfaces,m.volumes))
+        i-1 in dims && (m.next_tag[i]=max(m.occ_kernel.maxima[i+2],maximum(keys(store);init=0)))
+    end
+    allocator_state===nothing && return nothing
+    allocator_state.occ_point_floor=min(allocator_state.occ_point_floor,m.next_tag[1])
+    allocator_state.occ_curve_floor=min(allocator_state.occ_curve_floor,m.next_tag[2])
+    allocator_state.occ_surface_floor=min(allocator_state.occ_surface_floor,m.next_tag[3])
+    allocator_state.occ_volume_floor=min(allocator_state.occ_volume_floor,m.next_tag[4])
+    # loops are counted again
+    -1 in dims && (allocator_state.occ_curveloop_max=0)
+    -2 in dims && (allocator_state.occ_surfaceloop_max=0)
+    return nothing
+end
+
 function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
                            context::_GeoNumericContext,
                            allocator_state)
@@ -8288,7 +8336,10 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
             end
         end
         _geo_mark_unbound_occ!(m,allocator_state)         # the kernel of each curve matters
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
+        surfaces,volumes=occ && recursive ? (copy(m.surfaces),copy(m.volumes)) : (m.surfaces,m.volumes)
         removed=Base.inferencebarrier(_geo_delete_entities!)(m,entities;recursive=recursive)
+        occ && recursive && _geo_drop_loops!(m,removed,surfaces,volumes)
         # `GModel::remove` unbinds every OCC-resident entity it deletes —
         # leaving the binding would resurrect the tag at the next
         # `_model_occ_synchronize!`. `_geo_delete_entities!` already
@@ -8299,8 +8350,9 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         bound=sort!(Tuple{Int,Int}[e for e in removed
                                   if haskey(kernel.bindings,e)];
                     by=e->-e[1])
-        for entry in bound
-            id=kernel.bindings[entry]
+        ids=UInt64[kernel.bindings[entry] for entry in bound]
+        dims=Set{Int}(first.(bound))
+        for (entry,id) in zip(bound,ids)
             Base.inferencebarrier(Model._model_occ_entity_map_unbind!)(
                 kernel.entity_maps[first(entry)+3],last(entry))
             delete!(kernel.bindings,entry)
@@ -8308,13 +8360,26 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
             push!(kernel.removed,entry)
             kernel.changed=true
         end
+        # The wires of the faces and the shells of the solids go with them.
+        occ && recursive && for id in ids, part in kernel.shapes[id].children
+            kernel.shapes[part].dimension<0 && Base.inferencebarrier(
+                Model._model_occ_unbind_tree!)(kernel,part,false,dims,UInt64[],())
+        end
         isempty(bound) || Base.inferencebarrier(Model._model_occ_collect_shapes!)(kernel)
         if allocator_state!==nothing
             _geo_allocator_delete_entities!(allocator_state,removed)
             _geo_mark_unbound_occ!(m,allocator_state)
         end
-        for d in unique(first.(bound))
-            kernel.maxima[d+3]=Model._model_occ_highest_tag(kernel,d)
+        if occ
+            union!(dims,first.(removed))
+            recursive && 2 in dims && push!(dims,-1)
+            recursive && 3 in dims && push!(dims,-2)
+        end
+        Model._model_occ_drop_maxima!(kernel,dims)
+        if occ
+            _geo_occ_lower_numbers!(m,allocator_state,dims)
+            # the caller does this for every statement that changes the kernel
+            isempty(bound) && Base.inferencebarrier(_geo_occ_allocator_resync!)(allocator_state,m)
         end
         # `GEO_Internals::remove` marks the internals changed unconditionally,
         # so the grammar always resynchronizes here — stale raw members drop
@@ -8985,6 +9050,12 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             mm.captures[2],context,"$caller curves";
             signed=true,allow_empty=true)
         Base.inferencebarrier(Model._yield_derived_loop!)(m,trunc(Int,tag))
+        if allocator_state!==nothing && allocator_state.factory===:opencascade &&
+                !_geo_loop_closes(m,curves)
+            return Base.inferencebarrier(_geo_occ_add_wire!)(m,context,
+                _geo_occ_prepare_kernel!(m),curves,trunc(Int,tag),zero_literal,
+                allocator_state,caller;closed=true)
+        end
         _geo_dup_entity!(context,haskey(m.loops,trunc(Int,tag)),
                          :curve_loop,"curve loop",tag,zero_literal,
                          allocator_state) && return
@@ -10257,6 +10328,17 @@ function _geo_occ_bind_unbound!(m::GeoModel,caller::AbstractString)
         kernel,caller)
     empty!(kernel.unbound)
     return nothing
+end
+
+# Exporting a script must leave its live model and mesh unchanged. Binding
+# existing GEO entities writes only to the kernel. The public records already
+# describe these shapes, so the private kernel has nothing to publish.
+function StepExport._bound_script_model(m::GeoModel)
+    stage=GeoModel(ntuple(i->getfield(m,i),Val(fieldcount(GeoModel)))...)
+    stage.occ_kernel=Model._model_occ_kernel_copy(m.occ_kernel)
+    _geo_occ_bind_unbound!(stage,"CAD export")
+    stage.occ_kernel.changed=false
+    return stage
 end
 
 # `Field[i] = Kind` — `FieldManager::newField` on the live exec map. Duplicate
@@ -13396,10 +13478,8 @@ function _geo_exec_command!(m::GeoModel,word::AbstractString,
         # dispatches on the extension.
         Base.inferencebarrier(_geo_exec_include!)(m,arg,context,caller,allocator_state;
                                                   as_geo=true)
-    elseif word=="Save"
-        Base.inferencebarrier(_geo_exec_save!)(m,arg,context,caller)
-    elseif word=="Print"
-        Base.inferencebarrier(_geo_exec_save!)(m,arg,context,caller;kind="Print")
+    elseif word=="Save" || word=="Print"
+        Base.inferencebarrier(_geo_exec_save!)(m,arg,context,caller,allocator_state;kind=String(word))
     elseif word=="System" || word=="SystemCall"
         _geo_system_call(arg,caller)
     elseif word=="NonBlockingSystemCall"
@@ -14494,13 +14574,14 @@ end
 # writer of `API.write`, so physical groups, `Mesh.SaveAll`, `Mesh.Binary`,
 # `Mesh.ScalingFactor` and every format behave the same on both routes.
 function _geo_exec_save!(m::GeoModel,path::AbstractString,
-                         context::_GeoNumericContext,caller::AbstractString;
+                         context::_GeoNumericContext,caller::AbstractString,allocator_state;
                          kind::String="Save")
     api=getfield(parentmodule(@__MODULE__),:API)
     file=_geo_fix_relative_path(context.file_name,path)
     format=_geo_signed_gmsh_int_value(something(_geo_option_number(context,
         kind=="Print" ? "Print" : "Mesh",0,"Format"),10.0),caller)
     extension=format==10 ? lowercase(splitext(file)[2]) : get(_GEO_OUTPUT_FORMATS,format,"")
+    extension in (".brep",".xao",".geo_unrolled") && _geo_mark_unbound_occ!(m,allocator_state)
     api._model_export_reject_msh(extension,caller)
     if !api._model_export_known(extension)
         # `CreateOutputFile` reports an unrecognized extension as a

@@ -126,8 +126,22 @@ struct NURBSSurface
 end
 
 function _span(p, U, u)
-    n=length(U)-p-2  # last control index (0-based n)
-    u>=U[end-p] && return length(U)-p-2
+    # At a repeated end knot, an unclamped vector can have empty spans
+    # *inside* the active interval. Use the first or last nonempty span,
+    # also for the built-in kernel's extrapolation beyond the interval.
+    if u>=U[end-p]
+        i=length(U)-p-2
+        while i>p && U[i+1]==U[i+2]
+            i-=1
+        end
+        return i
+    elseif u<=U[p+1]
+        i=p
+        while i<length(U)-p-2 && U[i+1]==U[i+2]
+            i+=1
+        end
+        return i
+    end
     low=p; high=length(U)-p-1
     mid=(low+high)÷2
     while u<U[mid+1] || u>=U[mid+2]
@@ -277,16 +291,13 @@ function bspline_basis(i, degree, knots, u)
     uu=_finite(u,caller,"u")
     active_lo,active_hi=U[p+1],U[end-p]
     (active_lo<=uu<=active_hi) || return 0.0
-    if uu==active_hi && active_hi==U[end]
-        return ii==n ? 1.0 : 0.0
-    end
-
+    # The active interval is closed at its upper end. At a break there
+    # the value belongs to the last span on the left, as in nurbs_eval.
+    span=_span(p,U,uu)+1
+    ii<=span<=ii+p || return 0.0
     work=Vector{Float64}(undef,p+1)
-    @inbounds for offset in 0:p
-        k=ii+offset
-        work[offset+1]=(U[k]<=uu<U[k+1] ||
-                        (uu==U[end] && k==length(U)-1)) ? 1.0 : 0.0
-    end
+    fill!(work,0.0)
+    work[span-ii+1]=1.0
     @inbounds for d in 1:p, offset in 0:p-d
         k=ii+offset
         left_den=U[k+d]-U[k]

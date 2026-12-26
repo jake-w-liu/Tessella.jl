@@ -551,6 +551,7 @@ end
 # (newp, newc, newcl, news, newsl, newv) of Gmsh 4.15.2.
 @testset "counters after every kind of definition" begin
     points="Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,1,0};Point(4)={0,1,0};"
+    square=points*"Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};"
     for (kernel,old,statement,counters) in (
             ("Built-in",1,points*"Curve(17)={1,2};",(5,18,18,18,18,18)),
             ("Built-in",0,points*"Curve(17)={1,2};",(5,18,1,1,1,1)),
@@ -563,7 +564,14 @@ end
             ("OpenCASCADE",0,"Block(17)={0,0,0,1,1,1};",(9,13,7,7,2,18)),
             ("OpenCASCADE",0,"Sphere(17)={0,0,0,1};",(3,4,2,2,2,18)),
             ("OpenCASCADE",0,"Box(2)={0,0,0,1,1,1};Box(3)={0.5,0,0,1,1,1};" *
-                "BooleanUnion(17)={Volume{2};Delete;}{Volume{3};Delete;};",(9,13,7,7,2,18)))
+                "BooleanUnion(17)={Volume{2};Delete;}{Volume{3};Delete;};",(9,13,7,7,2,18)),
+            # Delete leaves the highest numbers in use; loops go only with Recursive
+            ("OpenCASCADE",1,"Box(1)={0,0,0,1,1,1};Recursive Delete{Volume{1};}",(1,1,1,1,1,1)),
+            ("OpenCASCADE",0,"Box(1)={0,0,0,1,1,1};Delete{Volume{1};}",(9,13,7,7,2,1)),
+            ("OpenCASCADE",1,"Point(50)={0,0,0};Cylinder(1)={0,0,0,0,0,2,1};Recursive Delete{Volume{:};}",(51,1,1,1,1,1)),
+            ("OpenCASCADE",1,square*"Recursive Delete{Surface{1};}",(1,1,1,1,1,1)),
+            ("OpenCASCADE",0,square*"Delete{Surface{1};}Recursive Delete{Curve{4};}",(5,4,2,1,1,1)),
+            ("OpenCASCADE",0,"Box(1)={0,0,0,1,1,1};Box(2)={1,0,0,1,1,1};Recursive Delete{Volume{2};}",(9,13,7,7,2,2)))
         ex=_execute_dynamic_tag_source("SetFactory(\"$kernel\");Geometry.OldNewReg=$old;"*statement*
             "a()={newp,newc,newcl,news,newsl,newv};")
         @test isempty(ex.errors)

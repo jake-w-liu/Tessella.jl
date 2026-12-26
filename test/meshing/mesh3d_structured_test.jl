@@ -41,6 +41,29 @@ end
     @test boundary_euler(m) == euler
 end
 
+@testset "Translated box grids keep their face planes, region tags and edge bounds" begin
+    x = 2.0^52
+    for build in ((limits, h) -> mesh_box(limits...; hmax=h),
+                  (limits, h) -> mesh_box_regions([BoxRegion(limits..., 1)]; hmax=h))
+        # The two nominal 1.5 steps round to a 2 and a 1. The first
+        # cell's diagonal then exceeds hmax unless it is subdivided.
+        m = build((x, x + 3, x, x + 3, x, x + 3), 2.75)
+        check(m, 27; edge=2.75)
+        # Reconstructing the last plane as lo + (hi - lo) loses hi.
+        wide = build((-1e15, 0.01, 0, 1, 0, 1), 2e15)
+        @test extrema(wide.coords[1, :]) == (-1e15, 0.01)
+        @test_throws ArgumentError build((x, x + 1, 0, 1, 0, 1), 1.0)
+    end
+    # The first midpoint rounds onto the second material. The other pair
+    # has one interface written with both signs of zero.
+    for (a, b, c, d) in ((x + 1, x + 2, x + 2, x + 3), (-1., -0., 0., 1.))
+        left = BoxRegion(a, b, 0, 1, 0, 1, 1)
+        right = BoxRegion(c, d, 0, 1, 0, 1, 2)
+        m = mesh_box_regions([left, right]; hmax=2.)
+        @test [volume(m, tag) for tag in 1:2] ≈ [1., 1.]
+    end
+end
+
 @testset "mesh_cylinder" begin
     # The volume is that of the prism inside. Near the axis of a small cylinder
     # tetrahedra were once dropped for their size.
@@ -52,6 +75,10 @@ end
         @test boundary_euler(m) == 2
     end
     zero, up = (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+    # Rounding two slice vertices onto the same radius used to drop
+    # three tetrahedra while leaving a topologically valid partial mesh.
+    @test ntets(mesh_cylinder(zero, up, 0.75, 0.5; hmax=1.68)) == 15
+    @test_throws ArgumentError mesh_cylinder((0., 2.0^52 + 16, 0.), up, 0.75, 0.5; hmax=1.68)
     for (base, axis, radius, height, hmax) in ((zero, up, 0.0, 1.0, 0.5), (zero, up, 1.0, 1.0, 0.0), (zero, (Inf, 0.0, 0.0), 1.0, 1.0, 1.0),
             (zero, zero, 1.0, 1.0, 0.5), ((true, 0, 0), (0, 0, 1), 1, 1, 1), ((0, 0, 0), (0, 0, 1), true, 1, 1))
         @test_throws ArgumentError mesh_cylinder(base, axis, radius, height; hmax)

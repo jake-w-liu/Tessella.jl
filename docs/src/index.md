@@ -130,6 +130,10 @@ finally
 end
 ```
 
+As in Gmsh, `gmsh.model.mesh.generate`, `refine`, `affineTransform` and
+`embed` return `nothing`. To get a mesh directly from generation or refinement,
+use `Tessella.API.mesh.generate` or `Tessella.API.mesh.refine`.
+
 Use `gmsh.option.setNumber(name, value)` for a session option and
 `gmsh.view.option.setNumber(tag, name, value)` for a single view.
 `gmsh.option` also accepts a name such as `View[0].NbIso` for the first

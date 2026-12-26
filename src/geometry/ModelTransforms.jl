@@ -733,9 +733,10 @@ function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tens
                 axis=_linear_det(t.linear)<0 ? .-axis : axis,
                 X=_occ_linear_apply(t,g.X),
                 Y=_occ_linear_apply(t,g.Y),
-                reversed=g.reversed,pcurves=g.pcurves,uvb=g.uvb)
-        return hasproperty(g,:primitive) ?
-            merge(record,(primitive=g.primitive,)) : record
+                reversed=g.reversed,pcurves=g.pcurves)
+        # a plane of the Boolean engine has no `uvb`
+        kept=NamedTuple{filter(k->hasproperty(g,k),(:uvb,:primitive))}(g)
+        return merge(record,kept)
     end
     return g
 end
@@ -948,6 +949,16 @@ function _perp_basis(n::NTuple{3,Float64})
     return (u,v)
 end
 
+# Compare each axis on its local span. A large origin on another axis
+# must not hide a shear. Allow one rounding step at a translated corner,
+# bounded so that opposite sides remain distinguishable.
+@inline function _box_corner_matches(p,corner,spans)
+    return all(1:3) do k
+        d=abs(spans[k])
+        abs(p[k]-corner[k])<=min(d/4,max(1e-9*d,eps(corner[k])))
+    end
+end
+
 # Materialized `add_box!` volumes keep their `box_extents` encoding only while
 # the shell still owns exactly the encoded corners (`_model_volume_bounds`
 # validates this). After a point move, re-derive extents when the moved corners
@@ -955,27 +966,34 @@ end
 # meshing fall back to the explicit shell rather than reading stale bounds.
 # `_volume_box_extents` is the keep-side: `owned` corner tags still on the
 # per-axis extrema product yield re-derived extents, anything else `nothing`.
-function _volume_box_extents(m::GeoModel,owned,ext)
-    x0,y0,z0,dx,dy,dz=ext
-    scale=max(abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
-    tol=1e-9*scale
-    length(owned)==8 || return nothing
+function _volume_box_extents(m::GeoModel,owned)
+    # Built-in Duplicata gives each edge its own endpoint tags until
+    # coherence. The eight distinct corner positions are what matter.
+    length(owned)>=8 || return nothing
     mapped=[m.points[p] for p in owned]
     lo=ntuple(k->minimum(getindex.(mapped,k)),3)
     hi=ntuple(k->maximum(getindex.(mapped,k)),3)
     ext2=hi .- lo
-    corners=[(lo[1]+ix*ext2[1],lo[2]+iy*ext2[2],lo[3]+iz*ext2[3])
-             for ix in (0,1),iy in (0,1),iz in (0,1)]
+    corners=[(x,y,z) for x in (lo[1],hi[1]),y in (lo[2],hi[2]),z in (lo[3],hi[3])]
     (all(e->e>0,ext2) && length(unique(mapped))==8 && all(
-        c->any(p->_points_close(p,c,tol),mapped),corners)) || return nothing
+        c->any(p->_box_corner_matches(p,c,ext2),mapped),corners)) || return nothing
     return (lo[1],lo[2],lo[3],ext2[1],ext2[2],ext2[3])
 end
 
+# Public Point setters are immediate. Readers must see the edited shell
+# without changing the cached encoding while a face is being moved.
+function _current_box_extents(m::GeoModel,tag::Int,ext)
+    moved=m.occ_kernel.moved_points
+    isempty(moved) && return ext
+    _model_volume_has_point(m,tag,moved) || return ext
+    return _volume_box_extents(m,_model_volume_owned_points(m,tag))
+end
+
 function _reconcile_box_encodings!(m::GeoModel, moved::Set{Int})
-    for (tag,ext) in collect(m.box_extents)
+    for tag in collect(keys(m.box_extents))
         owned=sort!(collect(_model_volume_owned_points(m,tag)))
         any(p->p in moved,owned) || continue
-        new=_volume_box_extents(m,owned,ext)
+        new=_volume_box_extents(m,owned)
         new===nothing ? delete!(m.box_extents,tag) :
             (m.box_extents[tag]=new)
     end
@@ -1107,10 +1125,7 @@ function _coherence_remove_degenerated!(m::GeoModel)
         end
     end
     isempty(removed) && return removed
-    state=_model_removal_state(m,Set(removed);keep_stale_physical=true)
-    for name in propertynames(state)
-        setfield!(m,name,getproperty(state,name))
-    end
+    _model_remove_records!(m,Set(removed);keep_stale_physical=true)
     _native_geo_kernel_forget!(m,removed)
     # Derived loops only carry a removed face's stored generatrices. Dropping
     # its unused loop mirrors the existing surface-duplicate cleanup.
@@ -1860,7 +1875,10 @@ function _duplicate_volume!(m::GeoModel, src::Int, caller, memo=nothing)
     else
         m.volumes[t]=Int[]
     end
-    haskey(m.box_extents,src) && (m.box_extents[t]=m.box_extents[src])
+    if haskey(m.box_extents,src)
+        ext=_current_box_extents(m,src,m.box_extents[src])
+        ext===nothing || (m.box_extents[t]=ext)
+    end
     haskey(m.cylinders,src) && (m.cylinders[t]=m.cylinders[src])
     haskey(m.spheres,src) && (m.spheres[t]=m.spheres[src])
     haskey(m.cones,src) && (m.cones[t]=m.cones[src])

@@ -109,21 +109,29 @@ function _brep_face_orders(S,f,regions,arcs,cycles,tol;sections=(),joined=(),
             c=>sort(natural[c];by=d->at[d[1]]) for r in regions for c in r)
         return regions,stored,flip,false
     end
-    # vertices, and each arc's two in the order its edge lists them
-    points=NTuple{3,Float64}[]
+    # vertices, and each arc's two in the order its edge lists them. Ends are one
+    # vertex at one place, and at one node of the wiring: a fitted section ends
+    # its residual off the edge that it meets there.
+    points=NTuple{3,Float64}[];same=Int[]
     scale=maximum(ar->maximum(abs,_brep_vertex_eval(ar.crv,ar.vt0)),arcs;init=1.0)
     found=_PointIndex{Int}(_point_index_cell(scale))
-    function vertex(p)
+    first_of_all(i)=(while same[i]!=i;i=same[i];end;i)
+    at_node=Dict{Int,Int}()
+    function vertex(node,p)
         k=Ref(0)
         _point_index_near((_,i)->(k[]==0 || i<k[]) && (k[]=i),found,p,1e-7*max(1.0,maximum(abs,p)))
-        k[]==0 || return k[]
-        push!(points,p);_point_index_add!(found,p,length(points))
-        return length(points)
+        if k[]==0
+            push!(points,p);k[]=length(points);push!(same,k[]);_point_index_add!(found,p,k[])
+        end
+        i,j=minmax(first_of_all(get!(at_node,node,k[])),first_of_all(k[]))
+        same[j]=i
+        return k[]
     end
     ends=map(arcs) do ar
-        lo,hi=minmax(ar.vt0,ar.vt1)
-        vertex(_brep_vertex_eval(ar.crv,lo)),vertex(_brep_vertex_eval(ar.crv,hi))
+        lo,hi=minmax(ar.vt0,ar.vt1);a,b=ar.neg ? (ar.b,ar.a) : (ar.a,ar.b)
+        vertex(a,_brep_vertex_eval(ar.crv,lo)),vertex(b,_brep_vertex_eval(ar.crv,hi))
     end
+    ends=[first_of_all.(pair) for pair in ends]
     function lists_end_first(k)
         ar=arcs[k]
         ar.key isa Tuple && ar.key[1]===:e || return false

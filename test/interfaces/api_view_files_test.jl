@@ -36,6 +36,43 @@ logged(f) = (A.logger.start(); f(); messages = A.logger.get(); A.logger.stop(); 
     end
 end
 
+@testset "appended MSH views share one mesh" begin
+    session() do
+        A.model.add("segments")
+        A.model.add_discrete_entity(1, 1)
+        G.add_nodes(1, 1, [1, 2], vec(line(0, 1)))
+        G.add_elements_by_type(1, 1, [1], [1, 2])
+        v = model_view((0, "segments", "NodeData", [1], [[1.25]]); name="first")
+        w = model_view((0, "segments", "ElementData", [1], [[2.5]]); name="second")
+        mktempdir() do directory
+            path = joinpath(directory, "views.msh")
+            for version in (2.2, 4.1), binary in (0, 1), save in (0, 1)
+                A.option("Mesh.MshFileVersion", version)
+                A.option("PostProcessing.Binary", binary)
+                A.option("PostProcessing.SaveMesh", 1)
+                V.write(v, path)
+                A.option("PostProcessing.SaveMesh", save)
+                V.write(w, path, true)
+                m = read_mixed_msh(path)
+                @test only(m.blocks).nodes == reshape([1, 2], 2, 1)
+                @test [s.values for s in m.data_sections] == [[1.25], [2.5]]
+            end
+            before = V.get_tags()
+            A.open(path)
+            imported = setdiff(V.get_tags(), before)
+            @test [V.get_model_data(tag, 0)[3] for tag in imported] == [[1.25], [2.5]]
+            # A copy with the same tags but different coordinates cannot
+            # borrow the first mesh. A header alone is still malformed.
+            G.set_node(2, [2., 0, 0])
+            V.write(imported[2], path, true)
+            @test_throws "different mesh" read_mixed_msh(path)
+            V.write(v, path)
+            open(io -> write(io, "\$MeshFormat\n4.1 0 8\n\$EndMeshFormat\n"), path, "a")
+            @test_throws "duplicate" read_mixed_msh(path)
+        end
+    end
+end
+
 @testset "MSH 2: a cell of two Physical groups has its data once" begin
     session(("Mesh.MshFileVersion", 2.2)) do
         A.model.add("segments"); A.model.add_discrete_entity(1, 9); foreach(g -> A.model.add_physical_group(1, [9]; tag=g), (5, 7))

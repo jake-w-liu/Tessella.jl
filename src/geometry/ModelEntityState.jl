@@ -183,8 +183,10 @@ function _model_commit_point_position!(m,plan)
     if plan.discrete
         m.discrete[(0,plan.point_tag)].place=plan.coordinate
     else
-        m.points[plan.point_tag]==plan.coordinate ||
+        if m.points[plan.point_tag]!=plan.coordinate
             _occ_detach_curves!(m,(plan.point_tag,))
+            isempty(m.box_extents) || push!(m.occ_kernel.moved_points,plan.point_tag)
+        end
         m.points[plan.point_tag]=plan.coordinate
         _native_geo_kernel_update_point!(m,plan.point_tag)
     end

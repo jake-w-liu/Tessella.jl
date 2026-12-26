@@ -28,6 +28,15 @@ const GROUPS = [
         start() = (A.clear(); square(; n=3); relate())
         for (name, change) in GROUPS
             start(); change(); G.generate(2); expected = written.((2.2, 4.1))
+            # Gmsh 4.15.2 reconstructs missing midpoint pairs on open.
+            # A file relation then writes all pairs, even with the default
+            # Mesh.HighOrderSavePeriodic=0. Compare to the complete relation.
+            A.option("Mesh.HighOrderSavePeriodic", 1)
+            complete = written.((2.2, 4.1))
+            A.option("Mesh.HighOrderSavePeriodic", 0)
+            for i in eachindex(expected)
+                @test (section(expected[i], "Periodic") == section(complete[i], "Periodic")) == (order == 1)
+            end
             for read in (false, true)
                 start(); G.generate(2)
                 if read
@@ -38,7 +47,9 @@ const GROUPS = [
                 # Format 2.2 has the group of every element. A mesh made with groups has other element numbers.
                 @test read || (name, found[1]) == (name, expected[1])
                 @test sort(split(section(found[1], "Elements"), "\n")) == sort(split(section(expected[1], "Elements"), "\n"))
-                @test [section(t, s) for t in found, s in ("PhysicalNames", "Periodic")] == [section(t, s) for t in expected, s in ("PhysicalNames", "Periodic")] && section(found[2], "Periodic") != ""
+                @test section.(found, "PhysicalNames") == section.(expected, "PhysicalNames")
+                @test section.(found, "Periodic") == section.(read ? complete : expected, "Periodic")
+                @test !isempty(section(found[2], "Periodic"))
             end
         end
     end

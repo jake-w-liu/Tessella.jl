@@ -2763,6 +2763,65 @@ function _surface_fill(surface::Mesh, points=NTuple{3,Float64}[])
         _recover_constrained_exact(surface, points, (), ()).mesh
 end
 
+# Every cell's longest Kuhn edge is its main diagonal. The three largest
+# represented axis gaps occur together in one cell of the global grid.
+function _box_grid_diagonal(grid)
+    gaps=map(grid) do axis
+        maximum(axis[i+1]-axis[i] for i in 1:length(axis)-1)
+    end
+    return hypot(gaps...)
+end
+
+function _box_grid_axes(planes,hm,caller)
+    a=hm/sqrt(3.0)
+    a>0 || throw(ArgumentError("$caller: hmax is below Float64 spacing resolution"))
+    intervals=map(planes) do faces
+        [_ceil_count3((faces[i+1]-faces[i])/a,caller,"axis intervals")
+            for i in 1:length(faces)-1]
+    end
+    # Check the whole lattice before expanding even one long axis.
+    counts=_metric_region_counts(intervals,caller)
+    nodes,tets=_metric_box_grid_counts(counts,typemax(Int32),typemax(Int32),caller)
+    grid=ntuple(3) do axis
+        faces=planes[axis]
+        values=Vector{Float64}(undef,counts[axis]+1)
+        values[1]=first(faces); cursor=1
+        for i in eachindex(intervals[axis])
+            lo,hi=faces[i],faces[i+1]
+            n=intervals[axis][i]; h=(hi-lo)/n
+            for k in 1:n
+                # Preserve the exact face, even when hi-lo loses hi.
+                value=k==n ? hi : lo+k*h
+                value>values[cursor] || throw(ArgumentError(
+                    "$caller: axis $axis intervals are below Float64 coordinate resolution"))
+                cursor+=1; values[cursor]=value
+            end
+        end
+        values
+    end
+    if _box_grid_diagonal(grid)>hm
+        # At large offsets rounding can turn equal steps into alternating
+        # short and long gaps. Split long intervals where a midpoint exists.
+        grid=map(grid) do values
+            refined=Float64[first(values)]
+            for i in 2:length(values)
+                lo,hi=values[i-1],values[i]
+                if hi-lo>a
+                    mid=lo+(hi-lo)/2
+                    lo<mid<hi && push!(refined,mid)
+                end
+                push!(refined,hi)
+            end
+            refined
+        end
+        _box_grid_diagonal(grid)<=hm || throw(ArgumentError(
+            "$caller: represented grid diagonal exceeds hmax at Float64 resolution"))
+        counts=map(axis->length(axis)-1,grid)
+        nodes,tets=_metric_box_grid_counts(counts,typemax(Int32),typemax(Int32),caller)
+    end
+    return grid,counts,nodes,tets
+end
+
 """
     mesh_box(x0, x1, y0, y1, z0, z1; hmax) -> Mesh
 
@@ -2791,25 +2850,12 @@ function mesh_box(x0::Real, x1::Real, y0::Real, y1::Real, z0::Real, z1::Real; hm
     (isfinite(Lx) && isfinite(Ly) && isfinite(Lz) && Lx > 0 && Ly > 0 && Lz > 0) ||
         throw(ArgumentError("mesh_box: box must have positive extent in every axis (got Lx=$Lx, Ly=$Ly, Lz=$Lz)"))
     hm > 0 || throw(ArgumentError("mesh_box: hmax must be positive (got $hmax)"))
-    a  = hm / sqrt(3.0)                                     # cube edge; main diagonal = a√3 = hmax
-    (isfinite(a) && a > 0) || throw(ArgumentError("mesh_box: hmax is below Float64 spacing resolution"))
-    nx=_ceil_count3(Lx/a,"mesh_box","x intervals")
-    ny=_ceil_count3(Ly/a,"mesh_box","y intervals")
-    nz=_ceil_count3(Lz/a,"mesh_box","z intervals")
-    hx = Lx/nx; hy = Ly/ny; hz = Lz/nz
+    (X,Y,Z),(nx,ny,nz),npts,ntotal=_box_grid_axes(
+        ((x0,x1),(y0,y1),(z0,z1)),hm,"mesh_box")
     nid(i,j,k) = ((k*(ny+1) + j)*(nx+1) + i) + 1            # 1-based grid-node id
-    npx=_checked_add3("mesh_box","node",nx,1)
-    npy=_checked_add3("mesh_box","node",ny,1)
-    npz=_checked_add3("mesh_box","node",nz,1)
-    npts=_checked_mul3("mesh_box","node",npx,npy,npz)
-    npts <= typemax(Int32) ||
-        throw(ArgumentError("mesh_box: $npts nodes exceed the Int32 indexing limit"))
-    ntotal=_checked_mul3("mesh_box","tetrahedron",6,nx,ny,nz)
-    ntotal <= typemax(Int32) ||
-        throw(ArgumentError("mesh_box: $ntotal tetrahedra exceed the Int32 working limit"))
     C = Matrix{Float64}(undef, 3, npts)
     @inbounds for k in 0:nz, j in 0:ny, i in 0:nx
-        n = nid(i,j,k); C[1,n]=x0+i*hx; C[2,n]=y0+j*hy; C[3,n]=z0+k*hz
+        n = nid(i,j,k); C[1,n]=X[i+1]; C[2,n]=Y[j+1]; C[3,n]=Z[k+1]
     end
     # six path-tetrahedra per cube: 000 → step1 → step2 → 111 (the 3! monotone
     # lattice paths from the low corner to the high corner). Emitted CCW-positive.
@@ -2864,22 +2910,10 @@ struct BoxRegion
         new(a0,a1,b0,b1,c0,c1,Int(tag))
     end
 end
+# Every face is a grid plane. Testing a cell's lower corner in a half-open
+# box is equivalent to testing its centre, even if the centre rounds to a face.
 @inline _br_contains(b::BoxRegion, x,y,z) =
-    (b.x0<=x<=b.x1) && (b.y0<=y<=b.y1) && (b.z0<=z<=b.z1)
-
-# 1-D grid on one axis: every region face coordinate is a breakpoint, and each gap
-# is subdivided so no sub-interval exceeds `a` (⇒ every cell main diagonal ≤ a√3).
-function _region_axis_grid(faces::Vector{Float64}, a::Float64)
-    isempty(faces) && throw(ArgumentError("mesh_box_regions: an axis has no region faces"))
-    b = sort!(unique(faces)); g = Float64[b[1]]
-    @inbounds for i in 1:length(b)-1
-        lo=b[i]; hi=b[i+1]; L=hi-lo
-        n = _ceil_count3(max(0.0,L/a-1e-9),"mesh_box_regions","axis intervals"); h = L/n
-        _checked_add3("mesh_box_regions","axis grid",length(g),n)
-        for k in 1:n; push!(g, lo + k*h); end
-    end
-    return g
-end
+    (b.x0<=x<b.x1) && (b.y0<=y<b.y1) && (b.z0<=z<b.z1)
 
 """
     mesh_box_regions(regions::AbstractVector{BoxRegion}; hmax) -> Mesh
@@ -2907,30 +2941,23 @@ function mesh_box_regions(regions::AbstractVector{BoxRegion}; hmax::Real)
         (r.x1>r.x0 && r.y1>r.y0 && r.z1>r.z0) ||
             throw(ArgumentError("mesh_box_regions: every region needs positive extent (bad box tag=$(r.tag))"))
     end
-    a = hm/sqrt(3.0)
-    (isfinite(a) && a > 0) ||
-        throw(ArgumentError("mesh_box_regions: hmax is below Float64 spacing resolution"))
     fx=Float64[]; fy=Float64[]; fz=Float64[]
     @inbounds for r in regions
         push!(fx,r.x0); push!(fx,r.x1); push!(fy,r.y0); push!(fy,r.y1); push!(fz,r.z0); push!(fz,r.z1)
     end
-    X=_region_axis_grid(fx,a); Y=_region_axis_grid(fy,a); Z=_region_axis_grid(fz,a)
-    nx=length(X)-1; ny=length(Y)-1; nz=length(Z)-1
+    planes=map((fx,fy,fz)) do faces
+        # Signed zero denotes one plane.
+        map!(x->iszero(x) ? 0.0 : x,faces,faces)
+        sort!(unique!(faces))
+    end
+    (X,Y,Z),(nx,ny,nz),_,_=_box_grid_axes(planes,hm,"mesh_box_regions")
     LX=length(X); LY=length(Y)
-    globalnodes=_checked_mul3("mesh_box_regions","global grid node",LX,LY,length(Z))
-    globalnodes <= typemax(Int32) ||
-        throw(ArgumentError("mesh_box_regions: $globalnodes global grid nodes exceed the Int32 indexing limit"))
-    ncells=_checked_mul3("mesh_box_regions","grid cell",nx,ny,nz)
-    ntmax=_checked_mul3("mesh_box_regions","tetrahedron",6,ncells)
-    ntmax <= typemax(Int32) ||
-        throw(ArgumentError("mesh_box_regions: the grid can produce $ntmax tetrahedra, exceeding the Int32 working limit"))
     gnid(i,j,k) = ((k*LY + j)*LX + i) + 1
     tetv = NTuple{4,Int32}[]; tett = Int32[]; used = Set{Int32}()
     @inbounds for k in 0:nz-1, j in 0:ny-1, i in 0:nx-1
-        cx=0.5*(X[i+1]+X[i+2]); cy=0.5*(Y[j+1]+Y[j+2]); cz=0.5*(Z[k+1]+Z[k+2])
         tag = 0
         for r in regions
-            _br_contains(r,cx,cy,cz) && (tag = r.tag)     # last (highest-priority) wins
+            _br_contains(r,X[i+1],Y[j+1],Z[k+1]) && (tag = r.tag) # last wins
         end
         tag == 0 && continue                              # void / outside → drop cell
         cn(di,dj,dk) = gnid(i+di, j+dj, k+dk)
@@ -3045,13 +3072,11 @@ function mesh_cylinder(center, axis, radius::Real, height::Real; hmax::Real)
             (v0==v1||v0==v2||v0==v7||v1==v2||v1==v7||v2==v7) && continue   # drop axis-collapsed degenerates
             p0=coords[v0]; p1=coords[v1]; p2=coords[v2]; p3=coords[v7]
             sv=_signed_vol6(p0,p1,p2,p3)
-            sv == 0.0 && continue                                           # drop only exactly-flat tets:
-            # the vertex-equality check above already removes every genuine axis-collapse
-            # degeneracy (distinct (i,k,j) keys ⇒ distinct coords for r>0), so the remaining
-            # tets are all non-degenerate. An ABSOLUTE volume tolerance here would be
-            # scale-dependent — at small geometric scale it silently drops legitimate thin
-            # near-axis tets (6·vol ~ a³·Δθ), leaving an axial void (χ=0, wrong volume). An
-            # exact-zero test keeps the watertight/exact-volume guarantee at every scale.
+            # Repeated vertex ids above account for all intentional axis
+            # collapses. Losing any other tet can open an entire angular
+            # sector, even when the remaining mesh passes a topology check.
+            sv == 0.0 && throw(ArgumentError(
+                "mesh_cylinder: a non-axis cell collapsed at Float64 coordinate resolution"))
             push!(tets, sv>=0 ? (v0,v1,v2,v7) : (v0,v1,v7,v2))
         end
     end

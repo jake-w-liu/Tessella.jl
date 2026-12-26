@@ -174,20 +174,27 @@ end
         halves=patches(sphere,0.35,1,1)
         @test length(halves)==2 && all(last,halves)
         @test all(half->abs(first(half)-134)<=10,halves)
-        # A coarse torus: Algorithm 6 leaves two of its 18 patches invalid.
-        torus=joinpath(directory,"torus.stl")
-        API.initialize()
-        try
-            API.option("General.Terminal",0)
-            API.model.occ.add_torus(0,0,0,1,0.25);API.model.occ.synchronize()
-            API.option("Mesh.MeshSizeMax",0.3);API.mesh.generate(2);API.write(torus)
-        finally
-            API.finalize()
+        # A helical strip, narrower than the bulge of its curves over one element:
+        # Algorithm 6 turns triangles over. Gmsh 4.15.2 has 9 triangles with it and
+        # 11 after the switch, and 5 and 7 for the larger size.
+        strip=joinpath(directory,"strip.stl")
+        place(i,j)=(a=1.6pi*i/60;r=0.6+0.05j;(r*cos(a),r*sin(a),0.32i/60))
+        open(strip,"w") do io
+            println(io,"solid s")
+            for i in 0:59, j in 0:3, facet in ((place(i,j),place(i+1,j),place(i+1,j+1)),
+                                               (place(i,j),place(i+1,j+1),place(i,j+1)))
+                println(io,"facet normal 0 0 0\nouter loop")
+                foreach(p->println(io,"vertex ",join(p,' ')),facet)
+                println(io,"endloop\nendfacet")
+            end
+            println(io,"endsolid s")
         end
-        kept=patches(torus,0.45,6,0);switched=patches(torus,0.45,6,1)
-        @test !all(last,kept)
-        @test count(last,switched)>count(last,kept)
-        @test all(k->!last(kept[k]) || kept[k]==switched[k],eachindex(kept))
+        for (h,before,after) in ((0.7,9,11),(1.0,5,7))
+            @test patches(strip,h,6,0)==[(before,false)]
+            @test patches(strip,h,6,1)==[(after,true)]
+        end
+        # a valid patch keeps its algorithm
+        @test patches(strip,0.3,6,1)==patches(strip,0.3,6,0)==[(29,true)]
     end
 end
 

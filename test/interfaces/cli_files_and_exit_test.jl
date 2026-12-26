@@ -29,6 +29,44 @@ end
             @test read(other,String)=="x=1;"
             @test read(mesh,String)=="old output"
         end
+        for (name,format) in (("out.celum",String[]),("out.dat",["-format","celum"]))
+            out=joinpath(dir,name)
+            hardlink(geo,out*"_f")
+            log=out*"_s"
+            write(log,"prior")
+            @test_throws "alias" Tessella.CLI.main([geo,"-2","-o",out,format...])
+            @test read(geo,String)=="Point(1)={0,0,0,1};"
+            rm(out*"_f")
+            @test_throws "alias" Tessella.CLI.main([geo,"-2","-o",out,format...,"-log",log])
+            @test read(log,String)=="prior"
+            @test !ispath(out*"_f")
+        end
+        # Split output names must be protected before a log is truncated.
+        out=joinpath(dir,"split.msh")
+        first_part=joinpath(dir,"split_1.msh")
+        second_part=joinpath(dir,"split_2.msh")
+        write(first_part,"prior")
+        for count in ("2","1000000000")
+            @test_throws "alias" Tessella.CLI.main([geo,"-2","-part",count,
+                "-part_split","-o",out,"-log",first_part])
+            @test read(first_part,String)=="prior"
+        end
+        hardlink(first_part,second_part)
+        @test_throws "alias" Tessella.CLI.main([geo,"-2","-part","2","-part_split","-o",out])
+        @test read(second_part,String)=="prior"
+        topology=joinpath(dir,"split_topology.pro")
+        hardlink(geo,topology)
+        for flags in (String[],["-part","2"]),
+            request in (["-savePartTopology"],["-setnumber","Mesh.PartitionTopologyFile","1"])
+            @test_throws "alias" Tessella.CLI.main([geo,"-2","-o",out,request...,flags...])
+            @test read(geo,String)=="Point(1)={0,0,0,1};"
+        end
+        @test_throws "alias" Tessella.CLI.main([geo,"-2","-part","2","-o",out,
+            "-setnumber","Mesh.PartitionSplitMeshFiles","1","-log",first_part])
+        @test read(first_part,String)=="prior"
+        @test Tessella.CLI.main([geo,"-2","-o",out,"-setnumber",
+            "Mesh.PartitionTopologyFile","0.5","-string","Exit;"])==geo
+        @test_throws "Int32" Tessella.CLI.main([geo,"-part","1e30","-o",out])
         # A later input aliases an earlier output. Reject the batch before
         # truncating the log or executing the first script.
         write(geo,"Point(1)={0,0,0,1}; Mesh 0;")
@@ -41,6 +79,66 @@ end
         write(geo,"Printf(\"probe\");")
         @test Tessella.CLI.main(["-log",log,geo])==geo
         @test occursin("probe",read(log,String))
+    end
+end
+
+@testset "CLI OpenCASCADE format overrides and unrolled geometry sidecar" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"box.geo")
+        gmsh=Tessella.gmsh
+        gmsh.initialize()
+        try
+            gmsh.model.occ.addBox(0,0,0,1,1,1)
+            gmsh.model.occ.synchronize()
+            gmsh.write(joinpath(dir,"shape.xao"))
+        finally
+            gmsh.finalize()
+        end
+        write(geo,"Merge \"shape.xao\";")
+        for (format,marker) in (("brep","CASCADE Topology"),("xao","<XAO"))
+            out=joinpath(dir,format*".dat")
+            @test Tessella.CLI.main([geo,"-0","-format",format,"-o",out])==out
+            @test occursin(marker,read(out,String))
+        end
+        out=joinpath(dir,"box.geo_unrolled")
+        sidecar=out*".xao"
+        write(sidecar,"prior")
+        for flags in (String[],["-combine"])
+            @test_throws "alias" Tessella.CLI.main([geo,"-0","-log",sidecar,flags...])
+            @test read(sidecar,String)=="prior"
+            @test !ispath(out)
+        end
+        @test Tessella.CLI.main([geo,"-0"])==out
+        @test occursin("Merge \"box.geo_unrolled.xao\";",read(out,String))
+        @test occursin("<XAO",read(sidecar,String))
+        # A GEO primitive has no reason to bind its shape before export.
+        write(geo,"SetFactory(\"OpenCASCADE\"); Box(1)={0,0,0,1,2,3};")
+        brep=joinpath(dir,"box.brep")
+        @test Tessella.CLI.main([geo,"-0","-format","brep"])==brep
+        @test Tessella.CLI.main([geo,"-0"])==out
+        @test occursin("Merge \"box.geo_unrolled.xao\";",read(out,String))
+        write(geo,read(geo,String)*" Save \"saved.xao\";")
+        model=Tessella.GeoExec.execute_geo(geo;mesh_dim=0).model
+        @test isempty(model.occ_kernel.bindings)
+        @test (3,1) in model.occ_kernel.unbound
+        @test !model.occ_kernel.changed
+        gmsh.initialize()
+        try
+            for path in (brep,sidecar,joinpath(dir,"saved.xao"))
+                gmsh.open(path)
+                @test length(gmsh.model.getEntities(3))==1
+                @test gmsh.model.occ.getMass(3,1)≈6.0
+            end
+            gmsh.model.add("builtin")
+            Tessella.API.model.add_box(0,0,0,1,2,3)
+            saved=read(brep)
+            @test_throws "no OpenCASCADE geometry" gmsh.write(brep)
+            gmsh.model.occ.addBox(2,0,0,1,1,1)
+            @test_throws "synchronize" gmsh.write(brep)
+            @test read(brep)==saved
+        finally
+            gmsh.finalize()
+        end
     end
 end
 

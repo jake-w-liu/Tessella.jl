@@ -193,12 +193,12 @@ module gmsh
         module mesh
             import ..API
             import .._forward
-            generate(dim=3)=API.mesh.generate(dim)
+            generate(dim=3) = (API.mesh.generate(dim); nothing)
             partition(args...; kwargs...) = API.mesh.partition(args...; kwargs...)
             unpartition(args...; kwargs...) = API.mesh.unpartition(args...; kwargs...)
             optimize(args...; kwargs...) = API.mesh.optimize(args...; kwargs...)
             recombine(args...; kwargs...) = API.mesh.recombine(args...; kwargs...)
-            refine(args...; kwargs...) = API.mesh.refine(args...; kwargs...)
+            refine(args...; kwargs...) = (API.mesh.refine(args...; kwargs...); nothing)
             setOrder(args...; kwargs...) = API.mesh.set_order(args...; kwargs...)
             const set_order = setOrder
             getLastEntityError(args...; kwargs...) = API.mesh.get_last_entity_error(args...; kwargs...)

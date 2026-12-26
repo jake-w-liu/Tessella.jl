@@ -2166,7 +2166,10 @@ function _model_occ_solid_anchor(kernel,uses)
     return nothing
 end
 
-function _model_occ_solid_measure(kernel,id;want_centroid=true)
+# `about` is the point about which its boundary is integrated, if it matters: the
+# parts of a solid whose faces leave gaps, as imported ones do, add up to it only
+# about one common point.
+function _model_occ_solid_measure(kernel,id;want_centroid=true,about=nothing)
     shape=kernel.shapes[id]; g=shape.geometry
     if haskey(g,:sector)
         V,c,_=_occ_sector_stats(g.sector)
@@ -2206,13 +2209,13 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
             push!(uses,(face_id,rev))
         end
     end
-    return _model_occ_shell_uses_measure(kernel,uses;want_centroid)
+    return _model_occ_shell_uses_measure(kernel,uses;want_centroid,about)
 end
 
 # Signed volume and centroid of the closed boundary `uses` (face id, used
 # reversed): the face uses of a solid's shells, or of one shell alone
 # (`ShapeFix_Solid` in `add_volume` orients a shell by its sign).
-function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true)
+function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=nothing)
     isempty(uses) && return 0.0,(0.0,0.0,0.0)
     if all(use->hasproperty(_occ_measure_record(kernel.shapes[use[1]].geometry.geometry),:natural_bounds),uses)
         stats=_model_occ_natural_solid_stats(kernel,uses;want_centroid)
@@ -2277,7 +2280,7 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true)
     # 0.1 through a cylinder wall lost 2.4e-6 of its volume at an offset
     # of 1000 (0.4% for a ball of 1e-4), as the fit residual of its
     # section multiplied the offset.
-    origin=(0.0,0.0,0.0)
+    origin=something(about,(0.0,0.0,0.0))
     local_frame=all(uses) do use
         rec=_occ_measure_record(kernel.shapes[use[1]].geometry.geometry)
         kind=get(rec,:occ,nothing)
@@ -2286,7 +2289,7 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true)
             !haskey(rec,:patch) && !haskey(rec,:plane_rec) &&
             !hasproperty(rec,:natural_bounds)
     end
-    if local_frame
+    if local_frame && about===nothing
         cylinder=false
         for (fid,_) in uses
             rec=_occ_measure_record(kernel.shapes[fid].geometry.geometry)
@@ -2306,7 +2309,7 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true)
     # sums cancel fluxes of size |offset|, and a torus piece at offset 1e6
     # measured 38.6 instead of 4.14. Natural faces and full patches keep the
     # global origin.
-    if !local_frame && all(uses) do use
+    if !local_frame && about===nothing && all(uses) do use
             rec=_occ_measure_record(kernel.shapes[use[1]].geometry.geometry)
             !hasproperty(rec,:natural_bounds) && (!haskey(rec,:patch) ||
                 get(rec,:occ,nothing)===:plane ||

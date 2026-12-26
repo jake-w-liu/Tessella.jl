@@ -4449,37 +4449,47 @@ function _section_count(io,context::AbstractString,maximum::Int)
 end
 
 function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Bool,
-                            source_identities=nothing,factory_context=nothing;options...)
-    part(begun)=_read_mixed_part(io,limits,tessella_extensions,source_identities,factory_context;begun,options...)
+                            source_identities=nothing,factory_context=nothing;
+                            options...)
+    part(begun)=_read_mixed_part(io,limits,tessella_extensions,source_identities,
+                                 factory_context;begun,options...)
     acc,version,seen_nodes,seen_elements,more=part(false)
-    # Views that were appended to a file can each bring the mesh with them.
-    while more
-        next,_,mesh_again,_,more=part(true)
-        !mesh_again || _same_content(acc,next) || throw(ArgumentError(
-            "read_mixed_msh: the file holds more than one mesh"))
-        append!(acc.preserved,next.preserved)
-    end
     (seen_nodes||version==4.1) || throw(ArgumentError(
         "read_mixed_msh: missing \$Nodes section"))
+    # Each appended view starts with its own format header. Its optional
+    # copy of the mesh must describe the same tags, cells and geometry:
+    # all view rows below are resolved against the first mesh.
+    while more
+        next,layout,mesh_again,_,more=part(true)
+        any(s->s.name in ("NodeData","ElementData","ElementNodeData"),next.preserved) ||
+            throw(ArgumentError("read_mixed_msh: duplicate \$MeshFormat without view data"))
+        if mesh_again || !isempty(next.entities) || !isempty(next.physical_names) ||
+           !isempty(next.periodic_links) || next.num_partitions>=0
+            layout==version && _same_msh_content(acc,next) || throw(ArgumentError(
+                "read_mixed_msh: appended view uses a different mesh"))
+        end
+        append!(acc.preserved,next.preserved)
+    end
     return _finish_mixed_read(acc,version==4.1,source_identities;
         element_lookup_primed=version==4.1 && seen_elements,
         node_lookup_primed=version==4.1 && seen_nodes)
 end
 
-# Whether two parts of a file hold the same mesh.
-_same_content(a,b)=isequal(a,b)
-_same_content(a::T,b::T) where T<:Union{_MixedReadBucket,MixedEntity,MixedPeriodicLink}=
-    all(field->_same_content(getfield(a,field),getfield(b,field)),fieldnames(T))
-_same_content(a::T,b::T) where T<:Union{Dict{<:Any,_MixedReadBucket},Dict{<:Any,MixedEntity}}=
-    keys(a)==keys(b) && all(key->_same_content(a[key],b[key]),keys(a))
-_same_content(a::T,b::T) where T<:Vector{MixedPeriodicLink}=
-    length(a)==length(b) && all(splat(_same_content),zip(a,b))
-_same_content(a::T,b::T) where T<:_MixedReadAccum=all(field->_same_content(getfield(a,field),getfield(b,field)),
-    (:x,:y,:z,:node_map,:buckets,:physical_names,:entity_physical,:entities,:external_node_tags,:node_entities,
-     :node_parametric,:periodic_links,:num_partitions,:partitioned_entities,:ghost_entities,:ghost_elements))
+# Compare the original records before merging MSH 2 copies or renumbering.
+# The mutable containers in these fields have identity-based equality.
+_same_msh_content(a,b)=isequal(a,b)
+_same_msh_content(a::T,b::T) where T<:Union{_MixedReadBucket,MixedEntity,MixedPeriodicLink,_Msh4ZeroGroups}=
+    all(field->isequal(getfield(a,field),getfield(b,field)),fieldnames(T))
+_same_msh_content(a::Dict{K,V},b::Dict{K,V}) where {K,V<:Union{_MixedReadBucket,MixedEntity}}=
+    keys(a)==keys(b) && all(key->_same_msh_content(a[key],b[key]),keys(a))
+_same_msh_content(a::Vector{MixedPeriodicLink},b::Vector{MixedPeriodicLink})=
+    length(a)==length(b) && all(i->_same_msh_content(a[i],b[i]),eachindex(a))
+_same_msh_content(a::_MixedReadAccum,b::_MixedReadAccum)=
+    all(field->_same_msh_content(getfield(a,field),getfield(b,field)),
+        (:x,:y,:z,:node_map,:buckets,:physical_names,:entity_physical,:entities,
+         :external_node_tags,:node_entities,:node_parametric,:periodic_links,:zero_groups,
+         :num_partitions,:partitioned_entities,:ghost_entities,:ghost_elements))
 
-# Read up to the end of the file or to another `\$MeshFormat`, which begins the part
-# that is read with `begun`.
 function _read_mixed_part(io,limits::_MixedReadLimits,tessella_extensions::Bool,
                           source_identities,factory_context;begun::Bool,
                           switch_tags::Bool=false,ignore_periodicity_msh2::Bool=false)
@@ -4492,8 +4502,9 @@ function _read_mixed_part(io,limits::_MixedReadLimits,tessella_extensions::Bool,
     phase=Int32(0)  # canonical-section anchor for preserved sections
     more=false
     while begun || !eof(io)
-        header=begun ? "\$MeshFormat" : strip(readline(io)); isempty(header) && continue
+        header=begun ? "\$MeshFormat" : strip(readline(io))
         begun=false
+        isempty(header) && continue
         if header=="\$MeshFormat"
             seen_format && (more=true;break)
             (seen_names||seen_entities||seen_nodes||seen_elements) && throw(ArgumentError(

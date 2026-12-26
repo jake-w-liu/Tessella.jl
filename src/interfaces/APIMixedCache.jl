@@ -914,7 +914,7 @@ function _mixed_prune_unused(mesh,class)
     return _mixed_select_columns(mesh,class,selections;node_order=findall(used))
 end
 
-function _mixed_reverse_cache(mesh,class;selected=nothing,tags=nothing)
+function _mixed_reverse_cache(mesh,class;selected=nothing,tags=nothing,node_mask=nothing)
     blocks=ElementBlock[]
     for (bi,(msh,dim,offset,cells,owners)) in enumerate(_cache_catalog(mesh,class))
         nodes=copy(cells)
@@ -922,6 +922,7 @@ function _mixed_reverse_cache(mesh,class;selected=nothing,tags=nothing)
         for column in axes(cells,2)
             (selected===nothing || (dim,owners[column]) in selected) || continue
             (tags===nothing || offset+column in tags) || continue
+            node_mask===nothing || all(node->node_mask[node],@view(cells[:,column])) || continue
             nodes[:,column]=cells[permutation,column]
         end
         push!(blocks,ElementBlock(msh,nodes,mesh.blocks[bi].tags))
@@ -1013,18 +1014,16 @@ function _mixed_rebuild_metadata(mesh,blocks;node_order=nothing,selections=nothi
         data_sections,partition_data)
 end
 
-function _mixed_affine_cache(mesh,class,matrix,translation,mask=nothing;orientation)
+function _mixed_affine_cache(mesh,class,coefficients,translation,mask=nothing;orientation)
     coords=copy(mesh.coords)
     for node in axes(coords,2)
         (mask===nothing || mask[node]) || continue
-        p=mesh.coords[:,node]
-        for axis in 1:3
-            coords[axis,node]=sum(matrix[axis,j]*p[j] for j in 1:3)+translation[axis]
-        end
+        coords[:,node].=_affine_mesh_point(mesh.coords,node,coefficients,translation,
+                                           "API.mesh.affine_transform")
     end
     result=_mixed_with_coordinates(mesh,coords)
-    if mask===nothing && orientation<0
-        result,_=_mixed_reverse_cache(result,class)
+    if orientation<0
+        result,_=_mixed_reverse_cache(result,class;node_mask=mask)
     end
     return result
 end

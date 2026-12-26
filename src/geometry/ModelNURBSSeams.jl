@@ -6,8 +6,8 @@ const _NURBSSeamRational=Rational{BigInt}
 const _NURBSSeamInterpolation=Dict{Int,Matrix{_NURBSSeamRational}}()
 const _NURBSSeamInterpolationLock=ReentrantLock()
 
-function _model_nurbs_seam_basis(knots,degree,count,parameter,
-        span=clamp(searchsortedlast(knots,parameter)-1,degree,count-1))
+function _model_nurbs_seam_basis(knots,degree,parameter,
+        span=NURBS._span(degree,knots,parameter))
     basis=zeros(_NURBSSeamRational,degree+1)
     left=zeros(_NURBSSeamRational,degree)
     right=similar(left);basis[1]=1
@@ -29,8 +29,7 @@ end
 function _model_nurbs_seam_iso(surface,axis,parameter)
     degree=axis==1 ? surface.degree_u : surface.degree_v
     knots=_NURBSSeamRational.(axis==1 ? surface.knots_u : surface.knots_v)
-    indices,basis=_model_nurbs_seam_basis(knots,degree,
-        size(surface.controls,axis),_NURBSSeamRational(parameter))
+    indices,basis=_model_nurbs_seam_basis(knots,degree,_NURBSSeamRational(parameter))
     count=size(surface.controls,3-axis)
     return [ntuple(component->sum(begin
         row,column=axis==1 ? (index,other) : (other,index)
@@ -41,7 +40,7 @@ function _model_nurbs_seam_iso(surface,axis,parameter)
 end
 
 function _model_nurbs_seam_evaluate(controls,degree,knots,parameter,span)
-    indices,basis=_model_nurbs_seam_basis(knots,degree,length(controls),parameter,span)
+    indices,basis=_model_nurbs_seam_basis(knots,degree,parameter,span)
     return ntuple(component->sum(basis[ordinal]*controls[index][component]
         for (ordinal,index) in enumerate(indices)),4)
 end
@@ -65,7 +64,7 @@ function _model_nurbs_seam_bezier(controls,degree,knots,lower,upper)
     samples=Matrix{_NURBSSeamRational}(undef,degree+1,4)
     # Use this span's polynomial at both endpoints, including the left limit
     # of a repeated upper knot. A neighboring span can have another trace.
-    span=clamp(searchsortedlast(knots,(lower+upper)/2)-1,degree,length(controls)-1)
+    span=NURBS._span(degree,knots,(lower+upper)/2)
     for index in 0:degree
         fraction=degree==0 ? zero(_NURBSSeamRational) :
             _NURBSSeamRational(index,degree)
