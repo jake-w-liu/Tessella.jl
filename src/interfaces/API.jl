@@ -9293,15 +9293,7 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
             @warn "$caller: the mesh has no Curves, Surfaces or Volumes to partition"
             return nothing
         end
-        # Upstream assigns only the top-dimension dual; lower cells then
-        # inherit an adjacent higher-dimension carrier's partition.
-        assignment=if _mg_gmsh_default_options()
-            # Gmsh's own METIS run (APIMetisGmsh.jl): every element's
-            # partition, lower-dimension cells included.
-            _mg_gmsh_partition_assignment(cached,_cached_classification_locked(cached),Int(count))
-        else
-            _partition_lower_inherit(_partition_elements(cached,count),cached)
-        end
+        assignment=_mg_partition_assignment(cached,_cached_classification_locked(cached),Int(count))
     else
         assignment=zeros(Int32,total)
         supplied=Dict{Int,Int}()
@@ -9340,7 +9332,7 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
     actual,actual_class=_dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
     if topology || ghosts || actual_class!==nothing && actual_class.public_tags!==nothing
         plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
-            topology,ghosts)
+            topology,ghosts,split=!isempty(element_tags))
         _commit_tagged_plan_locked!(plan;preserve_visibility=true,
             element_tag_map=plan.visibility_tag_map,reconcile_records=!_dim01_plan_records_reconciled(plan))
         # The `.geo` plugin transport reads the split back from here.
@@ -12582,7 +12574,9 @@ entity gives the orientation of each bounding entity.
 `Mesh.MetisAlgorithm` selects recursive bisection (1, the default) or k-way
 partitioning (2). `Mesh.MetisMaxLoadImbalance` bounds the weight of a part in
 thousandths above the mean; a negative value means 1 for bisection and 30 for
-k-way partitioning.
+k-way partitioning. The parts have the least cut that METIS finds, as in Gmsh.
+`Mesh.MetisObjective` and `Mesh.MetisMinConn` do not change them: Tessella has no
+partitioner for the least volume of communication or the least number of neighbors.
 
 Use `strict_brep=true` to check declared boundary incidence against the
 surface or volume mesh before publishing a partition. A declared boundary

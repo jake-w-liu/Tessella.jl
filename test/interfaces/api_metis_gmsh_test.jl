@@ -23,6 +23,16 @@ const EXPECTED=Dict(
     ("boxs",8)=>"836471523888664463341177752551223318774426658833664488868644633338684877115522117775525212215721883377118381113317777371736644552244652544266564526433441122334212333442242413886677556867757876655556787251684364281831485266852266148681433852574715662871687143428357162243835471243755733721553758134672756461387234833467134218674855522671776611882244443311878333555555172266774466882211",
 )
 
+# Other settings of Gmsh's partitioner: k-way partitioning, random matching, a larger load
+# imbalance, and weights, which count only when all of them are given.
+const EXPECTED_SETTINGS=Dict(
+    ("t21s",4,("Mesh.MetisAlgorithm"=>2,))=>"2231442222222333311111122222444444444333311221111212322223121212321221121121121221233111121121212231121211143333444433323443433333444243343443442423434434344343242434424433344",
+    ("t21s",3,("Mesh.MetisEdgeMatching"=>1,))=>"3323113333332222222333333331111111111112222332323333233332233333232323222233233333322233322333323323233322312122111111111112121122111212212112113132121111211112313121131121211",
+    ("t21s",5,("Mesh.MetisMaxLoadImbalance"=>30,))=>"3254113333222555544444444322111111111555544334443343533335443343534424434444434324255333433424353354534343415225111255225115155555211215215115112125221222512215212151121152212",
+    ("boxs",4,("Mesh.MetisAlgorithm"=>2,"Mesh.MetisEdgeMatching"=>1,"Mesh.MetisMaxLoadImbalance"=>5,))=>"432143213444221223313344421123313334441112224433221143424222233344242344332211334444111331144413443344334343343334444343432211221121211111122211112133113311331331333111311131442244222224424442222222424123241321123433232122421122312243133411241434221443224323113124411313442143113412433414143424331241412123344332433124331134241422211243442233421111123333443333222241441122442122441133",
+    ("boxs",3,("Mesh.PartitionLineWeight"=>1,"Mesh.PartitionTriWeight"=>2,"Mesh.PartitionQuadWeight"=>1,"Mesh.PartitionTetWeight"=>5,"Mesh.PartitionHexWeight"=>1,"Mesh.PartitionPrismWeight"=>1,"Mesh.PartitionPyramidWeight"=>1,))=>"113321221111133331331222222221221111123323321111333311111333331333313122112222222222222222222222111122111112121111111111113333222233322233333333333311331122313222111333332331113322221132221113322323232221313133232112313333122333131312311132213212333122331331321121232331333311231222213122221221113322223312311213111332113211323122222321223312112233331122111111322222223333113333112211"
+)
+
 function _partition_string(path,n)
     A.initialize()
     try
@@ -43,6 +53,24 @@ end
         path=name=="t21s" ? T21S_MSH : BOXS_MSH
         @test _partition_string(path,n)==want
     end
+    for ((name,n,settings),want) in EXPECTED_SETTINGS
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.open(name=="t21s" ? T21S_MSH : BOXS_MSH)
+            A.option("Mesh.PartitionCreateTopology",0)
+            foreach(((key,value),)->A.option(key,value),settings)
+            A.mesh.partition(n)
+            part=Dict{Int,Int}()
+            for (dim,tag) in A.model.get_entities()
+                own=A.model.get_partitions(dim,tag)
+                foreach(tags->foreach(t->(part[Int(t)]=only(own)),tags),A.mesh.get_elements(dim,tag)[2])
+            end
+            @test join(part[t] for t in sort!(collect(keys(part))))==want
+        finally
+            A.finalize()
+        end
+    end
     # Graph-level entry point: 0-based parts over a 6x6 grid graph.
     nx=6; xadj=Int64[0]; adj=Int64[]
     for j in 0:nx-1, i in 0:nx-1
@@ -54,5 +82,35 @@ end
     part=A._mg_part_graph_recursive(xadj,adj,ones(Int64,nx*nx),4)
     @test sort!(unique(part))==0:3
     @test all(count(==(p),part)==9 for p in 0:3)
+end
+
+# Slices cut the cells of each dimension by their centers, so a cell on the boundary can be
+# in another part than the cell that it bounds. It then adds no ghost cells (Gmsh 4.15.2:
+# 184 cells, 619 copies; Tessella had more).
+@testset "SimplePartition" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(BOXS_MSH)
+        A.option("Mesh.PartitionCreateGhostCells",1)
+        A.plugin.set_number("SimplePartition","NumSlicesX",3)
+        A.plugin.set_number("SimplePartition","NumSlicesY",2)
+        A.plugin.run("SimplePartition")
+        ghosts=A.LAST_MESH[].partition_data.ghost_elements
+        @test length(ghosts)==184
+        @test sum(ghost->length(ghost.ghost_partitions),ghosts)==619
+        # The mean of the three equal coordinates of a second-order line on the side
+        # x = 0.1 is rounded to a number above 0.1; the line is in the last slice.
+        A.clear()
+        A.model.occ.add_rectangle(-0.5,-0.5,0,0.6,0.6);A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.2);A.option("Mesh.PartitionCreateGhostCells",0)
+        A.mesh.generate(2);A.mesh.set_order(2)
+        A.plugin.set_number("SimplePartition","NumSlicesX",2)
+        A.plugin.set_number("SimplePartition","NumSlicesY",1)
+        A.plugin.run("SimplePartition")
+        @test A.model.get_number_of_partitions()==2
+    finally
+        A.finalize()
+    end
 end
 end

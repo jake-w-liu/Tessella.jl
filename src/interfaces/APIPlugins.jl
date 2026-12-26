@@ -7520,6 +7520,12 @@ function _plugin_simple_partition_exec(spec::_PluginSpec,caller::AbstractString)
         end
     end
     emptyaxes=ntuple(a->cuts[a][1]==cuts[a][end],3)
+    # The mean of equal coordinates is rounded, so the center of an element on the outer
+    # side of the model can lie just outside the first or the last slice: it is in it.
+    slack=ntuple(a->8eps(max(abs(lo[a]),abs(hi[a]))),3)
+    inside(a,k,x)=emptyaxes[a] ||
+        (k==0 ? cuts[a][1]-slack[a]<=x : cuts[a][k+1]<x) &&
+        x<=cuts[a][k+2]+(k==counts[a]-1 ? slack[a] : 0.0)
     tags=Int64[];parts=Int64[]
     public=_mesh_public_tags(mesh)
     for index in 1:total
@@ -7534,13 +7540,7 @@ function _plugin_simple_partition_exec(spec::_PluginSpec,caller::AbstractString)
                 part!=0 && break
                 for kz in 0:nsz-1
                     part!=0 && break
-                    inx=emptyaxes[1] || (kx==0 && cuts[1][1]==center[1]) ||
-                        (cuts[1][kx+1]<center[1]<=cuts[1][kx+2])
-                    iny=emptyaxes[2] || (ky==0 && cuts[2][1]==center[2]) ||
-                        (cuts[2][ky+1]<center[2]<=cuts[2][ky+2])
-                    inz=emptyaxes[3] || (kz==0 && cuts[3][1]==center[3]) ||
-                        (cuts[3][kz+1]<center[3]<=cuts[3][kz+2])
-                    if inx && iny && inz
+                    if inside(1,kx,center[1]) && inside(2,ky,center[2]) && inside(3,kz,center[3])
                         part=kx*nsy*nsz+ky*nsz+kz+1
                     end
                 end
