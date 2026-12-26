@@ -100,11 +100,17 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   Gmsh: the curvature at the apex has no bound.
 - `occ.chamfer` takes convex solids with planar faces only. Chamfer a block
   before you drill it.
+- `occ.addThickSolid` takes convex solids with plane faces. With a positive
+  offset the edges between the moved faces must meet at right angles.
+- `geo.extrudeBoundaryLayer` takes curves that lie in one plane.
 - A Boolean that cuts an imported part along one of its edges is refused when the
   file places that edge more than about 1e-6 of the part's size beside its faces.
 
 ## Existing meshes and scripts
 
+- `getEntities` lists what `geo.extrude`, `geo.copy` and other calls of the
+  built-in kernel make after the next `geo.synchronize`, as in Gmsh. It listed
+  it at once before.
 - Entities can be given as `[[2, 1], [2, 2]]` or `[2, 1, 2, 2]` besides
   `[(2, 1), (2, 2)]`, and a float without a fraction counts as an integer.
 - A Boolean whose result does not fit the requested tag raises an error when
