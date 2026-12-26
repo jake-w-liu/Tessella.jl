@@ -1032,3 +1032,29 @@ end
     @test m.loops[copy_loops[1]]==[10,11,12,13]
     @test m.loops[copy_loops[2]]==[-17,-16,-15,-14]
 end
+
+# The nodes on the far end of an extrusion have the parameters of that face, not those of
+# its source. The middle nodes of second order cells follow them: after an oblique
+# extrusion they were moved back by the shift, and the cells were folded.
+@testset "Parameters on the end of an oblique extrusion" begin
+    api=Tessella.API
+    api.initialize()
+    try
+        api.option("General.Terminal",0)
+        points=[api.model.geo.add_point(x,y,0) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+        lines=[api.model.geo.add_line(points[i],points[mod1(i+1,4)]) for i in 1:4]
+        source=api.model.geo.add_plane_surface([api.model.geo.add_curve_loop(lines)])
+        top=api.model.geo.extrude([(2,source)],0.2,0.22,1.4;numElements=[2])[1][2]
+        api.model.geo.synchronize()
+        api.option("Mesh.MeshSizeMax",0.4)
+        api.mesh.generate(3)
+        nodes,points,parameters=api.mesh.get_nodes(2,top)
+        @test !isempty(nodes)
+        @test parameters≈api.model.get_parametrization(2,top,points) atol=1e-12
+        api.mesh.set_order(2)
+        cells=reduce(vcat,api.mesh.get_elements(3)[2])
+        @test minimum(api.mesh.get_element_qualities(cells,"minSJ"))>0.99
+    finally
+        api.finalize()
+    end
+end

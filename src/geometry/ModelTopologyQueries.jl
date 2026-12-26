@@ -182,7 +182,7 @@ function _model_direct_boundary(
     end
     surfaces=_model_volume_boundary_surfaces(
         m,tag,caller;orient_cavities=canonical_orientation && !occ,
-        certify_shells=false)
+        certify_shells=false,inner_walls=true)
     return Tuple{Int,Int}[(2,surface) for surface in surfaces]
 end
 
@@ -363,7 +363,7 @@ function _model_upward(m::GeoModel,dimension::Int,caller,wanted=nothing)
         for (volume,shells) in m.volumes
             isempty(shells) && continue
             foreach(surface->note(surface,volume),_model_volume_boundary_surfaces(
-                m,volume,caller;orient_cavities=false))
+                m,volume,caller;orient_cavities=false,inner_walls=true))
         end
     end
     # Discrete entities declare their boundary explicitly — any declared

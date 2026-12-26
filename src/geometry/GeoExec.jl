@@ -5174,6 +5174,10 @@ function _geo_bl_point_copy!(m::GeoModel,src_pt::Int,params,caller;
     return (curve,dest)
 end
 
+# The signed generatrix whose copy tops a layer on Curve `c`. A Curve of another kernel
+# has no reversed record in Gmsh, which copies it forward for either sign.
+_geo_bl_copied_curve(m::GeoModel,c::Int)=Model._occ_geometry(m,abs(c))===nothing ? c : abs(c)
+
 # `ExtrudeCurve` under `BOUNDARY_LAYER`: `DuplicateCurve` chapeau (the signed
 # generatrix's reversed record duplicates end-to-begin), `ExtrudePoint`
 # connectors off each signed endpoint, and the lateral surface wired
@@ -5184,9 +5188,9 @@ function _geo_bl_curve_lateral!(m::GeoModel,c::Int,params,closed,
                                 caller,blmeta=_GEO_EXTRUDE_BLMETA,
                                 scale_field=nothing,scale_hprev::Real=0.0)
     src=abs(c)
-    a,b=m.curves[src]
-    sbeg,send=c>0 ? (a,b) : (b,a)
-    chapeau=_duplicate_curve!(m,src,caller;reversed=c<0)
+    a,b=Model._model_curve_ends(m,src)
+    copied=_geo_bl_copied_curve(m,c)
+    chapeau=_duplicate_curve!(m,src,caller;reversed=copied<0)
     # `ExtrudeCurve` under `BOUNDARY_LAYER` retypes the copy
     # `MSH_SEGM_BND_LAYER` — a mesh-only record `InterpolateCurve` refuses,
     # `GEdge::point`/`parFromPoint`/`closestPoint` decline, and `CompareCurve`
@@ -5221,11 +5225,15 @@ function _geo_bl_curve_lateral!(m::GeoModel,c::Int,params,closed,
     end
     m.meshing.extrude[(1,chapeau)]=params
     # `geo.Source = ic` — the signed generatrix, like the ordinary path.
-    m.meshing.extrude_sources[(1,chapeau)]=(1,c)
-    (cbeg,_)=_geo_bl_point_copy!(m,sbeg,params,caller;index)
-    (cend,_)=_geo_bl_point_copy!(m,send,params,caller;index)
+    m.meshing.extrude_sources[(1,chapeau)]=(1,copied)
+    # The connectors start at the ends of the copied Curve; `cbeg` and `cend` are
+    # those at the ends of the signed generatrix.
+    (cbeg,_)=_geo_bl_point_copy!(m,copied>0 ? a : b,params,caller;index)
+    (cend,_)=_geo_bl_point_copy!(m,copied>0 ? b : a,params,caller;index)
+    along=copied==c
+    along || ((cbeg,cend)=(cend,cbeg))
     surf=_geo_newreg_alloc!(m,2,caller)
-    generatrices=Int[c,cend,-chapeau,-cbeg]
+    generatrices=Int[c,cend,along ? -chapeau : chapeau,-cbeg]
     lt=_geo_derived_loop_tag(m,surf)
     m.loops[lt]=generatrices
     push!(m.derived_loops,lt)
@@ -5349,11 +5357,15 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
     # No layer grows from a degenerate edge, the pole of a sphere or the apex of a cone.
     gen_loops=[filter(c->Model._model_curve_degenerate_kind(m,abs(c))!=1,entries)
                for entries in _geo_surface_generatrices(m,tag)]
-    top_loops=[Int[_duplicate_curve!(m,abs(c),caller;reversed=c<0)
-                   for c in entries] for entries in gen_loops]
+    # A copy that runs forward along a reversed generatrix is listed reversed.
+    copied_loops=[Int[_geo_bl_copied_curve(m,c) for c in entries] for entries in gen_loops]
+    top_loops=[Int[(source==c ? 1 : -1)*_duplicate_curve!(m,abs(c),caller;reversed=source<0)
+                   for (c,source) in zip(entries,sources)]
+               for (entries,sources) in zip(gen_loops,copied_loops)]
     for (i,copies) in enumerate(top_loops)
-        source_loop=gen_loops[i]
-        for (j,c) in enumerate(copies)
+        source_loop=copied_loops[i]
+        for (j,signed_copy) in enumerate(copies)
+            c=abs(signed_copy)
             # `geo.Source = c2num` — the signed source generatrix, positionally
             # paired, so the copy meshes through the boundary-layer field like
             # upstream's COPIED_ENTITY `Extrude` record.
@@ -5428,8 +5440,10 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
         index=index,view=blmeta.view_index,scale_last=params.scale_last)
     slt=haskey(m.surface_loops,vol) ? _geo_next_surface_loop_tag(m) : vol
     # `v->Surfaces` order: source (ori -1), chapeau (ori +1), laterals in
-    # generatrix order (ori by the signed curve tag).
-    m.surface_loops[slt]=vcat(-tag,top,laterals)
+    # generatrix order (ori by the signed curve tag). A source of another kernel
+    # is in `SurfacesByTag`, which Gmsh lists last.
+    foreign=hasproperty(get(m.surface_geometry,tag,(;)),:occ)
+    m.surface_loops[slt]=foreign ? vcat(top,laterals,-tag) : vcat(-tag,top,laterals)
     push!(m.derived_surface_loops,slt)
     m.volumes[vol]=Int[slt]
     return (top=top,vol=vol,laterals=laterals)

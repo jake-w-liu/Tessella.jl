@@ -7027,9 +7027,11 @@ function _model_projection_volume_surface_faces!(
     return output
 end
 
+# The Surfaces around a Volume, for `inner_walls` also those that a shell lists once in
+# each direction: its boundary in the sense of Gmsh names them, but they bound no cells.
 function _model_volume_boundary_surfaces(
     m::GeoModel,volume::Int,caller::AbstractString;
-    orient_cavities::Bool=true,certify_shells::Bool=true)
+    orient_cavities::Bool=true,certify_shells::Bool=true,inner_walls::Bool=false)
     boundaries=Int[]
     seen=Set{Int}()
     # Unmerged (Geometry.AutoCoherence=0) sweeps own their copied Curves once
@@ -7051,14 +7053,14 @@ function _model_volume_boundary_surfaces(
             end
         end
         shell_sign=orient_cavities && shell_index>1 ? -1 : 1
-        inner=_inner_walls(surfaces)
+        inner=inner_walls ? Set{Int}() : _inner_walls(surfaces)
         for signed_surface in surfaces
             surface=abs(signed_surface)
             (haskey(m.surfaces,surface) || haskey(m.discrete,(2,surface))) ||
                 throw(ArgumentError(
                     "$caller: Surface Loop[$shell] references unknown Surface[$surface]"))
             surface in inner && continue
-            certify_shells && !unmerged && surface in seen && throw(ArgumentError(
+            certify_shells && !unmerged && !inner_walls && surface in seen && throw(ArgumentError(
                 "$caller: Surface[$surface] belongs to multiple Volume[$volume] shells"))
             push!(seen,surface)
             push!(boundaries,shell_sign*signed_surface)
@@ -7072,7 +7074,8 @@ function _model_volume_embedding_inventory(
     point_tags=Int[];curve_tags=Int[];surface_tags=Int[]
     surface_embedded_points=Dict{Int,Vector{Int}}()
     surface_embedded_curves=Dict{Int,Vector{Int}}()
-    boundary_surfaces=_model_volume_boundary_surfaces(m,volume,caller)
+    # A wall that a shell lists in both directions lies inside like an embedded Surface.
+    boundary_surfaces=_model_volume_boundary_surfaces(m,volume,caller;inner_walls=true)
     function register_surface!(surface::Int)
         native=haskey(m.surfaces,surface)
         (native || haskey(m.discrete,(2,surface))) || throw(ArgumentError(
@@ -7098,9 +7101,7 @@ function _model_volume_embedding_inventory(
         append!(curve_tags,nested_curves)
         return nothing
     end
-    for signed_surface in boundary_surfaces
-        register_surface!(abs(signed_surface))
-    end
+    foreach(register_surface!,unique(abs.(boundary_surfaces)))
     for (embedded_dim,embedded_tag) in
             get(m.embeds,(3,volume),NTuple{2,Int}[])
         if embedded_dim==0
@@ -9953,20 +9954,18 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         algorithm=_normal_surface_mesh_algorithm(m,t,caller)
         produce(algorithm,mesher)=mesher(m,t,options,_mesh_input,_mesh_node_high_water,
             caller;algorithm,size_field,element_high_water=_mesh_element_high_water)
-        production=if !_gmsh_periodic_face(m,t)
-            produce(algorithm,_gmsh_native_occ_surface)
-        else
-            # `meshGeneratorPeriodic` does not take it.
-            fullquad && throw(ArgumentError(
-                "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
-                "on curved Surface[$t] requires a nonperiodic B-spline or Bezier patch " *
-                "with a boundary wire"))
-            made=produce(algorithm,_gmsh_native_periodic_surface)
-            # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
-            # whose Delaunay-family mesh fails isMeshValid is remeshed with
-            # MeshAdapt (a cone with top radius 1e-3: 11 triangles reversed).
-            made===:invalid ? produce(1,_gmsh_native_periodic_surface) : made
-        end
+        periodic=_gmsh_periodic_face(m,t)
+        # `meshGeneratorPeriodic` does not take it.
+        fullquad && periodic && throw(ArgumentError(
+            "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
+            "on curved Surface[$t] requires a nonperiodic B-spline or Bezier patch " *
+            "with a boundary wire"))
+        mesher=periodic ? _gmsh_native_periodic_surface : _gmsh_native_occ_surface
+        production=produce(algorithm,mesher)
+        # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
+        # whose Delaunay-family mesh fails isMeshValid is remeshed with
+        # MeshAdapt (a cone with top radius 1e-3: 11 triangles reversed).
+        production===:invalid && (production=produce(1,mesher))
         _surface_cell_count(production.mesh)>0 || throw(ErrorException(
             "$caller: Surface[$t] produced no cells"))
         return _finish_occ_surface(m,t,production,options,caller,_return_surface_production)

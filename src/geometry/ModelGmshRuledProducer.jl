@@ -336,6 +336,9 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,chart,caller)
         mesh=product.mesh
     end
+    # meshGFace's isMeshValid, for an initial mesh as well: the caller then takes MeshAdapt.
+    !adapt && chart isa _GmshOCCChart && m.meshing.algorithm_switch_on_failure &&
+        !_gmsh_periodic_mesh_valid(chart.geometry,mesh,physical) && return :invalid
     if quad_input!==nothing
         protected=_embedded_protected_edges(mesh,source.x,source.y,source.internals)
         # meshGFace creates a face vertex at the chord midpoint with the

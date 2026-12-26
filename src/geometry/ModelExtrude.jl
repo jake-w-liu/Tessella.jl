@@ -1228,6 +1228,10 @@ function _extrude_bl_row_eval(spec,p,usrc::Float64,caller::AbstractString)
     return _extrude_at(spec,p,1.0,caller)
 end
 
+# The signed Curve that `chapeau` copies: it need not run along the generatrix of its wall.
+_extrude_bl_copied(m::GeoModel,chapeau::Int,signed_c::Int)=
+    get(m.meshing.extrude_sources,(1,chapeau),(1,signed_c))[2]
+
 # Write the kernel's exact directions/positions back onto the sibling
 # records: connector curves keep `:translate` specs whose `T` is the unit
 # direction (the stored level params are absolute heights, so `p + h·T`
@@ -1264,10 +1268,12 @@ function _extrude_bl_refresh!(m::GeoModel,spec,gen::Int,signed_c::Int,
     end
     chapeau=spec.chapeau
     if haskey(m.curves,chapeau)
-        tops,row=_extrude_bl_tops_dict(_params_model,gen,chapeau,signed_c,
+        copied=_extrude_bl_copied(m,chapeau,signed_c)
+        tops,row=_extrude_bl_tops_dict(_params_model,gen,chapeau,copied,
                                        kernel.tops,caller)
         m.meshing.extrude_specs[(1,chapeau)]=
             (type=:boundary_layer,tops=tops,top_row=row)
+        sign(copied)==sign(signed_c) || ((beg_pos,end_pos)=(end_pos,beg_pos))
         m.points[m.curves[chapeau][1]]=kernel.tops[beg_pos]
         closed || (m.points[m.curves[chapeau][2]]=kernel.tops[end_pos])
         # The chapeau's materialized control copies keep `MSH_POINT` type
@@ -1318,10 +1324,12 @@ function _extrude_bl_surf_refresh!(m::GeoModel,spec,gen::Int,signed_c::Int,
     end
     chapeau=spec.chapeau
     if haskey(m.curves,chapeau)
-        ctops,row=_extrude_bl_tops_dict(_params_model,gen,chapeau,signed_c,
+        copied=_extrude_bl_copied(m,chapeau,signed_c)
+        ctops,row=_extrude_bl_tops_dict(_params_model,gen,chapeau,copied,
                                        tops,caller)
         m.meshing.extrude_specs[(1,chapeau)]=
             (type=:boundary_layer,tops=ctops,top_row=row)
+        sign(copied)==sign(signed_c) || ((beg_pos,end_pos)=(end_pos,beg_pos))
         m.points[m.curves[chapeau][1]]=tops[beg_pos]
         closed || (m.points[m.curves[chapeau][2]]=tops[end_pos])
         for cp in get(m.curve_control_points,chapeau,Int[])

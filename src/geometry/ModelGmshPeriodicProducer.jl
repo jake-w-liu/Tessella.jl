@@ -826,8 +826,9 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     # meshGFace's isMeshValid: Gmsh remeshes the face with MeshAdapt when some,
     # but not all, triangles face against the surface normal (a torus at a
     # size above its tube, a cone with a small top radius). Without
-    # Mesh.AlgorithmSwitchOnFailure it keeps the mesh.
-    algorithm!=3 && m.meshing.algorithm_switch_on_failure &&
+    # Mesh.AlgorithmSwitchOnFailure it keeps the mesh. An initial mesh
+    # (Mesh.Algorithm 3) is judged as well.
+    m.meshing.algorithm_switch_on_failure &&
         !_gmsh_periodic_mesh_valid(geometry,product.mesh,physical) && return :invalid
     _gmsh_fold_simple!(triangles,folded,(a,b)->begin
         push!(added,0.5 .*(place(a).+place(b)))
