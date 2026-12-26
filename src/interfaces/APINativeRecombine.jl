@@ -326,7 +326,10 @@ function _api_native_recombine_surface_context(m,source,owner,rows,settings,
             parameters[1,local_row]=uv[1];parameters[2,local_row]=uv[2]
         end
     end
-    return _PrimarySurfaceContext(owner,owners,tags,parameters,evaluate;
+    geometry=get(m.surface_geometry,Int(owner),nothing)
+    period=geometry isa NamedTuple && hasproperty(geometry,:occ) ?
+        (Model._brep_uperiod(geometry),Model._brep_vperiod(geometry)) : (0.0,0.0)
+    return _PrimarySurfaceContext(owner,owners,tags,parameters,evaluate;period,
         reposition=settings.reposition,topology_passes=settings.topology_passes,
         smoothing=settings.smoothing,topology_admitted,parameter_present,project,
         seam=_api_native_recombine_seam_rows(m,Int(owner),owners))

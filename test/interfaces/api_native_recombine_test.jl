@@ -391,4 +391,29 @@ end
     end
 end
 
+# Coarse, narrow triangles beside the seams of two crossed cylinders. Next to the end Points
+# of a seam nodes moved to the far side of the cylinder, so that cells overlapped (Gmsh
+# 4.15.2 does this, too), and one poor quadrangle was reason to refuse the mesh.
+@testset "recombined cells stay flat beside the ends of a seam" begin
+    G = Tessella.gmsh; mesh = G.model.mesh; occ = G.model.occ
+    set(; options...) = foreach(((k, v),) -> G.option.setNumber("Mesh.$k", v), pairs(options))
+    cells() = reduce(vcat, mesh.getElements(2)[2])
+    area() = sum(mesh.getElementQualities(cells(), "volume"))
+    G.initialize(); G.option.setNumber("General.Terminal", 0)
+    for (chord, angle, topology) in ((1, 1.2, 5), (0.05, 0.5, 5), (0.05, 0.5, 0), (0.01, 0.3, 5), (nothing, 0, 5))
+        G.clear(); occ.fuse([(3, occ.addCylinder(0, 0, 0, 0, 0, 2, 0.5))], [(3, occ.addCylinder(-1, 0, 1, 2, 0, 0, 0.3))]); occ.synchronize()
+        set(RecombineOptimizeTopology=topology, StlLinearDeflectionRelative=0)
+        if chord === nothing        # recombined as it is generated
+            set(Algorithm=8, MeshSizeMax=0.25); mesh.generate(2); before = area()
+            set(RecombineAll=1); mesh.generate(2)
+        else
+            set(StlLinearDeflection=chord, StlAngularDeflection=angle); mesh.importStl(); before = area(); mesh.recombine()
+        end
+        @test 3 in mesh.getElementTypes(2)
+        @test area() ≈ before rtol = 0.015
+        @test minimum(mesh.getElementQualities(cells(), "minSICN")) > 0.02
+    end
+    G.finalize()
+end
+
 end

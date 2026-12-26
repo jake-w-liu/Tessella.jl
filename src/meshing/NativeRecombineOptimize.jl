@@ -19,12 +19,17 @@ struct _PrimarySurfaceContext{F,P}
     # touch one alone ("do not take any chance"); averaging across it moved
     # cylinder nodes to the far side of the chart.
     seam::BitVector
+    # The periods of the two parameters, zero for none. The end Points of a seam have one
+    # stored parameter as well; next to them the copy nearest the vertex counts.
+    period::NTuple{2,Float64}
 end
+
+@inline _near_copy(value,here,period)=period>0 ? value+period*round((here-value)/period) : value
 
 function _PrimarySurfaceContext(entity,node_entities,node_tags,parameters,evaluate;
         reposition=true,topology_passes=5,smoothing=1,topology_admitted=true,
         parameter_present=trues(length(node_tags)),project=nothing,
-        seam=falses(length(node_tags)))
+        seam=falses(length(node_tags)),period=(0.0,0.0))
     length(node_entities)==length(node_tags)==size(parameters,2) ||
         throw(ArgumentError("native Surface context rows do not align"))
     size(parameters,1)==2 || throw(ArgumentError("native Surface context requires two parameter rows"))
@@ -41,7 +46,7 @@ function _PrimarySurfaceContext(entity,node_entities,node_tags,parameters,evalua
         throw(ArgumentError("native Surface context seam rows do not bind input rows"))
     return _PrimarySurfaceContext(Int32(entity),Tuple{Int,Int32}[(Int(d),Int32(t)) for (d,t) in node_entities],
         UInt64.(node_tags),copy(parameters),evaluate,BitVector(parameter_present),project,Bool(reposition),Int(topology_passes),
-        Int(smoothing),Bool(topology_admitted),BitVector(seam))
+        Int(smoothing),Bool(topology_admitted),BitVector(seam),Float64.(period))
 end
 
 # This is the affine Plane operation order used by native public evaluation
@@ -88,19 +93,37 @@ function _primary_relocation_fraction(quality_at)
     return quality_at(lower)<target ? 0.0 : lower
 end
 
+function _signed_area(place,cell)
+    a=place(cell[1])
+    return sum(2:length(cell)-1) do k
+        b=place(cell[k]);c=place(cell[k+1])
+        ((b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1]))/2
+    end
+end
+
+# Whether a cell covers its part of the plane once, in the direction `winding`. A
+# quadrangle does, also a concave one, if one of its diagonals parts it into two such
+# triangles.
+_covers_once(place,t::NTuple{3},winding)=orient2(place(t[1]),place(t[2]),place(t[3]))==winding
+_covers_once(place,(a,b,c,d)::NTuple{4},winding)=
+    (_covers_once(place,(a,b,c),winding) && _covers_once(place,(c,d,a),winding)) ||
+    (_covers_once(place,(b,c,d),winding) && _covers_once(place,(d,a,b),winding))
+
 function _primary_relocate_vertex!(coords,parameters,triangles,quadrangles,vertex,evaluate,
-                                   triangle_columns,quad_columns)
+                                   triangle_columns,quad_columns,period)
+    before=(parameters[1,vertex],parameters[2,vertex])
+    place(node)=(_near_copy(parameters[1,node],before[1],period[1]),
+        _near_copy(parameters[2,node],before[2],period[2]))
     total_u=0.0;total_v=0.0;count=0
     for column in triangle_columns,node in triangles[column]
-        total_u+=parameters[1,node];total_v+=parameters[2,node];count+=1
+        u,v=place(node);total_u+=u;total_v+=v;count+=1
     end
     for column in quad_columns,node in quadrangles[column]
-        total_u+=parameters[1,node];total_v+=parameters[2,node];count+=1
+        u,v=place(node);total_u+=u;total_v+=v;count+=1
     end
     count==0 && return nothing
     reciprocal=1.0/count
     target=(total_u*reciprocal,total_v*reciprocal)
-    before=(parameters[1,vertex],parameters[2,vertex])
     all(isfinite,target) && all(isfinite,before) || throw(ArgumentError(
         "native relocation requires stored finite Surface parameters"))
     original=ntuple(axis->coords[axis,vertex],3)
@@ -123,9 +146,24 @@ function _primary_relocate_vertex!(coords,parameters,triangles,quadrangles,verte
             for axis in 1:3;coords[axis,vertex]=original[axis];end
         end
     end
+    # The quality of a cell does not show that it is turned over. In the plane of the
+    # parameters no cell may lose the direction of the patch.
+    winding=sum(column->_signed_area(place,triangles[column]),triangle_columns;init=0.0)+
+        sum(column->_signed_area(place,quadrangles[column]),quad_columns;init=0.0)<0 ? -1 : 1
+    function turned(at)
+        point(node)=node==vertex ? at : place(node)
+        turns(cell)=_covers_once(place,cell,winding) && !_covers_once(point,cell,winding)
+        return any(column->turns(triangles[column]),triangle_columns) ||
+            any(column->turns(quadrangles[column]),quad_columns)
+    end
     fraction=_primary_relocation_fraction(quality_at)
     u=target[1]*(1.0-fraction)+before[1]*fraction
     v=target[2]*(1.0-fraction)+before[2]*fraction
+    for _ in 1:8
+        turned((u,v)) || break
+        u=(u+before[1])/2;v=(v+before[2])/2
+    end
+    turned((u,v)) && return nothing
     point=evaluate(u,v)
     all(isfinite,point) || throw(ArgumentError("native Surface evaluation is nonfinite"))
     for axis in 1:3;coords[axis,vertex]=point[axis];end
@@ -188,7 +226,7 @@ function _primary_relocate!(coords,triangles,quadrangles,context::_PrimarySurfac
          any(column->any(node->context.seam[node],quadrangles[column]),quads_at[vertex])) && continue
         if context.parameter_present[vertex]
             _primary_relocate_vertex!(coords,context.parameters,triangles,quadrangles,vertex,
-                context.evaluate,triangles_at[vertex],quads_at[vertex])
+                context.evaluate,triangles_at[vertex],quads_at[vertex],context.period)
         else
             _primary_relocate_world_vertex!(coords,triangles,quadrangles,vertex,
                 context.project,triangles_at[vertex],quads_at[vertex])
@@ -410,29 +448,24 @@ function _primary_optimized_emission(coords,source_triangles,source_tags,
             changes==0 && break
         end
     end
-    kept=NTuple{4,Int32}[];kept_tags=Int32[];kept_births=UInt64[]
-    for index in eachindex(quadrangles)
-        nodes=quadrangles[index]
-        split=_primary_postquality_split(coords,nodes,minimum_quality)
-        if split===nothing
-            push!(kept,nodes);push!(kept_tags,quad_tags[index]);push!(kept_births,quad_births[index])
-        else
-            _primary_supported_quad_split(coords,split.triangles) || throw(ArgumentError(
-                "native postquality materialization has no supported consistent projection"))
+    # Split what is below the minimum quality, relocate, and split what that folded.
+    for quality in (minimum_quality,0.0)
+        kept=trues(length(quadrangles))
+        for (index,nodes) in enumerate(quadrangles)
+            split=_primary_postquality_split(coords,nodes,quality)
+            split===nothing && continue
+            kept[index]=false
             for (cell,offset) in zip(split.triangles,split.birth_offsets)
                 push!(triangles,cell);push!(triangle_tags,quad_tags[index])
                 push!(triangle_births,Base.checked_add(counter,UInt64(offset)))
             end
             counter=Base.checked_add(counter,UInt64(split.reserved))
         end
-    end
-    _primary_relocate!(coords,triangles,kept,context)
-    for nodes in kept
-        _strict_convex_projection(coords,nodes) && last(_quad_quality_range_result(coords,nodes)) ||
-            throw(ArgumentError("native optimized quadrangle is outside the supported convex geometry certificate"))
+        quadrangles=quadrangles[kept];quad_tags=quad_tags[kept];quad_births=quad_births[kept]
+        quality===minimum_quality && _primary_relocate!(coords,triangles,quadrangles,context)
     end
     result=_PrimaryWeightedEmission(trues(size(source_triangles,2)),triangles,triangle_tags,triangle_births,
-        kept,kept_tags,kept_births,counter,emission.pair_count,emission.pair_passes)
+        quadrangles,quad_tags,quad_births,counter,emission.pair_count,emission.pair_passes)
     return (emission=result,removed_nodes=removed,node_parameters=context.parameters,
         topology_moved_nodes=topology_moved,primary_quad_sources=quad_sources)
 end

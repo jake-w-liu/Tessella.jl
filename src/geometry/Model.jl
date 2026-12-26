@@ -73,7 +73,7 @@ using ..TransfiniteTriangle: mesh_transfinite_triangle,
                              _collapsed_node, _node
 using ..Transfinite: mesh_transfinite_patch
 using ..TransfiniteQuad: mesh_transfinite_quad_patch
-using ..Recombine: recombine_triangles, _edge_key, _primary_bipartite_face_events
+using ..Recombine: recombine_triangles, _edge_key, _near_copy, _primary_bipartite_face_events
 using ..Mesh1D: mesh_curve, curve_length, _adaptive_points, _length_point,
     _invert_primitive, _IntegrationPoint, _GMSH_INTEGRATION_PRECISION,
     _GMSH_MIN_INTEGRATION_DEPTH, _GMSH_MAX_INTEGRATION_DEPTH,

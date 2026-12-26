@@ -716,8 +716,10 @@ end
 # chance"), since such a row has a parameter on each side of the seam.
 # `fixed` marks the nodes of a boundary layer, which it leaves alone too, as
 # `removeDiamonds` does. With `unfolded`, a test of a cell, no step may leave a
-# cell that fails it.
-function _native_recombine_relocate!(s,iterations;seam=nothing,fixed=nothing,unfolded=nothing)
+# cell that fails it. The end Points of a seam have one parameter as well: with the
+# periods of the chart the copy nearest the node counts.
+function _native_recombine_relocate!(s,iterations;seam=nothing,fixed=nothing,unfolded=nothing,
+                                     period=(0.0,0.0))
     adjacency=_native_recombine_adjacency(s)
     order=_native_recombine_node_order(s)
     for _ in 1:iterations,node in order
@@ -727,11 +729,12 @@ function _native_recombine_relocate!(s,iterations;seam=nothing,fixed=nothing,unf
         seam===nothing || !any(ref->any(row->seam[row],
             _native_recombine_cell(s,ref)),incident) || continue
         u=0.0;v=0.0;count=0
+        original=(s.uv[1,node],s.uv[2,node])
         for ref in incident,neighbor in _native_recombine_cell(s,ref)
-            u+=s.uv[1,neighbor];v+=s.uv[2,neighbor];count+=1
+            u+=_near_copy(s.uv[1,neighbor],original[1],period[1])
+            v+=_near_copy(s.uv[2,neighbor],original[2],period[2]);count+=1
         end
         inverse=1.0/count;target=(u*inverse,v*inverse)
-        original=(s.uv[1,node],s.uv[2,node])
         xi=_native_recombine_golden!(s,node,target,original,incident,1e-6)
         next=(target[1]*(1.0-xi)+original[1]*xi,target[2]*(1.0-xi)+original[2]*xi)
         s.uv[:,node].=next
@@ -876,9 +879,10 @@ function _native_recombine_split_if!(reject,s;winding=0,admissible=nothing)
             ac &= admissible(first) && admissible(second)
             bd &= admissible(third) && admissible(fourth)
         end
-        ac || bd || throw(ArgumentError(
-            "$(s.caller): recombined Surface quadrangle has no interior chart diagonal"))
         reject(q) || continue
+        # Where a triangle of the mesh was turned over in the chart already, the shape in
+        # space decides.
+        ac || bd || (ac=bd=true)
         keep===nothing && (keep=trues(length(s.quads)))
         tags=ntuple(_->_native_recombine_birth!(s),4)
         quality1=min(_native_recombine_gamma(s,first),_native_recombine_gamma(s,second))
@@ -906,7 +910,7 @@ end
 function _native_recombine_process!(state,m,tag,protected;
                                     minimum_quality=m.meshing.recombine_minimum_quality,
                                     seam=nothing,admissible=nothing,careful::Bool=false,
-                                    parametric::Bool=true,fixed=nothing)
+                                    parametric::Bool=true,fixed=nothing,period=(0.0,0.0))
     unfolded=careful ? (cell->_native_recombine_unfolded(admissible,cell)) : nothing
     isempty(state.triangle_tags) && (state.triangle_tags=
         UInt64[_native_recombine_birth!(state) for _ in state.triangles])
@@ -914,7 +918,7 @@ function _native_recombine_process!(state,m,tag,protected;
     _in_compound(m,2,Int(tag)) || _native_recombine_initial!(state,state.node_tags,protected,
         settings.recombine_algo in (1,3),get(settings.recombine,(2,tag),45.0))
     relocate=parametric && !iszero(settings.recombine_node_repositioning)
-    relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded)
+    relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded,period)
     owner=(2,Int32(tag))
     if settings.recombine_topology_passes>0 &&
        all(entity->entity[1]!=2 || entity==owner,state.owners)
@@ -922,7 +926,7 @@ function _native_recombine_process!(state,m,tag,protected;
         while true
             two=_native_recombine_two_quads!(state,owner;unfolded)
             diamonds=parametric ? _native_recombine_diamonds!(state,owner;fixed,unfolded) : 0
-            relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded)
+            relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded,period)
             iteration+=1
             (iteration>settings.recombine_topology_passes || two+diamonds==0) && break
         end
@@ -936,7 +940,7 @@ function _native_recombine_process!(state,m,tag,protected;
                 settings.recombine_algo in (0,1) && _native_recombine_folded_corner(state,q)
         end
     end
-    relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded)
+    relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam,fixed,unfolded,period)
     return whole()
 end
 
@@ -1158,7 +1162,7 @@ function _finish_occ_surface(m,tag,product,options,caller,return_production)
             s=_occ_native_recombine_state(product,copy(rows.uv),geometry,caller)
             ok=tri->_occ_recombine_triangle_ok(s,tri,period,winding,rows.collapsed)
             return s,ok,_native_recombine_process!(s,m,tag,protected;seam=rows.seam,
-                admissible=ok,careful)
+                admissible=ok,careful,period)
         end
         state,admissible,whole=attempt(false)
         whole || ((state,admissible,_)=attempt(true))

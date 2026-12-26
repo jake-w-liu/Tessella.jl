@@ -123,17 +123,28 @@ end
 # A split is chosen only AFTER raw weighted matching and quad publication.
 # Native constructs all four candidate triangles, including the two that
 # are discarded. Offsets identify their original factory birth order.
+# A quadrangle can stay when its corners are convex in a projection and the normals at
+# opposite corners agree.
+_primary_usable_quad(coords,nodes)=_strict_convex_projection(coords,nodes) &&
+    last(_quad_quality_range_result(coords,nodes))
+
+# The two triangles that replace a quadrangle below the minimum quality, or one that is
+# folded. Gmsh keeps the latter when the minimum is zero.
 function _primary_postquality_split(coords,nodes::NTuple{4,Int32},minimum_quality::Float64)
-    minimum_quality>0.0 || return nothing
-    _gmsh_recombine_pair_measure(coords,nodes)<minimum_quality+1e-12 || return nothing
+    low=minimum_quality>0.0 &&
+        _gmsh_recombine_pair_measure(coords,nodes)<minimum_quality+1e-12
+    low || !_primary_usable_quad(coords,nodes) || return nothing
     a,b,c,d=nodes
     first=(a,b,c);second=(c,d,a);third=(b,c,d);fourth=(d,a,b)
     quality1=_primary_min(_primary_triangle_gamma(coords,first),_primary_triangle_gamma(coords,second))
     quality2=_primary_min(_primary_triangle_gamma(coords,third),_primary_triangle_gamma(coords,fourth))
     orientation2=_dot3(_primary_triangle_normal(coords,third),_primary_triangle_normal(coords,fourth))
-    return quality1>quality2 || orientation2<0.0 ?
-        (triangles=(first,second),birth_offsets=(1,2),reserved=4) :
-        (triangles=(third,fourth),birth_offsets=(3,4),reserved=4)
+    choices=((triangles=(first,second),birth_offsets=(1,2),reserved=4),
+        (triangles=(third,fourth),birth_offsets=(3,4),reserved=4))
+    best=quality1>quality2 || orientation2<0.0 ? 1 : 2
+    # the other diagonal, if only that one does not fold
+    flat=map(choice->_primary_supported_quad_split(coords,choice.triangles),choices)
+    return choices[flat[best] || !flat[3-best] ? best : 3-best]
 end
 
 struct _PrimaryWeightedEmission
@@ -251,12 +262,11 @@ function _primary_weighted_emission(coords,triangles,triangle_tags;
     used=falses(size(triangles,2))
     new_triangles=NTuple{3,Int32}[];new_triangle_tags=Int32[];triangle_births=UInt64[]
     raw_quads=NTuple{4,Int32}[];raw_tags=Int32[];raw_births=UInt64[]
-    raw_pairs=Union{Nothing,_QuadCandidate}[]
     if existing_quadrangles!==nothing
         for column in axes(existing_quadrangles,2)
             push!(raw_quads,ntuple(row->Int32(existing_quadrangles[row,column]),4))
             push!(raw_tags,existing_quadrangle_tags[column])
-            push!(raw_births,UInt64(0));push!(raw_pairs,nothing)
+            push!(raw_births,UInt64(0))
         end
     end
     pair_passes=native_retry ? 2 : 1
@@ -280,10 +290,11 @@ function _primary_weighted_emission(coords,triangles,triangle_tags;
         end
         if cells===nothing
             counter=Base.checked_add(counter,UInt64(1))
-            push!(raw_quads,nodes);push!(raw_tags,physical);push!(raw_births,counter);push!(raw_pairs,pair)
+            push!(raw_quads,nodes);push!(raw_tags,physical);push!(raw_births,counter)
         else
-            _primary_supported_triangle_split(coords,triangles,pair,cells) || throw(ArgumentError(
-                "recombine_triangles: primary embedded-diagonal materialization has no supported consistent projection"))
+            # the two triangles stay where the embedded diagonal would fold them
+            _primary_supported_triangle_split(coords,triangles,pair,cells) ||
+                (cells=map(column->(triangles[1,column],triangles[2,column],triangles[3,column]),(first,second)))
             for cell in cells
                 counter=Base.checked_add(counter,UInt64(1))
                 push!(new_triangles,cell);push!(new_triangle_tags,physical);push!(triangle_births,counter)
@@ -297,18 +308,11 @@ function _primary_weighted_emission(coords,triangles,triangle_tags;
     end
     quads=NTuple{4,Int32}[];quad_tags=Int32[];quad_births=UInt64[]
     for index in eachindex(raw_quads)
-        nodes=raw_quads[index];physical=raw_tags[index];pair=raw_pairs[index]
+        nodes=raw_quads[index];physical=raw_tags[index]
         split=_primary_postquality_split(coords,nodes,minimum_quality)
         if split===nothing
-            (_strict_convex_projection(coords,nodes) &&
-             last(_quad_quality_range_result(coords,nodes))) || throw(ArgumentError(
-                "recombine_triangles: primary optimal matching selected a quadrangle outside the supported convex geometry certificate"))
             push!(quads,nodes);push!(quad_tags,physical);push!(quad_births,raw_births[index])
         else
-            supported=pair===nothing ? _primary_supported_quad_split(coords,split.triangles) :
-                _primary_supported_triangle_split(coords,triangles,pair,split.triangles)
-            supported || throw(ArgumentError(
-                "recombine_triangles: primary postquality materialization has no supported consistent projection"))
             for (cell,offset) in zip(split.triangles,split.birth_offsets)
                 push!(new_triangles,cell);push!(new_triangle_tags,physical)
                 push!(triangle_births,Base.checked_add(counter,UInt64(offset)))
