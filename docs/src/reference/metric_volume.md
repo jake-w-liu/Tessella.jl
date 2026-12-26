@@ -30,7 +30,9 @@ corresponds to the isotropic tensor `I / h²`. Tensor fields retain their
 directional information through edge selection and vertex relocation.
 A scalar size callback selects the scalar path. On the surface, the mean
 of the longest edges of the triangles touching each vertex supplies a
-local size bound.
+local size bound. With `Mesh.MeshSizeExtendFromBoundary`, the bound
+continues into the volume and grows with the distance from the surface by
+at most log(1.3) per unit of length, the gradation of MMG3D.
 
 Each pass considers splitting long interior edges, collapsing short
 edges between new vertices, swapping poor tetrahedra and moving new

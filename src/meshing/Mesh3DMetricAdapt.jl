@@ -7,10 +7,58 @@ using ..SizeField: AbstractAnisoField, Metric3, isotropic_metric,
     intersection_conserve_mostaniso, _metric_endpoint_displacement
 import ..SizeField: metric_at
 
+# The size that the fixed surface sets around it. A surface vertex carries the
+# mean longest edge of its triangles, and the size grows with the distance from
+# it by at most log(1.3), the gradation of MMG3D. The size at a point is the
+# least of these cones, so a fine corner refines its own neighbourhood only.
+const _ADAPT_GROWTH=log(1.3)
+
+struct _AdaptSurfaceSize
+    points::Vector{NTuple{3,Float64}}
+    sizes::Vector{Float64}
+    tree::BoxTree
+    smallest::Vector{Float64}   # least size below each node of the tree
+end
+
+function _AdaptSurfaceSize(points::Vector{NTuple{3,Float64}},sizes::Vector{Float64})
+    tree=BoxTree(points,points)
+    smallest=fill(Inf,length(tree.count))
+    # A node is built before its children.
+    for node in reverse(eachindex(smallest))
+        count=tree.count[node]
+        smallest[node]=count==0 ? min(smallest[tree.left[node]],smallest[tree.right[node]]) :
+            minimum(i->sizes[tree.order[i]],tree.first[node]:tree.first[node]+count-1)
+    end
+    return _AdaptSurfaceSize(points,sizes,tree,smallest)
+end
+
+@inline function _adapt_surface_bound(s::_AdaptSurfaceSize,node::Int,p::NTuple{3,Float64})
+    lo=s.tree.lower[node];hi=s.tree.upper[node]
+    outside(k)=max(lo[k]-p[k],0.,p[k]-hi[k])
+    return s.smallest[node]+_ADAPT_GROWTH*hypot(outside(1),outside(2),outside(3))
+end
+
+function _adapt_surface_size(s::_AdaptSurfaceSize,p::NTuple{3,Float64},node::Int,best::Float64)
+    count=s.tree.count[node]
+    if count>0
+        for i in s.tree.first[node]:s.tree.first[node]+count-1
+            item=s.tree.order[i];q=s.points[item]
+            best=min(best,s.sizes[item]+_ADAPT_GROWTH*hypot(p[1]-q[1],p[2]-q[2],p[3]-q[3]))
+        end
+        return best
+    end
+    near=s.tree.left[node];far=s.tree.right[node]
+    a=_adapt_surface_bound(s,near,p);b=_adapt_surface_bound(s,far,p)
+    b<a && ((near,far,a,b)=(far,near,b,a))
+    a<best && (best=_adapt_surface_size(s,p,near,best))
+    b<best && (best=_adapt_surface_size(s,p,far,best))
+    return best
+end
+
 struct _AdaptVolumeMetric{F<:AbstractSizeField,E} <: AbstractAnisoField
     field::F
     entity::E
-    bound::Union{Nothing,Metric3}
+    bound::Union{Nothing,_AdaptSurfaceSize}
 end
 
 @inline function _adapt_volume_bound(m::Metric3,bound::Metric3)
@@ -25,7 +73,9 @@ end
 function metric_at(f::_AdaptVolumeMetric,x,y,z)
     m=metric_at(f.field,x,y,z,f.entity)
     m isa Metric3 || throw(ArgumentError("3-D metric adaptation: metric_at must return Metric3"))
-    return f.bound===nothing ? m : _adapt_volume_bound(m,f.bound)
+    bound=f.bound
+    bound===nothing && return m
+    return _adapt_volume_bound(m,isotropic_metric(_adapt_surface_size(bound,(x,y,z),1,Inf)))
 end
 
 function _adapt_volume_boundary(T,tags,exterior,m,protected_faces,protected_edges)
@@ -236,10 +286,12 @@ function _refine_metric3(input::Mesh,raw::AbstractSizeField;
     diagnostic.ok || throw(ArgumentError("$caller: invalid input — "*join(diagnostic.messages,"; ")))
     T,tags,exterior=_gmsh3_triangulation(input)
     faces,edges,lengths=_adapt_volume_boundary(T,tags,exterior,input,protected_faces,protected_edges)
-    # Scalar boundary extension also supplies an interior scale for models
-    # sized exclusively on curves. Keep tensor directions in the interior.
-    bound=extend_boundary && !(raw isa AbstractAnisoField) ?
-        isotropic_metric(sum(lengths)/count(>(0.),lengths)) : nothing
+    # The extended boundary sizes also grade the interior of models sized
+    # exclusively on curves. Keep tensor directions in the interior.
+    bound=if extend_boundary && !(raw isa AbstractAnisoField)
+        sized=findall(>(0.),lengths)
+        _AdaptSurfaceSize(NTuple{3,Float64}[_pt(T,i) for i in sized],lengths[sized])
+    end
     field=_AdaptVolumeMetric(raw,entity,bound)
     mesh=input
     splits=collapses=swaps=moves=iterations=0

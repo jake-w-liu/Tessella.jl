@@ -83,6 +83,35 @@ end
     @test MT.ntets(uniform)>MT.ntets(stretched)
 end
 
+# The size inside grows from the surface next to a point, as MMG3D's gradation
+# makes it. One mean size of the whole surface filled a box with one fine corner
+# with that corner's size.
+@testset "surface sizes grow into the volume" begin
+    points=[(cos(3.0i),sin(5.0i),cos(7.0i)) for i in 1:200]
+    sizes=[0.01+0.3*mod(0.618i,1) for i in 1:200]
+    bound=M._AdaptSurfaceSize(points,sizes)
+    for i in 1:50
+        p=(1.5cos(11.0i),1.5sin(13.0i),1.5cos(17.0i))
+        @test M._adapt_surface_size(bound,p,1,Inf)≈
+            minimum(sizes[k]+log(1.3)*hypot((p.-points[k])...) for k in 1:200)
+    end
+    function cells(algorithm)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.model.occ.add_box(0,0,0,1,1,1);A.model.occ.synchronize()
+            A.mesh.set_size(A.model.get_entities(0),.3)
+            A.mesh.set_size([(0,1)],.003)
+            A.option("Mesh.Algorithm3D",algorithm)
+            A.mesh.generate(3)
+            return length(only(A.mesh.get_elements(3)[2]))
+        finally
+            A.finalize()
+        end
+    end
+    @test cells(7)<3cells(1)
+end
+
 function generate(h;embed=false)
     A.initialize()
     try
