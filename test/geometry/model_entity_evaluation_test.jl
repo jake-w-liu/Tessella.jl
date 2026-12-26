@@ -139,7 +139,7 @@ end
         ()->model_parametrization(model,1,1,[0.0,0.0]),
         ()->model_parametrization_bounds(model,3,1),
         ()->model_is_inside(model,2,1,[0.0,0.0],false),
-        ()->model_is_inside(model,2,1,[],1),
+        ()->model_is_inside(model,2,1,[0.0],1),
         ()->model_closest_point(model,0,1,[0.0,0.0,0.0]),
         ()->model_reparametrize_on_surface(model,2,1,[],1),
         ()->model_reparametrize_on_surface(model,0,1,[0.0],1),
