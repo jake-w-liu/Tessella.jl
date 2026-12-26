@@ -790,10 +790,11 @@ struct _OCCFrameLevel{F}
 end
 (l::_OCCFrameLevel)(uv)=l.unit*l.level((uv[1]/l.scale[1],uv[2]/l.scale[2]))
 function _occ_frame_level(level,scale,s)
-    if level isa _OCCFrameLevel
-        scale=scale.*level.scale;s*=level.unit;level=level.level
+    inner=level.f
+    if inner isa _OCCFrameLevel
+        scale=scale.*inner.scale;s*=inner.unit;level=inner.level
     end
-    return scale==(1.0,1.0) && s==1.0 ? level : _OCCFrameLevel(level,scale,s)
+    return scale==(1.0,1.0) && s==1.0 ? level : _BrepLevel(_OCCFrameLevel(level,scale,s))
 end
 
 # The pcurve whose uv is `scale` times that of `pc`, on a parameter `rate`
@@ -1482,8 +1483,7 @@ function _brep_inner_arcs(S,f,secs,extras,regions,arcs,cycles)
     for sf in secs
         key=(:s,sf.se)
         key in used && continue
-        push!(out,(key=key,fwd=true,pc=sf.pc,t0=sf.span[1],t1=sf.span[2],
-                   crv=sf.crv,vt0=sf.span[1],vt1=sf.span[2],neg=false))
+        push!(out,_BrepWireArc((key,true,sf.pc,sf.span...,sf.crv,sf.span...,false)))
     end
     map!(folded,out,out)
     for ex in extras
@@ -1496,8 +1496,7 @@ function _brep_inner_arcs(S,f,secs,extras,regions,arcs,cycles)
             bounding) || continue
         neg=get(ex,:neg,false)
         va,vb=neg ? (-ex.t1,-ex.t0) : (ex.t0,ex.t1)
-        push!(out,(key=ex.key,fwd=true,pc=ex.pc,t0=ex.t0,t1=ex.t1,crv=ex.crv,
-                   vt0=va,vt1=vb,neg=neg))
+        push!(out,_BrepWireArc((ex.key,true,ex.pc,ex.t0,ex.t1,ex.crv,va,vb,neg)))
     end
     return out
 end

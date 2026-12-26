@@ -584,10 +584,7 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
                 end
                 keep_in=_brep_label_keep(op,labin,sides)
                 keep_out=_brep_label_keep(op,labout,sides)
-                wires=[ [ (key=arcs[k].key,fwd=fwd,pc=arcs[k].pc,
-                           t0=arcs[k].t0,t1=arcs[k].t1,crv=arcs[k].crv,
-                           vt0=arcs[k].vt0,vt1=arcs[k].vt1,neg=arcs[k].neg)
-                         for (k,fwd) in cycles[c] ] for c in region ]
+                wires=[[_brep_wire_arc(arcs[k],fwd) for (k,fwd) in cycles[c]] for c in region]
                 # places of the arcs in the cycle, which may run against the face
                 spots=[Int[findfirst(==((k,fwd⊻flipped)),cycles[c]) for (k,fwd) in stored[c]]
                        for c in region]

@@ -569,6 +569,24 @@ function _brep_spl_extent_bounds(pc,lo,hi;subs::Int=8)
              sample(ivmin)[2],sample(ivmax)[2]))
 end
 
+# An arc of a wire: the edge `key` it runs along, its trace `pc` over `(t0,t1)` and its
+# curve over `(vt0,vt1)`, whose parameter is `-t` with `neg`; `fwd` tells the way the wire
+# runs. All have one type, whatever their traces and curves, and so do the arcs `a` to `b`
+# (nodes) of a face's regions with the places and junctions of their ends: the engine is
+# compiled once for all of them.
+const _BrepWireArc=NamedTuple{(:key,:fwd,:pc,:t0,:t1,:crv,:vt0,:vt1,:neg),
+    Tuple{Any,Bool,Any,Float64,Float64,Any,Float64,Float64,Bool}}
+const _BrepRegionArc=NamedTuple{(:pc,:t0,:t1,:key,:crv,:vt0,:vt1,:neg,:a,:b,:fix0,:fix1,:j0,:j1),
+    Tuple{Any,Float64,Float64,Any,Any,Float64,Float64,Bool,Int,Int,Any,Any,Any,Any}}
+_brep_wire_arc(ar,fwd)=_BrepWireArc((ar.key,fwd,ar.pc,ar.t0,ar.t1,ar.crv,ar.vt0,ar.vt1,ar.neg))
+
+# The level function of a fitted trace. Each has a type of its own; behind this one the
+# traces have few types, and the engine is compiled once for all of them.
+struct _BrepLevel
+    f::Any
+end
+(level::_BrepLevel)(uv)=level.f(uv)::Float64
+
 # The linear form of `_brep_pc_level` when the pcurve is a line: (a,b,c) with
 # level(uv)=a·u+b·v+c, else `nothing`.
 function _brep_pc_level_linear(pc)
@@ -1655,7 +1673,7 @@ function _brep_fit_conic_pc(sg,partner,curve)
     end
     knots,deg,cps=_hermite_bspline_2d(ts3,p3,d3)
     return (spl2d=(knots,deg,cps),
-            lvl2d=(uv->fld(_brep_surface_eval(sg,uv[1],uv[2]))),
+            lvl2d=_BrepLevel(uv->fld(_brep_surface_eval(sg,uv[1],uv[2]))),
             per2d=_OCC_TWO_PI)
 end
 
@@ -2663,8 +2681,8 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller;smooth=(),within=nothing)
         lvlB=isT ? uv->_brep_partner_lvl(ts,sgB,seeds_uv,seeds_pt,ulo,uhi,
                                          vlo,vhi,uper,vper,uv[1],uv[2])[1] :
              uv->fldT(_brep_surface_eval(sgB,uv[1],uv[2]))
-        pca=(spl2d=(knotsA,pdegA,cpsA),lvl2d=lvlA)
-        pcb=(spl2d=(knotsB,pdegB,cpsB),lvl2d=lvlB)
+        pca=(spl2d=(knotsA,pdegA,cpsA),lvl2d=_BrepLevel(lvlA))
+        pcb=(spl2d=(knotsB,pdegB,cpsB),lvl2d=_BrepLevel(lvlB))
         # degree-1 seed polyline through points of the section: supplies
         # the NURBSCurve hull (knots/controls for panels, bounds, bbox) while
         # evaluation itself composes surface∘pcurve exactly
@@ -3583,9 +3601,9 @@ function _brep_sec_exact_trace(pl,sg,plane_is_a,sample,a,b,closed)
         NTuple{2,Float64}[nd[4] for nd in nodes],
         NTuple{2,Float64}[nd[5] for nd in nodes])
     pc_sg=(spl2d=(knotsS,degS,cpsS),
-           lvl2d=(uv->fld_pl(_brep_surface_eval(sg,uv[1],uv[2]))))
+           lvl2d=_BrepLevel(uv->fld_pl(_brep_surface_eval(sg,uv[1],uv[2]))))
     pc_pl=(spl2d=(knotsP,degP,cpsP),
-           lvl2d=(uv->fld_sg(_brep_surface_eval(pl,uv[1],uv[2]))))
+           lvl2d=_BrepLevel(uv->fld_sg(_brep_surface_eval(pl,uv[1],uv[2]))))
     pknots=Float64[ts[1],ts[1]]
     append!(pknots,ts[2:end-1])
     push!(pknots,ts[end],ts[end])
@@ -5911,7 +5929,7 @@ function _brep_shift_pc(pc,shift)
             NTuple{2,Float64}[(c[1]-shift,c[2]) for c in cps]),)
         if hasproperty(pc,:lvl2d)
             l=pc.lvl2d
-            out=merge(out,(lvl2d=(uv->l((uv[1]+shift,uv[2]))),))
+            out=merge(out,(lvl2d=_BrepLevel(uv->l((uv[1]+shift,uv[2]))),))
         end
         hasproperty(pc,:per2d) && (out=merge(out,(per2d=pc.per2d,)))
         return out
@@ -6041,7 +6059,7 @@ function _brep_shift_pc_v(pc,shift)
             NTuple{2,Float64}[(c[1],c[2]-shift) for c in cps]),)
         if hasproperty(pc,:lvl2d)
             l=pc.lvl2d
-            out=merge(out,(lvl2d=(uv->l((uv[1],uv[2]+shift))),))
+            out=merge(out,(lvl2d=_BrepLevel(uv->l((uv[1],uv[2]+shift))),))
         end
         hasproperty(pc,:per2d) && (out=merge(out,(per2d=pc.per2d,)))
         return out
@@ -6253,20 +6271,17 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;join
                              vper>0 ? fx1[2]+round(Int,(e1[2]-fx1[2])/vper)*
                                       vper : fx1[2])
                     end
-                    push!(arcs,(pc=pc2,t0=ta,t1=tb,key=ar.key,crv=ar.crv,
-                                vt0=va,vt1=vb,neg=neg,a=0,b=0,
-                                fix0=fx0,fix1=fx1,
-                                j0=ta==ar.t0 ? get(ar,:j0,nothing) : nothing,
-                                j1=tb==ar.t1 ? get(ar,:j1,nothing) : nothing))
+                    push!(arcs,_BrepRegionArc((pc2,ta,tb,ar.key,ar.crv,
+                                va,vb,neg,0,0,fx0,fx1,
+                                ta==ar.t0 ? get(ar,:j0,nothing) : nothing,
+                                tb==ar.t1 ? get(ar,:j1,nothing) : nothing)))
                 end
             end
         else
             va,vb=neg ? (-ar.t1,-ar.t0) : (ar.t0,ar.t1)
-            push!(arcs,(pc=ar.pc,t0=ar.t0,t1=ar.t1,key=ar.key,crv=ar.crv,
-                        vt0=va,vt1=vb,neg=neg,a=0,b=0,
-                        fix0=get(ar,:fix0,nothing),
-                        fix1=get(ar,:fix1,nothing),
-                        j0=get(ar,:j0,nothing),j1=get(ar,:j1,nothing)))
+            push!(arcs,_BrepRegionArc((ar.pc,ar.t0,ar.t1,ar.key,ar.crv,
+                        va,vb,neg,0,0,get(ar,:fix0,nothing),get(ar,:fix1,nothing),
+                        get(ar,:j0,nothing),get(ar,:j1,nothing))))
         end
     end
     isempty(arcs) && return NamedTuple[],arcs,Vector{Tuple{Int,Bool}}[]
@@ -7810,16 +7825,12 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
                         a0=-ar.t1;a1=-ar.t0
                     end
                     n2=xor(ar.neg,flip)
-                    rec=(key=ar.key,fwd=ar.fwd,pc=mpc,t0=a0,t1=a1,
-                         crv=ar.crv,vt0=(n2 ? -a1 : a0),
-                         vt1=(n2 ? -a0 : a1),neg=n2)
+                    rec=_BrepWireArc((ar.key,ar.fwd,mpc,a0,a1,ar.crv,
+                         n2 ? -a1 : a0,n2 ? -a0 : a1,n2))
                 elseif sj!=0.0
                     # `_brep_shift_pc` subtracts its argument from the
                     # evaluated u — negate to land the arc at +sj
-                    rec=(key=ar.key,fwd=ar.fwd,
-                         pc=_brep_shift_pc(ar.pc,-sj),
-                         t0=ar.t0,t1=ar.t1,crv=ar.crv,
-                         vt0=ar.vt0,vt1=ar.vt1,neg=ar.neg)
+                    rec=merge(_brep_wire_arc(ar,ar.fwd),(pc=_brep_shift_pc(ar.pc,-sj),))
                 end
                 push!(test_arcs,rec)
                 push!(cy,(length(test_arcs),ar.fwd))
@@ -7967,11 +7978,9 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
                 f0=(q0-ar.t0)/(ar.t1-ar.t0)
                 f1=(q1-ar.t0)/(ar.t1-ar.t0)
                 push!(extra_marcs,
-                      (key=ar.key,fwd=ar.fwd,pc=ar.pc,t0=q0,t1=q1,
-                       crv=ar.crv,
-                       vt0=ar.vt0+f0*(ar.vt1-ar.vt0),
-                       vt1=ar.vt0+f1*(ar.vt1-ar.vt0),
-                       neg=ar.neg,a=0,b=0))
+                      merge(_BrepWireArc((ar.key,ar.fwd,ar.pc,q0,q1,ar.crv,
+                       ar.vt0+f0*(ar.vt1-ar.vt0),ar.vt0+f1*(ar.vt1-ar.vt0),
+                       ar.neg)),(a=0,b=0)))
             end
         end
     end
@@ -8035,19 +8044,13 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
     out=NamedTuple[]
     for c in pos
         in_merged(samples[c]) || continue
-        wires=Vector{NamedTuple}[ [(key=narcs[i].key,fwd=fwd,pc=narcs[i].pc,
-                  t0=narcs[i].t0,t1=narcs[i].t1,crv=narcs[i].crv,
-                  vt0=narcs[i].vt0,vt1=narcs[i].vt1,neg=narcs[i].neg)
-                for (i,fwd) in cycles[c]] ]
+        wires=Vector{NamedTuple}[[_brep_wire_arc(narcs[i],fwd) for (i,fwd) in cycles[c]]]
         for h in neg
             d=smallest_containing(samples[h],0)
             d==0 && continue
             parent=smallest_containing(samples[d],d)
             parent==c || continue
-            push!(wires,[(key=narcs[i].key,fwd=fwd,pc=narcs[i].pc,
-                          t0=narcs[i].t0,t1=narcs[i].t1,crv=narcs[i].crv,
-                          vt0=narcs[i].vt0,vt1=narcs[i].vt1,neg=narcs[i].neg)
-                         for (i,fwd) in cycles[h]])
+            push!(wires,[_brep_wire_arc(narcs[i],fwd) for (i,fwd) in cycles[h]])
         end
         spec=(sg=ref.sg,sgn=ref.sgn,wires=wires,stag=ref.stag)
         hasproperty(ref,:sev) && (spec=merge(spec,(sev=ref.sev,)))

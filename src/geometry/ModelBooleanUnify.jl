@@ -279,8 +279,8 @@ function _brep_in_run(spec,ar,run,e,tol,caller)
     lo,hi=minmax(α*ar.vt0+β,α*ar.vt1+β)
     pc,neg=_brep_pc_reparam(ar.pc,γ,δ,tol,caller)
     α<0 && ((p0,p1)=(p1,p0))
-    return (key=run.key,fwd=xor(ar.fwd,α<0,ar.neg,neg),pc=pc,t0=neg ? -hi : lo,t1=neg ? -lo : hi,
-            crv=run.curve,vt0=lo,vt1=hi,neg=neg,v0=p0,v1=p1)
+    return merge(_BrepWireArc((run.key,xor(ar.fwd,α<0,ar.neg,neg),pc,neg ? -hi : lo,neg ? -lo : hi,
+            run.curve,lo,hi,neg)),(v0=p0,v1=p1))
 end
 
 # Whether the arc `b` goes on where the arc `a` of the same edge ends.
@@ -290,6 +290,6 @@ function _brep_joins(a,b,tol)
         # pieces lifted off a seam meet end to start whichever way they run
         abs(a.t1-b.t0)<tol || abs(b.t1-a.t0)<tol
 end
-_brep_joined_arc(a,b)=(key=a.key,fwd=a.fwd,pc=a.pc,t0=min(a.t0,b.t0),t1=max(a.t1,b.t1),crv=a.crv,
-    vt0=min(a.vt0,b.vt0),vt1=max(a.vt1,b.vt1),neg=a.neg,
-    v0=a.vt0<=b.vt0 ? a.v0 : b.v0,v1=a.vt1>=b.vt1 ? a.v1 : b.v1)
+_brep_joined_arc(a,b)=merge(_BrepWireArc((a.key,a.fwd,a.pc,min(a.t0,b.t0),max(a.t1,b.t1),a.crv,
+    min(a.vt0,b.vt0),max(a.vt1,b.vt1),a.neg)),
+    (v0=a.vt0<=b.vt0 ? a.v0 : b.v0,v1=a.vt1>=b.vt1 ? a.v1 : b.v1))
