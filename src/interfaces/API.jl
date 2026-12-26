@@ -778,7 +778,11 @@ function _initialize_session(reuse::Bool)
     # that need STATE_LOCK, so it must happen outside the critical section.
     reuse || _onelab_cancel_session_runs!()
     lock(STATE_LOCK) do
-        reuse && CURRENT[]!==nothing && return nothing
+        if reuse && CURRENT[]!==nothing
+            # The task joins the open session, also when it began an earlier one.
+            task_local_storage()[_SESSION_GENERATION_KEY]=SESSION_GENERATION[]
+            return nothing
+        end
         _session_generation_advance_locked!(true)
         _reset_options_locked!()
         _reset_native_context_locked!()
