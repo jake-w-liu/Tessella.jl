@@ -82,8 +82,8 @@ Usage: tessella file.geo [-1|-2|-3] [-o output.msh] [-format format] [-bin]
        tessella -help | -version | -info | -help_options
 
 Mesh size bounds apply before the positive size factor. CLI numeric options
-are initial values: a later .geo assignment overrides them, as in Gmsh. Curve orders 1-10 are supported;
-Surface/Volume generation supports the orders documented in README.md.
+are initial values: a later .geo assignment overrides them, as in Gmsh.
+Elements have orders 1-10; hexahedra, prisms and pyramids have orders 1-9.
 -check validates MSH structure and duplicate cells without generation or output.
 -part_split (aliases -part_split_files and -oneFilePerPart) replaces combined
 output with one <stem>_<partition>.msh file per partition when -part is active;
@@ -98,8 +98,8 @@ the -ho_min/-ho_max/-ho_nlayers options drive the session high-order
 relocation optimizer. -barycentric_refine subdivides the current mesh's
 model-dimension simplices around their barycenter (triangles on 2-D models,
 tetrahedra on 3-D models), matching Gmsh 4.15.2. -0 writes the executed
-model's unrolled .geo script to <stem>.geo_unrolled (or -o), matching Gmsh
-4.15.2 — periodic constraints and non-built-in entity kinds are dropped.
+model's unrolled .geo script to <stem>.geo_unrolled (or -o). As in Gmsh 4.15.2,
+periodic constraints are dropped and OpenCASCADE shapes go to a .xao file beside it.
 Use -0 -o shape.step (.brep, .xao) for the OpenCASCADE shapes of the model.
 -aniso_max sets Mesh.AnisoMax, the largest ratio of the sizes of a face mesh
 under a tensor field; -rand and -smooth_ratio set Mesh.RandomFactor and

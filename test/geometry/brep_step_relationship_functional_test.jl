@@ -112,5 +112,6 @@ end
             @test read(path,String)==text
         end
     end
+    @test_throws "the assembly has no solid" import_step(joinpath(FIXTURES,"occ_step_free_curves_only.step"))
 end
 end

@@ -778,7 +778,11 @@ function _initialize_session(reuse::Bool)
     # that need STATE_LOCK, so it must happen outside the critical section.
     reuse || _onelab_cancel_session_runs!()
     lock(STATE_LOCK) do
-        reuse && CURRENT[]!==nothing && return nothing
+        if reuse && CURRENT[]!==nothing
+            # The task joins the open session, also when it began an earlier one.
+            task_local_storage()[_SESSION_GENERATION_KEY]=SESSION_GENERATION[]
+            return nothing
+        end
         _session_generation_advance_locked!(true)
         _reset_options_locked!()
         _reset_native_context_locked!()
@@ -1944,8 +1948,7 @@ retains signed Curve and Surface tags, and `recursive` returns the Point closure
 As in Gmsh 4.15.2, Point tags are never signed: a Curve lists its begin Point
 and then its end Point (swapped for a negative Curve tag, and both listed for a
 closed Curve), and a recursive query on a Surface or Volume lists its Points in
-tag order. Primitive and Boolean Volume boundaries are unavailable because their
-Surface Loop topology is implicit.
+tag order.
 """
 get_boundary(dim_tags,combined=true,oriented=false,recursive=false)=
     _get_boundary(dim_tags,combined,oriented,recursive)

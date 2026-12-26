@@ -1,81 +1,47 @@
-# Model-based CSV and VTK exports
+# Export views of a model as CSV or VTK
 
-Model CSV writes a rectangular table with these columns:
+`API.view.write(tag, "result.vtk")` or `"result.csv"` saves a view with
+`NodeData`, `ElementData` or `ElementNodeData` of a model. The files are text,
+also with `PostProcessing.Binary = 1`, and cannot be appended to. All data are
+checked before a file is opened. For the other formats and for
+views of lists, see [list views](list_view_exports.md).
 
-`record,dataset,model,step,step_last,time,kind,components,uid,value_node,node_uid,entity_dim,entity_tag,x,y,z,msh,physical_tag,connectivity,value_1,...`
+## VTK
 
-Records describe ranges, nodes, cells or data. Empty fields are blank. Dataset
-ordinals start at zero in the first-occurrence order of the view's held model
-step ranges. Every record includes its dataset ordinal and escaped model name,
-so duplicate names and repeated per-model UIDs remain distinguishable.
-Range records retain allocated first/last steps. Node records include
-unreferenced nodes; cell records retain complete connectivity in Gmsh order,
-owner, physical tag and element type. Connectivity uses semicolon-separated
-node UIDs. Data records retain every stored component row, time and UID;
-`value_node` is its zero-based row index within that UID. Float64 values use
-17 significant digits; UIDs remain exact decimal integers.
+The file is a legacy VTK file with an unstructured grid, as ParaView reads it.
+It has all nodes of the mesh, also those without a value.
 
-Model VTK writes ASCII legacy unstructured grids. Linear Point, Line,
-Triangle, Quadrangle, Tetrahedron, Hexahedron, Prism and Pyramid cells, plus
-quadratic Line3, Triangle6, Tetrahedron10, Quad8/9, Hex20/27, Prism15/18 and
-Pyramid13, are supported.
-Complete Curve orders3–10 use VTK Lagrange Curve cells (type68), retaining every
-endpoint and interior node. Complete Triangle/Quadrangle/Tetrahedron orders3–10
-and Hexahedron/Prism orders3–9 use VTK Lagrange types69–73, preserving every
-node. Those are the existing catalog limits; no new element family is invented.
-Incomplete higher-order layouts fail before opening the destination. Quadratic
-layouts use the VTK reference-node ordering, with connectivity and data bound to
-the original UIDs. Pyramid14 still rejects: the standard quadratic VTK pyramid
-has 13 nodes, so dropping its additional node would lose stored data.
+| Data | Where they are in the file |
+| --- | --- |
+| `NodeData` | Point data |
+| `ElementData` | Cell data |
+| `ElementNodeData` | Point data. Each element has its own points, so values can jump between elements |
 
-NodeData uses point arrays, ElementData uses cell arrays, and ElementNodeData
-uses separate per-cell points to preserve discontinuous values. Unreferenced
-nodes remain in the grid. Absent values are NaN with a `present_STEP` mask of
-zero. Stored values retain all components. VTK requires complete ElementNodeData
-for each provided cell; CSV preserves any stored row width. `STEP`, `TIME`
-and `ALLOCATED_RANGES` retain populated step/time bindings and sparse allocation
-history. Value arrays are named `step_STEP`.
+The values of step 3 are in the array `step_3`. A node or element without a value
+has NaN there and 0 in the array `present_3`. The arrays `STEP` and `TIME`
+list the steps and their times.
 
-Multiple held meshes write separate `_0.vtk`, `_1.vtk`, ... files; CSV combines
-them using dataset ordinals. All held payloads are validated before opening any
-destination. Unknown UIDs and unsupported topology raise errors. Model CSV/VTK
-append is rejected, and binary requests produce an ASCII-only warning.
+The grid can have complete elements of every order: up to 10 for lines, triangles,
+quadrangles and tetrahedra, and up to 9 for hexahedra, prisms and pyramids. VTK does not
+say in which order a pyramid of a higher order (cell type 74) has its nodes. Tessella
+writes corners, edges, faces and the inside, as for the other cells. Of the elements
+without face or volume nodes, those of order 2 are written: quadrangles with 8,
+hexahedra with 20, prisms with 15 and pyramids with 13 nodes.
 
-These formats provide documented serialization rather than native extension
-byte parity. Existing model POS/TXT behavior is retained. VTK follows the
-[legacy format](https://docs.vtk.org/en/latest/vtk_file_formats/vtk_legacy_file_format.html).
-The [VTK reader](https://github.com/Kitware/VTK/blob/master/IO/Legacy/vtkDataReader.cxx)
-supports `vtktypeuint64` for exact identities and NaN for missing values.
-The quadratic layouts use a bijection between canonical corner/edge/face
-identities, preserving every stored node and value. Edge-only cells use
-VTK types 23/25/26/27; full Quad9/Hex27/Prism18 use 28/29/32. The
-[quadrangle](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkQuadraticQuad.cxx),
-[hexahedron](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkQuadraticHexahedron.cxx),
-[wedge](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkQuadraticWedge.cxx)
-and [pyramid](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkQuadraticPyramid.cxx)
-classes define the target edge order. Pyramid edge identities use the Euclidean
-corner/edge lattice rather than VTK's collapsed parametric apex coordinates.
-VTK’s [quadratic tetrahedron topology](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkQuadraticTetra.cxx)
-defines the target mid-edge order. Lagrange Curve
-node ordering follows the two endpoints then increasing interior parameters,
-as defined by [vtkHigherOrderCurve](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkHigherOrderCurve.cxx);
-its degree is inferred from the complete point count. The [cell catalog](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkCellType.h)
-assigns type68.
+A view with data on several meshes gives one file for each: `result_0.vtk`, `result_1.vtk`
+and so on.
 
-Complete higher-order Surface/Volume output uses VTK5.1 `OFFSETS` and
-`CONNECTIVITY` cell arrays. Earlier VTK headers trigger a reader conversion
-that swaps two Hex edge blocks, even when the stored order is correct. The
-writer enumerates the canonical integer reference lattice and certifies a
-bijection to every owned reference node. Prism interiors use flat triangular
-rows rather than recursive Triangle interior ordering. Existing linear,
-quadratic and Curve-only files keep their earlier2.0 encoding.
+## CSV
 
-Model-data row tags accept checked UInt64 identities, including values beyond
-signed Int64. Boolean, negative, nonintegral and overflowing tags are rejected
-before mutation. This follows Tessella's owned UID storage; huge model-view tags
-are not a pinned native-parity claim.
+The table is made for scripts. Its first column says what a row is, and cells that
+do not apply are empty:
 
-[Session time metadata](view_time.md) reads actual sparse allocated steps and
-physical times without expanding gaps. A data-kind change starts a new step
-prefix; old-kind steps are no longer admitted. Display selection retains its
-previous cached value until explicitly changed.
+| `record` | Row |
+| --- | --- |
+| `range` | The first and last step on one mesh |
+| `node` | A node: tag, entity and coordinates |
+| `cell` | An element: tag, entity, type, physical group and node tags, separated by semicolons |
+| `data` | The values of one node or element in one step: `step`, `time`, `uid`, `value_1` and so on. For `ElementNodeData` there is a row for each node, `value_node` counts them from 0 |
+
+The column `dataset` numbers the meshes of the view from 0, and `model` has the name of
+the model. Numbers have 17 digits.

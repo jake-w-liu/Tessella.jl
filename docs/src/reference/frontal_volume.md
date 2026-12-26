@@ -41,6 +41,5 @@ Boundary constraints and collisions can prevent the requested spacing.
 The usual volume optimizers run after generation according to
 `Mesh.Optimize` and `Mesh.OptimizeNetgen`.
 
-Swept and transfinite meshes retain their own generation rules. Hybrid
-volumes requiring pyramids over boundary quadrangles need the ordinary
-Delaunay generator.
+Swept and transfinite meshes retain their own generation rules. [Volumes with
+quadrangles on their boundary](hybrid_volumes.md) need `Mesh.Algorithm3D = 1`.

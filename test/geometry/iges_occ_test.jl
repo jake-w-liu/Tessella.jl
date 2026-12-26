@@ -228,6 +228,7 @@ end
         end
         @test err isa ArgumentError
         @test m.occ_kernel==k0
+        @test_throws ArgumentError Tessella.import_iges(joinpath(FIXTURES,name))
     end
 end
 

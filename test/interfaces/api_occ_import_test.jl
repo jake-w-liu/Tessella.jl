@@ -317,3 +317,33 @@ end
     path = place(extra)
     unchanged("STEP assembly expansion", () -> occ.import_shapes(path))
 end
+
+# The placements of a part whose own frame is turned or moved, of mapped items, and of
+# parts outside the assembly. Corners of Gmsh 4.15.2, which does not read the last file.
+@testset "placed parts: $name" for (name, corners) in (
+        ("brep_relationship_shifted_boxes.step", ([2, 0, 0], [4, 0, 0])),
+        ("brep_relationship_nested_mixed_units.step", ([9990, 2029, 0], [9990, 2058, 0])),
+        ("brep_mapped_boxes.step", ([3, 0, 0], [5, 0, 0])),
+        ("brep_mapped_metre.step", ([3000, 0, 0], [5000, 0, 0])),
+        ("brep_relationship_mixed_roots.step", ([10, 0, 0], [2, 0, 0], [5, 0, 0], [10, 3, 5], [20, 0, 0])))
+    @test load(file(name)) == [(3, k) for k in eachindex(corners)]
+    @test all(k -> isapprox(box(3, k)[1:3], corners[k]; atol=1e-9), eachindex(corners))
+end
+
+# An elliptic cylinder of radii 2 and 1, a plate with a spline side, and a closed spline turned
+# by 1.3 about the z axis, whose ends the file joins to 13 digits only. Types of Gmsh.
+@testset "a face swept by a curve: $name" for (name, kind, size) in (
+        ("brep_occ_elliptical_pipe.step", "Unknown", 0.15), ("brep_occ_prism_spline_plate.step", "Unknown", 0.15),
+        ("occ_step_spline_sector.step", "Surface of Revolution", 0.05))
+    @test load(file(name)) == [(3, 1)]
+    @test count(f -> type(f...) == kind, A.model.get_entities(2)) == 1
+    caps = [f for f in A.model.get_entities(2) if type(f...) == "Plane"]
+    volume = startswith(name, "occ") ? 1.3mass(caps[1]...) * hypot(center(caps[1]...)[1:2]...) :
+        maximum(mass(f...) for f in caps)                      # height 1
+    @test mass(3, 1) ≈ volume rtol = 1e-6
+    A.option("Mesh.MeshSizeMax", size); A.mesh.generate(3)
+    cells = only(A.mesh.get_elements(3)[2])
+    volumes = A.mesh.get_element_qualities(cells, "volume")
+    @test minimum(volumes) > 0
+    @test sum(volumes) ≈ volume rtol = 0.01
+end

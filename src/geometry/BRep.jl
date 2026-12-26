@@ -1,28 +1,10 @@
 """
     BRep
 
-Native ISO-10303-21 STEP and IGES CAD import. Solids that classify as an
-axis-aligned block, sphere, right circular cylinder, right circular cone, or
-torus are converted to Tessella surfaces and filled. Closed-shell
-`MANIFOLD_SOLID_BREP`/`FACETED_BREP`/`BREP_WITH_VOIDS` topology bounded by
-planar faces over straight edges imports as the exact polygonal boundary; a
-single unbounded `TOROIDAL_SURFACE` face imports as a parametric torus
-boundary, a single `SPHERICAL_SURFACE` face with edge loops on both poles
-or one pole `VERTEX_LOOP` imports as a full sphere, a three-face shell whose
-`CYLINDRICAL_SURFACE` lateral face binds two certified rim circles with
-matching `PLANE` caps imports as a full cylinder, a `CONICAL_SURFACE`
-lateral face whose certified rim circles (and apex, for a full cone) are
-closed by `PLANE` caps imports as a full cone or frustum, and a
-`TOROIDAL_SURFACE` lateral face bounded by two meridian rim circles closed
-by `PLANE` caps imports as a partial-angle torus segment whose cap face
-orientations select the materialized sweep. IGES solids
-bounded by
-trimmed plane surfaces over line edges
-(144→142/141→102/110 or the 186/514/510/508/504/502 MSBO chain) and IGES
-160/198 tori take the same paths. NURBS curves and surfaces
-(STEP `B_SPLINE_*` / IGES 126/128) import as [`NURBSCurve`](@ref) /
-[`NURBSSurface`](@ref). Unrecognized topology is an explicit blocker, not a
-silent empty mesh.
+Meshes of the solids in STEP and IGES files ([`import_step`](@ref),
+[`import_iges`](@ref)) and the B-spline curves and surfaces in them
+([`import_nurbs_step`](@ref), [`import_nurbs_iges`](@ref)), without a CAD model.
+`API.open` and `API.model.occ.import_shapes` read the same files as a model.
 """
 module BRep
 import ..FilePublish
@@ -366,43 +348,21 @@ end
 """
     import_step(path; fill=true) -> Mesh or MixedMesh
 
-Import one classified STEP solid: a synthetic axis-aligned eight-corner point
-block, `SPHERE`, `RIGHT_CIRCULAR_CYLINDER`, `RIGHT_CIRCULAR_CONE`,
-`TOROIDAL_SURFACE`, or a `MANIFOLD_SOLID_BREP`/`FACETED_BREP`/`BREP_WITH_VOIDS`
-closed shell bounded by planar faces over straight edges (a single unbounded
-`TOROIDAL_SURFACE` face imports as a full torus, a single
-`SPHERICAL_SURFACE` face with edge loops collapsed onto both poles or a
-single pole `VERTEX_LOOP` imports as a full sphere, a three-face `CYLINDRICAL_SURFACE`-plus-caps
-shell whose rim circles are certified closed imports as a full cylinder,
-and a `CONICAL_SURFACE`-plus-caps shell whose rims (and apex) are
-certified imports as a full cone or frustum; a `TOROIDAL_SURFACE`-plus-caps
-shell whose meridian rim circles are certified imports as a partial-angle
-torus segment).
-By default the
-classified boundary is tetrahedralized; `fill=false` returns its validated
-closed triangle surface. Multiple explicitly rooted independent solids return a
-classified `MixedMesh`, retaining one discrete closed-shell Surface and Region
-per source solid in source-ID order. Strictly disjoint bounding boxes certify
-separation; touching/overlapping boxes are an explicit unsupported context.
-Explicit rigid mapped occurrences through one shape-definition root are supported;
-see `docs/src/reference/step_mapped_occurrences.md` for placement and assembly restrictions.
-Nested `NEXT_ASSEMBLY_USAGE_OCCURRENCE` product graphs are expanded along every
-root-to-leaf path of an acyclic product-definition forest; each edge binds its
-actual parent/child representations, frames and declared unit contexts, physical
-rigid transforms compose in path order, leaf geometry scales once by its own
-declared factor, and separate occurrence identities are emitted per path. Every
-definition — root, intermediate or leaf — may also place its own closed solids
-and `MAPPED_ITEM` occurrences; mapped sources carry their own declared unit
-context and expand transitively under the same coordinate-change law.
-Ordinary roots, assembly records and the mapped-occurrence producer convert
-declared SI and `CONVERSION_BASED_UNIT` length units to millimetres; supported
-SI prefixes also qualify angular units, and uncertainty measures alias any
-equivalent unit declaration by resolved factor.
-This mesh import does not reconstruct analytic CAD Face/Curve parametrization.
-Nonplanar or nonlinear
-face geometry, open shells, mixed point-cloud topology, and files without a
-recognized solid are explicit blockers. Use [`import_nurbs_step`](@ref) for
-STEP B-splines.
+Mesh the solids of a STEP file without a session or mesh sizes: with
+tetrahedra, or with the triangles of their closed surfaces only (`fill=false`).
+To choose sizes, or to read curves and sheets, use `API.open` instead.
+
+Reads `MANIFOLD_SOLID_BREP`, `FACETED_BREP` and `BREP_WITH_VOIDS` with plane faces,
+also with holes; cylinders, cones, spheres and tori, whole or cut by planes; plates
+with sides of lines, arcs, ellipses or splines; and bodies with B-spline faces.
+A file with any other solid is refused.
+
+One solid gives a `Mesh`. Several solids, also the parts of an assembly and mapped
+items, give a `MixedMesh` with a surface and a volume for each. Solids with a common
+face share its nodes, a solid inside another leaves a hole there, and solids that
+overlap are cut into volumes. Declared units are converted to millimetres.
+
+[`import_nurbs_step`](@ref) reads B-spline curves and surfaces alone.
 """
 function import_step(path::AbstractString; fill::Bool=true)
     isfile(path) || throw(ArgumentError("import_step: missing file $path"))
@@ -2822,21 +2782,18 @@ end
 """
     import_iges(path; fill=true) -> Mesh or MixedMesh
 
-Import one classified IGES solid: a type 150 Block, type 158 Sphere, the
-supported type 156 Cylinder/Cone layouts, a type 160/198 torus, a full-torus
-type 120 Surface of Revolution (full-circle generatrix in an axial plane,
-full 2π sweep — the OCC export layout), or a
-closed-shell polyhedron bounded by trimmed planar faces over line edges —
-either through type 143 bounded or type 144 trimmed surfaces on type 108/190 planes with
-142/141→102/110 boundaries, or through the type 186/514/510/508/504/502
-manifold-solid chain. `fill=true` returns a validated tetrahedral mesh and
-`fill=false` returns the closed triangle boundary. Multiple independent source
-solids with distinct positive directory-entry identities return a classified
-`MixedMesh`, with one discrete closed-shell Surface and Region per source solid.
-Strictly disjoint bounding boxes certify separation; touching/overlapping boxes
-are unsupported. This mesh import does not reconstruct analytic CAD wires.
-Nonplanar/nonlinear face topology, and files without a recognized solid are
-explicit blockers. Use [`import_nurbs_iges`](@ref) for IGES 126/128 entities.
+Mesh the solids of an IGES file without a session or mesh sizes: with
+tetrahedra, or with the triangles of their closed surfaces only (`fill=false`).
+To choose sizes, or to read curves and sheets, use `API.open` instead.
+
+Reads blocks (entity type 150), cones and cylinders (156), spheres (158), tori (160,
+198, and full circles revolved by type 120), solids of plane faces (186), and closed
+shells of trimmed (144) or bounded (143) plane faces with straight edges. A file with
+any other solid is refused.
+
+One solid gives a `Mesh`, several give a `MixedMesh` with a surface and a volume
+for each, as with [`import_step`](@ref). [`import_nurbs_iges`](@ref) reads B-spline
+curves (126) and surfaces (128) alone.
 """
 function import_iges(path::AbstractString; fill::Bool=true)
     isfile(path) || throw(ArgumentError("import_iges: missing file $path"))
@@ -3079,9 +3036,9 @@ function _iges502_point(types,params,bad,vde,idx,caller)
     idx>=1 || throw(ArgumentError("$caller: vertex list index must be positive"))
     # rec[1] is the entity type, rec[2] the vertex count — vertex idx starts
     # at 3+3*(idx-1).
-    base=3+3*(idx-1)
-    length(rec)>=base+2 || throw(ArgumentError(
+    idx<=length(rec) && length(rec)>=3idx+2 || throw(ArgumentError(
         "$caller: vertex list #$vde is truncated at index $idx"))
+    base=3+3*(idx-1)
     return (rec[base],rec[base+1],rec[base+2])
 end
 
@@ -3132,7 +3089,9 @@ end
 
 # Model-space boundary curves: type 110 lines and type 102 composites of them.
 # Returns Vector{(p1,p2)} or nothing (recording the curve type in curvekinds).
-function _iges_model_segments(types,params,bad,de,curvekinds,caller)
+# `inside` has the composites around this curve.
+function _iges_model_segments(types,params,bad,de,curvekinds,caller,inside=())
+    de in inside && throw(ArgumentError("$caller: cyclic IGES composite curve #$de"))
     t=get(types,de,0)
     rec=_iges_rec(params,bad,de,caller)
     if t==110
@@ -3147,7 +3106,7 @@ function _iges_model_segments(types,params,bad,de,curvekinds,caller)
         for k in 1:n
             part=_iges_model_segments(types,params,bad,
                        _iges_param_int(rec,2+k,caller,"composite curve member"),
-                       curvekinds,caller)
+                       curvekinds,caller,(inside...,de))
             part===nothing && return nothing
             append!(segs,part)
         end
@@ -3183,9 +3142,9 @@ function _iges_loop508(types,params,bad,de,curvekinds,caller)
         ndx>=1 || throw(ArgumentError("$caller: loop #$de edge index must be positive"))
         # erec[1] is the entity type, erec[2] the edge count — edge ndx starts
         # at 3+5*(ndx-1) (CURV,SVP,SVI,TVP,TVI).
-        base=3+5*(ndx-1)
-        length(erec)>=base+4 || throw(ArgumentError(
+        ndx<=length(erec) && length(erec)>=5ndx+2 || throw(ArgumentError(
             "$caller: edge list #$ede is truncated at edge $ndx"))
+        base=3+5*(ndx-1)
         cde=_iges_param_int(erec,base,caller,"edge curve")
         ct=get(types,cde,0)
         ct==110 || (push!(curvekinds,ct); return nothing)
@@ -3215,6 +3174,8 @@ function _iges_boundary(types,params,bad,de,curvekinds,caller;
         parameter=_iges_param_int(rec,4,caller,"curve-on-surface parameter curve")
         model=_iges_param_int(rec,5,caller,"curve-on-surface model curve")
         if model!=0
+            get(types,model,0)==142 && throw(ArgumentError(
+                "$caller: curve-on-surface #$de names the curve-on-surface #$model as its curve"))
             return _iges_boundary(types,params,bad,model,curvekinds,caller;
                                   frame_context,expected_surface)
         end

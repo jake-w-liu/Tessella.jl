@@ -10,8 +10,8 @@ without a Gmsh, Netgen or MMG executable or library.
 | --- | --- | --- |
 | Export the geometry before meshing | [STEP, BREP or XAO](reference/model_export.md) via `API.write`, GEO `Save` or CLI `-0` | OpenCASCADE shapes. The built-in kernel saves volumes with planar faces and straight edges as STEP |
 | Adapt a mesh to a scalar field | [GEO `AdaptMesh`](reference/cli_controls.md) | `meshAll` zero adapts existing coplanar linear triangles or linear tetrahedra. A nonzero `meshAll` regenerates every dimension from the CAD model with algorithm 7, as Gmsh does |
-| Split solids with sheets, lines and points | [GEO `BooleanFragments`](reference/cli_controls.md) or `model.occ.fragment` | Set `Delete` on each nonempty operand for mixed point and curve operations. The session API returns the pieces belonging to each input |
-| Sweep a round wire along an open path | [GEO `BooleanUnion`](reference/cli_controls.md) or `model.occ.fuse` | Join equal-radius cylinders with spheres at the endpoints and bends. Leave room for each miter and avoid self-contact. |
+| Split solids with sheets, lines and points | [GEO `BooleanFragments`](reference/cli_controls.md) or `model.occ.fragment` | Set `Delete` on an operand to remove the originals. The session API returns the pieces belonging to each input |
+| Sweep a round wire along a path | [GEO `BooleanUnion`](reference/cli_controls.md) or `model.occ.fuse` | Join equal-radius cylinders with spheres at the ends and bends. Make the segments long enough for the bends |
 | Refine around an arc or a sphere | [Distance and Threshold](reference/distance_fields.md) | Approximation depends on the sampling density and surface triangulation |
 | Preserve a point or curve inside a curved patch | [OCC surface recombination](reference/occ_surface_recombination.md) | Full-quad modes 2 and 3 require a bounded nonperiodic B-spline or Bézier chart |
 | Advance a front from a triangulated boundary | [Volume algorithm 4](reference/frontal_volume.md) | Uses a conforming tetrahedral fill and scalar target sizes |
@@ -63,6 +63,7 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - Hexahedra, prisms, pyramids and trihedra can be partitioned.
 - MSH 1, 3 and 4.0 files are read and written besides 2.2 and 4.1. The parts of
   a partitioned mesh are kept only by 4.1 (and, for each cell, by 2.2).
+- STEP files can have faces swept by ellipses and splines, and mapped parts.
 - STEP files give their parts names and colors (`Geometry.OCCImportLabels`).
   Small edges and faces are left out, faces sewn and closed shells made solid
   under `Geometry.OCCFixSmallEdges`, `OCCFixSmallFaces`, `OCCSewFaces` and
@@ -91,16 +92,16 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 
 - A `Compound Surface` and other parametrized discrete surfaces refuse
   full-quad recombination (`Mesh.RecombinationAlgorithm` 2 and 3).
-- Faces with a period or a seam refuse embedded points and curves and
-  full-quad recombination.
+- Faces with a period or a seam refuse full-quad recombination, as in Gmsh.
 - Full-quad recombination is also refused on a face with a `BoundaryLayer`
   field.
 - `Mesh.Algorithm` 9 (packing of parallelograms, on which Gmsh 4.15.2 mostly
   crashes) and 11 (quasi-structured quadrangles) are refused.
 - Volume algorithms 4 and 7 are not Netgen and MMG3D. Compare sizes and
   quality with Gmsh's meshes, not counts.
-- `mesh.optimize("HighOrderFastCurving")` is refused. `"HighOrder"` and
-  `"HighOrderElastic"` are available.
+- `mesh.optimize` refuses `"HighOrderFastCurving"`, `"QuadQuasiStructured"` and
+  `"UntangleMeshGeometry"`. For high-order meshes, `"HighOrder"` and `"HighOrderElastic"`
+  are available.
 - `mesh.refine` refuses a mesh so coarse on a curved face that a refined cell
   would be flat or folded, where Gmsh keeps such cells. Generate it with
   smaller cells first.
@@ -109,7 +110,7 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - An option that has an effect in Gmsh and none here prints a warning with
   the reason when it is first changed.
 - Flow solutions of CGNS files, fields of MED files and names and colors of IGES
-  files are not read, and nothing is written as IGES.
+  files are not read, and models are not written as IGES.
 - `model.occ.fillet` and `model.occ.chamfer` take straight edges and arcs between
   faces whose section does not change along the edge: planes, cylinders along
   it, and faces around its axis. An edge where two round bodies cross at an

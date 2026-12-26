@@ -697,6 +697,117 @@ function _occ_import_surface_base(entities,surf,sense,verts,ring,caller)
     end
 end
 
+# The surface that a curve sweeps along a direction (u along the curve, v a length)
+# or around an axis (u the angle, v along the curve): the exact spline patch and the
+# parameters that a BREP file gets. A STEP file gives no ranges. Those of the length
+# and of a conic's angle come from points on the edges of the face.
+function _occ_import_swept_surface(m,kernel,entities,surf,sense,wire_uses,caller)
+    refs=[a for a in surf.args if a isa Tuple && a[1]===:ref]
+    curve=isempty(refs) ? nothing :
+        BRep._step_curve_base(entities,BRep._deref_entity(entities,refs[1]),0)
+    along=length(refs)<2 ? nothing : BRep._deref_entity(entities,refs[2])
+    (curve===nothing || along===nothing) && throw(ArgumentError(
+        "$caller: $(surf.kind) #$(surf.id) is truncated"))
+    points=NTuple{3,Float64}[]
+    seam=nothing
+    for uses in wire_uses
+        for (i,(eid,_)) in enumerate(uses)
+            g=kernel.shapes[eid].geometry.geometry
+            g.occ===:degenerate && continue
+            tag=_model_occ_shape_tag(kernel,eid,caller)
+            append!(points,(_model_occ_edge_point(m,g,tag,g.t0+k*(g.t1-g.t0)/64,caller) for k in 0:64))
+            # an edge used twice is the seam of a closed face
+            any(use->use[1]==eid,view(uses,1:i-1)) &&
+                (seam=_model_occ_edge_point(m,g,tag,g.t0,caller))
+        end
+    end
+    if surf.kind=="SURFACE_OF_LINEAR_EXTRUSION"
+        vector=BRep._deref_direction(entities,isempty(along.args) ? nothing :
+            get(filter(a->a isa Tuple && a[1]===:ref,along.args),1,nothing))
+        vector===nothing && throw(ArgumentError(
+            "$caller: $(surf.kind) #$(surf.id) has no direction"))
+        d=BRep._brep_vunit(vector,caller)
+        height(p)=BRep._brep_vdot(p,d)
+        if curve.kind=="LINE"
+            origin=BRep._deref_point(entities,get(filter(a->a isa Tuple && a[1]===:ref,curve.args),1,nothing))
+            along_line=BRep._deref_entity(entities,get(filter(a->a isa Tuple && a[1]===:ref,curve.args),2,nothing))
+            direction=along_line===nothing ? nothing : BRep._deref_direction(entities,
+                get(filter(a->a isa Tuple && a[1]===:ref,along_line.args),1,nothing))
+            (origin===nothing || direction===nothing) && throw(ArgumentError(
+                "$caller: LINE #$(curve.id) is truncated"))
+            X=BRep._brep_vunit(direction,caller)
+            n=BRep._brep_vunit(BRep._brep_vcross(X,d),caller)
+            return (occ=:plane,center=origin,axis=n,X=X,Y=BRep._brep_vcross(n,X),reversed=!sense),:plane
+        end
+        profile,angle,hull=_occ_import_sweep_profile(entities,curve,points,seam,caller) do C,X,Y,rx,ry,p
+            # the point of the conic below `p`: solve X and Y parts along `d`
+            r=BRep._brep_vsub(p,C);n=BRep._brep_vcross(X,Y)
+            down=BRep._brep_vdot(d,n)
+            abs(down)>1e-12 || throw(ArgumentError(
+                "$caller: $(surf.kind) #$(surf.id) runs along the plane of its curve"))
+            r=_occ3_sub(r,_occ3_scale(d,BRep._brep_vdot(r,n)/down))
+            return atan(BRep._brep_vdot(r,Y)/ry,BRep._brep_vdot(r,X)/rx)
+        end
+        lo,hi=extrema(height,points);below,above=extrema(height,hull)
+        # A curve across the direction is at one height, and the face ends where its edges do.
+        above-below<=1e-9*(hi-lo) && (below=above=(below+above)/2)
+        v0,v1=lo-above,hi-below
+        v1>v0 || throw(ArgumentError("$caller: $(surf.kind) #$(surf.id) has no length"))
+        n=length(profile.controls)
+        controls=[profile.controls[i].+v.*d for i in 1:n,v in (v0,v1)]
+        patch=NURBS.NURBSSurface(profile.degree,1,profile.knots,[v0,v0,v1,v1],
+            controls,repeat(profile.weights,1,2))
+        return (occ=:tensor_bspline,patch=_ModelNURBSSurface(:bspline,patch),
+            reparam=angle===nothing ? nothing : (u=angle,v=nothing),
+            reversed=!sense,native_type="Unknown"),:tensor_bspline
+    end
+    at=along.kind=="AXIS1_PLACEMENT" ? filter(a->a isa Tuple && a[1]===:ref,along.args) : Any[]
+    origin=isempty(at) ? nothing : BRep._deref_point(entities,at[1])
+    origin===nothing && throw(ArgumentError(
+        "$caller: $(surf.kind) #$(surf.id) has no axis placement"))
+    axis=length(at)<2 ? (0.0,0.0,1.0) : BRep._brep_vunit(BRep._deref_direction(entities,at[2]),caller)
+    BRep._step_nurbs_curve(curve,entities)===nothing && throw(ArgumentError(
+        "$caller: $(surf.kind) #$(surf.id) of a $(curve.kind) is not read"))
+    profile,_,_=_occ_import_sweep_profile(Returns(0.0),entities,curve,points,seam,caller)
+    _,_,_,_,turn=_occ_nurbs_conic_axis(0.0,_OCC_TWO_PI)
+    patch=_occ_iges_revolve_surface(profile,origin,axis,0.0,_OCC_TWO_PI,caller)
+    return (occ=:tensor_bspline,patch=_ModelNURBSSurface(:bspline,patch),reparam=(u=turn,v=nothing),
+        reversed=!sense,native_type="Surface of Revolution"),:tensor_bspline
+end
+
+# The profile of a swept STEP surface: its rational curve, the map from a conic's angle
+# to the curve's parameter, and points around it. A conic takes the part of its turn that
+# lies at the edges of the face, or a whole turn from `seam`. `angle_of` gives the angle
+# of a point of the face.
+function _occ_import_sweep_profile(angle_of,entities,curve,points,seam,caller)
+    if !(curve.kind in ("CIRCLE","ELLIPSE"))
+        nc=BRep._step_nurbs_curve(curve,entities)
+        nc===nothing && throw(ArgumentError(
+            "$caller: a surface swept by a $(curve.kind) (#$(curve.id)) is not read"))
+        return nc,nothing,nc.controls
+    end
+    C,_,X,Y,radii=_occ_import_conic(entities,curve,caller;r2=curve.kind=="ELLIPSE")
+    rx,ry=radii isa Tuple ? radii : (radii,radii)
+    (isfinite(rx) && isfinite(ry) && rx>0 && ry>0) || throw(ArgumentError(
+        "$caller: $(curve.kind) #$(curve.id) has no positive radius"))
+    angles=sort!([mod(angle_of(C,X,Y,rx,ry,p),_OCC_TWO_PI) for p in points])
+    # the widest gap between the points is what the face leaves out of the turn
+    gaps=[(i<length(angles) ? angles[i+1] : angles[1]+_OCC_TWO_PI)-angles[i] for i in eachindex(angles)]
+    widest,at=isempty(gaps) ? (0.0,0) : findmax(gaps)
+    if seam!==nothing || widest<=0.2
+        start=seam===nothing ? 0.0 : angle_of(C,X,Y,rx,ry,seam)
+        t0=abs(start)<=1e-9 ? 0.0 : start
+        t1=t0+_OCC_TWO_PI
+    else
+        t0=angles[mod1(at+1,length(angles))]
+        t1=t0+_OCC_TWO_PI-widest
+    end
+    values,scales,weights,knots,reparam=_occ_nurbs_conic_axis(t0,t1)
+    poles=NTuple{3,Float64}[ntuple(i->C[i]+q*(rx*_gm_cos(t)*X[i]+ry*_gm_sin(t)*Y[i]),3)
+        for (t,q) in zip(values,scales)]
+    return NURBS.NURBSCurve(2,knots,poles,weights),reparam,poles
+end
+
 # Position of a bound vertex shape id.
 _occ_import_vertex_pos(kernel,vid)=kernel.shapes[vid].geometry.point
 
@@ -752,8 +863,9 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         a,b=kernel.shapes[eid].children
         push!(ring,_occ_import_vertex_pos(kernel,rev ? b : a))
     end
-    base_g,fkind=_occ_import_surface_base(entities,surf,sense,vpos,ring,
-                                          caller)
+    swept=surf!==nothing && surf.kind in ("SURFACE_OF_LINEAR_EXTRUSION","SURFACE_OF_REVOLUTION")
+    base_g,fkind=swept ? _occ_import_swept_surface(m,kernel,entities,surf,sense,wire_uses,caller) :
+        _occ_import_surface_base(entities,surf,sense,vpos,ring,caller)
     # Plane records carry `uvb` — `_occ_surface_closest` reads it during
     # pcurve projection, so seed it from the boundary vertices now; the
     # pcurve-derived bounds overwrite it below.
@@ -1767,15 +1879,15 @@ struct _OCCStepOccurrence
 end
 
 # The rigid placement of a child representation in its parent's coordinates
-# from an `ITEM_DEFINED_TRANSFORMATION`'s two frames (item 1 in the child,
-# item 2 in the parent): the child frame is carried onto the parent frame.
+# from two frames, `item1` in the child and `item2` in the parent, as OpenCASCADE's
+# reader computes it (gp_Trsf::SetTransformation from item 2 to item 1):
+# p -> A*(B'*p + b - a), with the frames' axes as the rows of A and B. It carries the
+# child frame onto the parent frame unless both are turned.
 function _occ_step_item_transform(entities,item1,item2,factors,child,parent)
     a,A=BRep._step_occurrence_frame(_occ_step_geometry(entities,factors,child),item1)
     b,B=BRep._step_occurrence_frame(_occ_step_geometry(entities,factors,parent),item2)
-    # p -> B'*(A*(p-a)) + b, with the frames' axes as the rows of A and B
-    R=ntuple(i->ntuple(j->B[1][i]*A[1][j]+B[2][i]*A[2][j]+B[3][i]*A[3][j],3),3)
-    Ra=ntuple(i->R[i][1]*a[1]+R[i][2]*a[2]+R[i][3]*a[3],3)
-    return R,ntuple(i->b[i]-Ra[i],3)
+    R=ntuple(i->ntuple(j->sum(A[i][k]*B[j][k] for k in 1:3),3),3)
+    return R,ntuple(i->sum(A[i][k]*(b[k]-a[k]) for k in 1:3),3)
 end
 
 function _occ_step_compose(P,p,C,c)
@@ -1787,14 +1899,15 @@ end
 # STEP product assemblies (`CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` binding a
 # transformed representation relationship to a `NEXT_ASSEMBLY_USAGE_
 # OCCURRENCE`): every root-to-part path places one instance, children in the
-# order of their usages, as OpenCASCADE's STEP reader lays them out. `nothing`
+# order of their usages, as OpenCASCADE's STEP reader lays them out. A MAPPED_ITEM
+# places the solids of another representation in the same way. `nothing`
 # when the file has no such placements (plain parts import as they are).
 function _occ_step_assembly_occurrences(entities,representation_factors)
     placements=BRep.StepEntity[]
     for e in values(entities)
         e.kind=="CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" && push!(placements,e)
     end
-    isempty(placements) && return nothing
+    isempty(placements) && !any(e->e.kind=="MAPPED_ITEM",values(entities)) && return nothing
     # parent representation id => [(usage id, child representation id,
     # rotation, translation, usage name)]
     children=Dict{Int,Vector{Tuple{Int,Int,NTuple{3,NTuple{3,Float64}},
@@ -1847,6 +1960,20 @@ function _occ_step_assembly_occurrences(entities,representation_factors)
         get!(indegree,parent,0)
         indegree[child]=get(indegree,child,0)+1
     end
+    # A part outside the assemblies, or a file of mapped items only, begins at its product.
+    # Its representation can hold the axes alone and be related to the one with the solids.
+    related=Dict{Int,Vector{Int}}()
+    for e in values(entities)
+        e.kind=="SHAPE_REPRESENTATION_RELATIONSHIP" && length(e.args)==4 || continue
+        pair=(BRep._deref_entity(entities,e.args[3]),BRep._deref_entity(entities,e.args[4]))
+        any(isnothing,pair) && continue
+        push!(get!(related,pair[1].id,Int[]),pair[2].id);push!(get!(related,pair[2].id,Int[]),pair[1].id)
+    end
+    for e in values(entities)
+        e.kind=="SHAPE_DEFINITION_REPRESENTATION" && length(e.args)==2 || continue
+        rep=BRep._deref_entity(entities,e.args[2])
+        rep===nothing || any(id->haskey(indegree,id),get(related,rep.id,Int[])) || get!(indegree,rep.id,0)
+    end
     occurrences=_OCCStepOccurrence[]
     roots=sort!([p for (p,n) in indegree if n==0])
     # Check the graph before expansion. A rootless component would
@@ -1873,8 +2000,8 @@ function _occ_step_assembly_occurrences(entities,representation_factors)
     for root in roots
         # Gmsh names a part instance by its XCAF label path:
         # Shapes/<root product>/<usage>/<product>/...
-        _occ_step_place!(occurrences,entities,children,root,identity[1],
-                         identity[2],"Shapes/"*get(parent_names,root,""),0)
+        _occ_step_place!(occurrences,entities,children,related,representation_factors,root,
+                         identity[1],identity[2],"Shapes/"*get(parent_names,root,""),0)
     end
     isempty(occurrences) && return nothing
     return occurrences
@@ -1892,27 +2019,51 @@ function _occ_step_product_name(entities,reference)
     return name isa AbstractString ? String(name) : ""
 end
 
-function _occ_step_place!(occurrences,entities,children,rep,R,t,path,depth)
+function _occ_step_place!(occurrences,entities,children,related,factors,rep,R,t,path,depth)
     depth>64 && throw(ArgumentError("OCC.importShapes: STEP assembly nesting exceeds 64"))
-    entity=get(entities,rep,nothing)
-    if entity!==nothing && length(entity.args)>=2 && entity.args[2] isa Vector
+    for id in (rep,get(related,rep,Int[])...)
+        entity=get(entities,id,nothing)
+        entity!==nothing && length(entity.args)>=2 && entity.args[2] isa Vector || continue
         # solids and free curve/point sets alike are placed by the path
         for ref in entity.args[2]
             item=BRep._deref_entity(entities,ref)
             item===nothing && continue
-            (item.kind in BRep._STEP_BREP_SOLID_KINDS ||
-             _occ_step_curve_set(item.kind)) || continue
-            push!(occurrences,_OCCStepOccurrence(item,R,t,path))
+            if item.kind=="MAPPED_ITEM"
+                source,Rm,tm=_occ_step_mapped_item(entities,item,id,factors)
+                _occ_step_place!(occurrences,entities,children,related,factors,source,
+                    _occ_step_compose(R,t,Rm,tm)...,path,depth+1)
+            elseif item.kind in BRep._STEP_BREP_SOLID_KINDS || _occ_step_curve_set(item.kind)
+                length(occurrences)<BRep._BREP_MAX_SURFACE_NODES || throw(ArgumentError(
+                    "OCC.importShapes: STEP assembly expansion exceeds the import limit"))
+                push!(occurrences,_OCCStepOccurrence(item,R,t,path))
+            end
         end
     end
     list=get(children,rep,nothing)
     list===nothing && return nothing
     for (_,child,Rc,tc,name) in sort(list;by=first)
         Rn,tn=_occ_step_compose(R,t,Rc,tc)
-        _occ_step_place!(occurrences,entities,children,child,Rn,tn,
+        _occ_step_place!(occurrences,entities,children,related,factors,child,Rn,tn,
                          path*"/"*name,depth+1)
     end
     return nothing
+end
+
+# The representation that a MAPPED_ITEM shows, and its placement in the representation
+# `parent`: between two axis placements as OpenCASCADE computes it, or by an operator
+# with its own axes and scale.
+function _occ_step_mapped_item(entities,item,parent,factors)
+    map=length(item.args)==3 ? BRep._deref_entity(entities,item.args[2]) : nothing
+    source=map!==nothing && map.kind=="REPRESENTATION_MAP" && length(map.args)==2 ?
+        BRep._deref_entity(entities,map.args[2]) : nothing
+    source===nothing && throw(ArgumentError(
+        "OCC.importShapes: MAPPED_ITEM #$(item.id) lacks its representation"))
+    target=BRep._deref_entity(entities,item.args[3])
+    if target!==nothing && target.kind=="CARTESIAN_TRANSFORMATION_OPERATOR_3D"
+        R,t=BRep._step_occurrence_cartesian_transform(_occ_step_geometry(entities,factors,parent),target)
+        return source.id,R,t
+    end
+    return source.id,_occ_step_item_transform(entities,map.args[1],item.args[3],factors,source.id,parent)...
 end
 
 # A missing member of a late root must not publish any of the earlier

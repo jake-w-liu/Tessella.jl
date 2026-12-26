@@ -48,7 +48,7 @@ the file can read session options such as `General.GraphicsWidth`.
 
 `TIME` supplies physical time values. Otherwise the steps use 0, 1, 2 and
 so on. `NbTimeStep` counts data steps, so an empty view reports zero even
-when it declares times. [Display time](view_time.md) and integer step
+when it declares times. [Display time](view_data.md#Time-steps) and integer step
 selection in PostView fields are independent.
 
 A parse, validation or tag allocation failure leaves the model and views

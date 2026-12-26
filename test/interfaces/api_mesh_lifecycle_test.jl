@@ -25,6 +25,13 @@ foreign(call) = occursin("ArgumentError", message(call)) && occursin("another ta
         A.initialize()
         @test A.model.get_entities(3) == []
         A.finalize()
+        # Gmsh's initialize keeps the open session. It joins it, also in a task that
+        # had begun an earlier one.
+        A.initialize(); wait(Threads.@spawn A.initialize())
+        @test foreign(A.model.list)
+        Tessella.gmsh.initialize()
+        @test A.model.list() == [""]
+        A.finalize()
         # Yields mix the tasks even on one thread: each gets its own box or the error.
         function own_box(k)
             A.initialize()

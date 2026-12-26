@@ -279,6 +279,8 @@ end
 @testset "an option without effect warns once" begin
     name = "Geometry.OCCUseGenericClosestPoint"
     @test haskey(Tables._OPTIONS_WITHOUT_EFFECT,name)
+    # The partitioner is given these two, and has the least cut whatever they say.
+    @test all(haskey(Tables._OPTIONS_WITHOUT_EFFECT,"Mesh.$metis") for metis in ("MetisObjective","MetisMinConn"))
     session() do
         warned(f) = count(contains("$name has no effect"),messages(f))
         @test warned(()->API.option(name,0)) == 0

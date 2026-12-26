@@ -709,3 +709,22 @@ ENDOFSECTION
         end
     end
 end
+
+# Cells without a group are the group 0 of the file, which is no group of the model.
+@testset "a Gambit file of a mesh without groups opens again" begin
+    _INP_NEU_API.initialize()
+    try
+        _INP_NEU_API.option("General.Terminal", 0); _INP_NEU_API.option("Mesh.SaveAll", 1)
+        _INP_NEU_API.model.occ.add_box(0, 0, 0, 1, 1, 1); _INP_NEU_API.model.occ.synchronize()
+        _INP_NEU_API.mesh.generate(3)
+        cells = length(only(_INP_NEU_API.mesh.get_elements(3)[2]))
+        mktempdir() do dir
+            path = joinpath(dir, "box.neu")
+            _INP_NEU_API.write(path); _INP_NEU_API.open(path)
+        end
+        @test length(only(_INP_NEU_API.mesh.get_elements(3)[2])) == cells
+        @test isempty(_INP_NEU_API.model.get_physical_groups())
+    finally
+        _INP_NEU_API.finalize()
+    end
+end

@@ -15927,7 +15927,7 @@ function _read_neu(io::Base.IO,caller::AbstractString,node_limit::Int,
                 dim=msh_dimension(c.msh)
                 records[row]=_TextMeshCell(c.label,c.msh,c.nodes,
                     Int64(group_index),gnum)
-                isempty(name) ||
+                isempty(name) || gnum==0 ||          # group 0 has the elements of no group
                     (pnames[(dim,Int(gnum))]=name)
             end
             _neu_section_end!(io,caller,"ELEMENT GROUP")
