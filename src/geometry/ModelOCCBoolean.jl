@@ -1238,6 +1238,7 @@ function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
         "$caller: removeObject must be Bool"))
     removeTool isa Bool || throw(ArgumentError(
         "$caller: removeTool must be Bool"))
+    tag=_whole(tag)
     tag isa Integer && !(tag isa Bool) || throw(ArgumentError(
         "$caller: tag must be an integer"))
     requested=Int(tag)

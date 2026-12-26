@@ -287,7 +287,7 @@ function _record_entry(covered::F,m::GeoModel,tag::UInt64,elements::Bool) where 
 end
 
 # The entries of a record from `first` on are new.
-function _list_record_entries_locked!(dim::Int,entity::Int,record::DiscreteEntity,first::Int,elements::Bool)
+function _list_record_entries_locked!(dim::Int,entity::Int,record::DiscreteEntity,first::Integer,elements::Bool)
     table=(elements ? STATE_LOCK.elements : STATE_LOCK.nodes).table
     table===nothing && return nothing
     tags=elements ? record.element_tags : record.node_tags

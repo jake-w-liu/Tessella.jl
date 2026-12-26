@@ -1,10 +1,12 @@
 function _model_occ_dimension(value,caller)
+    value=_whole(value)
     value isa Integer && !(value isa Bool) && -2<=value<=3 ||
         throw(ArgumentError("$caller: OCC dimension must be in -2:3"))
     return Int(value)
 end
 
 function _model_occ_requested_tag(value,caller)
+    value=_whole(value)
     value isa Integer && !(value isa Bool) || throw(ArgumentError(
         "$caller: OCC tag must be an integer"))
     typemin(Int32)<=value<=typemax(Int32) || throw(ArgumentError(

@@ -32,7 +32,7 @@ using ..MeshTypes: Mesh, validate, nnodes, nsegs, ntris, ntets, boundary_faces,
 using ..Elements: ElementBlock, MixedElementBlock, MixedEntity,
                   MixedEntityData, MixedPeriodicLink, MixedPartitionData, MixedMesh,
                   msh_num_nodes, msh_family, msh_dimension,
-                  _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES, _native_mixed_entity
+                  _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES, _native_mixed_entity, _whole, _dim_tag_pairs
 using ..Refine: Refine
 using ..Mesh2D: constrained_delaunay, refine!, classify_interior, to_mesh,
                 _vert, _is_ghost_tri, _is_ghost_v
@@ -797,6 +797,7 @@ GeoModel() = GeoModel(Dict{Int,NTuple{3,Float64}}(), Dict{Int,Float64}(),
 include("ModelMeshProjection.jl")
 
 function _tag(value, caller, dim::Int)
+    value=_whole(value)
     value isa Integer || throw(ArgumentError("$caller: tag must be an integer"))
     value isa Bool && throw(ArgumentError("$caller: tag must not be Bool"))
     value<0 && throw(ArgumentError("$caller: tag must be non-negative"))
@@ -805,10 +806,11 @@ function _tag(value, caller, dim::Int)
 end
 
 # A member of a Physical group: a negative tag names the reversed entity.
-_signed_member_tag(value,caller,dim::Int)=value isa Integer && value<0 ?
+_signed_member_tag(value,caller,dim::Int)=value isa Real && value<0 ?
     -_tag(-value,caller,dim) : _tag(value,caller,dim)
 
 function _signed_curve_tag(value, caller)
+    value=_whole(value)
     value isa Integer || throw(ArgumentError("$caller: curve tag must be an integer"))
     value isa Bool && throw(ArgumentError("$caller: curve tag must not be Bool"))
     (-typemax(Int32)<=value<=typemax(Int32)) || throw(ArgumentError(
@@ -817,6 +819,7 @@ function _signed_curve_tag(value, caller)
 end
 
 function _signed_surface_tag(value, caller)
+    value=_whole(value)
     value isa Integer || throw(ArgumentError("$caller: surface tag must be an integer"))
     value isa Bool && throw(ArgumentError("$caller: surface tag must not be Bool"))
     (-typemax(Int32)<=value<=typemax(Int32)) || throw(ArgumentError(
@@ -825,6 +828,7 @@ function _signed_surface_tag(value, caller)
 end
 
 function _dimension(value, caller)
+    value=_whole(value)
     value isa Integer || throw(ArgumentError("$caller: dimension must be an integer"))
     value isa Bool && throw(ArgumentError("$caller: dimension must not be Bool"))
     (0<=value<=3) || throw(ArgumentError("$caller: dimension must be in 0:3"))
@@ -832,6 +836,7 @@ function _dimension(value, caller)
 end
 
 function _query_dimension(value,caller)
+    value=_whole(value)
     value isa Integer || throw(ArgumentError(
         "$caller: dimension must be an integer"))
     value isa Bool && throw(ArgumentError(
@@ -1167,6 +1172,7 @@ end
 # relation Gmsh derives the orientation from `sign(slave*master)`, and every
 # lookup resolves `abs(tag)` (`addPeriodicEdge`/`addPeriodicFace`).
 function _periodic_signed_tag(value,caller::AbstractString,name::AbstractString)
+    value=_whole(value)
     value isa Integer || throw(ArgumentError(
         "$caller: $name tag must be an integer"))
     value isa Bool && throw(ArgumentError("$caller: $name tag must not be Bool"))
@@ -2477,15 +2483,7 @@ function remove_embedded!(m::GeoModel, dim_tags, dim=-1)
     filter_dim=_query_dimension(dim,caller)
     filter_dim in (-1,0,1,2) || throw(ArgumentError(
         "$caller: embedded dimension filter must be -1 or in 0:2"))
-    for entry in dim_tags
-        pair=if entry isa Pair
-            (first(entry),last(entry))
-        elseif entry isa Tuple && length(entry)==2
-            entry
-        else
-            throw(ArgumentError(
-                "$caller: each dim_tags entry must be a (dimension, tag) pair"))
-        end
+    for pair in _dim_tag_pairs(dim_tags,caller)
         pd=_dimension(pair[1],caller)
         pt=_tag(pair[2],caller,pd)
         pd in (2,3) || throw(ArgumentError(
@@ -2996,18 +2994,8 @@ function set_physical_name!(m::GeoModel, dim::Integer, tag::Integer, name::Abstr
 end
 
 function _physical_dim_tags(dim_tags,caller)
-    (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
-        "$caller: dim_tags must be a vector or tuple of (dimension, tag) pairs"))
     result=Tuple{Int,Int}[]
-    for entry in dim_tags
-        pair=if entry isa Pair
-            (first(entry),last(entry))
-        elseif entry isa Tuple && length(entry)==2
-            entry
-        else
-            throw(ArgumentError(
-                "$caller: each dim_tags entry must be a (dimension, tag) pair"))
-        end
+    for pair in _dim_tag_pairs(dim_tags,caller)
         push!(result,_physical_group_key(pair[1],pair[2],caller))
     end
     return unique!(result)

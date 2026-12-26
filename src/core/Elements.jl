@@ -38,6 +38,27 @@ export mixed_crc, simplex_to_mixed, mixed_to_simplex, barycentric_refine
 export write_mixed_msh, read_mixed_msh, write_partitioned_topology
 export lagrange_nodes, add_block!, validate
 
+# A float without a fraction stands for the integer, as in Gmsh's Julia interface:
+# `ceil(length/size)` is a number of nodes.
+@inline _whole(value)=value
+@inline _whole(value::AbstractFloat)=isinteger(value) && abs(value)<=2.0^53 ? Int(value) : value
+
+# The (dimension, tag) pairs of a list of entities: tuples, `Pair`s or vectors of two, or
+# all numbers one after the other as in Gmsh's interfaces.
+_dim_tag_pairs(list::AbstractVector{<:Tuple{Integer,Integer}},caller::AbstractString)=list
+function _dim_tag_pairs(list,caller::AbstractString)
+    (list isa AbstractVector || list isa Tuple) || throw(ArgumentError(
+        "$caller: dim_tags must be a vector or tuple of (dimension, tag) pairs"))
+    if !isempty(list) && iseven(length(list)) && all(value->value isa Number,list)
+        return [(_whole(list[i]),_whole(list[i+1])) for i in firstindex(list):2:lastindex(list)]
+    end
+    return map(collect(list)) do entry
+        entry isa Union{Pair,Tuple,AbstractVector} && length(entry)==2 || throw(ArgumentError(
+            "$caller: each dim_tags entry must be a (dimension, tag) pair"))
+        return (_whole(first(entry)),_whole(last(entry)))
+    end
+end
+
 @inline function _elements_reject_bool(value,context::AbstractString)
     value isa Bool && throw(ArgumentError("$context must not be Bool"))
     return value

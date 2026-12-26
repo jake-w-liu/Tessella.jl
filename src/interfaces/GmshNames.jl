@@ -211,7 +211,7 @@ module gmsh
             reverse(args...; kwargs...) = API.mesh.reverse(args...; kwargs...)
             reverseElements(args...; kwargs...) = API.mesh.reverse_elements(args...; kwargs...)
             const reverse_elements = reverseElements
-            affineTransform(args...; kwargs...) = API.mesh.affine_transform(args...; kwargs...)
+            affineTransform(args...; kwargs...) = (API.mesh.affine_transform(args...; kwargs...); nothing)
             const affine_transform = affineTransform
             getNodes(args...; kwargs...) = API.mesh.get_nodes(args...; kwargs...)
             const get_nodes = getNodes
@@ -341,7 +341,7 @@ module gmsh
             const set_outward_orientation = setOutwardOrientation
             removeConstraints(args...; kwargs...) = API.mesh.remove_constraints(args...; kwargs...)
             const remove_constraints = removeConstraints
-            embed(args...; kwargs...) = API.mesh.embed(args...; kwargs...)
+            embed(args...; kwargs...) = (API.mesh.embed(args...; kwargs...); nothing)
             removeEmbedded(args...; kwargs...) = API.mesh.remove_embedded(args...; kwargs...)
             const remove_embedded = removeEmbedded
             getEmbedded(args...; kwargs...) = API.mesh.get_embedded(args...; kwargs...)

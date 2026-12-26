@@ -2,6 +2,7 @@ const _MODEL_DEFAULT_ENTITY_COLOR=(0,0,255,0)
 
 function _model_entity_state_integer(
     value,caller::AbstractString,what::AbstractString)
+    value=_whole(value)
     value isa Integer || throw(ArgumentError(
         "$caller: $what must be an integer"))
     value isa Bool && throw(ArgumentError(

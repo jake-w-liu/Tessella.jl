@@ -1,17 +1,7 @@
 function _model_removal_dim_tags(dim_tags,caller::AbstractString)
-    (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
-        "$caller: dim_tags must be a vector or tuple of (dimension, tag) pairs"))
     result=Tuple{Int,Int}[]
     sizehint!(result,length(dim_tags))
-    for entry in dim_tags
-        pair=if entry isa Pair
-            (first(entry),last(entry))
-        elseif entry isa Tuple && length(entry)==2
-            entry
-        else
-            throw(ArgumentError(
-                "$caller: each dim_tags entry must be a (dimension, tag) pair"))
-        end
+    for pair in _dim_tag_pairs(dim_tags,caller)
         dimension=_dimension(pair[1],caller)
         entity_tag=_tag(pair[2],caller,dimension)
         entity_tag>0 || throw(ArgumentError(
