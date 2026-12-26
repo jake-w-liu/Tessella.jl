@@ -67,6 +67,11 @@ function _occ_without_faces(S,gone,fresh,tol,caller)
         inner===nothing && continue
         mergewith!(vcat,rims,inner);union!(out,feature)
     end
+    if !isempty(rims)
+        # (inside its hole a wire bounds what the face gains)
+        gains=_BrepFace[_BrepFace(S.faces[f].sg,0,S.faces[f].orev,[S.faces[f].wires[k]]) for f in sort!(collect(keys(rims))) for k in rims[f]]
+        _occ_refuse_crossings(_occ_part(S,gains),S,Int[k for k in eachindex(S.faces) if !(k in out)],tol,caller)
+    end
     S=_occ_with_faces(S,_BrepFace[haskey(rims,k) ? _BrepFace(f.sg,f.stag,f.orev,
         [w for (n,w) in enumerate(f.wires) if !(n in rims[k])]) : f
         for (k,f) in enumerate(S.faces) if !(k in out)])
@@ -83,6 +88,28 @@ end
 mutable struct _OCCFreshEdges
     last::Int
     known::Vector{Tuple{Int,_BrepEdge,NTuple{2,NTuple{3,Float64}}}}
+end
+
+# Faces with the edges and vertices of S that they use, as a sheet for the Boolean engine.
+function _occ_part(S,faces)
+    used=sort!(unique!(Int[e for f in faces for w in f.wires for (e,_,_) in w]));place=Dict(e=>k for (k,e) in enumerate(used))
+    ends=sort!(unique!(Int[v for e in S.edges[used] for v in (e.v1,e.v2)]));spot=Dict(v=>k for (k,v) in enumerate(ends))
+    return _BrepSolid(S.pts[ends],S.ptags[ends],[_BrepEdge(e.curve,e.t0,e.t1,spot[e.v1],spot[e.v2]) for e in S.edges[used]],
+        S.ctags[used],[_BrepFace(f.sg,f.stag,f.orev,[Tuple{Int,Int,NamedTuple}[(place[e],s,pc) for (e,s,pc) in w] for w in f.wires])
+        for f in faces],true,nothing,nothing)
+end
+
+# Refuse new parts of faces that another face of the solid runs through.
+function _occ_refuse_crossings(sheet,S,others,tol,caller)
+    box(P,f)=(at=[_brep_vertex_eval(P.edges[e].curve,P.edges[e].t0+(P.edges[e].t1-P.edges[e].t0)*k/16) for w in f.wires for (e,_,_) in w for k in 0:16];
+        b=_brep_face_box(P,f);all(isfinite,(b[1]...,b[2]...)) ? b : (reduce((a,b)->min.(a,b),at),reduce((a,b)->max.(a,b),at)))
+    boxes=[box(sheet,f) for f in sheet.faces]
+    near=filter(k->(b=box(S,S.faces[k]);any(a->!_brep_boxes_apart(a,b,1e-6),boxes)),others)
+    isempty(near) && return nothing
+    (;secs_pf)=_brep_arrangement(:fragments,[sheet,_occ_part(S,S.faces[near])],falses(2),caller)
+    k=findfirst(!isempty,secs_pf[2])
+    k===nothing || throw(ArgumentError("$caller: what closes the gap runs into Surface[$(S.faces[near[k]].stag)]"))
+    return nothing
 end
 
 # ── the surfaces around a gap ───────────────────────────────────────────────
@@ -115,7 +142,7 @@ function _occ_sheet(S,members,walls,gap,box,fresh,tol,caller)
     for f in all_of, w in S.faces[f].wires, (e,_,_) in w
         uses[e]=get(uses,e,0)+1
     end
-    rim=NamedTuple[]
+    rim=@NamedTuple{pc::Any,e::Int,side::Int,cut::Bool}[]
     for f in all_of
         face=_occ_in_chart(S,S.faces[f],ref,caller)
         f in members && push!(faces,_BrepFace(sg,face.stag,face.orev,
@@ -147,14 +174,7 @@ function _occ_sheet(S,members,walls,gap,box,fresh,tol,caller)
         push!(faces,_BrepFace(sg,0,ref.orev,[Tuple{Int,Int,NamedTuple}[
             (arcs[k].e,fwd ? 1 : -1,arcs[k].pc) for (k,fwd) in cycles[c]] for c in r]))
     end
-    # what the faces do not use is no part of the sheet
-    used=sort!(unique!(Int[e for f in faces for w in f.wires for (e,_,_) in w]))
-    place=Dict(e=>k for (k,e) in enumerate(used))
-    faces=[_BrepFace(f.sg,f.stag,f.orev,[Tuple{Int,Int,NamedTuple}[(place[e],s,pc) for (e,s,pc) in w]
-        for w in f.wires]) for f in faces]
-    ends=sort!(unique!(Int[v for e in edges[used] for v in (e.v1,e.v2)]));spot=Dict(v=>k for (k,v) in enumerate(ends))
-    sheet=_BrepSolid(pts[ends],-ends,[_BrepEdge(e.curve,e.t0,e.t1,spot[e.v1],spot[e.v2]) for e in edges[used]],
-        ctags[used],faces,true,nothing,nothing)
+    sheet=_occ_part(_BrepSolid(pts,-collect(eachindex(pts)),edges,ctags,faces,true,nothing,nothing),faces)
     return sheet,vcat(members,zeros(Int,length(near)))
 end
 
@@ -260,24 +280,29 @@ function _occ_rim_arcs!(arc!,S,sg,faces,rim,old!,new!,lo,hi,turns,tol,caller)
     near=1e2tol;seams=Set{Int}()
     shift(pc,k,x)=k==1 ? _brep_shift_pc(pc,x) : _brep_shift_pc_v(pc,x)
     range(pc,ed,k)=k==1 ? _brep_pc_urange(pc,ed.t0,ed.t1) : _brep_pc_vrange(pc,ed.t0,ed.t1)
-    # each arc of the rim in the window, one along a cut of the chart where its part lies: the
-    # free part, or a face that has the arc on both sides
-    placed=map(rim) do r
-        ed=S.edges[r.e];pc=r.pc
+    # The arcs of the rim in the window. One along a cut of the chart is at both ends of the
+    # window, unless it has the faces on both sides: then each use lies beside its face.
+    placed=eltype(rim)[]
+    for r in rim
+        ed=S.edges[r.e];pcs=Any[r.pc]
         for k in 1:2
             turns[k]>0 || continue
-            a,b=range(pc,ed,k)
-            n=floor((a+b)/2/turns[k]-lo[k]/turns[k])
-            if b-a<=near && min(mod(a-lo[k],turns[k]),mod(lo[k]-a,turns[k]))<=near
-                # (along it the other coordinate grows or falls)
-                below=(_brep_pc_tangent(pc,(ed.t0+ed.t1)/2)[3-k]>0)==((k==1)==(r.side>0))
-                n=round((a-lo[k])/turns[k])-(below==r.cut ? 1 : 0)
-            elseif a<lo[k]+n*turns[k]-near || b>lo[k]+(n+1)*turns[k]+near
-                throw(ArgumentError("$caller: the faces around the gap run over a cut of their surface"))
-            end
-            n==0 || (pc=shift(pc,k,n*turns[k]))
+            pcs=reduce(vcat,map(pcs) do pc
+                a,b=range(pc,ed,k)
+                n=floor((a+b)/2/turns[k]-lo[k]/turns[k])
+                if b-a<=near && min(mod(a-lo[k],turns[k]),mod(lo[k]-a,turns[k]))<=near
+                    n=round((a-lo[k])/turns[k])
+                    r.cut || return [shift(pc,k,n*turns[k]),shift(pc,k,(n-1)*turns[k])]
+                    # (along it the other coordinate grows or falls)
+                    below=(_brep_pc_tangent(pc,(ed.t0+ed.t1)/2)[3-k]>0)==((k==1)==(r.side>0))
+                    n-=below ? 1 : 0
+                elseif a<lo[k]+n*turns[k]-near || b>lo[k]+(n+1)*turns[k]+near
+                    throw(ArgumentError("$caller: the faces around the gap run over a cut of their surface"))
+                end
+                return n==0 ? [pc] : [shift(pc,k,n*turns[k])]
+            end)
         end
-        merge(r,(pc=pc,))
+        append!(placed,(merge(r,(pc=pc,)) for pc in pcs))
     end
     middle(r)=(ed=S.edges[r.e];_brep_pc_eval(r.pc,(ed.t0+ed.t1)/2))
     placed=[r for (i,r) in enumerate(placed) if !(r.cut && any(((j,q),)->j!=i && q.e==r.e &&
@@ -342,15 +367,35 @@ function _occ_close_gap(S,around,feature,fresh,tol,caller)
         g=findfirst(g->_brep_faces_coincident(S.faces[g[1]].sg,S.faces[f].sg),groups)
         g===nothing ? push!(groups,[f]) : push!(groups[g],f)
     end
-    for group in groups
-        walls=Int[f for f in keep if !(f in group) && _brep_faces_coincident(S.faces[group[1]].sg,S.faces[f].sg)]
-        sheet,owner=_occ_sheet(S,group,walls,gap,window,fresh,tol,caller)
-        push!(sheets,sheet);push!(owners,owner)
+    pieces,names,flips=try
+        for group in groups
+            walls=Int[f for f in keep if !(f in group) && _brep_faces_coincident(S.faces[group[1]].sg,S.faces[f].sg)]
+            sheet,owner=_occ_sheet(S,group,walls,gap,window,fresh,tol,caller)
+            push!(sheets,sheet);push!(owners,owner)
+        end
+        pieces,names=_occ_pieces(sheets,owners,tol,caller)
+        pieces,names,_occ_fill(S,keep,beside,pieces,names)
+    catch err                                  # the surfaces meet in a way that is no edge
+        err isa Union{ArgumentError,ErrorException} || rethrow()
+        fail(": "*replace(err.msg,"$caller: "=>""))
     end
-    pieces,names=_occ_pieces(sheets,owners,tol,caller)
-    flips=_occ_fill(S,keep,beside,pieces,names)
     flips===nothing && fail()
+    gains=[pieces[k].spec for k in flips if pieces[k].face==0]
+    isempty(gains) || _occ_refuse_crossings(_occ_spec_sheet(gains),S,setdiff(keep,beside),tol,caller)
     return _occ_filled(S,keep,beside,gap,pieces,names,flips,fresh,tol,caller)
+end
+
+# Pieces as a sheet of their own.
+function _occ_spec_sheet(specs)
+    edges=_BrepEdge[];ctags=Int[];pts=NTuple{3,Float64}[];known=Dict{Any,Int}()
+    vertex(p)=(push!(pts,p);length(pts))
+    faces=map(specs) do s
+        _BrepFace(s.sg,0,s.sgn,[Tuple{Int,Int,NamedTuple}[(get!(known,ar.key) do
+            push!(edges,_BrepEdge(ar.crv,minmax(ar.vt0,ar.vt1)...,vertex(_brep_piece_vertex(s,ar,min(ar.vt0,ar.vt1))),
+                vertex(_brep_piece_vertex(s,ar,max(ar.vt0,ar.vt1)))));push!(ctags,-length(edges));length(edges)
+        end,ar.fwd⊻ar.neg ? 1 : -1,ar.neg ? _brep_flip_pc(ar.pc,"defeature") : ar.pc) for ar in w] for w in s.wires])
+    end
+    return _BrepSolid(pts,-collect(eachindex(pts)),edges,ctags,faces,true,nothing,nothing)
 end
 
 # The pieces into which the sheets cut each other, with a number for every edge.
