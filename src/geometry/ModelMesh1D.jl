@@ -1227,7 +1227,7 @@ function _model_curve_metric_grade_params(γ::G,runfield,m::GeoModel,curve::Inte
                      m,tag,u,xyz,vb0,vb1,runopts,caller;_native_producer)
     end
     _,parameters=mesh_curve(
-        γ,runfield;t0=t0,t1=t1,closed=closed,
+        γ,runfield;t0=t0,t1=t1,closed=closed,_joined=true,
         entity=(1,curve),endpoint_entities=endpoints,
         anisotropic_metric=true,
         size_function=nothing,
@@ -1297,7 +1297,7 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
                 options,caller)
         end
         _,result=mesh_curve(
-            γ,_ModelScalarCurveEntityField(runfield);t0=t0,t1=t1,closed=closed,
+            γ,_ModelScalarCurveEntityField(runfield);t0=t0,t1=t1,closed=closed,_joined=true,
             entity=(1,curve),endpoint_entities=endpoints,
             anisotropic_metric=false,
             size_function=run_size_function,

@@ -1013,7 +1013,7 @@ function mesh_curve(γ, field::AbstractSizeField; t0::Real=0.0,
                     _recombine_odd_nodes::Bool=false,
                     _recombination_primitive=nothing,
                     _point_store=nothing,
-                    _skip_filter::Bool=false,
+                    _skip_filter::Bool=false, _joined::Bool=false,
                     max_edges=_DEFAULT_MAX_EDGES)
     t0, t1, nsample = _curve_args(t0, t1, nsample, "mesh_curve")
     curve_entity = _curve_entity(entity, "mesh_curve")
@@ -1032,7 +1032,8 @@ function mesh_curve(γ, field::AbstractSizeField; t0::Real=0.0,
         "mesh_curve: size_function is only supported with the scalar metric"))
     !anisotropic_metric && metric_function !== nothing && throw(ArgumentError(
         "mesh_curve: metric_function requires anisotropic_metric=true"))
-    closed && _check_closed_curve(γ, t0, t1)
+    # The ends of a model's curve meet in a Point of the model, whatever their digits.
+    closed && !_joined && _check_closed_curve(γ, t0, t1)
     integration = _metric_points(
         γ, field, derivative, t0, t1, nsample, curve_entity, begin_entity,
         end_entity, anisotropic_metric, size_function, metric_function,
