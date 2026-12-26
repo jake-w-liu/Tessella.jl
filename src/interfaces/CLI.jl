@@ -608,41 +608,6 @@ _prelude_statement(prelude::String)=prelude
 _prelude_statement((name,value)::Tuple{String,Float64})="$name = $value;"
 _prelude_statement((name,value)::Tuple{String,String})="$name = \"$value\";"
 
-function _inject_geo(path::String,preludes)
-    # Materialize the input with the injected statements in front, in the
-    # input's own directory so relative `Merge`/`Include` and file outputs
-    # keep resolving against the same location. `(name, value)` option
-    # preludes become ordinary option assignments — the `.geo` option setter
-    # applies its usual coercion and alias mirroring. The statements go to a
-    # file of their own that an `Include` on the input's first line reads,
-    # so the script keeps its line numbers in diagnostics. Returns the
-    # script to execute and the statement file; the caller removes both.
-    directory=dirname(abspath(path))
-    statements=tempname(directory;cleanup=false)*".geo"
-    temporary=tempname(directory;cleanup=false)*".geo"
-    created=String[]
-    # The caller only acquires the temporary paths once both copies succeed.
-    try
-        open(statements,"w") do io
-            push!(created,statements)
-            for prelude in preludes
-                println(io,_prelude_statement(prelude))
-            end
-        end
-        open(path) do input
-            open(temporary,"w") do io
-                push!(created,temporary)
-                print(io,"Include \"",basename(statements),"\"; ")
-                write(io,input)
-            end
-        end
-    catch
-        foreach(file->rm(file;force=true),created)
-        rethrow()
-    end
-    return temporary,statements
-end
-
 # Take the options of unrolled scripts from a run of the input script.
 _print_recorder(options)=(family,member,value)->begin
     family=="Print" && haskey(options,member) && (options[member]=Float64(value))
@@ -654,33 +619,21 @@ _write_cli_unrolled(destination,result,options)=
         only_physicals=!iszero(options["GeoOnlyPhysicals"]))
 
 function _execute_cli_geo(path,injected,dim,numeric_options,recorder=nothing;kwargs...)
-    temporary=isempty(injected) ? nothing : _inject_geo(path,injected)
-    # The injected copy still runs as the user's file: `CurrentFileName`,
-    # `CurrentDirectory`, relative paths and diagnostics name `path`.
-    named=temporary===nothing ? nothing : context->begin
-        context.file_name=String(path)
-        return IO._GeoTagAllocatorState()
+    # The option setter sees both -nt and subsequent script assignments,
+    # including changes between explicit Mesh commands.
+    threads=Dict{String,Float64}()
+    function record(family,member,value)
+        if (family=="General" && member=="NumThreads") ||
+                (family=="Mesh" && member in ("MaxNumThreads1D","MaxNumThreads2D","MaxNumThreads3D"))
+            threads["$family.$member"]=value
+        end
+        recorder===nothing || recorder(family,member,value)
+        return nothing
     end
-    try
-        # The option setter sees both -nt and subsequent script assignments,
-        # including changes between explicit Mesh commands.
-        threads=Dict{String,Float64}()
-        function record(family,member,value)
-            if (family=="General" && member=="NumThreads") ||
-                    (family=="Mesh" && member in ("MaxNumThreads1D","MaxNumThreads2D","MaxNumThreads3D"))
-                threads["$family.$member"]=value
-            end
-            recorder===nothing || recorder(family,member,value)
-            return nothing
-        end
-        return Base.ScopedValues.with(API._CLI_THREAD_OPTIONS=>threads) do
-            execute_geo(temporary===nothing ? path : first(temporary);mesh_dim=dim,
-                _forced_numeric_options=numeric_options,
-                _initial_numeric_option_callback=record,
-                _initial_parser_context_callback=named,kwargs...)
-        end
-    finally
-        temporary===nothing || foreach(file->rm(file;force=true),temporary)
+    return Base.ScopedValues.with(API._CLI_THREAD_OPTIONS=>threads,
+            GeoExec._GEO_PRELUDE=>String[_prelude_statement(prelude) for prelude in injected]) do
+        execute_geo(path;mesh_dim=dim,_forced_numeric_options=numeric_options,
+            _initial_numeric_option_callback=record,kwargs...)
     end
 end
 
@@ -2272,7 +2225,6 @@ function _session_main(files,preludes,numeric_options;
         parts,script_parts,
         topology=_cli_initial_flag("Mesh.PartitionTopologyFile",numeric_options,preludes))
     _reuse_session || API.initialize()
-    temporary=nothing
     # `.geo` inputs record recoverable `Error   :` diagnostics into the
     # session's input-error channel rather than failing — they are the
     # upstream process-global error flag for file inputs, surfaced at each
@@ -2292,21 +2244,14 @@ function _session_main(files,preludes,numeric_options;
             prelude isa Tuple && _set_session_option(prelude...)
         end
         for (index,(file,file_marker)) in enumerate(files)
-            source=file
-            if index==1 && first_is_geo && !isempty(lines)
-                temporary=_inject_geo(file,lines)
-                source=first(temporary)
-            end
+            before=index==1 && first_is_geo ? String[_prelude_statement(line) for line in lines] : nothing
             # `-new` creates a fresh current model before its file merges —
             # merging into an empty model is an open. `-open` opens; the
             # default and `-merge` merge.
             file_marker==:new && API.model.add(index<length(files) ?
                 splitext(basename(files[index+1][1]))[1] : "newmodel")
-            if index==1 || file_marker==:open
-                status=API._open_with_exit(source)
-                source==file || API.model.set_file_name(file)
-            else
-                status=API._merge_with_exit(source)
+            status=Base.ScopedValues.with(GeoExec._GEO_PRELUDE=>before) do
+                index==1 || file_marker==:open ? API._open_with_exit(file) : API._merge_with_exit(file)
             end
             status===0 && return file
         end
@@ -2430,7 +2375,6 @@ function _session_main(files,preludes,numeric_options;
             end
         end
     finally
-        temporary===nothing || foreach(file->rm(file;force=true),temporary)
         _reuse_session || API.finalize()
     end
     isempty(input_errors) || throw(ArgumentError(join(input_errors,"\n")))

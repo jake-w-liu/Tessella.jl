@@ -29,6 +29,7 @@ function _synchronize_native_context()
         Model._native_geo_kernel_synchronize!(model;
             context_lc=NATIVE_CONTEXT_LC[],geometry_tolerance=OPTIONS["Geometry.Tolerance"])
         _synchronize_native_context_locked!(model)
+        delete!(GEO_UNSYNCHRONIZED,model)
         # A mesh of an unchanged geometry stays. The groups that were waiting
         # for this call are now part of the model.
         before===nothing || isequal(before,_geometry_state(model)) ? _renew_mesh_groups_locked!() :
@@ -155,13 +156,27 @@ function _native_geo_copy_settings_locked!(m::GeoModel)
     return nothing
 end
 
+# Sweeps, copies and other edits work on the model itself. The entities that they or the
+# declarations before them bring into it are listed only after the next synchronize.
+const GEO_UNSYNCHRONIZED=WeakKeyDict{GeoModel,Set{Tuple{Int,Int}}}()
+const _GEO_LISTED_BEFORE=Ref(Set{Tuple{Int,Int}}())
+
+_native_geo_hide_new!(m::GeoModel)=union!(get!(()->Set{Tuple{Int,Int}}(),GEO_UNSYNCHRONIZED,m),
+    setdiff(Model.model_entities(m),_GEO_LISTED_BEFORE[]))
+function _native_geo_listed(m::GeoModel,entities)
+    hidden=get(GEO_UNSYNCHRONIZED,m,nothing)
+    return hidden===nothing || isempty(hidden) ? entities : filter(!in(hidden),entities)
+end
+
 function _native_geo_publish_locked!(m::GeoModel;attributes::Bool=true)
+    _GEO_LISTED_BEFORE[]=Set{Tuple{Int,Int}}(Model.model_entities(m))
     _native_geo_copy_settings_locked!(m)
     Model._native_geo_kernel_synchronize!(m;attributes,
         context_lc=NATIVE_CONTEXT_LC[],geometry_tolerance=OPTIONS["Geometry.Tolerance"])
     # An edit numbers its results after the kernel's counters, `setMaxTag` included.
     k=m.meshing.native_geo_kernel
     m.next_tag .= max.(m.next_tag,(k.point_max,k.curve_max,k.surface_max,k.volume_max))
+    _native_geo_hide_new!(m)
     return nothing
 end
 
@@ -178,6 +193,7 @@ function _native_geo_copy(dim_tags)
 end
 
 function _native_geo_edited_locked!(m::GeoModel)
+    _native_geo_hide_new!(m)
     Model._native_geo_kernel_adopt!(m)
     _synchronize_native_context_locked!(m)
     _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)

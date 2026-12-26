@@ -113,7 +113,7 @@ function _extrude_at(spec,p::NTuple{3,Float64},t::Float64,
         # (`ExtrudeParams::Extrude` — `t = (t-h[N-2])·scale + h[N-2]`).
         if haskey(spec,:scale) && spec.scale!==nothing
             hprev,by=spec.scale
-            t>hprev && (t=hprev+(t-hprev)*by)
+            abs(t)>abs(hprev) && (t=hprev+(t-hprev)*by)
         end
         T=spec.T
         return (p[1]+t*T[1],p[2]+t*T[2],p[3]+t*T[3])
@@ -155,17 +155,18 @@ end
         # displaced column (`x + t·nn` per level, ScaleLast already baked
         # into the last row). `u` is the absolute level height — callers pass
         # the exact stored `us` entries, so the row index resolves by the
-        # first `uvals` hit; `u <= 0` is the source level itself.
-        u<=0 && return p
+        # first `uvals` hit; `u == 0` is the source level itself. A layer on
+        # the other side of its source has negative heights.
+        u==0 && return p
         row=_extrude_bl_row_lookup(spec.levels,p,
             "boundary-layer level evaluation")
-        k=searchsortedfirst(spec.uvals,u)
+        k=searchsortedfirst(spec.uvals,u;by=abs)
         return row[min(k,length(row))]
     end
     if spec.type===:boundary_layer
         # Curve-arm `boundary_layer` records carry only the top row;
         # intermediate-level queries land on it like `_extrude_at`.
-        return u<=0 ? p : _extrude_at(spec,p,u,
+        return u==0 ? p : _extrude_at(spec,p,u,
             "boundary-layer level evaluation")
     end
     if transforms===nothing
@@ -186,9 +187,15 @@ end
 # `_model_surface_mesh_curves!` (upstream's global 1-D pass always ran).
 function _extrude_curve_nodes(m::GeoModel,curve::Int,caller::AbstractString;
                               _mesh1d_options=nothing)
-    haskey(m.curves,curve) || throw(ArgumentError(
+    _curve_known(m,curve) || throw(ArgumentError(
         "$caller: unknown Curve[$curve]"))
     params=get(m.curve_params,curve,nothing)
+    if params===nothing && haskey(m.discrete,(1,curve))
+        # A discrete Curve has its nodes already. The chain of a closed one lists its
+        # first node once.
+        places=_model_discrete_curve_places(m,curve,caller)
+        return allequal(_model_curve_ends(m,curve)) ? places[1:max(0,end-1)] : places
+    end
     if params===nothing
         _model_surface_mesh_curves!(m,Int[curve],caller;
             _mesh1d_options=_mesh1d_options)
@@ -196,7 +203,7 @@ function _extrude_curve_nodes(m::GeoModel,curve::Int,caller::AbstractString;
         params===nothing && throw(ArgumentError(
             "$caller: Curve[$curve] could not be meshed"))
     end
-    a,b=m.curves[curve]
+    a,b=_model_curve_ends(m,curve)
     closed=a==b
     us=Float64.(params)
     if closed && length(us)>1
@@ -224,11 +231,31 @@ end
 _ExtrudeMeshProduction(mesh,positions,source_tags,columns)=
     _ExtrudeMeshProduction(mesh,positions,source_tags,columns,Tuple{Int,Int}[])
 
+# The nodes around a closed Curve from its Point on, by its Lines.
+function _extrude_ring_rows(mesh,point::Int)
+    neighbors=Dict{Int32,Vector{Int32}}()
+    for block in mesh.blocks,column in axes(block.nodes,2)
+        a,b=block.nodes[1,column],block.nodes[2,column]
+        push!(get!(()->Int32[],neighbors,a),b);push!(get!(()->Int32[],neighbors,b),a)
+    end
+    start=findfirst(==((0,Int32(point))),mesh.entity_data.node_entities)
+    (start===nothing || !all(==(2),length.(values(neighbors))) || !haskey(neighbors,start)) && return Int32[]
+    rows=Int32[start]
+    next=neighbors[start][1]
+    while next!=start && length(rows)<=length(neighbors)
+        push!(rows,next)
+        a,b=neighbors[next]
+        next=a==rows[end-1] ? b : a
+    end
+    return rows
+end
+
 function _extrude_curve_source(m,curve,input,caller;_mesh1d_options=nothing)
     input===nothing && return (
         _extrude_curve_nodes(m,curve,caller;_mesh1d_options=_mesh1d_options),
         UInt64[],NTuple{3,Float64}[],UInt64[])
-    rows,mesh=if m.curves[curve][1]!=m.curves[curve][2]
+    ends=_model_curve_ends(m,curve)
+    rows,mesh=if ends[1]!=ends[2]
         source=_model_mesh_curve_births(input,m,curve,caller;used_only=true,producer_order=false)
         source!==nothing || throw(ArgumentError("$caller: extrusion lacks actual Curve[$curve] cells"))
         source.rows,source.mesh
@@ -239,7 +266,9 @@ function _extrude_curve_source(m,curve,input,caller;_mesh1d_options=nothing)
         # subsequent Line vertex once. Check its literal oriented cell cycle.
         cycle_used=Set(row for block in product_mesh.blocks for row in block.nodes)
         produced=get(input.producer_rows,(1,Int32(curve)),nothing)
-        cycle_rows=if produced===nothing
+        cycle_rows=if haskey(m.discrete,(1,curve))
+            _extrude_ring_rows(product_mesh,ends[1])
+        elseif produced===nothing
             Int32[row for row in 1:nnodes(product_mesh) if row in cycle_used]
         else
             local_rows=Dict(uid=>Int32(row) for (row,uid) in enumerate(product_mesh.entity_data.external_node_tags))
@@ -254,7 +283,7 @@ function _extrude_curve_source(m,curve,input,caller;_mesh1d_options=nothing)
         expected=Set(minmax(cycle_rows[i],cycle_rows[mod1(i+1,length(cycle_rows))]) for i in eachindex(cycle_rows))
         length(edges)==sum(size(block.nodes,2) for block in product_mesh.blocks)==length(cycle_rows) && edges==expected ||
             throw(ArgumentError("$caller: closed Curve[$curve] lacks a complete actual producer cycle"))
-        product_mesh.entity_data.node_entities[first(cycle_rows)]==(0,Int32(m.curves[curve][1])) || throw(ArgumentError(
+        product_mesh.entity_data.node_entities[first(cycle_rows)]==(0,Int32(ends[1])) || throw(ArgumentError(
             "$caller: closed Curve[$curve] producer does not start at its actual Point"))
         cycle_rows,product_mesh
     end
@@ -535,10 +564,48 @@ const _ExtrudeBlWall=NamedTuple{(:chain,:closed,:peff,:index,:view,:scale_last,:
 function _extrude_bl_srcmesh(m::GeoModel,stag::Int;
                              size_field=nothing,_mesh_input=nothing,
                              _mesh1d_options=nothing)
-    mesh=mesh_model_surface(m,stag;
-        size_field=size_field,_mesh_input=_mesh_input,_mesh1d_options=_mesh1d_options,
+    mesh=_extrude_source_face(m,stag,_mesh_input;
+        size_field=size_field,_mesh1d_options=_mesh1d_options,
         _return_surface_production=true)
     return mesh isa Mesh || mesh isa MixedMesh ? mesh : mesh.mesh
+end
+
+# The mesh of the Surface that an extrusion or a layer starts from. A discrete one
+# without a parametrization keeps the mesh that it has.
+function _extrude_source_face(m::GeoModel,tag::Int,input;keywords...)
+    if haskey(m.discrete,(2,tag))
+        # One with a parametrization is meshed again: its old cells are still there before.
+        fixed=_discrete_face_param(m,tag)===nothing
+        product=input!==nothing && (fixed || (2,Int32(tag)) in input.done) ?
+            _model_mesh_product(input,2,tag;caller="mesh of an extruded Surface") : nothing
+        product!==nothing && any(block->!isempty(block.nodes),product.blocks) && return product
+        fixed && return _model_discrete_surface_mesh(m,tag)
+        # Its Curves are meshed again before it.
+        input===nothing || all(curve->(1,Int32(curve)) in input.done,_discrete_face_curves(m,tag)) ||
+            (input=nothing)
+    end
+    return mesh_model_surface(m,tag;_mesh_input=input,keywords...)
+end
+
+function _model_discrete_surface_mesh(m::GeoModel,tag::Int)
+    record=m.discrete[(2,tag)]
+    places=_model_record_node_coords(m)
+    rows=Dict{UInt64,Int32}();coords=Float64[]
+    cells=Dict{Int,Vector{Int32}}();widths=Dict{Int,Int}()
+    for (msh,nodes) in zip(record.element_types,record.element_nodes)
+        msh_dimension(msh)==2 || continue
+        list=get!(()->Int32[],cells,Int(msh));widths[msh]=length(nodes)
+        for node in nodes
+            row=get!(rows,node) do
+                append!(coords,places[node])
+                Int32(length(coords)÷3)
+            end
+            push!(list,row)
+        end
+    end
+    blocks=MixedElementBlock[ElementBlock(msh,reshape(list,widths[msh],:))
+        for (msh,list) in sort!(collect(cells);by=first)]
+    return MixedMesh(reshape(coords,3,:),blocks)
 end
 
 # `_model` enables the 3-D arm: pending/resolved `bl_surface` records
@@ -1025,7 +1092,7 @@ function _extrude_bl_ensure_srcmesh!(m::GeoModel,dim::Int,tag::Int,
             if s!=1.0
                 for l in eachindex(uvals)
                     t=uvals[l]
-                    t>ctx.hprev || continue
+                    abs(t)>abs(ctx.hprev) || continue
                     t2=ctx.hprev+(t-ctx.hprev)*s
                     row[l]=(pos[1]+t2*n[1],pos[2]+t2*n[2],
                             pos[3]+t2*n[3])
@@ -1072,9 +1139,10 @@ function _extrude_bl_walls(m::GeoModel,caller::AbstractString;
         isempty(orphans) || throw(ArgumentError(
             "$caller: Surface[$tag] boundary-layer generatrix " *
             "Curve[$(abs(link[2]))] has unreferenced mesh nodes"))
-        a,b=m.curves[abs(link[2])]
-        closed=a==b
-        peff=_extrude_bl_plane_normal(chain,closed,link[2]>0,caller)
+        closed=allequal(_model_curve_ends(m,abs(link[2])))
+        # A wall of a layer on a face takes its directions from the face.
+        peff=get(spec,:surf,0)==0 ? _extrude_bl_plane_normal(chain,closed,link[2]>0,caller) :
+            (0.0,0.0,1.0)
         params=get(m.meshing.extrude,(2,tag),nothing)
         push!(walls,(chain=chain,closed=closed,peff=peff,
             index=Int(get(spec,:index,0)),view=Int(get(spec,:view,-1)),
@@ -1228,6 +1296,10 @@ function _extrude_bl_row_eval(spec,p,usrc::Float64,caller::AbstractString)
     return _extrude_at(spec,p,1.0,caller)
 end
 
+# The signed Curve that `chapeau` copies: it need not run along the generatrix of its wall.
+_extrude_bl_copied(m::GeoModel,chapeau::Int,signed_c::Int)=
+    get(m.meshing.extrude_sources,(1,chapeau),(1,signed_c))[2]
+
 # Write the kernel's exact directions/positions back onto the sibling
 # records: connector curves keep `:translate` specs whose `T` is the unit
 # direction (the stored level params are absolute heights, so `p + h·T`
@@ -1240,7 +1312,7 @@ function _extrude_bl_refresh!(m::GeoModel,spec,gen::Int,signed_c::Int,
                               closed::Bool,kernel,
                               caller::AbstractString;
                               _params_model::GeoModel=m)
-    a,b=m.curves[gen]
+    a,b=_model_curve_ends(m,gen)
     sbeg,send=signed_c>0 ? (a,b) : (b,a)
     beg_pos=m.points[sbeg];end_pos=m.points[send]
     cbeg,cend=spec.connectors
@@ -1264,10 +1336,12 @@ function _extrude_bl_refresh!(m::GeoModel,spec,gen::Int,signed_c::Int,
     end
     chapeau=spec.chapeau
     if haskey(m.curves,chapeau)
-        tops,row=_extrude_bl_tops_dict(_params_model,gen,chapeau,signed_c,
+        copied=_extrude_bl_copied(m,chapeau,signed_c)
+        tops,row=_extrude_bl_tops_dict(_params_model,gen,chapeau,copied,
                                        kernel.tops,caller)
         m.meshing.extrude_specs[(1,chapeau)]=
             (type=:boundary_layer,tops=tops,top_row=row)
+        sign(copied)==sign(signed_c) || ((beg_pos,end_pos)=(end_pos,beg_pos))
         m.points[m.curves[chapeau][1]]=kernel.tops[beg_pos]
         closed || (m.points[m.curves[chapeau][2]]=kernel.tops[end_pos])
         # The chapeau's materialized control copies keep `MSH_POINT` type
@@ -1296,7 +1370,7 @@ function _extrude_bl_surf_refresh!(m::GeoModel,spec,gen::Int,signed_c::Int,
                                    closed::Bool,dirs,tops,scale_field,hprev,
                                    caller::AbstractString;
                                    _params_model::GeoModel=m)
-    a,b=m.curves[gen]
+    a,b=_model_curve_ends(m,gen)
     sbeg,send=signed_c>0 ? (a,b) : (b,a)
     beg_pos=m.points[sbeg];end_pos=m.points[send]
     cbeg,cend=spec.connectors
@@ -1318,10 +1392,12 @@ function _extrude_bl_surf_refresh!(m::GeoModel,spec,gen::Int,signed_c::Int,
     end
     chapeau=spec.chapeau
     if haskey(m.curves,chapeau)
-        ctops,row=_extrude_bl_tops_dict(_params_model,gen,chapeau,signed_c,
+        copied=_extrude_bl_copied(m,chapeau,signed_c)
+        ctops,row=_extrude_bl_tops_dict(_params_model,gen,chapeau,copied,
                                        tops,caller)
         m.meshing.extrude_specs[(1,chapeau)]=
             (type=:boundary_layer,tops=ctops,top_row=row)
+        sign(copied)==sign(signed_c) || ((beg_pos,end_pos)=(end_pos,beg_pos))
         m.points[m.curves[chapeau][1]]=tops[beg_pos]
         closed || (m.points[m.curves[chapeau][2]]=tops[end_pos])
         for cp in get(m.curve_control_points,chapeau,Int[])
@@ -1374,7 +1450,7 @@ function _extrude_bl_lateral_mesh(m::GeoModel,t::Int,params::_GeoExtrudeParams,
     isempty(orphans) || throw(ArgumentError(
         "$caller: Surface[$t] boundary-layer generatrix Curve[$gen] has " *
         "unreferenced mesh nodes"))
-    a,b=m.curves[gen]
+    a,b=_model_curve_ends(m,gen)
     closed=a==b
     peff=_extrude_bl_plane_normal(chain,closed,gen_signed>0,caller)
     index=Int(get(spec,:index,0))
@@ -1759,7 +1835,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
         src=Int(get(spec,:src,0))
         src==0 && continue
         stag=abs(src)
-        haskey(m.surfaces,stag) || continue
+        haskey(m.surfaces,stag) || haskey(m.discrete,(2,stag)) || continue
         extrusion=(src,get(spec,:index,0),get(spec,:view,-1),get(spec,:scale_last,false),
             get(m.meshing.extrude,(d,tag),nothing))
         if haskey(resolved,extrusion)
@@ -1804,7 +1880,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
                 if s!=1.0 && n!=(0.0,0.0,0.0)
                     for l in eachindex(offsets)
                         t=offsets[l]
-                        t>hprev || continue
+                        abs(t)>abs(hprev) || continue
                         t2=hprev+(t-hprev)*s
                         row[l]=(pos[1]+t2*n[1],pos[2]+t2*n[2],
                                 pos[3]+t2*n[3])
@@ -1849,10 +1925,10 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
         link=get(m.meshing.extrude_sources,(2,tag),nothing)
         link===nothing && continue
         signed_c=link[2];gen=abs(signed_c)
-        haskey(m.curves,gen) || continue
+        _curve_known(m,gen) || continue
         chain,_,orphans,_=_extrude_curve_source(m,gen,_mesh_input,caller;
             _mesh1d_options=_mesh1d_options)
-        a,b=m.curves[gen];closed=a==b
+        closed=allequal(_model_curve_ends(m,gen))
         index=Int(get(spec,:index,0))
         field=get(_fields.fields,index,_EMPTY_BL_FIELD)
         scale_field=get(_fields.scales,index,nothing)
@@ -1887,7 +1963,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
                 if s!=1.0 && n!=(0.0,0.0,0.0)
                     for l in eachindex(offsets)
                         t=offsets[l]
-                        t>hprev || continue
+                        abs(t)>abs(hprev) || continue
                         t2=hprev+(t-hprev)*s
                         row[l]=(pos[1]+t2*n[1],pos[2]+t2*n[2],
                                 pos[3]+t2*n[3])
@@ -1948,7 +2024,7 @@ function _extrude_lateral_mesh(m::GeoModel,t::Int,params::_GeoExtrudeParams,
                                _register_orphans=true)
     gen=abs(gen_signed)
     chain,source_tags,orphan_points,orphan_tags=_extrude_curve_source(m,gen,_mesh_input,caller)
-    a,b=m.curves[gen]
+    a,b=_model_curve_ends(m,gen)
     closed=a==b
     nnode=length(chain)
     nseg=closed ? nnode : nnode-1

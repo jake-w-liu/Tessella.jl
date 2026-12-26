@@ -1187,7 +1187,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     context.scan_options=Dict{String,Float64}()
     executed=Ref(0)
     transfinite_tri=_geo_run_statements!(model,statements,stmt_locs,context,
-        allocator_state,executed)
+        allocator_state,executed;prelude=_geo_take_prelude(path))
     # A malformed end of file reports once every complete statement ran,
     # where Gmsh's lexer and parser meet it: `End of file in string` /
     # `End of file in commented region` (`Msg::Error`), then `syntax error
@@ -1298,11 +1298,24 @@ end
 _geo_with_messages(run,context::_GeoNumericContext)=
     _with_messages(run,message->_geo_msg_warn!(context,message))
 
+# The statements that the command line puts before a script. They run as a file of
+# their own in the folder of the script, which keeps its line numbers.
+const _GEO_PRELUDE=Base.ScopedValues.ScopedValue{Union{Nothing,Vector{String}}}(nothing)
+
+function _geo_take_prelude(path)
+    lines=_GEO_PRELUDE[]
+    (lines===nothing || isempty(lines)) && return nothing
+    statements,locations=_geo_exec_statements(IOBuffer(join(lines,'\n')))
+    # They belong to this script, not to one that it opens.
+    empty!(lines)
+    return statements,locations,joinpath(dirname(path),"command line")
+end
+
 # All statements of a file or a string, from the first to the last. The built-in
 # kernel starts with its own declarations in the model and ends with those that
 # the statements left there. Reading a script synchronizes, which takes away what the
 # API set on the mesh of built-in entities.
-_geo_run_statements!(model,statements,locations,context,allocator_state,executed=Ref(0))=
+_geo_run_statements!(model,statements,locations,context,allocator_state,executed=Ref(0);prelude=nothing)=
     _geo_with_messages(context) do
         if Model._native_geo_kernel_pending(model)
             Model._native_geo_kernel_synchronize!(model;context_lc=context.native_context_lc,
@@ -1310,6 +1323,8 @@ _geo_run_statements!(model,statements,locations,context,allocator_state,executed
         else
             foreach(entity->Model._geo_reset_attributes!(model,entity...),Model._geo_attributed(model))
         end
+        prelude===nothing || Base.inferencebarrier(_geo_run_included!)(
+            model,prelude...,context,allocator_state)
         result=Base.inferencebarrier(_exec_geo_statements!)(model,statements,locations,
             firstindex(statements),lastindex(statements),context,allocator_state,executed)
         _geo_mark_unbound_occ!(model,allocator_state)
@@ -3264,11 +3279,13 @@ end
 # dropped from the stored list — the curve still lands in `Curves` with only
 # the resolved points.
 function _geo_curve_found_points!(m::GeoModel,context::_GeoNumericContext,
-                                  points,tag)
+                                  points,tag,allocator_state)
     found=Int[];sizehint!(found,length(points))
     ok=true;itag=trunc(Int,tag)
+    occ=allocator_state!==nothing && allocator_state.factory===:opencascade
     for p in points
-        if haskey(m.points,p)
+        # The built-in kernel knows discrete Points too.
+        if haskey(m.points,p) || (!occ && Model._use_discrete_point!(m,p))
             push!(found,p)
         else
             _geo_msg_error!(context,
@@ -5157,6 +5174,10 @@ function _geo_bl_point_copy!(m::GeoModel,src_pt::Int,params,caller;
     return (curve,dest)
 end
 
+# The signed generatrix whose copy tops a layer on Curve `c`. A Curve of another kernel
+# has no reversed record in Gmsh, which copies it forward for either sign.
+_geo_bl_copied_curve(m::GeoModel,c::Int)=Model._occ_geometry(m,abs(c))===nothing ? c : abs(c)
+
 # `ExtrudeCurve` under `BOUNDARY_LAYER`: `DuplicateCurve` chapeau (the signed
 # generatrix's reversed record duplicates end-to-begin), `ExtrudePoint`
 # connectors off each signed endpoint, and the lateral surface wired
@@ -5167,9 +5188,9 @@ function _geo_bl_curve_lateral!(m::GeoModel,c::Int,params,closed,
                                 caller,blmeta=_GEO_EXTRUDE_BLMETA,
                                 scale_field=nothing,scale_hprev::Real=0.0)
     src=abs(c)
-    a,b=m.curves[src]
-    sbeg,send=c>0 ? (a,b) : (b,a)
-    chapeau=_duplicate_curve!(m,src,caller;reversed=c<0)
+    a,b=Model._model_curve_ends(m,src)
+    copied=_geo_bl_copied_curve(m,c)
+    chapeau=_duplicate_curve!(m,src,caller;reversed=copied<0)
     # `ExtrudeCurve` under `BOUNDARY_LAYER` retypes the copy
     # `MSH_SEGM_BND_LAYER` — a mesh-only record `InterpolateCurve` refuses,
     # `GEdge::point`/`parFromPoint`/`closestPoint` decline, and `CompareCurve`
@@ -5204,11 +5225,15 @@ function _geo_bl_curve_lateral!(m::GeoModel,c::Int,params,closed,
     end
     m.meshing.extrude[(1,chapeau)]=params
     # `geo.Source = ic` — the signed generatrix, like the ordinary path.
-    m.meshing.extrude_sources[(1,chapeau)]=(1,c)
-    (cbeg,_)=_geo_bl_point_copy!(m,sbeg,params,caller;index)
-    (cend,_)=_geo_bl_point_copy!(m,send,params,caller;index)
+    m.meshing.extrude_sources[(1,chapeau)]=(1,copied)
+    # The connectors start at the ends of the copied Curve; `cbeg` and `cend` are
+    # those at the ends of the signed generatrix.
+    (cbeg,_)=_geo_bl_point_copy!(m,copied>0 ? a : b,params,caller;index)
+    (cend,_)=_geo_bl_point_copy!(m,copied>0 ? b : a,params,caller;index)
+    along=copied==c
+    along || ((cbeg,cend)=(cend,cbeg))
     surf=_geo_newreg_alloc!(m,2,caller)
-    generatrices=Int[c,cend,-chapeau,-cbeg]
+    generatrices=Int[c,cend,along ? -chapeau : chapeau,-cbeg]
     lt=_geo_derived_loop_tag(m,surf)
     m.loops[lt]=generatrices
     push!(m.derived_loops,lt)
@@ -5317,7 +5342,7 @@ end
 function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
                                   context,caller)
     tag=abs(is)   # `ps = FindSurface(std::abs(is))`; the sign is invert metadata
-    haskey(m.surfaces,tag) || throw(ArgumentError(
+    haskey(m.surfaces,tag) || haskey(m.discrete,(2,tag)) || throw(ArgumentError(
         "$caller: unknown Surface[$tag]"))
     index=blmeta.boundary_layer_index
     # `CreateSurface(NEWSURFACE())` inside `DuplicateSurface` allocates the
@@ -5332,11 +5357,15 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
     # No layer grows from a degenerate edge, the pole of a sphere or the apex of a cone.
     gen_loops=[filter(c->Model._model_curve_degenerate_kind(m,abs(c))!=1,entries)
                for entries in _geo_surface_generatrices(m,tag)]
-    top_loops=[Int[_duplicate_curve!(m,abs(c),caller;reversed=c<0)
-                   for c in entries] for entries in gen_loops]
+    # A copy that runs forward along a reversed generatrix is listed reversed.
+    copied_loops=[Int[_geo_bl_copied_curve(m,c) for c in entries] for entries in gen_loops]
+    top_loops=[Int[(source==c ? 1 : -1)*_duplicate_curve!(m,abs(c),caller;reversed=source<0)
+                   for (c,source) in zip(entries,sources)]
+               for (entries,sources) in zip(gen_loops,copied_loops)]
     for (i,copies) in enumerate(top_loops)
-        source_loop=gen_loops[i]
-        for (j,c) in enumerate(copies)
+        source_loop=copied_loops[i]
+        for (j,signed_copy) in enumerate(copies)
+            c=abs(signed_copy)
             # `geo.Source = c2num` — the signed source generatrix, positionally
             # paired, so the copy meshes through the boundary-layer field like
             # upstream's COPIED_ENTITY `Extrude` record.
@@ -5369,7 +5398,7 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
     laterals=Int[]
     for entries in gen_loops, c in entries
         src=abs(c)
-        closed=m.curves[src][1]==m.curves[src][2]
+        closed=allequal(Model._model_curve_ends(m,src))
         (chapeau,surf)=_geo_bl_curve_lateral!(m,c,params,closed,
             caller,blmeta)
         # The lateral's generatrices are `pc, CurveEnd, -chapeau, -CurveBeg`
@@ -5391,7 +5420,7 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
         # lists its copies reversed and negated so the next generatrix pass
         # reconstructs this canonical order from `m.loops[lt]`.
         m.loops[lt]=_geo_surface_loop_stored(copies,i,
-                                             sign(m.surfaces[tag][i]))
+            haskey(m.surfaces,tag) ? sign(m.surfaces[tag][i]) : 1)
         push!(m.derived_loops,lt)
         push!(loop_tags,lt)
     end
@@ -5411,8 +5440,10 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
         index=index,view=blmeta.view_index,scale_last=params.scale_last)
     slt=haskey(m.surface_loops,vol) ? _geo_next_surface_loop_tag(m) : vol
     # `v->Surfaces` order: source (ori -1), chapeau (ori +1), laterals in
-    # generatrix order (ori by the signed curve tag).
-    m.surface_loops[slt]=vcat(-tag,top,laterals)
+    # generatrix order (ori by the signed curve tag). A source of another kernel
+    # is in `SurfacesByTag`, which Gmsh lists last.
+    foreign=hasproperty(get(m.surface_geometry,tag,(;)),:occ)
+    m.surface_loops[slt]=foreign ? vcat(top,laterals,-tag) : vcat(-tag,top,laterals)
     push!(m.derived_surface_loops,slt)
     m.volumes[vol]=Int[slt]
     return (top=top,vol=vol,laterals=laterals)
@@ -5484,10 +5515,10 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         if d==1
             c=e
             src=abs(c)
-            haskey(m.curves,src) || throw(ArgumentError(
+            Model._curve_known(m,src) || throw(ArgumentError(
                 "$caller: unknown Curve[$src]"))
-            a,b=m.curves[src]
-            (haskey(m.points,a) && haskey(m.points,b)) || throw(ArgumentError(
+            a,b=Model._model_curve_ends(m,src)
+            all(point->haskey(m.points,point) || Model._use_discrete_point!(m,point),(a,b)) || throw(ArgumentError(
                 "$caller: cannot extrude Curve[$src] with no begin or end point"))
             closed=a==b
             chain=_extrude_curve_nodes(working,src,caller)
@@ -5499,20 +5530,19 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
                 scale_last=params.scale_last,surf=0))
         elseif d==0
             src=abs(e)
-            haskey(m.points,src) || throw(ArgumentError(
+            haskey(m.points,src) || Model._use_discrete_point!(m,src) || throw(ArgumentError(
                 "$caller: unknown Point[$src]"))
             (curve,dest)=_geo_bl_point_extrude!(m,src,params,blmeta,
                                                context,caller)
             push!(point_out,(dest,curve))
         else
             src=abs(e)
-            haskey(m.surfaces,src) || throw(ArgumentError(
+            haskey(m.surfaces,src) || haskey(m.discrete,(2,src)) || throw(ArgumentError(
                 "$caller: unknown Surface[$src]"))
             push!(surf_made,(e,_geo_bl_surface_extrude!(
                 m,e,params,blmeta,context,caller)))
         end
     end
-    append!(walls,_extrude_bl_walls(working,caller))
     # Upstream resolves every boundary-layer copy's displaced position inside
     # `Mesh2DWithBoundaryLayers`; the eager field below only serves the
     # statement's own curve walls and any point-generatrix connector, so a
@@ -5537,6 +5567,7 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         return nothing
     end
     if !isempty(curve_entities) || pending_points
+        append!(walls,_extrude_bl_walls(working,caller))
         # `extrudeField` (`View[-5]`) reads the background field lazily inside
         # the pass — build it only when a wall actually selects that mode, so
         # a missing/undeclared field fails at the same point upstream queries it.
@@ -5588,8 +5619,8 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         spec=get(m.meshing.extrude_specs,(2,s2),nothing)
         spec===nothing && continue
         src=abs(c)
-        haskey(m.curves,src) || continue
-        a,b=m.curves[src]
+        Model._curve_known(m,src) || continue
+        a,b=Model._model_curve_ends(m,src)
         _extrude_bl_refresh!(m,spec,src,c,a==b,kernel,caller;
                              _params_model=working)
     end
@@ -8715,7 +8746,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         Base.inferencebarrier(_geo_line_tolerance_warn!)(m,context,found,t)
         occ=allocator_state!==nothing && allocator_state.factory===:opencascade
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;control_points=length(found)>2,
@@ -8791,7 +8822,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             Base.inferencebarrier(_geo_store_curve!)(m,t,points;kind=:circle,control_points=true,geometry)
             return
         end
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         n=Base.inferencebarrier(_arc_stored_normal)(normal,caller)
         ok=Base.inferencebarrier(_geo_arc_endcurve_ok!)(m,context,found,n,t;
                                  ellipse=false,
@@ -8879,7 +8910,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                 control_points=true,geometry)
             return
         end
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         n=Base.inferencebarrier(_arc_stored_normal)(normal,caller)
         ok=Base.inferencebarrier(_geo_arc_endcurve_ok!)(m,context,found,n,t;
                                  ellipse=true,
@@ -8912,7 +8943,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;kind=:spline,control_points=true)
         ok || _geo_yyerror!(context,"Could not add spline")
         return
@@ -8940,7 +8971,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;kind=:bspline,control_points=true)
         ok || _geo_yyerror!(context,"Could not add BSpline")
         return
@@ -8968,7 +8999,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;kind=:bezier,control_points=true)
         ok || _geo_yyerror!(context,"Could not add Bezier")
         return
@@ -9027,7 +9058,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
-        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
+        (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t,allocator_state)
         if isempty(knots)
             # An empty `Knots {}` builds the plain `MSH_SEGM_BSPLN` record.
             Base.inferencebarrier(_geo_store_curve!)(m,t,found;kind=:bspline,control_points=true)
@@ -11556,13 +11587,7 @@ function _geo_exec_partition_mesh!(m::GeoModel,args::AbstractString,
             _geo_option_number(context,"Mesh",0,"PartitionLineWeight"),-1.0))),
         PartitionTrihedronWeight=Int(round(something(
             _geo_option_number(context,"Mesh",0,"PartitionTrihedronWeight"),0.0))))
-    # Gmsh's METIS run (APIMetisGmsh.jl) under its default settings.
-    gmsh_metis=class!==nothing && solver_opts.MetisAlgorithm==1 &&
-        solver_opts.MetisEdgeMatching==2 && solver_opts.MetisMaxLoadImbalance<0 &&
-        solver_opts.MetisObjective==1
-    assignment=gmsh_metis ? api._mg_gmsh_partition_assignment(actual,class,count) :
-        api._partition_lower_inherit(
-            api._partition_elements(actual,count;options=solver_opts),actual)
+    assignment=api._mg_partition_assignment(actual,class,count;options=solver_opts)
     plan=api._partition_gmsh_plan(source,actual,class,count,assignment,caller;topology,ghosts)
     _geo_publish_actual_plan!(m,context,plan,caller)
     return nothing
@@ -13868,8 +13893,11 @@ function _geo_plugin_run!(api,name,m,context,caller)
                     produced.mesh===actual_input[2]
                 topology=!iszero(something(
                     _geo_option_number(context,"Mesh",0,"PartitionCreateTopology"),1.0))
+                ghosts=!iszero(something(
+                    _geo_option_number(context,"Mesh",0,"PartitionCreateGhostCells"),0.0))
                 plan=api._partition_gmsh_plan(actual_input[1],actual_input[2],actual_input[3],
-                    produced.num_partitions,produced.element_partitions,caller;topology)
+                    produced.num_partitions,produced.element_partitions,caller;
+                    topology,ghosts,split=true)
                 _geo_publish_actual_plan!(m,context,plan,caller)
             end
         finally
@@ -14230,6 +14258,10 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         return nothing
     end
     statements,stmt_locs=_geo_exec_statements(file)
+    return _geo_run_included!(m,statements,stmt_locs,file,context,allocator_state)
+end
+
+function _geo_run_included!(m::GeoModel,statements,stmt_locs,file,context,allocator_state)
     parent_file=context.file_name
     parent_base=context.file_error_base
     parent_stop=context.stop

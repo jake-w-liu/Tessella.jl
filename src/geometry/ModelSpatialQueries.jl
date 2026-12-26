@@ -69,21 +69,27 @@ function _model_curve_bounding_box_built(
     m::GeoModel,curve::Int,caller::AbstractString)
     record=get(m.discrete,(1,curve),nothing)
     if record!==nothing
-        # Discrete curves bound themselves: their node coordinates are the
-        # exact vertex extents of the polyline geometry.
-        isempty(record.node_tags) && throw(ArgumentError(
+        box=_model_discrete_curve_box(m,curve,record)
+        box===nothing && throw(ArgumentError(
             "$caller: Curve[$curve] has no boundary curve bounds"))
-        return _model_bounds_checked(ntuple(6) do i
-            axis=mod1(i,3)
-            values=view(record.node_coords,axis,:)
-            i<=3 ? minimum(values) : maximum(values)
-        end,caller,"Curve[$curve]")
+        return _model_bounds_checked(box,caller,"Curve[$curve]")
     end
     if _occ_geometry(m,curve)===nothing && _curve_type(m,curve)===:line
         return _model_bounds_from_points(
             m,m.curves[curve],caller,"Curve[$curve]")
     end
     return (Base.inferencebarrier(_model_curve_bounding_box_non_line)(m,curve,caller))::NTuple{6}
+end
+
+# The box of a discrete Curve is the box of the nodes of its Lines.
+function _model_discrete_curve_box(m::GeoModel,curve::Int,record::DiscreteEntity)
+    wanted=Set{UInt64}(Iterators.flatten(record.element_nodes))
+    places=_model_discrete_curve_nodes(m,curve,record,wanted)
+    box=nothing
+    for tag in wanted
+        box=_model_box_union(box,places[tag]...)
+    end
+    return box
 end
 
 function _model_curve_bounding_box_non_line(m::GeoModel,curve::Int,caller::AbstractString)

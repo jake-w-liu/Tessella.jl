@@ -81,7 +81,11 @@ end
         end
 
         # The dedicated upstream method names run the staged interior
-        # relocation through the same certificate-gated engine.
+        # relocation through the same certificate-gated engine. The smoother
+        # starts from the cells below the threshold, and here all are better.
+        @test api.mesh.optimize("HighOrderElastic")===nothing
+        @test _oc_nodes()==relocated
+        api.option("Mesh.HighOrderThresholdMin",1)
         @test api.mesh.optimize("HighOrderElastic")===nothing
         elastic=_oc_nodes()
         @test count(tag->elastic[tag]!=relocated[tag],keys(before))>0

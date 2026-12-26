@@ -289,6 +289,21 @@ function Base.setproperty!(record::DiscreteEntity,name::Symbol,value)
     return setfield!(record,name,convert(fieldtype(DiscreteEntity,name),value))
 end
 
+# Gmsh keeps discrete entities in its built-in kernel too, so that new Curves can end
+# at discrete Points and new Surfaces and Volumes can lie on discrete Curves and
+# Surfaces (its tutorial x2). A discrete Point that is used so gets a place among the
+# Points of the model; the discrete entity keeps the node.
+function _use_discrete_point!(m,tag::Int)
+    haskey(m.points,tag) && return true
+    record=get(m.discrete,(0,tag),nothing)
+    record===nothing && return false
+    m.points[tag]=_discrete_place(record)
+    get!(m.point_size,tag,0.0)
+    return true
+end
+
+_curve_known(m,curve::Int)=haskey(m.curves,curve) || haskey(m.discrete,(1,curve))
+
 function _model_mesh_node_parameters(record::DiscreteEntity,position::Int)
     stored=get(record.node_native_params,record.node_tags[position],nothing)
     stored!==nothing && return isempty(stored) ? nothing : stored
@@ -1300,6 +1315,7 @@ include("ModelOCCThruSections.jl")
 include("ModelOCCPlateFilling.jl")
 include("ModelOCCFilletCorners.jl")
 include("ModelOCCBlendTools.jl")
+include("ModelOCCThickOutward.jl")
 include("ModelOCCExplorerOrder.jl")
 include("ModelOCCImport.jl")
 include("ModelOCCIGES.jl")
@@ -1971,9 +1987,10 @@ function add_curve_loop!(m::GeoModel, curves; tag::Integer=0,
     caller="add_curve_loop!"
     ids=Int[_signed_curve_tag(c,caller) for c in curves]
     for id in ids
-        haskey(m.curves,abs(id)) || throw(ArgumentError("$caller: unknown Curve[$(abs(id))]"))
+        _curve_known(m,abs(id)) || throw(ArgumentError("$caller: unknown Curve[$(abs(id))]"))
     end
-    ordered=_sort_curve_loop(m,ids,caller)
+    # Gmsh takes a loop with a discrete Curve as it is given (`SortEdgesInLoop`).
+    ordered=any(id->haskey(m.discrete,(1,abs(id))),ids) ? ids : _sort_curve_loop(m,ids,caller)
     t=_alloc_curve_loop_tag(m,_tag(tag,caller,1),caller;
                             literal_zero=_zero_literal)
     _yield_derived_loop!(m,t)
@@ -2025,7 +2042,8 @@ function _surface_loop_fault(m::GeoModel,surfaces)
                 haskey(m.loops,loop) || return "Surface[$surface] references unknown Loop[$loop]"
                 for signed_curve in m.loops[loop]
                     curve=abs(signed_curve)
-                    haskey(m.curves,curve) || return "Loop[$loop] references unknown Curve[$curve]"
+                    haskey(m.curves,curve) || haskey(m.discrete,(1,curve)) ||
+                        return "Loop[$loop] references unknown Curve[$curve]"
                     curve_incidence[curve]=get(curve_incidence,curve,0)+1
                     push!(get!(Set{Int},curve_owners,curve),surface)
                 end
@@ -3236,8 +3254,9 @@ function _loop_points(m::GeoModel, loop_id::Int)
     curves=m.loops[loop_id]
     pts=Int[]
     for signed in curves
-        a,b=m.curves[abs(signed)]
-        signed>0 ? push!(pts,a) : push!(pts,b)
+        a,b=_model_curve_ends(m,abs(signed))
+        point=signed>0 ? a : b
+        point==0 || push!(pts,point)
     end
     return pts
 end
@@ -4455,6 +4474,7 @@ function _model_projection_bbox(mesh,nodes,caller::AbstractString)
 end
 
 function _model_projection_surface_curves(m::GeoModel,surface::Int)
+    haskey(m.discrete,(2,surface)) && return sort(_discrete_face_curves(m,surface))
     curves=Int[]
     for loop in m.surfaces[surface],signed_curve in m.loops[loop]
         push!(curves,abs(signed_curve))
@@ -4840,10 +4860,15 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
         # inverse map's own convergence scale, `1e-8·lc`, matching the
         # `XYZtoUV` error bound.
         ruled_lc=_model_lc(m)
+        mean=_surface_type(m,surface)===:plane ? _gmsh_native_surface_frame(m,surface,
+            _model_default_mesh1d_options(m,caller),caller) : nothing
         ruled_lift=(u,v)->_ruled_surface_point(m,surface,u,v,caller)
         ruled_tol=max(geometric_tolerance,1e-8*ruled_lc)
         ruled_silent=Returns(nothing)
-        ruled_offset=(coordinate)->begin
+        # A Plane Surface whose Points are not on one plane has its nodes on the mean plane.
+        ruled_offset=mean!==nothing ? (coordinate)->abs(Mesh2D._gmsh_dot3(mean.normal,
+                Mesh2D._gmsh_sub3(coordinate,mean.origin)))/Mesh2D._gmsh_norm3(mean.normal) :
+            (coordinate)->begin
             # The audit needs the strict inverse: a stalled Newton iterate
             # that converges in (u,v) but lifts away from the target is not
             # an on-surface certificate. `test_xyz=true` rejects those
@@ -4896,7 +4921,9 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
     any(curve->curve in curve_tags,embedded_curves) && throw(ArgumentError(
         "$caller: a surface curve cannot be both bounding and embedded"))
     all_curve_tags=sort!(unique!(vcat(curve_tags,embedded_curves)))
-    if plane===nothing
+    if plane===nothing && _surface_type(m,surface)===:plane
+        # Its Points are where they are, beside the mean plane.
+    elseif plane===nothing
         # Only the boundary curves' endpoints are guaranteed to lie on a
         # non-planar ruled patch: the patch interpolates its bounding curves
         # as parametric edges, while auxiliary control points — a Circle's
@@ -5712,6 +5739,12 @@ function _native_curve_plane_samples(m::GeoModel,surface::Int,
     tags=Int[]
     for loop in m.surfaces[surface], signed in m.loops[loop]
         curve=abs(signed)
+        if haskey(m.discrete,(1,curve))
+            nodes=_gmsh_native_curve_nodes(m,curve)
+            append!(samples,nodes)
+            append!(tags,fill(_model_curve_ends(m,curve)[1],length(nodes)))
+            continue
+        end
         _curve_type(m,curve)===:line && continue
         _occ_geometry_checked(m,curve,caller)!==nothing && continue
         t0,t1=_model_curve_param_bounds(m,curve,caller)
@@ -5739,13 +5772,14 @@ function _model_surface_plane(m::GeoModel,surface::Int,caller::AbstractString;
             "$caller: Surface[$surface] references unknown Loop[$loop]"))
         for signed_curve in m.loops[loop]
             curve=abs(signed_curve)
-            haskey(m.curves,curve) || throw(ArgumentError(
+            _curve_known(m,curve) || throw(ArgumentError(
                 "$caller: Loop[$loop] references unknown Curve[$curve]"))
-            a,b=m.curves[curve]
+            a,b=_model_curve_ends(m,curve)
             # Arc control points join the fit: the exact coplanarity check then
             # certifies the whole arc lies in the surface's plane.
             for point in Iterators.flatten(
                     ((a,b),get(m.curve_control_points,curve,Int[])))
+                point==0 && haskey(m.discrete,(1,curve)) && continue
                 haskey(m.points,point) || throw(ArgumentError(
                     "$caller: Curve[$curve] references unknown Point[$point]"))
                 push!(point_tags,point)
@@ -5876,9 +5910,10 @@ end
 # cannot be coplanar is admissible (it routes to the parameter-domain ruled
 # fill, matching upstream's `RuledSurface` GFace triangulation); every other
 # plane-fit failure — unknown entities, degenerate loops, collinear wires —
-# still reports through the planar-surface contract.
+# still reports through the planar-surface contract. A Plane Surface whose Points are
+# not on one plane is meshed on its mean plane, as in Gmsh.
 _model_surface_plane_admission(m::GeoModel,t::Int,caller)=_model_surface_plane(m,t,caller;
-    allow_ruled=true,admit_warped=_surface_type(m,t) in (:ruled,:tric))
+    allow_ruled=true,admit_warped=_surface_type(m,t) in (:plane,:ruled,:tric))
 
 # Signed distance from `point` to `plane`, in absolute units. On an axis plane
 # this reduces to the single dropped-coordinate difference the historical z=0
@@ -6996,9 +7031,11 @@ function _model_projection_volume_surface_faces!(
     return output
 end
 
+# The Surfaces around a Volume, for `inner_walls` also those that a shell lists once in
+# each direction: its boundary in the sense of Gmsh names them, but they bound no cells.
 function _model_volume_boundary_surfaces(
     m::GeoModel,volume::Int,caller::AbstractString;
-    orient_cavities::Bool=true,certify_shells::Bool=true)
+    orient_cavities::Bool=true,certify_shells::Bool=true,inner_walls::Bool=false)
     boundaries=Int[]
     seen=Set{Int}()
     # Unmerged (Geometry.AutoCoherence=0) sweeps own their copied Curves once
@@ -7020,14 +7057,14 @@ function _model_volume_boundary_surfaces(
             end
         end
         shell_sign=orient_cavities && shell_index>1 ? -1 : 1
-        inner=_inner_walls(surfaces)
+        inner=inner_walls ? Set{Int}() : _inner_walls(surfaces)
         for signed_surface in surfaces
             surface=abs(signed_surface)
             (haskey(m.surfaces,surface) || haskey(m.discrete,(2,surface))) ||
                 throw(ArgumentError(
                     "$caller: Surface Loop[$shell] references unknown Surface[$surface]"))
             surface in inner && continue
-            certify_shells && !unmerged && surface in seen && throw(ArgumentError(
+            certify_shells && !unmerged && !inner_walls && surface in seen && throw(ArgumentError(
                 "$caller: Surface[$surface] belongs to multiple Volume[$volume] shells"))
             push!(seen,surface)
             push!(boundaries,shell_sign*signed_surface)
@@ -7041,7 +7078,8 @@ function _model_volume_embedding_inventory(
     point_tags=Int[];curve_tags=Int[];surface_tags=Int[]
     surface_embedded_points=Dict{Int,Vector{Int}}()
     surface_embedded_curves=Dict{Int,Vector{Int}}()
-    boundary_surfaces=_model_volume_boundary_surfaces(m,volume,caller)
+    # A wall that a shell lists in both directions lies inside like an embedded Surface.
+    boundary_surfaces=_model_volume_boundary_surfaces(m,volume,caller;inner_walls=true)
     function register_surface!(surface::Int)
         native=haskey(m.surfaces,surface)
         (native || haskey(m.discrete,(2,surface))) || throw(ArgumentError(
@@ -7067,9 +7105,7 @@ function _model_volume_embedding_inventory(
         append!(curve_tags,nested_curves)
         return nothing
     end
-    for signed_surface in boundary_surfaces
-        register_surface!(abs(signed_surface))
-    end
+    foreach(register_surface!,unique(abs.(boundary_surfaces)))
     for (embedded_dim,embedded_tag) in
             get(m.embeds,(3,volume),NTuple{2,Int}[])
         if embedded_dim==0
@@ -9922,20 +9958,18 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         algorithm=_normal_surface_mesh_algorithm(m,t,caller)
         produce(algorithm,mesher)=mesher(m,t,options,_mesh_input,_mesh_node_high_water,
             caller;algorithm,size_field,element_high_water=_mesh_element_high_water)
-        production=if !_gmsh_periodic_face(m,t)
-            produce(algorithm,_gmsh_native_occ_surface)
-        else
-            # `meshGeneratorPeriodic` does not take it.
-            fullquad && throw(ArgumentError(
-                "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
-                "on curved Surface[$t] requires a nonperiodic B-spline or Bezier patch " *
-                "with a boundary wire"))
-            made=produce(algorithm,_gmsh_native_periodic_surface)
-            # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
-            # whose Delaunay-family mesh fails isMeshValid is remeshed with
-            # MeshAdapt (a cone with top radius 1e-3: 11 triangles reversed).
-            made===:invalid ? produce(1,_gmsh_native_periodic_surface) : made
-        end
+        periodic=_gmsh_periodic_face(m,t)
+        # `meshGeneratorPeriodic` does not take it.
+        fullquad && periodic && throw(ArgumentError(
+            "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
+            "on curved Surface[$t] requires a nonperiodic B-spline or Bezier patch " *
+            "with a boundary wire"))
+        mesher=periodic ? _gmsh_native_periodic_surface : _gmsh_native_occ_surface
+        production=produce(algorithm,mesher)
+        # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
+        # whose Delaunay-family mesh fails isMeshValid is remeshed with
+        # MeshAdapt (a cone with top radius 1e-3: 11 triangles reversed).
+        production===:invalid && (production=produce(1,mesher))
         _surface_cell_count(production.mesh)>0 || throw(ErrorException(
             "$caller: Surface[$t] produced no cells"))
         return _finish_occ_surface(m,t,production,options,caller,_return_surface_production)

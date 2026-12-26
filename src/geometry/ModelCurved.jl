@@ -468,7 +468,7 @@ function _verify_loop_closed(m::GeoModel, loop::Int,
                              owner::AbstractString)
     starts=Dict{Int,Int}(); ends=Dict{Int,Int}()
     for signed in m.loops[loop]
-        a,b=m.curves[abs(signed)]
+        a,b=_model_curve_ends(m,abs(signed))
         s,e=signed>0 ? (a,b) : (b,a)
         starts[s]=get(starts,s,0)+1
         ends[e]=get(ends,e,0)+1
@@ -1121,14 +1121,14 @@ function _occ_edge_reparam_on_face(m::GeoModel, face_g, edge_tag::Int,
                                    epar::Float64, which::Int,
                                    lc::Float64, caller::AbstractString)
     if _model_nurbs_surface(face_g)
+        pc=hasproperty(face_g,:pcurves) ?
+            _occ_edge_pcurve_on_face(face_g,edge_tag,which) : nothing
+        pc===nothing || return _occ_pcurve_d0(pc,epar)
         edge=get(m.curve_geometry,edge_tag,nothing)
         if edge!==nothing && hasproperty(edge,:occ) && edge.occ===:surface_iso &&
                 edge.face.patch===face_g.patch
             return _model_surface_iso_uv(edge,epar)
         end
-        pc=hasproperty(face_g,:pcurves) ?
-            _occ_edge_pcurve_on_face(face_g,edge_tag,which) : nothing
-        pc===nothing || return _occ_pcurve_d0(pc,epar)
         project=_model_nurbs_surface_project(face_g,
             _model_curve_point(m,edge_tag,epar,caller))
         return project[1],project[2]

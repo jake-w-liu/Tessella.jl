@@ -1019,3 +1019,29 @@ end
         end
     end
 end
+
+# A thin layer of tetrahedra on a coarse sphere: the middle nodes on the sphere pass the
+# straight edges above them. No single move of a node unfolds a whole star of such cells,
+# but several moves do, also along the sphere. Gmsh repairs these cells, too.
+@testset "HighOrderOptimize unfolds the cells of a thin layer" begin
+    API.initialize()
+    try
+        API.option("General.Terminal", 0)
+        path = joinpath(mktempdir(), "layer.geo")
+        write(path, """
+            SetFactory("OpenCASCADE"); Sphere(1) = {0, 0, 0, 0.6}; SetFactory("Built-in");
+            Extrude { Surface{1}; Layers{{1}, {0.05}}; }
+            Mesh.MeshSizeMax = 0.5;
+            """)
+        API.open(path)
+        API.mesh.generate(3)
+        API.mesh.set_order(2)
+        worst() = minimum(tags -> minimum(API.mesh.get_element_qualities(tags, "minSJ")),
+                          API.mesh.get_elements(3)[2])
+        @test worst() < 0
+        API.mesh.optimize("HighOrder")
+        @test worst() > 0.1
+    finally
+        API.finalize()
+    end
+end

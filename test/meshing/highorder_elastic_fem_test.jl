@@ -57,4 +57,27 @@ const A=Tessella.API
         end
     end
 end
+
+# On a face the smoother starts from the cells below Mesh.HighOrderThresholdMin, so a face
+# without one keeps its nodes. A discrete face is smoothed as a whole.
+@testset "Elastic smoothing of faces with good cells" begin
+    for discrete in (false,true)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            if discrete
+                A.open(joinpath(@__DIR__,"..","fixtures","msh_high_order_elastic_disk.msh"))
+            else
+                A.model.occ.add_sphere(0,0,0,1);A.model.occ.synchronize()
+                A.option("Mesh.MeshSizeMax",.6)
+                A.mesh.generate(2);A.mesh.set_order(2)
+            end
+            before=A.mesh.get_nodes()[2]
+            A.mesh.optimize("HighOrderElastic",true,1)
+            @test (A.mesh.get_nodes()[2]!=before)==discrete
+        finally
+            A.finalize()
+        end
+    end
+end
 end

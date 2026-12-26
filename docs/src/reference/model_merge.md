@@ -2,8 +2,9 @@
 
 `Tessella.API.merge(filename)` uses the [input formats](model_import.md)
 supported by `API.open` and returns `nothing`. It keeps the current model,
-its associated filename and existing view bindings. GEO `SetName` can
-change the model name. Other models remain available.
+its name, its associated filename and existing view bindings. A model without
+a name takes both names from the file. GEO `SetName` can change the model
+name. Other models remain available.
 
 ```julia
 using Tessella: API

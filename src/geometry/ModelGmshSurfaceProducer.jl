@@ -154,7 +154,7 @@ end
 # boundary of a disk then broke its Delaunay ties otherwise (an extruded GEO
 # cylinder's base: 162 triangles, Gmsh 158). Elsewhere both are one formula.
 function _gmsh_native_curve_sample(m::GeoModel,curve::Int,parameter,caller)
-    if _occ_geometry(m,curve)===nothing
+    if !haskey(m.discrete,(1,curve)) && _occ_geometry(m,curve)===nothing
         kind=_curve_type(m,curve)
         if kind===:line
             a,b=m.curves[curve];first=m.points[a];last=m.points[b]
@@ -510,7 +510,7 @@ function _gmsh_native_surface_forced_subdivide!(source::_ModelSurfaceSource,m,
             parameter=source.parameters[position]
             parameter!==nothing && !isempty(parameter) && return parameter[1]
         end
-        a,b=m.curves[curve]
+        a,b=_model_curve_ends(m,curve)
         # A closed curve's wrap vertex is both endpoints: it leaves at t0 as a
         # segment's start and arrives at t1 as its end. Resolving both to t0
         # would re-insert every earlier interior vertex in the closing cell.
@@ -576,7 +576,7 @@ function _gmsh_native_surface_forced_endpoint(source::_ModelSurfaceSource,m,
         parameter=source.parameters[position]
         parameter!==nothing && !isempty(parameter) && return parameter[1]
     end
-    a,b=m.curves[curve]
+    a,b=_model_curve_ends(m,curve)
     position==get(source.point_positions,a,-1) &&
         return (a==b && !at_start) ? t1 : t0
     position==get(source.point_positions,b,-1) && return t1
@@ -1136,8 +1136,8 @@ function _model_boundary_fan_counts(m::GeoModel,tag::Int)
     end
     for (curve,n) in uses
         n==1 && _curve_type(m,curve)!==:degenerate || continue
-        for point in m.curves[curve]
-            degree[point]=get(degree,point,0)+1
+        for point in _model_curve_ends(m,curve)
+            point==0 || (degree[point]=get(degree,point,0)+1)
         end
     end
     return Dict(point=>d÷2 for (point,d) in degree if d>=4 && iseven(d))
@@ -1459,12 +1459,7 @@ end
 function _gmsh_native_surface_evaluation_frame(m::GeoModel,tag::Int,caller)
     _model_require_plane_surface(m,tag,caller,"Plane parametrization")
     curves=_gmsh_native_surface_curves(m,tag)
-    samples=NTuple{3,Float64}[]
-    for curve in curves
-        low,high=_model_curve_param_bounds(m,curve,caller)
-        push!(samples,_gmsh_native_curve_sample(m,curve,low+0.333*(high-low),caller))
-        push!(samples,_gmsh_native_curve_sample(m,curve,low+0.666*(high-low),caller))
-    end
+    samples=_gmsh_native_plane_samples(m,curves,caller)
     receipt=get(m.meshing.native_geo_kernel.plane_frames,tag,nothing)
     # The options (the model's bounding box: every curve sampled) only feed
     # a refit; a Plane with its constructor's frame needs none of them.
@@ -1487,7 +1482,11 @@ function _gmsh_native_surface_evaluation_frame(m::GeoModel,tag::Int,caller)
     if !_gmsh_native_plane_declared_triple(coordinates,projection)
         for (index,coordinate) in enumerate(samples)
             push!(coordinates,coordinate)
-            push!(point_tags,m.curves[curves[(index+1)÷2]][1])
+            push!(point_tags,_model_curve_ends(m,curves[(index+1)÷2])[1])
+        end
+        isempty(samples) && for curve in curves,coordinate in _gmsh_native_curve_nodes(m,curve)
+            push!(coordinates,coordinate)
+            push!(point_tags,_model_curve_ends(m,curve)[1])
         end
     end
     anchor=first(coordinates)
@@ -1509,30 +1508,77 @@ function _gmsh_native_surface_evaluation_frame(m::GeoModel,tag::Int,caller)
 end
 
 function _gmsh_native_plane_birth_frame(m::GeoModel,tag,tolerance,context_lc)
-    caller="native GEO Plane constructor"
-    samples=NTuple{3,Float64}[]
     curves=_gmsh_native_surface_curves(m,tag)
+    samples=_gmsh_native_plane_samples(m,curves,"native GEO Plane constructor")
+    return _gmsh_native_plane_fit(m,tag,samples,tolerance,context_lc)
+end
+
+# `GEntity::haveParametrization`: a discrete Curve has one after createGeometry, the
+# copy of a boundary layer never.
+function _gmsh_native_curve_parametrized(m::GeoModel,curve::Int)
+    record=get(m.discrete,(1,curve),nothing)
+    record===nothing || return _model_discrete_curve_parametrized(record)
+    return _curve_type(m,curve)!==:boundary_layer
+end
+
+# The places at 1/3 and 2/3 of each Curve. There are none when a Curve among them has
+# no parametrization: the plane then goes through the end Points.
+function _gmsh_native_plane_samples(m::GeoModel,curves,caller)
+    samples=NTuple{3,Float64}[]
+    all(curve->_gmsh_native_curve_parametrized(m,curve),curves) || return samples
     for curve in curves
         low,high=_model_curve_param_bounds(m,curve,caller)
         push!(samples,_gmsh_native_curve_sample(m,curve,low+0.333*(high-low),caller))
         push!(samples,_gmsh_native_curve_sample(m,curve,low+0.666*(high-low),caller))
     end
-    return _gmsh_native_plane_fit(m,tag,samples,tolerance,context_lc)
+    return samples
+end
+
+# The nodes between the ends of a Curve that has no parametrization: those of a discrete
+# one and, once it is meshed, those of a copy on a layer.
+function _gmsh_native_curve_nodes(m::GeoModel,curve::Int)
+    record=get(m.discrete,(1,curve),nothing)
+    if record===nothing
+        params=_curve_type(m,curve)===:boundary_layer ? get(m.curve_params,curve,nothing) : nothing
+        return params===nothing ? NTuple{3,Float64}[] : NTuple{3,Float64}[
+            _model_curve_part_point(m,curve,u,"native GEO Plane constructor") for u in params[2:end-1]]
+    end
+    return NTuple{3,Float64}[ntuple(axis->record.node_coords[axis,row],3)
+        for row in axes(record.node_coords,2)]
 end
 
 function _gmsh_native_plane_fit(m::GeoModel,tag,samples,tolerance,context_lc)
     frame=_gmsh_native_plane_frame(samples,tolerance,context_lc)
     frame===nothing || return frame
     curves=_gmsh_native_surface_curves(m,tag)
-    vertices=sort!(unique!(Int[point for curve in curves for point in m.curves[curve]]))
+    vertices=sort!(unique!(Int[point for curve in curves
+        for point in _model_curve_ends(m,curve) if point!=0]))
     points=copy(samples);append!(points,[m.points[point] for point in vertices])
+    # Points on one line do not give a plane. The Curves then add theirs.
+    if length(points)<3 || Mesh2D._gmsh_norm3(Mesh2D._gmsh_cross3(
+            Mesh2D._gmsh_sub3(points[2],points[1]),Mesh2D._gmsh_sub3(points[3],points[1])))<1e-12
+        for curve in curves
+            nodes=_gmsh_native_curve_nodes(m,curve)
+            if length(nodes)>1
+                append!(points,nodes)
+            elseif _gmsh_native_curve_parametrized(m,curve)
+                append!(points,_gmsh_native_plane_samples(m,(curve,),"native GEO Plane constructor"))
+            elseif (point=_model_curve_ends(m,curve)[1])!=0
+                push!(points,m.points[point])
+            end
+        end
+    end
     return _gmsh_native_plane_small_svd_frame(points)
 end
 
 function _gmsh_native_plane_boundary_bounds(m::GeoModel,tag,frame)
     caller="native GEO Plane parameter bounds"
     lower=(Inf,Inf);upper=(-Inf,-Inf)
-    for curve in _gmsh_native_surface_curves(m,tag)
+    # Discrete Curves and the copies of a layer do not count.
+    curves=filter(curve->!haskey(m.discrete,(1,curve)) && _curve_type(m,curve)!==:boundary_layer,
+        _gmsh_native_surface_curves(m,tag))
+    isempty(curves) && return (0.0,0.0),(1.0,1.0)
+    for curve in curves
         low,high=_model_curve_param_bounds(m,curve,caller)
         step=(high-low)/4.0
         for position in 0:4

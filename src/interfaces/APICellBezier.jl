@@ -881,14 +881,16 @@ function _ho_cell_jacobian_verdict(vertices,msh,caller)
         lower=lower,upper=upper)
 end
 
+# Whether a new cell of higher order keeps the sign of its Jacobian. Corners that span
+# nothing are an error; a folded cell is kept with a warning, as `_api_p2_cell_certify`
+# has it for second order. Families without a determinant space are not judged.
 function _ho_constructed_cell_certify(nodes,cell,caller)
     msh=Int(cell.msh)
     vertices=NTuple{3,Float64}[nodes[row].point for row in cell.nodes]
     verdict=_ho_cell_jacobian_verdict(vertices,msh,caller)
-    verdict.status===:unsupported && return false
-    verdict.status===:certified || throw(ArgumentError(
+    verdict.status===:degenerate && throw(ArgumentError(
         "$caller: newly constructed MSH $msh $(verdict.detail)"))
-    return true
+    return verdict.status!==:invalid
 end
 
 # `validate(m::MixedMesh; certify_jacobians=true)` calls this registered

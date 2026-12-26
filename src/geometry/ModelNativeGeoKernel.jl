@@ -18,7 +18,12 @@ function _native_geo_kernel_admit_curve!(m::GeoModel,tag::Int)
     all(point->haskey(kernel.points,get(kernel.point_aliases,point,point)),ids) ||
         return nothing
     geometry=get(m.curve_geometry,tag,nothing)
-    geometry!==nothing && haskey(geometry,:occ) && return nothing
+    if geometry!==nothing && haskey(geometry,:occ)
+        # The copy of a Curve of OpenCASCADE on a layer is a Curve of this kernel. It has
+        # no geometry of its own.
+        get(m.curve_types,tag,:line)===:boundary_layer || return nothing
+        geometry=nothing
+    end
     ends=ntuple(axis->get(kernel.point_aliases,endpoints[axis],endpoints[axis]),2)
     bound_controls=controls===nothing ? nothing :
         Int[get(kernel.point_aliases,point,point) for point in controls]
@@ -36,7 +41,8 @@ function _native_geo_owns(m::GeoModel,dim::Int,tag::Int)
     (haskey(occ.bindings,key) || key in occ.unbound || key in occ.removed ||
         haskey(m.discrete,key)) && return false
     dim==0 && return !haskey(occ.mirrored_points,tag)
-    dim==1 && return !haskey(get(m.curve_geometry,tag,(;)),:occ)
+    dim==1 && return !haskey(get(m.curve_geometry,tag,(;)),:occ) ||
+        get(m.curve_types,tag,:line)===:boundary_layer
     if dim==2
         geometry=get(m.surface_geometry,tag,nothing)
         return geometry===nothing || haskey(geometry,:sphere_center) || haskey(geometry,:geometry)
@@ -165,7 +171,7 @@ function _native_geo_kernel_adopt!(m::GeoModel)
     for (tag,curves) in m.loops
         (tag in m.derived_loops || tag in m.occ_kernel.face_loops ||
             haskey(m.occ_kernel.bindings,(-1,tag)) ||
-            !all(c->haskey(k.curves,abs(c)),curves)) && continue
+            !all(c->haskey(k.curves,abs(c)) || haskey(m.discrete,(1,abs(c))),curves)) && continue
         get(k.curve_loops,tag,nothing)==curves || (k.curve_loops[tag]=copy(curves))
         k.loop_max=max(k.loop_max,tag)
     end
@@ -295,6 +301,9 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
     # discretizations remain attached when their GEdge identity survives.
     for (tag,record) in kernel.curves
         haskey(m.curves,tag) && haskey(get(m.curve_geometry,tag,(;)),:occ) && continue
+        for point in (record.controls===nothing ? record.endpoints : record.controls)
+            haskey(kernel.points,point) || _use_discrete_point!(m,point)
+        end
         m.curves[tag]=record.endpoints
         m.next_tag[2]=max(m.next_tag[2],tag)
         if record.controls===nothing
@@ -309,9 +318,16 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
     end
     for tag in sort!(collect(keys(kernel.curve_loops)))
         definition=kernel.curve_loops[tag]
+        for curve in definition
+            haskey(m.discrete,(1,abs(curve))) || continue
+            foreach(point->point==0 || _use_discrete_point!(m,point),_model_curve_ends(m,abs(curve)))
+        end
         _yield_derived_loop!(m,tag)
         if haskey(m.loops,tag)
-            m.loops[tag]==definition || throw(ArgumentError(
+            # A wire of OpenCASCADE can have the same number. The Surfaces then get the
+            # loop under another one (`_native_geo_surface_loops!`).
+            m.loops[tag]==definition || tag in m.occ_kernel.face_loops ||
+                haskey(m.occ_kernel.bindings,(-1,tag)) || throw(ArgumentError(
                 "native GEO synchronize: conflicting Curve Loop[$tag] declaration"))
         else
             add_curve_loop!(m,definition;tag,_zero_literal=true)
@@ -330,7 +346,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
                     push!(loops,loop)
                 end
             else
-                loops=_geo_oriented_wires(m,kernel.surface_wires[tag],tag)
+                loops=_native_geo_surface_loops!(m,kernel,tag)
             end
             if center===nothing
                 add_plane_surface!(m,loops;tag,_zero_literal=true)
@@ -345,12 +361,17 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
             published=m.surfaces[tag]
             wires=kernel.surface_wires[tag]
             length(published)==length(wires) && all(eachindex(wires)) do i
-                wires[i]>=0 ? published[i]==wires[i] :
-                    published[i] in m.derived_loops &&
-                    m.loops[published[i]] == -reverse(kernel.curve_loops[-wires[i]])
+                published[i]==wires[i]>=0 || published[i] in m.derived_loops &&
+                    m.loops[published[i]] == _native_geo_wire(kernel,wires[i])
             end || throw(ArgumentError("native GEO synchronize: conflicting Surface[$tag] declaration"))
         end
-        center===nothing && _surface_on_geometry(m,tag)===nothing || continue
+        center===nothing && _surface_on_geometry(m,tag)===nothing &&
+            !_model_boundary_layer_entity(m,2,tag) || continue
+        # The copies of a layer move when they are meshed, and the plane between them too.
+        if any(curve->_curve_type(m,curve)===:boundary_layer,_gmsh_native_surface_curves(m,tag))
+            delete!(kernel.plane_frames,tag)
+            continue
+        end
         # Every explicit GEO synchronization resets its native CAD frame.
         # This happens before the session bounding-box update, including
         # repeat synchronization of an already published Plane.
@@ -573,6 +594,15 @@ function _native_geo_kernel_add_point_on_geometry!(m::GeoModel,geometry,u,v,mesh
     return assigned
 end
 
+# The place and size of a Point that a new Curve can use: one of the kernel or a
+# discrete one.
+function _native_geo_point(m::GeoModel,tag::Int)
+    point=get(m.meshing.native_geo_kernel.points,tag,nothing)
+    point===nothing || return point
+    record=get(m.discrete,(0,tag),nothing)
+    return record===nothing ? nothing : (_discrete_place(record)...,get(m.point_size,tag,0.0))
+end
+
 function _native_geo_kernel_add_line!(m::GeoModel,first,last,tag)
     caller="API.model.geo.add_line"
     first_tag=_mesh_attr_positive_int(first,caller,"start tag")
@@ -582,8 +612,10 @@ function _native_geo_kernel_add_line!(m::GeoModel,first,last,tag)
     assigned=requested<0 ? kernel.curve_max+1 : requested
     haskey(kernel.curves,assigned) && throw(ArgumentError(
         "$caller: built-in GEO Curve[$assigned] already exists"))
-    haskey(kernel.points,first_tag) && haskey(kernel.points,last_tag) ||
-        throw(ArgumentError("$caller: unknown built-in GEO endpoint"))
+    for point in (first_tag,last_tag)
+        _native_geo_point(m,point)===nothing &&
+            throw(ArgumentError("$caller: unknown built-in GEO Point[$point]"))
+    end
     ends=Int[first_tag,last_tag];place=_geometry_curve_record(kernel,ends,:line)
     kernel.curves[assigned]=place===nothing ?
         _ModelNativeGeoCurve((first_tag,last_tag),nothing,:line,nothing) :
@@ -601,16 +633,17 @@ function _native_geo_kernel_add_control_curve!(m::GeoModel,controls,kind::Symbol
     ids=Int[_mesh_attr_positive_int(p,caller,"point tag") for p in controls]
     requested=_mesh_attr_positive_int(tag,caller,"tag")
     kernel=m.meshing.native_geo_kernel
-    all(id->haskey(kernel.points,id),ids) ||
-        throw(ArgumentError("$caller: unknown built-in GEO Point"))
+    for point in ids
+        _native_geo_point(m,point)===nothing &&
+            throw(ArgumentError("$caller: unknown built-in GEO Point[$point]"))
+    end
     assigned=requested<0 ? kernel.curve_max+1 : requested
     haskey(kernel.curves,assigned) && throw(ArgumentError(
         "$caller: built-in GEO Curve[$assigned] already exists"))
     geometry=nothing
     if kind===:circle || kind===:ellipse
         n=_arc_stored_normal(normal,caller)
-        points=NTuple{3,Float64}[(kernel.points[id][1],kernel.points[id][2],kernel.points[id][3])
-            for id in ids]
+        points=NTuple{3,Float64}[_native_geo_point(m,id)[1:3] for id in ids]
         _arc_geometry(points,kind,n,assigned,caller,m.meshing.rules)
         geometry=(n=n,)
     end
@@ -632,10 +665,24 @@ function _native_geo_kernel_add_curve_loop!(m::GeoModel,curves,tag,reorient=fals
         throw(ArgumentError("$caller: curves must be a nonempty vector or tuple"))
     definition=Int[_mesh_attr_positive_int(value,caller,"curve tag") for value in curves]
     kernel=m.meshing.native_geo_kernel
-    all(value->value!=0 && haskey(kernel.curves,abs(value)),definition) ||
-        throw(ArgumentError("$caller: unknown built-in GEO Curve"))
+    for curve in definition
+        curve!=0 && (haskey(kernel.curves,abs(curve)) || _curve_known(m,abs(curve))) ||
+            throw(ArgumentError("$caller: unknown Curve[$(abs(curve))]"))
+    end
     reorient=_flag(reorient,caller,"reorient")
-    # Follow connected endpoints even when the input tags are shuffled.
+    assigned=requested<0 ? kernel.loop_max+1 : requested
+    haskey(kernel.curve_loops,assigned) && throw(ArgumentError(
+        "$caller: built-in GEO Curve Loop[$assigned] already exists"))
+    all(curve->haskey(kernel.curves,abs(curve)),definition) &&
+        _native_geo_sort_loop!(kernel,definition,reorient,caller)
+    kernel.curve_loops[assigned]=definition;kernel.loop_max=max(kernel.loop_max,assigned)
+    return assigned
+end
+
+# Follow connected endpoints even when the input tags are shuffled. A loop with a
+# Curve that the kernel does not have, a discrete one or one of OpenCASCADE, stays as
+# it is given (`SortEdgesInLoop`).
+function _native_geo_sort_loop!(kernel,definition::Vector{Int},reorient::Bool,caller)
     ends(c)=c>0 ? kernel.curves[c].endpoints : reverse(kernel.curves[-c].endpoints)
     for i in 2:length(definition)
         tail=ends(definition[i-1])[2]
@@ -649,10 +696,26 @@ function _native_geo_kernel_add_curve_loop!(m::GeoModel,curves,tag,reorient=fals
     end
     ends(last(definition))[2]==ends(first(definition))[1] ||
         throw(ArgumentError("$caller: Curve Loop is not an ordered closed wire"))
-    assigned=requested<0 ? kernel.loop_max+1 : requested
-    haskey(kernel.curve_loops,assigned) && throw(ArgumentError("$caller: built-in GEO Curve Loop[$assigned] already exists"))
-    kernel.curve_loops[assigned]=definition;kernel.loop_max=max(kernel.loop_max,assigned)
-    return assigned
+    return definition
+end
+
+# The signed Curves of a loop in a Surface, where a negative tag reverses it.
+function _native_geo_wire(kernel,wire::Int)
+    curves=kernel.curve_loops[abs(wire)]
+    return wire<0 ? Int[-curve for curve in Iterators.reverse(curves)] : curves
+end
+
+# The loops of the model for a new Surface: those of the kernel or, where the model has
+# another loop under that number or the Surface runs it backwards, a loop of its own.
+function _native_geo_surface_loops!(m::GeoModel,kernel,tag::Int)
+    return map(kernel.surface_wires[tag]) do wire
+        curves=_native_geo_wire(kernel,wire)
+        wire>=0 && m.loops[wire]==curves && return wire
+        loop=_geo_derived_loop_tag(m,tag)
+        m.loops[loop]=copy(curves)
+        push!(m.derived_loops,loop)
+        return loop
+    end
 end
 
 # Gmsh publishes periodic curves first, then closed components starting at
@@ -669,8 +732,12 @@ function _native_geo_kernel_add_curve_loops!(m::GeoModel,curves)
     for value in curves
         raw=_mesh_attr_positive_int(value,caller,"curve tag")
         id=abs(raw)
-        id>0 && haskey(k.curves,id) || throw(ArgumentError("$caller: unknown GEO Curve[$id]"))
-        a,b=k.curves[id].endpoints
+        # As in Gmsh, a Curve needs ends to be joined to others.
+        ends=haskey(k.curves,id) ? k.curves[id].endpoints :
+            id>0 && haskey(m.discrete,(1,id)) ? _model_curve_ends(m,id) :
+            throw(ArgumentError("$caller: unknown GEO Curve[$id]"))
+        0 in ends && throw(ArgumentError("$caller: Curve[$id] has no end Points"))
+        a,b=ends
         if a==b
             push!(definitions,[raw])
             continue
@@ -694,7 +761,7 @@ function _native_geo_kernel_add_curve_loops!(m::GeoModel,curves)
             i=candidates[next]
             used[i]=true
             curve=edges[i]
-            a,b=k.curves[curve].endpoints
+            a,b=haskey(k.curves,curve) ? k.curves[curve].endpoints : _model_curve_ends(m,curve)
             push!(chain,a==point ? curve : -curve)
             point=a==point ? b : a
             if point==start

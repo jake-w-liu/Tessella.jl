@@ -445,6 +445,23 @@ struct _ModelOCCSectionCurve
     curve::NURBS.NURBSCurve        # seed polyline through refined samples
 end
 
+# OpenCASCADE keeps an intersection as a B-spline when it is no line or conic. A plane
+# that is steeper than the side of a cone cuts it in a hyperbola.
+_model_occ_native_curve_type(::_ModelOCCSectionCurve)="BSpline"
+function _model_occ_section_type(g::_ModelOCCSectionCurve,cone)
+    places=g.curve.controls
+    first_place,last_place=places[1],places[end]
+    middle=places[cld(length(places),2)]
+    normal=_occ_cross(_occ3_sub(last_place,first_place),_occ3_sub(middle,first_place))
+    size=_occ_modulus(normal)
+    size>0 || return "BSpline"
+    normal=_occ3_scale(normal,1/size)
+    extent=maximum(_occ_modulus(_occ3_sub(place,first_place)) for place in places)
+    flat=all(place->abs(_dot3(normal,_occ3_sub(place,first_place)))<=1e-6*extent,places)
+    slope=abs(cone.r1-cone.r2)/hypot(cone.r1-cone.r2,cone.height)
+    return flat && abs(_dot3(normal,cone.axis))<slope*_occ_modulus(cone.axis) ? "Hyperbola" : "BSpline"
+end
+
 _model_occ_curve_d2(geometry::_ModelOCCSectionCurve,parameter)=
     _model_occ_section_d2(geometry.face,geometry.pc,Float64(parameter))
 

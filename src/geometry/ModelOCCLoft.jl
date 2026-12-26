@@ -1404,11 +1404,11 @@ end
 #                     −n̂), rim = original excluded wire + offset-body
 #                     polygon as hole
 #
-# An outward offset opens every convex edge and corner of the kept faces,
-# which the arc joins close with cylinders and spheres (an open 2-box offset
-# by +0.2 is 4.51941 in Gmsh, not the sharp walls' 4.672; with no face
-# excluded Gmsh's rounded solid comes out inside-out, −13.5875): refused.
-# Curved faces reject loudly too (analytic curved offsets remain with the
+# An outward offset opens every edge and corner of the kept faces, which the
+# arc joins close with cylinders and spheres (`_model_occ_thick_outward!`).
+# With no face excluded Gmsh's rounded solid comes out inside-out (a 2-box
+# offset by 0.2 has the mass −13.5875); here it has its volume.
+# Curved faces reject loudly (analytic curved offsets remain with the
 # 3-D fillet backlog). The offset solid's points, faces and shells bind
 # before `add_volume` can refuse the requested tag.
 _model_occ_thick_solid(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
@@ -1455,10 +1455,6 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
         t in in_volume || throw(ArgumentError(
             "$caller: Surface[$t] is not a face of Volume[$vt]"))
     end
-    offset>0 && throw(ArgumentError(
-        "$caller: an outward offset rounds the convex edges and corners of " *
-        "the kept faces (MakeThickSolidByJoin's arc joins: cylinders and " *
-        "spheres), which is not implemented"))
     # Offset half-spaces: kept planes shift outward by `offset`; excluded
     # planes stay and bound the opening.
     bb=Float64[kept[i] ? bs[i]+offset : bs[i] for i in eachindex(bs)]
@@ -1504,6 +1500,8 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
             ArgumentError("$caller: needs a convex planar solid — " *
                           "nonconvex offsets are not supported"))
     end
+    offset>0 && return _model_occ_thick_outward!(m,requested,vt,planes,bb,verts,kept,
+        Float64(offset),caller)
     for x in verts, q in 1:P
         _dot3(planes[q],x)>bs[q]+1e-6 && throw(ArgumentError(
             "$caller: Volume[$vt] is not oriented outward"))

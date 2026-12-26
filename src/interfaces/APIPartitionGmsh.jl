@@ -629,8 +629,11 @@ function _gp_add_block!(cells::_GPCells,owner,part,msh,dim,block,owners,tags,ass
     return nothing
 end
 
+# `split`: the parts are given for each cell. The partitioner of Gmsh has already put
+# the cells on the boundary into the part of a cell that they bound; for given parts
+# only the borders between the parts and the ghost cells follow that rule.
 function _partition_gmsh_plan(model,cached,class,count,assignment,caller;topology::Bool,
-                              ghosts::Bool=false)
+                              ghosts::Bool=false,split::Bool=false)
     class!==nothing && class.public_tags!==nothing || throw(ArgumentError(
         "$caller: partitioning requires a mesh classified on the entities of the model"))
     _high_order_overlay(cached)===nothing || throw(ArgumentError(
@@ -679,6 +682,8 @@ function _partition_gmsh_plan(model,cached,class,count,assignment,caller;topolog
     meshdim=maximum(_gp_dim(t) for t in cells.type)
     graph=_gp_dual(g,graph_cells)
     graph_part=part[graph_cells]
+    split && _mg_correct_topology!(graph_part,Int[_gp_dim(cells.type[c]) for c in graph_cells],
+        meshdim,j->@view(graph.list[graph.start[j]:graph.start[j+1]-1]))
     # createNewEntities.
     for dim in 0:3
         number=_gp_maxtag(g,dim)

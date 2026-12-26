@@ -186,4 +186,30 @@ end
     end
     @test EXACT ? api==geo==654 : api==geo && abs(api-654)<=20
 end
+
+# An initial mesh (Mesh.Algorithm 3) is judged as well, also on a face without a seam.
+# Counts of Gmsh 4.15.2: 80 triangles of the initial mesh, 972 of MeshAdapt.
+@testset "Mesh.Algorithm=3 falls back to MeshAdapt on an open sheet" begin
+    function sheet_triangles(keep)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            path=joinpath(mktempdir(),"sheet.geo")
+            write(path,"""SetFactory("OpenCASCADE");
+                For i In {0:8}
+                  Point(i+1)={Cos(i*0.62), Sin(i*0.62), 0};
+                EndFor
+                Spline(1)={1:9};
+                Extrude {0,0,9} { Curve{1}; }
+                Mesh.MeshSizeMax=0.35; Mesh.Algorithm=3; Mesh.AlgorithmSwitchOnFailure=$(keep ? 0 : 1);
+                """)
+            A.open(path);A.mesh.generate(2)
+            return sum(length,A.mesh.get_elements(2)[2])
+        finally
+            A.finalize()
+        end
+    end
+    @test sheet_triangles(true)==80
+    @test sheet_triangles(false)==972
+end
 end

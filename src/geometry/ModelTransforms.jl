@@ -334,6 +334,8 @@ function transform_entities!(m::GeoModel, t::_AffineTransform,
     move=Int[]; seen=Set{Int}(); volumes=Int[]
     for (d,tg) in normalized
         for p in _entity_point_tags(m,d,tg,caller)
+            haskey(m.discrete,(0,p)) && throw(ArgumentError("$caller: $(_entity_label(d))[$tg] " *
+                "ends at the discrete Point[$p], which is not transformable"))
             p in seen || (push!(seen,p); push!(move,p))
         end
         d==3 && push!(volumes,tg)
@@ -1538,7 +1540,7 @@ function duplicate_entities!(m::GeoModel,
         # A negative tag is the Curve run backwards, and so is its copy.
         reversed=d==1 && tag<0
         tg=_tag(reversed ? -tag : tag,caller,d)
-        haskey(m.discrete,(d,tg)) && throw(ArgumentError(
+        haskey(m.discrete,(d,tg)) && !(d==0 && _use_discrete_point!(m,tg)) && throw(ArgumentError(
             "$caller: discrete $(_entity_label(d))[$tg] cannot be duplicated"))
         push!(out,(d,_duplicate_entity!(m,d,tg,caller,memo;reversed)))
     end
@@ -1720,6 +1722,9 @@ end
 # caller can still group products back under Tessella's one-loop-per-wire
 # storage.
 function _geo_surface_generatrices(m::GeoModel, tag::Int)
+    # Gmsh lists the Curves of a discrete Surface forward, all wires in one.
+    record=get(m.discrete,(2,tag),nothing)
+    record===nothing || return [Int[abs(curve) for (dim,curve) in record.boundary if dim==1]]
     canon=Vector{Int}[]
     for (i,l) in enumerate(m.surfaces[tag])
         entries=m.loops[abs(l)]
@@ -1753,8 +1758,10 @@ _geo_surface_loop_stored(copies::AbstractVector{Int},i::Int,wire_sign::Int=1) =
 # end-to-begin (beg copy = copy of the source's end vertex).
 function _duplicate_curve!(m::GeoModel, src::Int, caller; reversed::Bool=false,
                            memo=nothing)
-    haskey(m.curves,src) || throw(ArgumentError("$caller: unknown Curve[$src]"))
-    a,b=m.curves[src]
+    _curve_known(m,src) || throw(ArgumentError("$caller: unknown Curve[$src]"))
+    a,b=_model_curve_ends(m,src)
+    all(point->haskey(m.points,point) || _use_discrete_point!(m,point),(a,b)) || throw(ArgumentError(
+        "$caller: Curve[$src] has no begin or end Point"))
     occ=_occ_geometry(m,src)
     # OCC copies share through `memo`; a reversed copy is a distinct edge.
     !reversed && occ!==nothing && memo!==nothing && haskey(memo[2],src) &&
@@ -2089,7 +2096,7 @@ function _extrude_entities!(m::GeoModel,
         t==0 && throw(ArgumentError(
             "$caller: $(_entity_label(d)) tags must be nonzero"))
         tg=_tag(abs(t),caller,d)
-        haskey(m.discrete,(d,tg)) && throw(ArgumentError(
+        haskey(m.discrete,(d,tg)) && !(d==0 && _use_discrete_point!(m,tg)) && throw(ArgumentError(
             "$caller: discrete $(_entity_label(d))[$tg] cannot be extruded"))
         d==3 && throw(ArgumentError(
             "$caller: impossible to extrude Volume[$tg]"))

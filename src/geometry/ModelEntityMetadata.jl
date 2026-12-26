@@ -21,7 +21,15 @@ function _model_entity_type_name(m::GeoModel,dimension::Int,tag::Int)
         geometry isa NamedTuple && hasproperty(geometry,:native_type) &&
             return geometry.native_type
         if geometry!==nothing && get(geometry,:occ,nothing)===:copied_curve
-            native=_model_occ_native_curve_type(geometry.curve)
+            curve=geometry.curve
+            if curve isa _ModelOCCSectionCurve
+                for face in _model_curve_faces(m,tag)
+                    record=get(m.surface_geometry,face,nothing)
+                    record!==nothing && get(record,:occ,nothing)===:cone &&
+                        return _model_occ_section_type(curve,record)
+                end
+            end
+            native=_model_occ_native_curve_type(curve)
             native===nothing || return native
         end
         # a `.geo` spline of the OpenCASCADE factory bound into the kernel is

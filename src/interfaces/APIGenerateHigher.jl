@@ -274,9 +274,14 @@ function _higher_assembly_authority(assembly,m,done;ranks=nothing,carrier=nothin
         Vector{Int32}[copy(block) for block in owners],tags,owners,true)
     rank=ranks===nothing ? UInt64.(kept) :
         UInt64[ranks[assembly.nodes[row].tag] for row in kept]
+    # A discrete Curve or Surface with a geometry keeps the nodes of the mesh it came
+    # with until the end.
+    remeshed=isempty(m.discrete) ? () : Set{Tuple{Int,Int32}}(owner for owner in done
+        if owner[1] in (1,2) && haskey(m.discrete,(Int(owner[1]),Int(owner[2]))) &&
+            !_dim01_fully_discrete(m,(Int(owner[1]),Int(owner[2]))))
     return carrier===nothing ? Model._model_mesh_authority(mesh,done;
-        caller=assembly.caller,private_rank=rank) : Model._model_mesh_authority(mesh,done;
-        caller=assembly.caller,private_rank=rank,carrier,carrier_rows)
+        caller=assembly.caller,private_rank=rank,remeshed) : Model._model_mesh_authority(mesh,done;
+        caller=assembly.caller,private_rank=rank,carrier,carrier_rows,remeshed)
 end
 
 function _higher_append_surface_source_nodes!(assembly,mesh,production)
@@ -812,11 +817,14 @@ function _higher_append_part!(assembly,m,mesh,class,dimension,tag,discarded;
                 continue
             end
             if parameter===nothing && owner[1] in (1,2)
-                parametrize=get!(()->Model._model_point_parametrizer(m,owner[1],Int(owner[2])),
-                    parametrizers,owner)
+                # Nodes on the walls and the top of a boundary layer have no parameters.
+                parametrize=get!(parametrizers,owner) do
+                    owner[1]==2 && Model._model_boundary_layer_entity(m,2,Int(owner[2])) ? nothing :
+                        Model._model_point_parametrizer(m,owner[1],Int(owner[2]))
+                end
                 # The parametrizers are held untyped: the assertion keeps
                 # the calls below statically dispatched.
-                parameter=parametrize(point)::Vector{Float64}
+                parametrize===nothing || (parameter=parametrize(point)::Vector{Float64})
             end
             empty!(matches)
             if owner[1]<dimension || owner in emitted
@@ -1129,7 +1137,7 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
                 # A two-arc closed ring — a vertex generatrix swept
                 # through two levels — legitimately lists its only node
                 # pair once per arc; any other repeat is an overlap.
-                ring2=m.curves[Int(owner[2])][1]==m.curves[Int(owner[2])][2] &&
+                ring2=allequal(Model._model_curve_ends(m,Int(owner[2]))) &&
                       sum(b->size(b.nodes,2),blocks)==2
                 for column in axes(mapped,2)
                     edge=minmax(mapped[1,column],mapped[2,column])
@@ -1178,22 +1186,6 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
             "$caller: ordinary Layers embedded Point[$point] is absent from emitted cells"))
     end
     _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
-    if copied
-        # `copyMesh(GFace *from, GFace *to)` carries each copied vertex's
-        # stored par() onto the top — the copy's parametric domain IS the
-        # source face's (upstream `boundaryLayerSurface` likewise keys its
-        # vertex map on source (u,v)). Unbound interior rows therefore
-        # inherit the source row's (u,v) bitwise; re-inverting the
-        # displaced patch through the generated ruled boundary can fail to
-        # converge and is not what upstream stores.
-        for column in axes(production.column_rows,2)
-            row=production.column_rows[1,column]
-            (retained[row] || parameters[row]!==nothing) && continue
-            source_row=source_positions[production.source_node_tags[column]]
-            parameter=source_product.entity_data.node_parametric[source_row]
-            parameter===nothing || (parameters[row]=parameter)
-        end
-    end
     if dimension==2
         boundary,actual_edges=Model._surface_boundary_topology(mesh,caller)
         expected_edges==actual_edges || throw(ArgumentError(
@@ -3002,7 +2994,7 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
                     "$caller: transfinite Volume[$tag] requires actual linear Curve cells"))
                 # Two-arc closed rings list their single node pair once
                 # per arc; any other repeat is an overlap.
-                ring2=m.curves[Int(owner[2])][1]==m.curves[Int(owner[2])][2] &&
+                ring2=allequal(Model._model_curve_ends(m,Int(owner[2]))) &&
                       sum(b->size(b.nodes,2),product.blocks)==2
                 for column in axes(mapped,2)
                     edge=minmax(mapped[1,column],mapped[2,column])

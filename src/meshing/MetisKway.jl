@@ -253,14 +253,15 @@ function _mg_kway_refine!(ctrl::_MGCtrl,original::_MGGraph,g::_MGGraph,tpwgts::V
 end
 
 """
-    _mg_part_graph_kway(xadj, adjncy, vwgt, adjwgt, nparts, tolerance) -> Vector{Int64}
+    _mg_part_graph_kway(xadj, adjncy, vwgt, adjwgt, nparts, tolerance; random=false) -> Vector{Int64}
 
 METIS_PartGraphKway with default options, uniform target weights and the load
 imbalance `tolerance`. `xadj`/`adjncy` are the 0-based CSR arrays; the result
-holds 0-based parts.
+holds 0-based parts. `random` takes the random matching.
 """
 function _mg_part_graph_kway(xadj::Vector{Int64},adjncy::Vector{Int64},vwgt::Vector{Int64},
-                             adjwgt::Vector{Int64},nparts::Int,tolerance::Float32)::Vector{Int64}
+                             adjwgt::Vector{Int64},nparts::Int,tolerance::Float32;
+                             random::Bool=false)::Vector{Int64}
     nvtxs=length(xadj)-1
     rng=_MGRand(UInt32(4321))
     ubf=Float32(Float64(tolerance)+0.0000499)
@@ -268,14 +269,14 @@ function _mg_part_graph_kway(xadj::Vector{Int64},adjncy::Vector{Int64},vwgt::Vec
     g=_MGGraph(nvtxs,copy(xadj),copy(vwgt),adjncy.+1,copy(adjwgt))
     pijbm=Float32[g.invtvwgt/t for t in tpwgts]
     coarsen_to=max(nvtxs÷(20*(ndigits(nparts;base=2)-1)),30nparts)
-    ctrl=_MGCtrl(rng,10,coarsen_to,0,ubf,pijbm,false,1)
+    ctrl=_MGCtrl(rng,10,coarsen_to,0,ubf,pijbm,false,1,random)
     coarse=_mg_coarsen(ctrl,g)
     # InitKWayPartitioning: recursive bisection of the coarsest graph, with
     # the random numbers started again and several cuts to choose from.
     rng.state=UInt32(4321)
     ncuts=coarsen_to==30nparts ? 4 : 5
     inner=Float32(Float64(ubf)^(1.0/log(Float64(nparts))))
-    bisection=_MGCtrl(rng,10,20,0,Float32(Float64(inner)+0.0000499),zeros(Float32,2),false,ncuts)
+    bisection=_MGCtrl(rng,10,20,0,Float32(Float64(inner)+0.0000499),zeros(Float32,2),false,ncuts,false)
     top=_MGGraph(coarse.nvtxs,coarse.xadj,coarse.vwgt,coarse.adjncy,coarse.adjwgt)
     top.label=collect(1:coarse.nvtxs)
     part=zeros(Int,coarse.nvtxs)

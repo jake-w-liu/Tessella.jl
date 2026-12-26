@@ -1228,12 +1228,14 @@ function _dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
             # A consumer plan (a Surface producer's lower-dimensional input)
             # reuses the stored `GEdge::mesh_vertices` discretization
             # verbatim: `meshGFace` upstream never re-runs `meshGEdge`, so a
-            # retained `curve_params` entry is emitted, not regraded.
+            # retained `curve_params` entry is emitted, not regraded. A discrete
+            # Curve still has its old lines here, which that entry replaces.
+            stored=reuse_curve_params ? get(m.curve_params,curve,nothing) : nothing
             keep=_dim01_fully_discrete(m,(1,curve)) ||
                  Model._model_curve_degenerate_kind(m,curve)==1 ||
                  (options.mesh_only_visible && model_entity_visibility(m,1,curve)==0) ||
                  (options.mesh_only_empty && owner in have_cells) ||
-                 (reuse_curve_params && haskey(m.curve_params,curve))
+                 (stored!==nothing && !haskey(m.discrete,(1,curve)))
             if keep
                 if done!==nothing && !_dim01_fully_discrete(m,(1,curve)) &&
                    Model._model_curve_degenerate_kind(m,curve)==1
@@ -1269,7 +1271,8 @@ function _dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
             end
             refs=index<parallel_last || surface_forward!==nothing ?
                 _parallel_surface_param_refs(m) : nothing
-            result=work!==nothing && parallel_results[index]!==nothing ?
+            result=stored!==nothing ? stored :
+                work!==nothing && parallel_results[index]!==nothing ?
                 _parallel_curve_result(m,work,parallel_results[index],
                     parallel_dirty,options,assembly.caller) :
                 Model._model_mesh_curve!(m,curve,options,assembly.caller;
@@ -1512,6 +1515,27 @@ function _dim01_native_support_receipt!(receipts,assembly,position,carriers)
     receipts[position]=_Dim01NativeSupportReceipt(node.tag,node.owner,node.point,
         node.parameter,Int32[carriers...])
     return nothing
+end
+
+# The nodes in the middle of the quadrangles and of the inside of a second-order cell,
+# each with the nodes of the cell around it and their weights. As in Gmsh the nodes on
+# the edges count, which may lie on curved geometry; the mean of the corners would leave
+# them behind and fold thin cells.
+function _dim01_p2_inner_rows(family::Symbol)
+    edges=_native_order_edges(family)
+    primary=Elements.msh_num_nodes(msh_type(family,1))
+    rows=Vector{Pair{Int,Float64}}[]
+    if family!==:qua
+        square=only(_native_inner_rows(:qua,2))
+        for face in _native_order_faces(family)
+            corners=Int[index for index in face if index>=0]
+            length(corners)==4 || continue
+            around=vcat(corners.+1,Int[primary+findfirst(edge->minmax(edge...)==minmax(a,b),edges)
+                for (a,b) in zip(corners,circshift(corners,-1))])
+            push!(rows,Pair{Int,Float64}[around[index]=>weight for (index,weight) in square])
+        end
+    end
+    return append!(rows,_native_inner_rows(family,2))
 end
 
 # HighOrder.cpp uses plain MVertex interpolation when SecondOrderLinear is
@@ -1909,6 +1933,7 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
         end
     end
     layers=Dict{Tuple{Int,Int32},Bool}()
+    inner_rows=Dict{Symbol,Vector{Vector{Pair{Int,Float64}}}}()
     for cell in assembly.cells
         spec=msh_spec(cell.msh)
         cell.owner[1]>0 && spec.order==1 || continue
@@ -1940,6 +1965,13 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
                 parameter=nothing
                 legacy_surface_parameter=nothing
                 center=nothing
+                if length(key)>2 && (straight || !_dim01_native_interpolated_owner(m,owner))
+                    rows=get!(()->_dim01_p2_inner_rows(spec.family),inner_rows,spec.family)
+                    point=(0.0,0.0,0.0)
+                    for (index,weight) in rows[slot-length(primary)-length(_native_order_edges(spec.family))]
+                        point=point.+weight.*assembly.nodes[cell.nodes[index]].point
+                    end
+                end
                 native_placed=straight && _dim01_native_interpolated_owner(m,owner)
                 receipt_carriers=Int32[first(term) for term in key]
                 if !straight && owner[1]==1

@@ -910,7 +910,7 @@ _get_physical_groups(dim=-1)=_read_model() do current
 end
 
 _get_entities(dim=-1)=_read_model() do current
-    model_entities(current,dim)
+    _native_geo_listed(current,model_entities(current,dim))
 end
 
 _get_dimension()=_read_model() do current
@@ -1061,9 +1061,7 @@ function _add_discrete_entity(dim,tag=0,boundary=())
             length(boundary)>=1 && known(boundary[1]) && push!(pairs,(0,Int(boundary[1])))
             length(boundary)>=2 && known(boundary[2]) && push!(pairs,(0,-Int(boundary[2])))
         end
-        assigned=add_discrete_entity!(model,dim,tag,pairs)
-        Model._native_geo_reserve_tag!(model.meshing.native_geo_kernel,dimension,assigned)
-        return assigned
+        return add_discrete_entity!(model,dim,tag,pairs)
     end
 end
 
@@ -1108,7 +1106,8 @@ function _get_boundary(dim_tags,combined=true,oriented=false,recursive=false)
 end
 
 _get_adjacencies(dim,tag)=_read_model() do current
-    model_adjacencies(current,dim,tag)
+    upward,downward=model_adjacencies(current,dim,tag)
+    (Int32.(upward),Int32.(downward))
 end
 
 # The `entities` that belong to none of the highest dimension among them.
@@ -1181,8 +1180,8 @@ end
 
 _get_entities_in_bounding_box(xmin,ymin,zmin,xmax,ymax,zmax,dim=-1)=
     _read_model() do current
-        model_entities_in_bounding_box(
-            current,xmin,ymin,zmin,xmax,ymax,zmax,dim)
+        _native_geo_listed(current,model_entities_in_bounding_box(
+            current,xmin,ymin,zmin,xmax,ymax,zmax,dim))
     end
 
 _get_entity_type(dim,tag)=_read_model() do current
@@ -1190,7 +1189,8 @@ _get_entity_type(dim,tag)=_read_model() do current
 end
 
 _get_entity_properties(dim,tag)=_read_model() do current
-    model_entity_properties(current,dim,tag)
+    integers,reals=model_entity_properties(current,dim,tag)
+    (Int32.(integers),reals)
 end
 
 _get_value(dim,tag,parametric_coord)=_read_model() do current
@@ -1455,7 +1455,7 @@ _get_entities_for_physical_name(name)=_read_model() do current
 end
 
 _get_physical_groups_for_entity(dim,tag)=_read_model() do current
-    model_physical_groups_for_entity(current,dim,tag)
+    Int32.(model_physical_groups_for_entity(current,dim,tag))
 end
 
 _get_physical_name(dim,tag)=_read_model() do current
@@ -1750,7 +1750,7 @@ add_compound_bspline(curves,intervals=20,id=-1;numIntervals=intervals,tag=id)=
 add_curve_loop(curves,id=-1,orient=false;tag=id,reorient=orient)=
     _add_native_geo_curve_loop(curves;tag,reorient)
 """Declare one curve loop per closed component. Ignore open chains and reject branches."""
-add_curve_loops(curves)=_with_model(m->Model._native_geo_kernel_add_curve_loops!(m,curves))
+add_curve_loops(curves)=Int32.(_with_model(m->Model._native_geo_kernel_add_curve_loops!(m,curves)))
 add_plane_surface(loops,id=-1;tag=id)=_add_native_geo_plane_surface(loops;tag)
 """Fill a three- or four-sided GEO boundary, optionally constrained by a sphere center point."""
 add_surface_filling(loops,id=-1,center=-1;tag=id,sphereCenterTag=center)=
@@ -1790,7 +1790,7 @@ mirror(dim_tags,a,b,c,d)=_native_geo_transform(dim_tags,
 """The former name of `mirror`."""
 symmetrize(dim_tags,a,b,c,d)=mirror(dim_tags,a,b,c,d)
 """Break a line, spline or B-spline at some of its control points. Returns the new curves."""
-split_curve(curve,points)=_native_geo_split_curve(curve,points)
+split_curve(curve,points)=Int32.(_native_geo_split_curve(curve,points))
 """Merge coincident built-in points, curves and surfaces."""
 remove_all_duplicates()=(_native_geo_edit(m->Model.coherence!(m;
     remove_degenerated=OPTIONS["Geometry.AutoCoherence"]>1));nothing)
@@ -2075,7 +2075,7 @@ get_parent(dim,tag)=_get_parent(dim,tag)
 get_number_of_partitions()=_get_number_of_partitions()
 
 """Return an empty detached partition-membership list for an existing native entity."""
-get_partitions(dim,tag)=_get_partitions(dim,tag)
+get_partitions(dim,tag)=Int32.(_get_partitions(dim,tag))
 
 """Return detached, sorted Physical `(dimension, tag)` pairs; `dim=-1` selects all."""
 get_physical_groups(dim=-1)=_get_physical_groups(dim)
@@ -2176,6 +2176,8 @@ function _api_support_insert!(owners::Dict{K,Tuple{Int,Int32}},
         owners[key]=candidate
         isempty(conflicts) || delete!(conflicts,key)
     elseif candidate[1]==previous[1] && candidate!=previous
+        # Of entities that share the side, the lowest tag comes first, as in Gmsh.
+        candidate[2]<previous[2] && (owners[key]=candidate)
         push!(conflicts,key)
     end
     return nothing
@@ -2278,7 +2280,8 @@ function _api_projected_support_entities(mesh::MixedMesh)
     return edges,faces,quads
 end
 
-function _api_mesh_support_entities(mesh::Mesh,segs,tris,tets)
+# With `shared`, a side of cells on several entities belongs to the lowest tag.
+function _api_mesh_support_entities(mesh::Mesh,segs,tris,tets;shared::Bool=false)
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
@@ -2290,7 +2293,7 @@ function _api_mesh_support_entities(mesh::Mesh,segs,tris,tets)
     for (msh,cells,owners) in ((1,mesh.segs,segs),(2,mesh.tris,tris),(4,mesh.tets,tets))
         _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,msh,cells,owners)
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
+    shared || _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     return edges,faces,quads
 end
 
@@ -6063,7 +6066,8 @@ function _inherit_refined_classification(class::_MeshClassification,
     end
     midpoint_ids=Dict(edge=>Int32(compact_nodes+index) for (index,edge) in pairs(edges))
     parent_edges,parent_faces,parent_quads=isempty(class.edge_entities) ?
-        _api_mesh_support_entities(mesh,class.seg_entities,class.tri_entities,class.tet_entities) :
+        _api_mesh_support_entities(mesh,class.seg_entities,class.tri_entities,
+            class.tet_entities;shared=true) :
         (class.edge_entities,class.face_entities,class.quad_entities)
     edge_entities=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     face_entities=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
@@ -6101,7 +6105,6 @@ function _inherit_refined_classification(class::_MeshClassification,
             end
         end
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     all(owner->owner!=(0,Int32(0)),node_entities) || throw(ArgumentError(
         "API.mesh.refine: actual primary-edge carrier metadata is incomplete"))
     parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(refined)]
@@ -9293,15 +9296,7 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
             @warn "$caller: the mesh has no Curves, Surfaces or Volumes to partition"
             return nothing
         end
-        # Upstream assigns only the top-dimension dual; lower cells then
-        # inherit an adjacent higher-dimension carrier's partition.
-        assignment=if _mg_gmsh_default_options()
-            # Gmsh's own METIS run (APIMetisGmsh.jl): every element's
-            # partition, lower-dimension cells included.
-            _mg_gmsh_partition_assignment(cached,_cached_classification_locked(cached),Int(count))
-        else
-            _partition_lower_inherit(_partition_elements(cached,count),cached)
-        end
+        assignment=_mg_partition_assignment(cached,_cached_classification_locked(cached),Int(count))
     else
         assignment=zeros(Int32,total)
         supplied=Dict{Int,Int}()
@@ -9340,7 +9335,7 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
     actual,actual_class=_dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
     if topology || ghosts || actual_class!==nothing && actual_class.public_tags!==nothing
         plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
-            topology,ghosts)
+            topology,ghosts,split=!isempty(element_tags))
         _commit_tagged_plan_locked!(plan;preserve_visibility=true,
             element_tag_map=plan.visibility_tag_map,reconcile_records=!_dim01_plan_records_reconciled(plan))
         # The `.geo` plugin transport reads the split back from here.
@@ -12582,7 +12577,9 @@ entity gives the orientation of each bounding entity.
 `Mesh.MetisAlgorithm` selects recursive bisection (1, the default) or k-way
 partitioning (2). `Mesh.MetisMaxLoadImbalance` bounds the weight of a part in
 thousandths above the mean; a negative value means 1 for bisection and 30 for
-k-way partitioning.
+k-way partitioning. The parts have the least cut that METIS finds, as in Gmsh.
+`Mesh.MetisObjective` and `Mesh.MetisMinConn` do not change them: Tessella has no
+partitioner for the least volume of communication or the least number of neighbors.
 
 Use `strict_brep=true` to check declared boundary incidence against the
 surface or volume mesh before publishing a partition. A declared boundary

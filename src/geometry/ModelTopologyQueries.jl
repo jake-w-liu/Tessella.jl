@@ -23,10 +23,10 @@ function _model_points_of(m::GeoModel,entities,caller::AbstractString)
         return nothing
     end
     function add_curve!(curve::Int)
-        haskey(m.curves,curve) || throw(ArgumentError(
+        _curve_known(m,curve) || throw(ArgumentError(
             "$caller: unknown Curve[$curve]"))
-        for point in m.curves[curve]
-            add_point!(point,"Curve[$curve]")
+        for point in _model_curve_ends(m,curve)
+            point==0 || add_point!(point,"Curve[$curve]")
         end
         return nothing
     end
@@ -115,7 +115,7 @@ function _model_surface_boundary_curves(
         curves=m.loops[loop]
         for signed_curve in curves
             curve=abs(signed_curve)
-            haskey(m.curves,curve) || throw(ArgumentError(
+            _curve_known(m,curve) || throw(ArgumentError(
                 "$caller: Loop[$loop] references unknown Curve[$curve]"))
         end
         if orient_holes && loop_index>1 && !(loop in m.occ_kernel.face_loops)
@@ -182,7 +182,7 @@ function _model_direct_boundary(
     end
     surfaces=_model_volume_boundary_surfaces(
         m,tag,caller;orient_cavities=canonical_orientation && !occ,
-        certify_shells=false)
+        certify_shells=false,inner_walls=true)
     return Tuple{Int,Int}[(2,surface) for surface in surfaces]
 end
 
@@ -363,7 +363,7 @@ function _model_upward(m::GeoModel,dimension::Int,caller,wanted=nothing)
         for (volume,shells) in m.volumes
             isempty(shells) && continue
             foreach(surface->note(surface,volume),_model_volume_boundary_surfaces(
-                m,volume,caller;orient_cavities=false))
+                m,volume,caller;orient_cavities=false,inner_walls=true))
         end
     end
     # Discrete entities declare their boundary explicitly — any declared

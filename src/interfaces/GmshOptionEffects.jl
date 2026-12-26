@@ -26,7 +26,6 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Mesh.HighOrderMaxAngle"=>"there is no fast curving",
     "Mesh.HighOrderMaxInnerAngle"=>"there is no fast curving",
     "Mesh.HighOrderMaxRho"=>"there is no fast curving",
-    "Mesh.HighOrderNumLayers"=>"the optimizer has no such setting",
     "Mesh.HighOrderPrimSurfMesh"=>"the optimizer has no such setting",
     "Mesh.MedFileMinorVersion"=>"MED files have version 4.1",
     "Mesh.MedSingleModel"=>"MED files with several meshes are refused",

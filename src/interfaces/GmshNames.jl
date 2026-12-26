@@ -518,11 +518,12 @@ module gmsh
             const add_ellipse_arc = addEllipseArc
             addEllipse(args...; kwargs...) = _forward(API.model.occ.add_ellipse, 5, (:tag,:angle1,:angle2,:zAxis,:xAxis,), args, kwargs)
             const add_ellipse = addEllipse
-            """Interpolate a spline with automatically computed tangents."""
-            function addSpline(points,id=-1,values=Float64[];tag=id,tangents=values)
-                isempty(tangents) || throw(ArgumentError("addSpline: prescribed tangents are unsupported"))
-                API.model.occ.add_spline(points;tag)
-            end
+            """
+            Interpolate a spline through points. `tangents` gives the directions at the two
+            ends, or one for each point, where a zero vector leaves the point free.
+            """
+            addSpline(points,id=-1,values=Float64[];tag=id,tangents=values)=
+                API.model.occ.add_spline(points;tag,tangents)
             const add_spline = addSpline
             addBSpline(args...; kwargs...) = _forward(API.model.occ.add_bspline, 1, (:tag,:degree,:weights,:knots,:multiplicities,), args, kwargs)
             const add_bspline = addBSpline

@@ -132,10 +132,7 @@ function _api_p2_cell_certify(v::NTuple{N,NTuple{3,Float64}},kind::Val{MSH},call
     orientation=_api_p2_primary_orientation(v,kind)
     orientation!=0 || throw(ArgumentError(
         "$caller: newly constructed MSH $MSH has degenerate primary reference orientation"))
-    if MSH==14
-        HighOrder._p2_pyramid_jacobian_certify(v,orientation,caller)
-        return true
-    end
+    MSH==14 && return HighOrder._p2_pyramid_jacobian_certified(v,orientation)
     _api_p2_interval_positive(v,kind,orientation) && return true
     if coords===nothing
         coords=Matrix{Float64}(undef,3,N)
@@ -152,9 +149,13 @@ function _api_p2_cell_certify(v::NTuple{N,NTuple{3,Float64}},kind::Val{MSH},call
     return orientation==1 ? all(>(0),coefficients) : all(<(0),coefficients)
 end
 
-_api_p2_warn_folded(caller,msh,folded)=iszero(folded) || _native_diagnostic_emit_locked(
-    :warning,"$caller: $folded second-order $(msh_family(msh)) cells are folded by their " *
-    "curved nodes: use smaller cells there, or set Mesh.HighOrderOptimize")
+function _api_p2_warn_folded(caller,msh,folded)
+    iszero(folded) && return nothing
+    order=msh_spec(msh).order
+    return _native_diagnostic_emit_locked(:warning,
+        "$caller: $folded $(order==2 ? "second-order" : "order $order") $(msh_family(msh)) cells are folded " *
+        "by their curved nodes: use smaller cells there, or set Mesh.HighOrderOptimize")
+end
 
 function _api_p2_block_certify(coords,cells,kind::Val{MSH},caller) where MSH
     folded=0

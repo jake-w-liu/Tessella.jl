@@ -102,8 +102,8 @@ function _model_mesh_projection_closure(m::GeoModel,dimension::Int,tag::Int,call
         curves=vcat(_model_projection_surface_curves(m,tag),embedded)
         for curve in curves
             push!(closure,(1,Int32(curve)))
-            for point in m.curves[curve]
-                push!(closure,(0,Int32(point)))
+            for point in _model_curve_ends(m,curve)
+                point==0 || push!(closure,(0,Int32(point)))
             end
         end
         union!(closure,((0,Int32(point)) for point in points))

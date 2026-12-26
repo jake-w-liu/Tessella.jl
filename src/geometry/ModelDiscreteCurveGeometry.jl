@@ -247,6 +247,46 @@ function _model_discrete_curve_chain(edges,caller,tag)
     return only(chains)
 end
 
+# The places along the Lines of a discrete Curve from its begin Point to its end Point.
+# A closed Curve ends where it begins.
+function _model_discrete_curve_places(m::GeoModel,curve::Int,caller)
+    record=m.discrete[(1,curve)]
+    edges=NTuple{2,UInt64}[(record.element_nodes[index][1],record.element_nodes[index][2])
+        for (index,msh) in enumerate(record.element_types) if msh_family(msh)===:lin]
+    isempty(edges) && return NTuple{3,Float64}[]
+    chain=_model_discrete_curve_chain(edges,caller,curve)
+    places=_model_discrete_curve_nodes(m,curve,record,chain)
+    a,b=_model_curve_ends(m,curve)
+    vertex=a==b ? nothing : get(m.discrete,(0,a),nothing)
+    vertex!==nothing && last(chain) in vertex.node_tags && !(first(chain) in vertex.node_tags) &&
+        reverse!(chain)
+    return NTuple{3,Float64}[places[node] for node in chain]
+end
+
+# The table that evaluates a discrete Curve: its geometry or, without one, its places at
+# the parameters 0, 1, 2 and so on, which createGeometry gives them.
+function _model_discrete_curve_table(m::GeoModel,curve::Int,caller)
+    geometry=_model_discrete_curve_geometry(m,curve)
+    geometry===nothing || return geometry
+    places=_model_discrete_curve_places(m,curve,caller)
+    length(places)>1 || throw(ArgumentError("$caller: discrete Curve[$curve] has no Lines"))
+    return _model_discrete_curve_snapshot(places,Float64.(0:length(places)-1))
+end
+
+# Where the nodes `wanted` of a discrete Curve are. They are its own or those of its end
+# Points, unless a mesh was given without classifying its nodes.
+function _model_discrete_curve_nodes(m::GeoModel,curve::Int,record::DiscreteEntity,wanted)
+    places=Dict{UInt64,NTuple{3,Float64}}()
+    for owner in (record,(get(m.discrete,(0,point),nothing) for point in _model_curve_ends(m,curve))...)
+        owner===nothing && continue
+        for (column,tag) in enumerate(owner.node_tags)
+            places[tag]=(owner.node_coords[1,column],owner.node_coords[2,column],
+                owner.node_coords[3,column])
+        end
+    end
+    return all(tag->haskey(places,tag),wanted) ? places : _model_record_node_coords(m)
+end
+
 function _model_discrete_curve_geometry_plan(m,tag,record,coordinates,owners,caller)
     existing=_model_discrete_curve_geometry(m,tag)
     existing!==nothing && return existing,copy(record.boundary)

@@ -171,7 +171,9 @@ function _model_merge_prepare(path,extension=IO._import_kind(path);abort_on_erro
     index!=0 || throw(ArgumentError("$caller: current model has no session slot"))
     source=MODEL_SLOTS[index]
     model=Model._model_mesh_transaction_copy(current)
-    model.name=MODEL_NAME[]
+    # As in Gmsh, a model without a name takes the name of the file.
+    unnamed=isempty(MODEL_NAME[])
+    model.name=unnamed ? _model_import_name(path) : MODEL_NAME[]
     complete=_model_merge_complete(current,LAST_MESH[],LAST_MESH_CLASS[],caller)
     model.meshing.mesh_authority=_model_merge_authority(model,complete,caller)
     seed=_model_merge_seed(model,source,caller)
@@ -193,7 +195,8 @@ function _model_merge_prepare(path,extension=IO._import_kind(path);abort_on_erro
     incoming=_model_merge_incoming_sections(complete,final_mesh,caller)
     plan=_model_import_prepare_result(result,path,options,diagnostics;
         caller,detached_result=true,view_sections=incoming,geo_views=view_receipt[])
-    slot=plan.slot;slot.name=result.model.name;slot.file_name=MODEL_FILE_NAME[]
+    slot=plan.slot;slot.name=result.model.name
+    slot.file_name=unnamed ? path : MODEL_FILE_NAME[]
     if result.params===nothing
         slot.fields=deepcopy(FIELD_SPECS[]);slot.background_field=BACKGROUND_FIELD[]
         slot.boundary_layer_fields=copy(BOUNDARY_LAYER_FIELDS[])
@@ -215,7 +218,8 @@ end
     merge(filename::AbstractString) -> nothing
 
 Read a file into the current model using the input formats of `API.open`.
-The model keeps its associated filename and existing view bindings.
+The model keeps its name, its associated filename and existing view bindings. A model
+without a name takes both names from the file.
 
 - GEO runs with the current geometry, mesh, fields, options and parser
   variables. `SetName` can change the model name.
@@ -246,7 +250,13 @@ function _merge_with_exit(filename::AbstractString;abort_on_error::Bool=false)
         extension=IO._import_kind(path)
         if extension==".pos"
             _model_locked()
-            return _list_model_merge!(path,"API.merge")
+            _list_model_merge!(path,"API.merge")
+            if isempty(MODEL_NAME[])
+                slot=MODEL_SLOTS[_current_slot_index_locked()]
+                MODEL_NAME[]=slot.name=_model_import_name(path)
+                MODEL_FILE_NAME[]=slot.file_name=path
+            end
+            return nothing
         end
         plan=_model_import_with_partitions() do
             _model_merge_prepare(path,extension;abort_on_error)

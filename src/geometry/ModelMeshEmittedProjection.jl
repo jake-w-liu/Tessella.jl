@@ -185,13 +185,40 @@ _emitted_projection_blocks(mesh::Mesh)=((1,mesh.segs,mesh.seg_tag),
 _emitted_projection_blocks(mesh::MixedMesh)=
     ((Int(block.msh),block.nodes,block.tags) for block in mesh.blocks)
 
+# The owner of each carrier cell, block by block, when the carrier holds the cells of one
+# part after the other, as the merge of a generation leaves them; `nothing` for another
+# order. The parts have checked rows.
+function _emitted_aligned_owners(carrier,parts,part_rows)
+    blocks=[(Int(msh),cells) for (msh,cells,_) in _emitted_projection_blocks(carrier)]
+    owners=Vector{_EmittedOwner}[Vector{_EmittedOwner}(undef,size(cells,2)) for (_,cells) in blocks]
+    used=zeros(Int,length(blocks))
+    for ((dimension,tag,part),rows) in zip(parts,part_rows),(msh,cells,_) in _emitted_projection_blocks(part)
+        count=size(cells,2)
+        count==0 && continue
+        block=findfirst(k->blocks[k][1]==msh && used[k]+count<=length(owners[k]),eachindex(blocks))
+        block===nothing && return nothing
+        first=used[block]
+        _emitted_same_cells(blocks[block][2],first,cells,rows) || return nothing
+        fill!(view(owners[block],first+1:first+count),(dimension,Int32(tag)))
+        used[block]=first+count
+    end
+    return all(k->used[k]==length(owners[k]),eachindex(blocks)) ? owners : nothing
+end
+
+function _emitted_same_cells(stored,first::Int,cells,rows)
+    size(stored,1)==size(cells,1) || return false
+    for column in axes(cells,2),slot in axes(cells,1)
+        stored[slot,first+column]==rows[cells[slot,column]] || return false
+    end
+    return true
+end
+
 function _model_mesh_emitted_receipt(authority,parts,part_rows,caller)
     authority.mesh!==nothing && authority.carrier!==nothing || throw(ArgumentError(
         "$caller: emitted receipt requires an actual authority and its carrier"))
     length(parts)==length(part_rows) || throw(ArgumentError(
         "$caller: emitted constructor parts do not align with their row bindings"))
     bound=Dict{Tuple{Int,Int32},Tuple{Union{Mesh,MixedMesh},Vector{Int32}}}()
-    owners=_EmittedCellOwners()
     for ((dimension,tag,part),rows) in zip(parts,part_rows)
         owner=(dimension,Int32(tag))
         haskey(authority.products,owner) && !haskey(bound,owner) || throw(ArgumentError(
@@ -207,21 +234,31 @@ function _model_mesh_emitted_receipt(authority,parts,part_rows,caller)
             _emitted_projection_blocks(part)) || throw(ArgumentError(
             "$caller: emitted constructor part contains a foreign cell dimension"))
         bound_rows=length(rows)
-        for (msh,cells,tags) in _emitted_projection_blocks(part),column in axes(cells,2)
-            for slot in axes(cells,1)
-                0<cells[slot,column]<=bound_rows || throw(ArgumentError(
-                    "$caller: emitted constructor cell references an absent bound vertex"))
-            end
-            _emitted_owner_insert!(owners,msh,cells,column,rows,owner) || throw(ArgumentError(
-                "$caller: emitted constructors repeat a typed carrier cell"))
-        end
+        all(entry->all(row->0<row<=bound_rows,entry[2]),_emitted_projection_blocks(part)) ||
+            throw(ArgumentError(
+                "$caller: emitted constructor cell references an absent bound vertex"))
         bound[owner]=(deepcopy(part),Int32.(rows))
+    end
+    carrier_owners=_emitted_aligned_owners(authority.carrier,parts,part_rows)
+    carrier_owners===nothing &&
+        (carrier_owners=_emitted_matched_owners(authority.carrier,parts,part_rows,caller))
+    return _ModelMeshEmittedReceipt(authority.mesh,authority.carrier,bound,carrier_owners,
+        copy(authority.carrier_rows),_model_mesh_emitted_state(authority.mesh))
+end
+
+# The owners of the cells of a carrier in any order, found by the rows of the cells.
+function _emitted_matched_owners(carrier,parts,part_rows,caller)
+    owners=_EmittedCellOwners()
+    for ((dimension,tag,part),rows) in zip(parts,part_rows),
+            (msh,cells,tags) in _emitted_projection_blocks(part),column in axes(cells,2)
+        _emitted_owner_insert!(owners,msh,cells,column,rows,(dimension,Int32(tag))) ||
+            throw(ArgumentError("$caller: emitted constructors repeat a typed carrier cell"))
     end
     # The emitted cells are distinct, so they partition the carrier when it
     # has as many cells and each of them is an emitted one. A carrier that
     # repeats a cell fails the count and takes the set comparison.
     carrier_count=0;covered=true
-    for (msh,cells,tags) in _emitted_projection_blocks(authority.carrier)
+    for (msh,cells,tags) in _emitted_projection_blocks(carrier)
         carrier_count+=size(cells,2)
         covered || continue
         for column in axes(cells,2)
@@ -233,12 +270,12 @@ function _model_mesh_emitted_receipt(authority,parts,part_rows,caller)
     end
     if !(covered && carrier_count==length(owners))
         carrier_keys=Set{Tuple{Int,Tuple}}((msh,Tuple(Int32.(cells[:,column]))) for (msh,cells,tags) in
-            _emitted_projection_blocks(authority.carrier) for column in axes(cells,2))
+            _emitted_projection_blocks(carrier) for column in axes(cells,2))
         _emitted_owner_keys(owners)==carrier_keys || throw(ArgumentError(
             "$caller: emitted constructors do not partition the current carrier"))
     end
     carrier_owners=Vector{_EmittedOwner}[]
-    for (msh,cells,tags) in _emitted_projection_blocks(authority.carrier)
+    for (msh,cells,tags) in _emitted_projection_blocks(carrier)
         aligned=Vector{_EmittedOwner}(undef,size(cells,2))
         for column in axes(cells,2)
             found=_emitted_owner(owners,msh,cells,column)
@@ -246,8 +283,7 @@ function _model_mesh_emitted_receipt(authority,parts,part_rows,caller)
         end
         push!(carrier_owners,aligned)
     end
-    return _ModelMeshEmittedReceipt(authority.mesh,authority.carrier,bound,carrier_owners,
-        copy(authority.carrier_rows),_model_mesh_emitted_state(authority.mesh))
+    return carrier_owners
 end
 
 # Fingerprint only native state that authenticates row/cell identity. Coordinate
