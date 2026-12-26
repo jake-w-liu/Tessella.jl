@@ -1128,13 +1128,12 @@ function _dist_encoded_contains(m::GeoModel,tag::Int,q::NTuple{3,Float64},
             "model"))
     tol=1e-9*lc
     if encodings[1]
-        ext=m.box_extents[tag]
+        ext=materialized ? _current_box_extents(m,tag,m.box_extents[tag]) : m.box_extents[tag]
+        ext===nothing && return nothing  # test the explicit shell
+        x,y,z,dx,dy,dz=ext
         if materialized
-            ext=_current_box_extents(m,tag,ext)
-            ext===nothing && return nothing  # test the explicit shell
-            x0,y0,z0,dx,dy,dz=ext
             corners=NTuple{3,Float64}[
-                (x0+ix*dx,y0+iy*dy,z0+iz*dz)
+                (x+ix*dx,y+iy*dy,z+iz*dz)
                 for ix in (0,1),iy in (0,1),iz in (0,1)]
             owned=[m.points[point]
                    for point in _model_volume_owned_points(m,tag)]
@@ -1145,7 +1144,6 @@ function _dist_encoded_contains(m::GeoModel,tag::Int,q::NTuple{3,Float64},
                     "$caller: $entity has inconsistent box encoding and " *
                     "shell topology; rebuild the model"))
         end
-        x,y,z,dx,dy,dz=ext
         return x-tol<=q[1]<=x+dx+tol && y-tol<=q[2]<=y+dy+tol &&
                z-tol<=q[3]<=z+dz+tol
     elseif any(encodings[2:4])
@@ -1355,8 +1353,8 @@ end
 # x - J⁻¹F(x), for a fixed J, contracts the whole piece, and that iteration finds it.
 # Other pieces are halved. `nothing`: a root that is too degenerate, as of a tangent.
 function _dist_ray_patch(pieces,P::NTuple{3,Float64},D::NTuple{3,Float64},tol::Float64)
-    axis=argmin(abs.(D));e1=_model_cross3(D,ntuple(k->Float64(k==axis),3))
-    e1=e1./sqrt(_sqlen(e1));e2=_model_cross3(D,e1)
+    axis=argmin(abs.(D));across=_model_cross3(D,ntuple(k->Float64(k==axis),3))
+    e1=across./sqrt(_sqlen(across));e2=_model_cross3(D,e1)
     roots=NTuple{3,Float64}[];work=Vector{NTuple{4,Float64}}(undef,64);visited=0
     for (poles,box) in pieces
         start=map(poles) do q
@@ -1528,6 +1526,28 @@ function _dist_ray_triangle(P::NTuple{3,Float64},D::NTuple{3,Float64},
     return (t,u,v,edge)
 end
 
+# Newton's method for S(u,v) = P + t·D on a ruled patch: (u,v,t) and whether it converged.
+function _dist_ray_ruled_root(m::GeoModel,stag::Int,P,D,u::Float64,v::Float64,t::Float64,
+                              reach::Float64,caller::AbstractString)
+    for _ in 1:15
+        point=_ruled_surface_point(m,stag,u,v,caller)
+        du=_ruled_surface_d1(m,stag,u,v,1,caller)
+        dv=_ruled_surface_d1(m,stag,u,v,2,caller)
+        residual=_arc_sub(point,_add3(P,_occ_mul(D,t)))
+        jac=_invert_singular3x3(
+            [du[1] dv[1] -D[1];du[2] dv[2] -D[2];du[3] dv[3] -D[3]])
+        step=(jac[1,1]*residual[1]+jac[1,2]*residual[2]+
+              jac[1,3]*residual[3],
+              jac[2,1]*residual[1]+jac[2,2]*residual[2]+
+              jac[2,3]*residual[3],
+              jac[3,1]*residual[1]+jac[3,2]*residual[2]+
+              jac[3,3]*residual[3])
+        u-=step[1];v-=step[2];t-=step[3]
+        max(abs(step[1]),abs(step[2]),abs(step[3])/reach)<=1e-12 && return u,v,t,true
+    end
+    return u,v,t,false
+end
+
 # (u,v,t) Newton solve S(u,v) = P + t·D for a ruled patch; converged roots are
 # classified by their param-box position.
 function _dist_ray_ruled(m::GeoModel,stag::Int,P::NTuple{3,Float64},
@@ -1540,27 +1560,8 @@ function _dist_ray_ruled(m::GeoModel,stag::Int,P::NTuple{3,Float64},
     roots=Tuple{Float64,Float64,Float64}[]
     ambiguous=false
     for init_u in 1:7, init_v in 1:7, init_t in 1:3
-        u=lower[1]+(init_u-0.5)/7.0*size[1];v=lower[2]+(init_v-0.5)/7.0*size[2]
-        t=fma(t_hi-t_lo,init_t/4.0,t_lo)
-        converged=false
-        for _ in 1:15
-            point=_ruled_surface_point(m,stag,u,v,caller)
-            du=_ruled_surface_d1(m,stag,u,v,1,caller)
-            dv=_ruled_surface_d1(m,stag,u,v,2,caller)
-            residual=_arc_sub(point,_add3(P,_occ_mul(D,t)))
-            jac=_invert_singular3x3(
-                [du[1] dv[1] -D[1];du[2] dv[2] -D[2];du[3] dv[3] -D[3]])
-            step=(jac[1,1]*residual[1]+jac[1,2]*residual[2]+
-                  jac[1,3]*residual[3],
-                  jac[2,1]*residual[1]+jac[2,2]*residual[2]+
-                  jac[2,3]*residual[3],
-                  jac[3,1]*residual[1]+jac[3,2]*residual[2]+
-                  jac[3,3]*residual[3])
-            u-=step[1];v-=step[2];t-=step[3]
-            if max(abs(step[1]),abs(step[2]),abs(step[3])/max(abs(t_lo),abs(t_hi)))<=1e-12
-                converged=true;break
-            end
-        end
+        u,v,t,converged=_dist_ray_ruled_root(m,stag,P,D,lower[1]+(init_u-0.5)/7.0*size[1],
+            lower[2]+(init_v-0.5)/7.0*size[2],fma(t_hi-t_lo,init_t/4.0,t_lo),max(abs(t_lo),abs(t_hi)),caller)
         converged || continue
         point=_ruled_surface_point(m,stag,u,v,caller)
         resid=_occ_modulus(_arc_sub(point,_add3(P,_occ_mul(D,t))))
@@ -1569,9 +1570,7 @@ function _dist_ray_ruled(m::GeoModel,stag::Int,P::NTuple{3,Float64},
         (t>tol && all(((du,dv),)->!within(u+du*near[1],v+dv*near[2]),
             ((0,0),(1,0),(-1,0),(0,1),(0,-1)))) && continue
         t>tol || continue
-        t_end=t
-        duplicate=any(root->abs(root[3]-t_end)<=tol,roots)
-        duplicate || push!(roots,(u,v,t_end))
+        any(root->abs(root[3]-t)<=tol,roots) || push!(roots,(u,v,t))
     end
     count=0
     for (u,v,t) in roots

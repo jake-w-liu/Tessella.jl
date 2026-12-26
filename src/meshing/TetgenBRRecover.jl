@@ -77,8 +77,6 @@ end
 # caller's array had them), and the z1 == 2, s3 < 0, s2 > 0 branches
 # overwrite types[0]/pos[0..1] as TetGen does.
 function tri_edge_2d(m,A,B,C,P,Q,R,level)
-    xyz(p)=p isa NTuple{3,Float64} ? p : m.xyz[p]
-    o3(a,b,c,d)=Float64(orient3(xyz(a),xyz(b),xyz(c),xyz(d)))
     if R==0
         a=m.xyz[A];b=m.xyz[B];c=m.xyz[C]
         n=facenormal(a,b,c)
@@ -90,10 +88,14 @@ function tri_edge_2d(m,A,B,C,P,Q,R,level)
         len+=distance(b,c)
         len+=distance(c,a)
         len*=1.0/3.0
-        R=(a[1]+len*n[1],a[2]+len*n[2],a[3]+len*n[3])
-    elseif R==DUMMY
-        throw(Unsupported("tri_edge_2d: the lift point is the dummy point"))
+        return _tri_edge_2d(m,A,B,C,P,Q,(a[1]+len*n[1],a[2]+len*n[2],a[3]+len*n[3]),level)
     end
+    R==DUMMY && throw(Unsupported("tri_edge_2d: the lift point is the dummy point"))
+    return _tri_edge_2d(m,A,B,C,P,Q,R,level)
+end
+function _tri_edge_2d(m,A,B,C,P,Q,R,level)
+    xyz(p)=p isa NTuple{3,Float64} ? p : m.xyz[p]
+    o3(a,b,c,d)=Float64(orient3(xyz(a),xyz(b),xyz(c),xyz(d)))
     sA=o3(P,Q,R,A);sB=o3(P,Q,R,B);sC=o3(P,Q,R,C)
     I3=(0,1,2);ST=(2,0,1);STST=(1,2,0);I2=(0,1,2);SL=(1,0,2)
     sel(p)=p==(0,1,2) ? (A,B,C) : p==(2,0,1) ? (C,A,B) : (B,C,A)

@@ -124,10 +124,10 @@ function _adapt_collapse_pass(m::Mesh,field,entities,vertices,ratio,qmin)
     end
     sort!(candidates)
     collapsed=0
-    for (_,a,b) in candidates
+    for (_,left,right) in candidates
         # `b` folds into `a`. Survivor choice is deterministic (smaller index
         # absorbs) so repeated runs reproduce.
-        a<b || ((a,b)=(b,a))
+        a,b=minmax(left,right)
         haskey(incidence,a) || continue            # `a` was itself collapsed away
         ts=[t for t in get(incidence,b,Int32[]) if !dead[t] && b in tets[t]]
         isempty(ts) && continue

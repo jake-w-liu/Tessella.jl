@@ -173,6 +173,7 @@ function _quadrangle_angle_shape_from(tangents::F) where F
     end
     return quality
 end
+_triangle_next_corner(a,b)=(ntuple(i->-a[i]+b[i],3),ntuple(i->-a[i],3))
 # `qmTriangle::angles` on a triangle of order two or more: the corner angles
 # of its own Jacobian rows `tangents(u, v)`, each corner brought to the origin
 # of the map by the upstream rotation, and the flipped-element test against
@@ -184,11 +185,11 @@ function _triangle_angle_shape_from(tangents::F,primary) where F
         _quadrangle_native_unit(primary[2])))
     quality=floatmax(Float64)
     for corner in 0:2
-        first,second=tangents(corner==1 ? 1.0 : 0.0,corner==2 ? 1.0 : 0.0)
+        sides=tangents(corner==1 ? 1.0 : 0.0,corner==2 ? 1.0 : 0.0)
         for _ in 1:corner
-            first,second=ntuple(i->-first[i]+second[i],3),ntuple(i->-first[i],3)
+            sides=_triangle_next_corner(sides...)
         end
-        first=_quadrangle_native_unit(first);second=_quadrangle_native_unit(second)
+        first=_quadrangle_native_unit(sides[1]);second=_quadrangle_native_unit(sides[2])
         normal=_quadrangle_native_unit(_cross3(first,second))
         _quadrangle_native_dot(normal,third)<0 && return -floatmax(Float64)
         angle=_gm_acos(_quadrangle_native_dot(first,second))-pi/3.0

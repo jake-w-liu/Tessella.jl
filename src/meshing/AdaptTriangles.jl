@@ -431,6 +431,41 @@ end
 const _ADAPT_TRI_MAX_PASSES=200
 const _ADAPT_TRI_MAX_COARSEN=32
 
+# Bisect every edge above the target, then flip. Each pass at least
+# halves the marked edges; a bounded number of passes keeps a target
+# below Float64 resolution from growing the mesh without end. Returns the
+# mesh, its scores and the numbers of passes and flips.
+function _adapt_tri_refine(mesh,scores,field,entities,vertices,
+                           max_nodes,max_triangles,strict,caller)
+    splits=0;flips=0
+    for _ in 1:_ADAPT_TRI_MAX_PASSES
+        marks=Dict{_AdaptEdge,Int32}()
+        nv=size(mesh.coords,2)
+        for e in sort!([edge for (edge,score) in scores if score>1+1e-9])
+            p=_adapt_point(mesh,e[1]);q=_adapt_point(mesh,e[2])
+            mid=p.*0.5.+q.*0.5
+            if mid==p || mid==q
+                strict && throw(ArgumentError("$caller: no representable midpoint for edge $e"))
+                continue
+            end
+            nv+length(marks)<max_nodes || throw(ArgumentError(
+                "$caller: refinement would exceed max_nodes=$max_nodes"))
+            marks[e]=Int32(nv+length(marks)+1)
+        end
+        isempty(marks) && break
+        mesh=_adapt_split_tris(mesh,marks,max_nodes,max_triangles,caller,strict)
+        isempty(marks) && break
+        if vertices!==nothing
+            append!(vertices,Iterators.repeated(nothing,length(marks)))
+        end
+        splits+=1
+        mesh,swapped=_adapt_tri_flip(mesh,field,entities)
+        flips+=swapped
+        scores=_adapt_scores(mesh,field,entities,vertices)
+    end
+    return mesh,scores,splits,flips
+end
+
 function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
                           max_nodes,max_triangles,strict,caller)
     mesh=m;splits=0;collapses=0;iterations=0;flips=0
@@ -447,37 +482,11 @@ function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
         flips+=swapped
         scores=_adapt_scores(mesh,field,entities,vertices)
     end
-    # Bisect every edge above the target, then flip. Each pass at least
-    # halves the marked edges; a bounded number of passes keeps a target
-    # below Float64 resolution from growing the mesh without end.
-    function refine!()
-        for _ in 1:_ADAPT_TRI_MAX_PASSES
-            marks=Dict{_AdaptEdge,Int32}()
-            nv=size(mesh.coords,2)
-            for e in sort!([edge for (edge,score) in scores if score>1+1e-9])
-                p=_adapt_point(mesh,e[1]);q=_adapt_point(mesh,e[2])
-                mid=p.*0.5.+q.*0.5
-                if mid==p || mid==q
-                    strict && throw(ArgumentError("$caller: no representable midpoint for edge $e"))
-                    continue
-                end
-                nv+length(marks)<max_nodes || throw(ArgumentError(
-                    "$caller: refinement would exceed max_nodes=$max_nodes"))
-                marks[e]=Int32(nv+length(marks)+1)
-            end
-            isempty(marks) && return
-            mesh=_adapt_split_tris(mesh,marks,max_nodes,max_triangles,caller,strict)
-            isempty(marks) && return
-            if vertices!==nothing
-                append!(vertices,Iterators.repeated(nothing,length(marks)))
-            end
-            splits+=1
-            mesh,swapped=_adapt_tri_flip(mesh,field,entities)
-            flips+=swapped
-            scores=_adapt_scores(mesh,field,entities,vertices)
-        end
+    if niter>0
+        mesh,scores,added,swapped=_adapt_tri_refine(mesh,scores,field,entities,vertices,
+            max_nodes,max_triangles,strict,caller)
+        splits+=added;flips+=swapped
     end
-    niter>0 && refine!()
     # Bisection halves edges and overshoots: most refined edges end far below
     # unit metric length. Coarsen again where every new edge stays within the
     # target, then flip; refine whatever a flip left above it. Each round
@@ -490,7 +499,10 @@ function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
         mesh,swapped=_adapt_tri_flip(mesh,field,entities)
         flips+=swapped
         scores=_adapt_scores(mesh,field,entities,vertices)
-        any(>(1+1e-9),values(scores)) && refine!()
+        any(>(1+1e-9),values(scores)) || continue
+        mesh,scores,added,swapped=_adapt_tri_refine(mesh,scores,field,entities,vertices,
+            max_nodes,max_triangles,strict,caller)
+        splits+=added;flips+=swapped
     end
     diag=validate(mesh)
     diag.ok || throw(ArgumentError(

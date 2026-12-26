@@ -3894,8 +3894,8 @@ function _rb_gate(surface::Mesh, m, regions::Vector{RBRegion}, S, Px,Py,Pz, face
     end
     nrec=sum(ri->isempty(reasons[ri]) ? length(regions[ri].facets) : 0,eachindex(regions);init=0)
     if nrec < length(facets)
-        ri=findfirst(!isempty,reasons)
-        return (false, nrec, "facet $(facets[first(regions[ri].facets)]) (region $(ri)) not conforming: $(reasons[ri])")
+        bad=findfirst(!isempty,reasons)
+        return (false, nrec, "facet $(facets[first(regions[bad].facets)]) (region $(bad)) not conforming: $(reasons[bad])")
     end
     binok, badface = _rb_boundary_in_surface(mid, m, regions, triangles, Px2,Py2,Pz2)
     binok || return (false, nrec, "tet-mesh boundary face $(badface) lies outside the input surface")

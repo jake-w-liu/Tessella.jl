@@ -163,16 +163,16 @@ end
 # normal). An element without a straight Jacobian is unboundedly bad.
 function _p2_scaled_range(fam,coords,conn,t)
     primary=_p2_straight_columns(fam,coords,conn,t)
-    normal=_p2_cross(primary[1],primary[2])
+    area=_p2_cross(primary[1],primary[2])
     if !fam.volume
-        scale=hypot(normal...)
+        scale=hypot(area...)
         (isfinite(scale) && scale>0) || return (-Inf,Inf)
-        normal=normal./scale
+        normal=area./scale
         low,high,_=_p2_bezier_coefficients((r,s,_)->_p2_dot(normal,_p2_cross(r,s)),
             _p2_range_table(fam.kind),coords,conn,t)
         return (low/scale,high/scale)
     end
-    scale=abs(_p2_dot(normal,primary[3]))
+    scale=abs(_p2_dot(area,primary[3]))
     (isfinite(scale) && scale>0) || return (-Inf,Inf)
     if fam.kind isa Val{14}
         # The pyramid's Jacobian is no polynomial: its values at the

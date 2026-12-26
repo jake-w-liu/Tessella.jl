@@ -820,9 +820,9 @@ function _ruled_principal_curvatures(surface::F,u::Float64,v::Float64,
     e1=ntuple(i->du[i]/a,3)
     e2=ntuple(i->(dv[i]-b*e1[i])/c,3)
     # The better conditioned row of S - first I gives the direction.
-    x,y=abs(first-s22)>=abs(first-s11) ? (first-s22,s12) : (s12,first-s11)
-    length2=hypot(x,y)
-    x,y=length2>0.0 ? (x/length2,y/length2) : (1.0,0.0)
+    row=abs(first-s22)>=abs(first-s11) ? (first-s22,s12) : (s12,first-s11)
+    length2=hypot(row...)
+    x,y=length2>0.0 ? row./length2 : (1.0,0.0)
     return isfinite(first) && isfinite(second),abs(first),abs(second),
         ntuple(i->x*e1[i]+y*e2[i],3),ntuple(i->-y*e1[i]+x*e2[i],3)
 end
@@ -1366,7 +1366,7 @@ function _model_curve_point(
     if occ!==nothing && occ.occ===:surface_iso
         return _model_surface_iso_point(occ,parameter)
     elseif occ!==nothing && occ.occ===:copied_curve
-        return first(_model_occ_curve_d2(occ.curve,parameter))
+        return _model_occ_curve_point(occ.curve,parameter)
     elseif occ!==nothing && occ.occ===:circle
         return _occ_circle_point(occ,parameter)
     elseif occ!==nothing && occ.occ===:ellipse
