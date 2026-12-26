@@ -113,7 +113,7 @@ end
                 gmsh.option.setNumber("General.AbortOnError", 0)
                 gmsh.logger.start()
                 run(path)
-                log = gmsh.logger.get()
+                log = gmsh.logger.get(); gmsh.logger.stop()
                 @test log[[1,3,4,5]] == ["Direct: hello 3", "Warning: careful", "Error: own error", "Direct: bye"]
                 @test startswith(log[2], "Error: ") && endswith(log[2], "line 1: Unknown variable 'missing_name'")
                 @test gmsh.logger.getLastError() == "own error"
@@ -1428,6 +1428,65 @@ end
     finally
         gmsh.finalize()
     end
+end
+
+@testset "lists of entities and numbers of other types" begin
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0)
+    m = gmsh.model; m.occ.addBox(0, 0, 0, 1, 1, 1); m.occ.synchronize()
+    curves = m.getBoundary([(2, 1), (2, 2)])
+    for list in ([[2, 1], [2, 2]], [2, 1, 2, 2], [2 => 1, 2 => 2], [2.0, 1.0, 2.0, 2.0], ((2, 1), (2, 2)))
+        @test m.getBoundary(list) == curves
+    end
+    @test m.getBoundary((2, 1)) == m.getBoundary([(2, 1)])
+    @test_throws ArgumentError m.getBoundary([2, 1, 2])
+    m.mesh.setTransfiniteCurve(1, ceil(1 / 0.3)); m.mesh.setSize([[0, 1], [0, 2]], 0.5); m.mesh.generate(1)
+    @test length(m.mesh.getNodes(1, 1)[1]) == 2
+    @test_throws ArgumentError m.mesh.setTransfiniteCurve(1, 3.5)
+    gmsh.clear()
+    m.addDiscreteEntity(2, 1); m.mesh.addNodes(2, 1, 1:4, [0., 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0])
+    m.mesh.addElementsByType(1, 3, Int[], UInt64(1):UInt64(4))
+    m.mesh.addElementsByType(1, 2, UInt64(5):UInt64(6), [1, 2, 3, 1, 3, 4])
+    @test m.mesh.getElementQualities(UInt64(5):UInt64(6)) == m.mesh.getElementQualities([5, 6])
+    @test m.mesh.getElements(2, 1)[3] == [[1, 2, 3, 1, 3, 4], [1, 2, 3, 4]]
+    gmsh.finalize()
+end
+
+@testset "a Boolean with more Volumes than its tag can take" begin
+    for abort in (0, 2)
+        gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); occ = gmsh.model.occ
+        gmsh.option.setNumber("General.AbortOnError", abort); gmsh.logger.start()
+        occ.addBox(0, 0, 0, 1, 1, 1); occ.addBox(5, 0, 0, 1, 1, 1)
+        fuse() = occ.fuse([(3, 1)], [(3, 2)], 7)
+        abort == 2 ? @test_throws("Cannot bind multiple volumes to single tag 7", fuse()) : @test(fuse()[1] == [(3, 7)])
+        @test "Error: Cannot bind multiple volumes to single tag 7" in gmsh.logger.get()
+        occ.synchronize(); gmsh.logger.stop(); @test gmsh.model.getEntities(3) == [(3, 7)]
+        gmsh.finalize()
+    end
+end
+
+@testset "a script sees the views of a mesh file that it merges" begin
+    dir = mktempdir(); file(name) = replace(joinpath(dir, name), '\\' => '/')
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); gmsh.model.add("m")
+    gmsh.model.occ.addRectangle(0, 0, 0, 1, 1); gmsh.model.occ.synchronize(); gmsh.model.mesh.generate(2)
+    nodes, x, _ = gmsh.model.mesh.getNodes(); view = gmsh.view.add("temperature")
+    for step in 0:2
+        gmsh.view.addHomogeneousModelData(view, step, "m", "NodeData", nodes, x[1:3:end] .+ step)
+    end
+    gmsh.view.write(view, file("views.msh"))
+    write(file("script.geo"), """
+        Merge "views.msh"; Printf(View[0].Name);
+        Printf("steps %g min %g max %g", View[0].NbTimeStep, View[0].Min, View[0].Max);
+        Plugin(MathEval).Expression0 = "2*v0"; Plugin(MathEval).View = 0; Plugin(MathEval).Run;
+        View[0].Name = "renamed"; Printf("views %g max %g", PostProcessing.NbViews, View[1].Max);
+        """)
+    gmsh.clear(); gmsh.logger.start(); gmsh.open(file("script.geo"))
+    log = gmsh.logger.get(); gmsh.logger.stop()
+    @test all(line -> "Direct: " * line in log, ("temperature", "steps 3 min 0 max 3", "views 2 max 6"))
+    views = gmsh.view.getTags()
+    @test [gmsh.view.option.getString(v, "Name") for v in views] == ["renamed", "renamed_MathEval"] ||
+          gmsh.view.option.getString(first(views), "Name") == "renamed"
+    @test sort(gmsh.view.getModelData(first(views), 2)[2]) == sort(nodes)
+    gmsh.finalize()
 end
 
 end

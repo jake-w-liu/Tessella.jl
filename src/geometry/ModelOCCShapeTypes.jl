@@ -108,6 +108,15 @@ function _model_occ_users(table::_ModelOCCShapeTable,id::UInt64)
     return get(table.users,id,_MODEL_OCC_NO_USERS)
 end
 
+# A name or a color from a CAD file (ModelOCCLabels.jl).
+struct _ModelOCCLabel
+    dimension::Int
+    box::NTuple{6,Float64}
+    name::String
+    color::Union{Nothing,NTuple{4,Int}}
+    boundary::Int       # dimension of the parts of the boundary that take the color, or -1
+end
+
 mutable struct _ModelNativeOCCKernel
     bindings::Dict{Tuple{Int,Int},UInt64}
     shape_tags::Dict{UInt64,Tuple{Int,Int}}
@@ -153,6 +162,7 @@ mutable struct _ModelNativeOCCKernel
     fast_unbind::Int
     # Whether it has left such parts. They get new tags in `synchronize`.
     parts_left::Bool
+    labels::Vector{_ModelOCCLabel}
 end
 
 _ModelNativeOCCKernel()=_ModelNativeOCCKernel(
@@ -160,7 +170,7 @@ _ModelNativeOCCKernel()=_ModelNativeOCCKernel(
     _ModelOCCShapeTable(),ntuple(_->_ModelOCCEntityMap(),6),zeros(Int,6),UInt64(1),
     Set{Tuple{Int,Int}}(),false,Dict{UInt64,Int}(),
     Dict{Int,NTuple{3,Float64}}(),Set{Int}(),Dict{UInt64,Int}(),Dict{UInt64,Vector{UInt64}}(),
-    Set{Int}(),Set{Tuple{Int,Int}}(),_PointIndex{Tuple{UInt64,Float64}}(1e-6),1,false)
+    Set{Int}(),Set{Tuple{Int,Int}}(),_PointIndex{Tuple{UInt64,Float64}}(1e-6),1,false,_ModelOCCLabel[])
 
 Base.:(==)(a::_ModelNativeOCCKernel,b::_ModelNativeOCCKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeOCCKernel))

@@ -176,6 +176,14 @@ function _model_import_views(slot,caller;sections=nothing,options=SESSION_OPTION
     return views
 end
 
+# The views in the mesh that a script holds after `Merge` of a mesh file. The model of
+# the script gets its slot when the script ends (`_model_import_rebind_views!`).
+function _geo_mesh_file_views(model,mesh,context,file)
+    slot=_new_slot(model.name);slot.file_name=String(file);slot.model=model;slot.mesh=mesh
+    slot.class=_import_classification(mesh,Model._model_mesh_runtime_parameters(model,mesh),"Merge")
+    return _model_import_views(slot,"Merge";options=context.view_reference)
+end
+
 # The unit and the factor for the coordinates of CAD files.
 _import_scale(options)=(get(SESSION_OPTIONS[].strings,("Geometry",0,"OCCTargetUnit"),""),
     options["Geometry.OCCScaling"])

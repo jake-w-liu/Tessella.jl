@@ -13,7 +13,6 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Geometry.OCCFixDegenerated"=>"imported shapes are not repaired",
     "Geometry.OCCFixSmallEdges"=>"imported shapes are not repaired",
     "Geometry.OCCFixSmallFaces"=>"imported shapes are not repaired",
-    "Geometry.OCCImportLabels"=>"the names of solids are always imported, colors never",
     "Geometry.OCCMakeSolids"=>"imported shells are not made into solids",
     "Geometry.OCCSewFaces"=>"imported faces are not sewn",
     "Geometry.OCCUseGenericClosestPoint"=>"there is one projection algorithm",

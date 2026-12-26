@@ -25,7 +25,7 @@ include("fixtures.jl")
               [(block.msh, block.nodes) for block in mixed.blocks]
 
         write(path, "previous output")
-        @test_throws ArgumentError Tessella.IO.write_msh(path, source; version=3.0)
+        @test_throws ArgumentError Tessella.IO.write_msh(path, source; version=5.0)
         @test read(path, String) == "previous output"
         write(path, "\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n" *
                     "\$Nodes\n1\n1 0 0 0\n\$EndNodes\n" *

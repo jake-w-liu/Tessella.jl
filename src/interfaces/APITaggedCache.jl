@@ -172,6 +172,7 @@ _cache_node_tags(tags,indices)=UInt64[_cache_node_tag(tags,index) for index in i
 _cache_element_tags(tags,indices)=UInt64[_cache_element_tag(tags,index) for index in indices]
 
 function _cache_checked_public_tag(value,caller,kind)
+    value=_whole(value)
     value isa Integer && !(value isa Bool) && value>=0 || throw(ArgumentError(
         "$caller: $kind tag must be a non-negative integer"))
     return try

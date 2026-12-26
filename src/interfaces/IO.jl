@@ -896,7 +896,8 @@ end
     write_msh(path, mesh; version=2.2, physical_names=Dict(),
               gmsh_compatible=true)
 
-Write `mesh` to a gmsh ASCII `.msh` file. `version` is `2.2` or `4.1`.
+Write `mesh` to a gmsh ASCII `.msh` file. `version` is `2.2`, `4.1`, or `1`, `3` or `4.0` for older
+programs.
 `physical_names` maps `(dim, tag) => name`. Per-cell physical tags come from the
 mesh's `*_tag` vectors; cells are grouped into entity blocks by `(dim, tag)`.
 Gmsh 4.15.2 treats backslashes and tabs literally but cannot preserve quoted or
@@ -924,8 +925,10 @@ function write_msh(path, mesh; version=2.2,
         err isa InterruptException && rethrow()
         throw(ArgumentError("write_msh: version must be representable as Float64"))
     end
-    ver in (2.2,4.1) ||
-        throw(ArgumentError("write_msh: version must be 2.2 or 4.1 (got $version)"))
+    ver=Elements._msh_format(ver,false)
+    ver in (2.2,4.1) || return Elements._through_newer_msh(path,ver,false) do base,file
+        write_msh(file,mesh;version=base,physical_names,point_elements,gmsh_compatible)
+    end
     gmsh_compatible isa Bool || throw(ArgumentError(
         "write_msh: gmsh_compatible must be Bool"))
     points=_checked_point_elements(point_elements,mesh)
@@ -1237,8 +1240,6 @@ function write_msh(path, m::MixedMesh; version=4.1, binary=false,
         err isa InterruptException && rethrow()
         throw(ArgumentError("write_msh: version must be representable as Float64"))
     end
-    ver in (2.2,4.1) ||
-        throw(ArgumentError("write_msh: version must be 2.2 or 4.1 (got $version)"))
     binary isa Bool || throw(ArgumentError("write_msh: binary must be Bool"))
     gmsh_compatible isa Bool || throw(ArgumentError(
         "write_msh: gmsh_compatible must be Bool"))
@@ -2001,11 +2002,12 @@ Base.@kwdef mutable struct ModelRules
     exact_extrusion::Bool=true          # Geometry.ExactExtrusion
     control_point_sizes::Bool=false     # Mesh.MeshSizeFromParametricPoints
     quasi_transfinite::Bool=false       # Mesh.QuasiTransfinite
+    import_labels::Bool=true            # Geometry.OCCImportLabels
 end
 Base.:(==)(a::ModelRules,b::ModelRules)=all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelRules))
 const _MODEL_RULES=Dict("General.ExpertMode"=>:long_arcs,"Geometry.OldCircle"=>:old_circle,
     "Geometry.ExactExtrusion"=>:exact_extrusion,"Mesh.MeshSizeFromParametricPoints"=>:control_point_sizes,
-    "Mesh.QuasiTransfinite"=>:quasi_transfinite)
+    "Mesh.QuasiTransfinite"=>:quasi_transfinite,"Geometry.OCCImportLabels"=>:import_labels)
 # Take the value of an option, if it is one of these.
 function _set_model_rule!(rules::ModelRules,name,value)
     haskey(_MODEL_RULES,name) && setfield!(rules,_MODEL_RULES[name],!iszero(value))

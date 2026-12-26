@@ -41,7 +41,8 @@ merge(values...)=Base.merge(values...)
 
 using ..Predicates: orient3, O3DERRBOUND_A
 using ..Recombine: recombine_triangles, _recombine_triangles
-using ..Elements: ElementBlock, msh_family, msh_dimension, msh_spec, NodeParameter, NodeParameterColumn
+using ..Elements: ElementBlock, msh_family, msh_dimension, msh_spec, NodeParameter, NodeParameterColumn, _whole,
+                  _dim_tag_pairs
 using ..Model: GeoModel, add_point!, add_line!, add_curve_loop!, add_plane_surface!
 using ..Mesh3D: _gopt_gamma
 import ..MeshTypes, ..Mesh3D, ..Recombine
@@ -1467,7 +1468,7 @@ function _set_physical_name(dim,tag,name)
     return lock(STATE_LOCK) do
         current=_model_locked()
         before=model_physical_name(current,dim,tag)
-        after=set_physical_name!(current,dim,tag,name)
+        after=set_physical_name!(current,_whole(dim),_whole(tag),name)
         after==before || _renew_mesh_groups_locked!()
         nothing
     end
@@ -3155,6 +3156,7 @@ function _get_mesh()
 end
 
 function _mesh_query_integer(value,caller::AbstractString,name::AbstractString)
+    value=_whole(value)
     value isa Integer || throw(ArgumentError("$caller: $name must be an integer"))
     value isa Bool && throw(ArgumentError("$caller: $name must not be Bool"))
     return try
@@ -3217,18 +3219,8 @@ end
 
 # Parses a Gmsh-style `dimTags` selection into concrete `(dim, tag)` pairs.
 function _mesh_parse_dim_tags(dim_tags,caller::AbstractString)
-    (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
-        "$caller: dim_tags must be a vector or tuple of (dimension, tag) pairs"))
     parsed=Tuple{Int,Int}[]
-    for entry in dim_tags
-        pair=if entry isa Pair
-            (first(entry),last(entry))
-        elseif entry isa Tuple && length(entry)==2
-            entry
-        else
-            throw(ArgumentError(
-                "$caller: each dim_tags entry must be a (dimension, tag) pair"))
-        end
+    for pair in _dim_tag_pairs(dim_tags,caller)
         dimension,tag=pair
         dimension isa Integer || throw(ArgumentError(
             "$caller: entity dimensions must be integers"))
@@ -3341,7 +3333,7 @@ end
 # intersected with the populated prefix, so `task>=num_tasks` yields `1:0`
 # exactly as Gmsh's empty `[begin,end)` range does. Products use `Int128` so
 # adversarial task counts cannot wrap before the truncating division.
-function _mesh_task_range(count::Int,task_index::Int,task_count::Int)
+function _mesh_task_range(count::Integer,task_index::Int,task_count::Int)
     (count<=0 || task_index>=task_count) && return 1:0
     first_element=
         Int(div(Int128(task_index)*Int128(count),Int128(task_count)))+1
@@ -5253,14 +5245,8 @@ end
 # non-Bool members) is still validated, but out-of-range dimensions and tags
 # simply report `0.0`, matching Gmsh 4.15.2's silent zeros.
 function _mesh_parse_dim_tags_lenient(dim_tags,caller::AbstractString)
-    (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
-        "$caller: dim_tags must be a vector or tuple of (dimension, tag) pairs"))
     parsed=Tuple{Integer,Integer}[]
-    for entry in dim_tags
-        pair=entry isa Pair ? (first(entry),last(entry)) :
-             (entry isa Tuple && length(entry)==2) ? entry :
-             throw(ArgumentError(
-                 "$caller: each dim_tags entry must be a (dimension, tag) pair"))
+    for pair in _dim_tag_pairs(dim_tags,caller)
         pair[1] isa Integer || throw(ArgumentError(
             "$caller: entity dimensions must be integers"))
         pair[1] isa Bool && throw(ArgumentError(
@@ -9419,18 +9405,8 @@ include("APIMeshReclassification.jl")
 
 function _set_size(dim_tags,size)
     caller="API.mesh.set_size"
-    (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
-        "$caller: dim_tags must be a vector or tuple of (dimension, tag) pairs"))
     point_tags=Any[]
-    for entry in dim_tags
-        pair=if entry isa Pair
-            (first(entry),last(entry))
-        elseif entry isa Tuple && length(entry)==2
-            entry
-        else
-            throw(ArgumentError(
-                "$caller: each dim_tags entry must be a (dimension, tag) pair"))
-        end
+    for pair in _dim_tag_pairs(dim_tags,caller)
         dimension=pair[1]
         dimension isa Integer || throw(ArgumentError(
             "$caller: entity dimensions must be integers"))

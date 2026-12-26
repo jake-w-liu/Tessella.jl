@@ -84,10 +84,14 @@ function _model_occ_sweep_bind!(sw::_ModelOCCSweep,dim,tag,id,shape)
     return nothing
 end
 
-# Bind the shapes of a sweep to the kernel with their explorer orders `xp`.
+# Bind the shapes of a sweep to the kernel with their explorer orders `xp`. A point
+# inside a face has no tag yet.
 function _model_occ_sweep_publish!(kernel,sw::_ModelOCCSweep,xp)
     for (dimension,tag,id,_) in sw.pending
         _model_occ_bind_shape!(kernel,dimension,tag,id,sw.shapes[id])
+    end
+    for (id,shape) in sw.shapes
+        haskey(sw.tags,id) || (kernel.shapes[id]=shape;kernel.parts_left=true)
     end
     merge!(kernel.explorer,xp)
     isempty(sw.pending) ||
@@ -106,6 +110,10 @@ function _model_occ_sweep_orient!(sw::_ModelOCCSweep,id,reversed::Bool)
         (geometry=merge(sh.geometry.geometry,(reversed=reversed,)),)),sh.children)
     return nothing
 end
+
+# What lies inside a face goes with it: a curve sweeps a face inside the solid, and the
+# face at the end holds the moved curves and points.
+_model_occ_held(ids)=isempty(ids) ? (;) : (internal=ids,)
 
 function _model_occ_sweep_vertex!(sw::_ModelOCCSweep,kernel,src_id)
     haskey(sw.vmap,src_id) && return sw.vmap[src_id]
@@ -406,7 +414,7 @@ end
 # whether the face lies on its left, seen against the face's natural normal. An
 # edge that the face uses on both sides sweeps none, nor does a pole
 # (`BRepSweep_Translation::HasShape`). The wires of a plane face can be stored
-# either way round.
+# either way round. Curves inside the face are not among them.
 function _model_occ_profile_edges(kernel,face_id,caller)
     face=kernel.shapes[face_id]
     g=face.geometry.geometry
@@ -427,7 +435,7 @@ function _model_occ_profile_edges(kernel,face_id,caller)
         end
     end
     return Tuple{UInt64,Bool}[(edge,left[edge]) for edge in _occ_xp_edges(kernel,face_id)
-        if !(edge in both) && kernel.shapes[edge].geometry.kind!==:degenerate]
+        if haskey(left,edge) && !(edge in both) && kernel.shapes[edge].geometry.kind!==:degenerate]
 end
 
 # Whether the natural normal of a face in the middle of its parameters points
@@ -453,10 +461,10 @@ function _model_occ_sweeps_along(towards,kernel,face_id,caller)
     throw(ArgumentError("$caller: the sweep stays in the face"))
 end
 
-# The profile face at the end of a sweep, moved by `t`, with the copies that
-# `copy!` gives its edges: OpenCASCADE's copy keeps the surface with its
-# parameters and the wires.
-function _model_occ_sweep_cap!(copy!,sw::_ModelOCCSweep,kernel,src_id,t,reversed,xp,caller)
+# The profile face at the end of a sweep, moved by `t`, with the copies that `copy!`
+# gives its edges, those inside included; `moved(p)` is the place of a point inside.
+# OpenCASCADE's copy keeps the surface with its parameters and the wires.
+function _model_occ_sweep_cap!(copy!,moved,sw::_ModelOCCSweep,kernel,src_id,t,reversed,xp,caller)
     source=kernel.shapes[src_id]
     tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
     edges=_occ_xp_edges(kernel,src_id)
@@ -484,10 +492,21 @@ function _model_occ_sweep_cap!(copy!,sw::_ModelOCCSweep,kernel,src_id,t,reversed
                 UInt64[u[1] for u in uses]))
         push!(wire_ids,wire_id)
     end
+    held=map(get(source.geometry,:internal,())) do id
+        kernel.shapes[id].dimension==1 && return copy!(id)
+        get!(sw.vmap,id) do
+            # Gmsh gives such a point its tag in `synchronize`: it stays unbound.
+            point=_model_occ_sweep_id!(sw,kernel)
+            sw.shapes[point]=_ModelOCCShape(0,(point=moved(kernel.shapes[id].geometry.point),
+                mesh_size=something(_model_occ_vertex_size(kernel,id),0.0)),UInt64[])
+            return point
+        end
+    end
     cap_id=_model_occ_sweep_id!(sw,kernel)
     cap_tag=_model_occ_sweep_tag!(sw,kernel,2)
     _model_occ_sweep_bind!(sw,2,cap_tag,cap_id,_ModelOCCShape(2,merge(
-        Base.structdiff(source.geometry,(internal=nothing,)),(geometry=geometry,)),wire_ids))
+        Base.structdiff(source.geometry,(internal=nothing,)),(geometry=geometry,),
+        _model_occ_held(collect(UInt64,held))),wire_ids))
     push!(sw.links,(2,cap_tag,(2,tag_of(src_id))))
     # the copy explores its edges as the profile does
     xp[cap_id]=copies
@@ -545,12 +564,14 @@ function _model_occ_extrude_face!(sw::_ModelOCCSweep,kernel,src_id,side_of,xp,ca
             sw,kernel,edge_id,xp,caller;reversed=left==along)))
         push!(shell,(side_of[edge_id],left==along))
     end
-    sides=[sw.tags[side] for (side,_) in shell]
+    faces=UInt64[first(_model_occ_extrude_side!(sw,kernel,id,xp,caller))
+        for id in _occ_inner(kernel,src_id,1)]
+    sides=[sw.tags[side] for side in [first.(shell);faces]]
     cap_id=_model_occ_sweep_cap!(e->_model_occ_sweep_top_edge!(sw,kernel,e,caller),
-        sw,kernel,src_id,_affine_translation(sw.d,caller),!along,xp,caller)
+        p->_occ3_add(p,sw.d),sw,kernel,src_id,_affine_translation(sw.d,caller),!along,xp,caller)
     push!(shell,(src_id,along),(cap_id,!along))
     solid_tag=_model_occ_sweep_solid!(sw,kernel,src_id,[shell],
-        _model_occ_prism_record(kernel,src_id,profile,sw.d),caller)
+        merge(_model_occ_prism_record(kernel,src_id,profile,sw.d),_model_occ_held(faces)),caller)
     return sw.tags[cap_id],solid_tag,sides
 end
 
@@ -1341,17 +1362,22 @@ function _model_occ_revol_face!(xp,sw,kernel,src_id,kind,p,n,a,Ma,loca,spec,call
         fresh && _model_occ_sweep_orient!(sw,side,left==along)
         push!(shells[wire_of[edge_id]],(side,left==along))
     end
+    faces=UInt64[_model_occ_revol_side!(sw,kernel,id,_model_occ_revol_check_line(kernel,id,p,n,caller),
+        p,n,a,Ma,loca,spec,caller) for id in _occ_inner(kernel,src_id,1)
+        if !_model_occ_revol_on_axis(kernel,id,p,n)]
     tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
-    sides=[tag_of(side) for shell in shells for (side,_) in shell]
+    sides=[tag_of(side) for side in [[first(use) for shell in shells for use in shell];faces]]
     geometry=kind===:lines ? _model_occ_revol_lines_geometry(
         sw,kernel,src_id,p,n,a,caller) : (kind=:solid,)
     end_id=src_id
     if a<_OCC_TWO_PI
-        end_id=_model_occ_sweep_cap!(e->_model_occ_revol_top_edge!(sw,kernel,e,p,n,Ma,
-            loca,spec,caller),sw,kernel,src_id,_affine_rotation(n,p,a,caller),!along,xp,caller)
+        end_id=_model_occ_sweep_cap!(e->_model_occ_revol_top_edge!(sw,kernel,e,p,n,Ma,loca,spec,caller),
+            q->_extrude_rotate_point(spec.axis,spec.origin,spec.angle,q),
+            sw,kernel,src_id,_affine_rotation(n,p,a,caller),!along,xp,caller)
         shells=[push!(reduce(vcat,shells),(src_id,along),(end_id,!along))]
     end
-    solid_tag=_model_occ_sweep_solid!(sw,kernel,src_id,filter!(!isempty,shells),geometry,caller)
+    solid_tag=_model_occ_sweep_solid!(sw,kernel,src_id,filter!(!isempty,shells),
+        merge(geometry,_model_occ_held(faces)),caller)
     return tag_of(end_id),solid_tag,sides
 end
 

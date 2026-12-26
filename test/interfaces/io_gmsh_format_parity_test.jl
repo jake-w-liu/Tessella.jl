@@ -904,4 +904,72 @@ end
     end
 end
 
+@testset "MSH files of version $version, binary $binary" for (version, binary, groups) in (
+        (1.0, 0, [(2, 5), (3, 7)]), (3.0, 0, [(2, 5), (3, 7)]), (3.0, 1, [(2, 5), (3, 7)]), (4.0, 0, [(2, 5), (3, 7)]))
+    g = Tessella.gmsh; g.initialize(); g.option.setNumber("General.Terminal", 0)
+    g.model.occ.addBox(0, 0, 0, 1, 1, 1); g.model.occ.synchronize()
+    g.model.addPhysicalGroup(3, [1], 7); g.model.addPhysicalGroup(2, [2, 3], 5)
+    g.option.setNumber("Mesh.MeshSizeMax", 0.7); g.model.mesh.generate(3)
+    nodes, cells = g.model.mesh.getNodes(), g.model.mesh.getElements(3)
+    path = tempname() * ".msh"
+    g.option.setNumber("Mesh.MshFileVersion", version); g.option.setNumber("Mesh.Binary", binary)
+    g.write(path)
+    @test version == 1 ? readline(path) == "\$NOD" : startswith(readlines(path)[2], "$(Int(version)) $binary 8")
+    g.clear(); g.open(path); rm(path)
+    found = g.model.mesh.getNodes()
+    @test sort(collect(eachcol(reshape(found[2], 3, :)))) == sort(collect(eachcol(reshape(nodes[2], 3, :))))
+    @test length.(g.model.mesh.getElements(3)[2]) == length.(cells[2])
+    @test g.model.getPhysicalGroups() == groups
+    g.finalize()
+end
+
+# written by Gmsh 4.15.2 with Mesh.MshFileVersion = 4
+@testset "a partitioned mesh of MSH 4.0" begin
+    path = tempname() * ".msh"
+    write(path, """
+        \$MeshFormat
+        4 0 8
+        \$EndMeshFormat
+        \$PhysicalNames
+        1
+        2 7 "plate"
+        \$EndPhysicalNames
+        \$Entities
+        0 0 1 0
+        1 0 0 0 0 0 0 1 7 0
+        \$EndEntities
+        \$PartitionedEntities
+        2
+        0
+        0 1 2 0
+        1 2 1 2 1 2 0 0 0 1 1 0 0 0
+        2 2 1 1 2 0 0 0 1 1 0 1 7 1 -1
+        3 2 1 1 1 0 0 0 1 1 0 1 7 1 1
+        \$EndPartitionedEntities
+        \$Nodes
+        3 4
+        1 1 0 2
+        1 0 0 0
+        3 1 1 0
+        2 2 0 1
+        2 1 0 0
+        3 2 0 1
+        4 0 1 0
+        \$EndNodes
+        \$Elements
+        2 2
+        2 2 2 1
+        1 1 2 3
+        3 2 2 1
+        2 1 3 4
+        \$EndElements
+        """)
+    g = Tessella.gmsh; g.initialize(); g.option.setNumber("General.Terminal", 0); g.open(path); rm(path)
+    @test [(e, Int.(g.model.getPartitions(e...))) for e in g.model.getEntities()] ==
+          [((1, 1), [1, 2]), ((2, 1), []), ((2, 2), [2]), ((2, 3), [1])]
+    @test g.model.mesh.getElements(2, 3)[3] == [[1, 3, 4]]
+    @test g.model.getPhysicalName(2, 7) == "plate" && g.model.getNumberOfPartitions() == 2
+    g.finalize()
+end
+
 end # module

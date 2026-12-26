@@ -33,6 +33,7 @@ function _mesh_attr_entity!(m::GeoModel,dim::Int,tag::Int,caller::AbstractString
 end
 
 function _mesh_attr_positive_int(value,caller::AbstractString,name::AbstractString)
+    value=_whole(value)
     value isa Bool && throw(ArgumentError("$caller: $name must not be Bool"))
     value isa Integer || throw(ArgumentError(
         "$caller: $name must be an integer"))
@@ -369,8 +370,8 @@ function set_size_from_boundary!(m::GeoModel,dim,tag,val)
     t=_tag(tag,caller,dimension)
     dimension==2 || throw(ArgumentError(
         "$caller: only dim 2 (surfaces) is supported"))
-    val isa Integer || val isa Bool || throw(ArgumentError(
-        "$caller: val must be an integer flag"))
+    val=_whole(val)
+    val isa Integer || throw(ArgumentError("$caller: val must be an integer flag"))
     number=try Int(val) catch err
         err isa InterruptException && rethrow()
         throw(ArgumentError("$caller: val exceeds the platform Int range"))

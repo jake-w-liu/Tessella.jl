@@ -2026,7 +2026,7 @@ function _extrude_top_mesh(m::GeoModel,t::Int,params::_GeoExtrudeParams,
     lookup=Dict{NTuple{3,Float64},Int32}()
     coords=NTuple{3,Float64}[]
     remap=Vector{Int32}(undef,nnodes(srcmesh))
-    for i in 1:nnodes(srcmesh)
+    for i in _extrude_source_order(m,src,srcmesh,_mesh_input,caller)
         p=(scoords[1,i],scoords[2,i],scoords[3,i])
         remap[i]=_extrude_node!(lookup,coords,
             _extrude_level_at(spec,p,u_top,transforms,1))
@@ -2185,6 +2185,7 @@ mutable struct _ExtrudeVolumeSweep
     tag::Int
     recombine::Bool
     cols::Matrix{NTuple{3,Float64}}
+    order::Vector{Int}          # in which the columns get their nodes
     source_node_tags::Vector{UInt64}
     source_used::BitVector
     prism6::Vector{NTuple{6,NTuple{3,Float64}}}
@@ -2198,7 +2199,19 @@ mutable struct _ExtrudeVolumeSweep
 end
 
 _ExtrudeVolumeSweep(tag,recombine,cols,prism6,tets,hexes,prisms,pyramids,interior,degenerate)=
-    _ExtrudeVolumeSweep(tag,recombine,cols,UInt64[],trues(size(cols,2)),prism6,tets,hexes,prisms,pyramids,interior,degenerate,Tuple{Int,Int}[])
+    _ExtrudeVolumeSweep(tag,recombine,cols,collect(axes(cols,2)),UInt64[],trues(size(cols,2)),prism6,tets,hexes,prisms,pyramids,interior,degenerate,Tuple{Int,Int}[])
+
+# The order in which the nodes of a source Surface are swept: Gmsh takes those on the
+# Curves and Points inside it last.
+function _extrude_source_order(m::GeoModel,src::Int,srcmesh,input,caller)
+    points,curves=_model_surface_embedding_tags(m,src,caller)
+    order=collect(1:nnodes(srcmesh))
+    isempty(points) && isempty(curves) && return order
+    inside=Set{NTuple{3,Float64}}(m.points[point] for point in points if haskey(m.points,point))
+    foreach(curve->union!(inside,first(_extrude_curve_source(m,curve,input,caller))),curves)
+    x=srcmesh.coords
+    return sort!(order;by=i->(x[1,i],x[2,i],x[3,i]) in inside,alg=MergeSort)
+end
 
 # `extrudeMesh(GFace *from, GRegion *to, ...)` — sweep the source surface's
 # cells into per-level records. Recombined volumes emit through
@@ -2238,7 +2251,8 @@ function _extrude_volume_sweep(m::GeoModel,t::Int,params::_GeoExtrudeParams,
             source_used[block.nodes].=true
         end
     end
-    sweep=_ExtrudeVolumeSweep(t,params.recombine,cols,source_tags,source_used,
+    sweep=_ExtrudeVolumeSweep(t,params.recombine,cols,
+        _extrude_source_order(m,src,srcmesh,input,caller),source_tags,source_used,
         NTuple{6,NTuple{3,Float64}}[],NTuple{4,NTuple{3,Float64}}[],
         NTuple{8,NTuple{3,Float64}}[],NTuple{6,NTuple{3,Float64}}[],
         NTuple{5,NTuple{3,Float64}}[],NTuple{3,Float64}[],Bool[false],Tuple{Int,Int}[])
@@ -2315,19 +2329,22 @@ end
 function _extrude_phase1!(records,edges,ntry::Int)
     for v in records
         p1,p2,p3,p4,p5,p6=v
+        # A face beside a node on the axis is a triangle without a diagonal. (Gmsh
+        # 4.15.2 takes its sides for diagonals, and its wedges have holes.)
+        one,two,three=p1==p4,p2==p5,p3==p6
         if ntry==1
-            _extrude_ein(edges,p1,p5) ||
+            one || two || _extrude_ein(edges,p1,p5) ||
                 push!(edges,_extrude_ekey(p2,p4))
-            _extrude_ein(edges,p5,p3) ||
+            two || three || _extrude_ein(edges,p5,p3) ||
                 push!(edges,_extrude_ekey(p2,p6))
-            _extrude_ein(edges,p4,p3) ||
+            one || three || _extrude_ein(edges,p4,p3) ||
                 push!(edges,_extrude_ekey(p1,p6))
         else
-            push!(edges,isless(p2,p1) ? _extrude_ekey(p2,p4) :
+            one || two || push!(edges,isless(p2,p1) ? _extrude_ekey(p2,p4) :
                                         _extrude_ekey(p1,p5))
-            push!(edges,isless(p2,p3) ? _extrude_ekey(p2,p6) :
+            two || three || push!(edges,isless(p2,p3) ? _extrude_ekey(p2,p6) :
                                         _extrude_ekey(p5,p3))
-            push!(edges,isless(p1,p3) ? _extrude_ekey(p1,p6) :
+            one || three || push!(edges,isless(p1,p3) ? _extrude_ekey(p1,p6) :
                                         _extrude_ekey(p4,p3))
         end
     end
@@ -2342,6 +2359,7 @@ function _extrude_phase2!(records,edges,swapset)
     swap=0
     for v in records
         p1,p2,p3,p4,p5,p6=v
+        (p1==p4 || p2==p5 || p3==p6) && continue      # with one diagonal at most
         if _extrude_ein(edges,p4,p2) && _extrude_ein(edges,p5,p3) &&
            _extrude_ein(edges,p1,p6)
             swap+=1
@@ -2398,33 +2416,38 @@ function _extrude_phase3!(sweep::_ExtrudeVolumeSweep,edges)
     tets=sweep.tets
     for v in sweep.prism6
         p1,p2,p3,p4,p5,p6=v
-        if _extrude_ein(edges,p4,p2) && _extrude_ein(edges,p5,p3) &&
-           _extrude_ein(edges,p4,p3)
+        one,two,three=p1==p4,p2==p5,p3==p6
+        # a face without a diagonal agrees with either
+        cut12(a,b)=one || two || _extrude_ein(edges,a,b)
+        cut23(a,b)=two || three || _extrude_ein(edges,a,b)
+        cut13(a,b)=one || three || _extrude_ein(edges,a,b)
+        if cut12(p4,p2) && cut23(p5,p3) &&
+           cut13(p4,p3)
             _extrude_tet!(tets,p1,p2,p3,p4)
             _extrude_tet!(tets,p4,p5,p6,p3)
             _extrude_tet!(tets,p2,p4,p5,p3)
-        elseif _extrude_ein(edges,p4,p2) && _extrude_ein(edges,p2,p6) &&
-               _extrude_ein(edges,p4,p3)
+        elseif cut12(p4,p2) && cut23(p2,p6) &&
+               cut13(p4,p3)
             _extrude_tet!(tets,p1,p2,p3,p4)
             _extrude_tet!(tets,p4,p5,p6,p2)
             _extrude_tet!(tets,p4,p2,p6,p3)
-        elseif _extrude_ein(edges,p4,p2) && _extrude_ein(edges,p2,p6) &&
-               _extrude_ein(edges,p6,p1)
+        elseif cut12(p4,p2) && cut23(p2,p6) &&
+               cut13(p6,p1)
             _extrude_tet!(tets,p1,p2,p3,p6)
             _extrude_tet!(tets,p4,p5,p6,p2)
             _extrude_tet!(tets,p2,p4,p6,p1)
-        elseif _extrude_ein(edges,p5,p1) && _extrude_ein(edges,p5,p3) &&
-               _extrude_ein(edges,p4,p3)
+        elseif cut12(p5,p1) && cut23(p5,p3) &&
+               cut13(p4,p3)
             _extrude_tet!(tets,p1,p2,p3,p5)
             _extrude_tet!(tets,p4,p5,p6,p3)
             _extrude_tet!(tets,p1,p4,p5,p3)
-        elseif _extrude_ein(edges,p5,p1) && _extrude_ein(edges,p5,p3) &&
-               _extrude_ein(edges,p6,p1)
+        elseif cut12(p5,p1) && cut23(p5,p3) &&
+               cut13(p6,p1)
             _extrude_tet!(tets,p1,p2,p3,p5)
             _extrude_tet!(tets,p4,p5,p6,p1)
             _extrude_tet!(tets,p1,p3,p5,p6)
-        elseif _extrude_ein(edges,p5,p1) && _extrude_ein(edges,p2,p6) &&
-               _extrude_ein(edges,p6,p1)
+        elseif cut12(p5,p1) && cut23(p2,p6) &&
+               cut13(p6,p1)
             _extrude_tet!(tets,p1,p2,p3,p6)
             _extrude_tet!(tets,p4,p5,p6,p1)
             _extrude_tet!(tets,p1,p2,p5,p6)
@@ -2576,7 +2599,7 @@ function _extrude_volume_part(m::GeoModel,sweep::_ExtrudeVolumeSweep,
     coords=NTuple{3,Float64}[]
     cols=sweep.cols
     column_rows=(_return_column_rows || _return_production) ? zeros(Int32,size(cols)) : nothing
-    for i in axes(cols,2),l in axes(cols,1)
+    for i in sweep.order,l in axes(cols,1)
         !sweep.source_used[i] && l in (firstindex(cols,1),lastindex(cols,1)) && continue
         row=_extrude_node!(lookup,coords,cols[l,i])
         column_rows===nothing || (column_rows[l,i]=row)
@@ -2985,14 +3008,18 @@ function _extrude_volume_pass_selected(m::GeoModel, caller::AbstractString, tags
         volume_params=_extrude_gate(m,3,sweep.tag)
         quadtri=sweep.recombine && volume_params.quad_to_tri===:add_verts
         sweep.recombine && !(quadtri && edges!==nothing) && continue
-        for sl in m.volumes[sweep.tag],s in m.surface_loops[sl]
-            ep=get(m.meshing.extrude,(2,abs(s)),nothing)
+        # Gmsh 4.15.2 forgets the walls inside a Volume, whose triangles then do not
+        # match the tetrahedra.
+        walls=Int[abs(s) for sl in m.volumes[sweep.tag] for s in m.surface_loops[sl]]
+        append!(walls,(s for (dim,s) in get(m.embeds,(3,sweep.tag),()) if dim==2))
+        for s in walls
+            ep=get(m.meshing.extrude,(2,s),nothing)
             ep===nothing && continue
             isempty(ep.layers) && continue
             ep.recombine && !quadtri && continue
-            link=get(m.meshing.extrude_sources,(2,abs(s)),nothing)
+            link=get(m.meshing.extrude_sources,(2,s),nothing)
             link===nothing && continue
-            link[1]==1 && push!(remesh,abs(s))
+            link[1]==1 && push!(remesh,s)
         end
     end
     # A copy of a recut wall takes the wall's new triangles.

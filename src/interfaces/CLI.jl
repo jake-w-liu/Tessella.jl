@@ -1124,15 +1124,13 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 version=2.2;output_format=".msh"
             elseif format in ("msh4","msh41")
                 version=4.1;output_format=".msh"
+            elseif format in ("msh1","msh3","msh40")
+                version=format=="msh1" ? 1.0 : format=="msh3" ? 3.0 : 4.0;output_format=".msh"
             elseif format=="msh"
                 output_format=".msh"
             elseif format=="auto"
                 # Upstream `FORMAT_AUTO`: extension-driven output (default).
                 output_format=nothing
-            elseif format in ("msh1","msh3","msh40")
-                throw(ArgumentError(
-                    "tessella: unsupported MSH version for -format $format " *
-                    "(supported: 2.2 and 4.1)"))
             elseif haskey(_UNIMPLEMENTED_FORMATS,format)
                 throw(ArgumentError(
                     "tessella: output format '$format' is not implemented " *

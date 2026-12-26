@@ -1093,6 +1093,14 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         # y=3v reported [0,1]^2 and projected (0.5,0.5,1) off the face.)
         (trimmed && nurbs) && (extra=merge(extra,(uvb=([umin,vmin],[umax,vmax]),)))
     end
+    if !sense
+        # OpenCASCADE runs a wire around the surface, not around the face: the wires
+        # turn over, and the two curves of a seam change places.
+        wire_uses=[[(eid,!rev) for (eid,rev) in Iterators.reverse(uses)] for uses in wire_uses]
+        for (etag,entry) in pcurves
+            entry.rev===nothing || (pcurves[etag]=merge(entry,(fwd=entry.rev,rev=entry.fwd)))
+        end
+    end
     geometry=merge(base_g,(pcurves=pcurves,),extra)
     # `_occ_degenerate_point` reads the edge's `face` record for its
     # connector pcurve — point it at this face's final geometry.
@@ -1153,10 +1161,9 @@ function _occ_import_face_bounds(entities,fe,caller)
     return bounds,surf,sense
 end
 
-# True when every bound is a POLY_LOOP or an EDGE_LOOP over straight
-# edges — the condition under which the vertex-ring path applies.
-function _occ_import_face_all_straight(entities,bounds,curvekinds,caller)
-    for bref in bounds
+# Whether a bound is a POLY_LOOP, which has points and no edges.
+function _occ_import_polygon_face(entities,bounds,caller)
+    return any(bounds) do bref
         be=BRep._deref_entity(entities,bref)
         (be!==nothing && be.kind in BRep._STEP_BREP_BOUND_KINDS) || throw(
             ArgumentError("$caller: face boundary is not a " *
@@ -1166,28 +1173,8 @@ function _occ_import_face_all_straight(entities,bounds,curvekinds,caller)
         loop=BRep._deref_entity(entities,be.args[2])
         loop===nothing && throw(ArgumentError(
             "$caller: $(be.kind) #$(be.id) references a missing loop"))
-        loop.kind=="POLY_LOOP" && continue
-        loop.kind=="EDGE_LOOP" || return false
-        i=BRep._skip_name(loop.args)
-        i>length(loop.args) && return false
-        refs=loop.args[i]
-        refs isa Vector || return false
-        for r in refs
-            oe=BRep._deref_entity(entities,r)
-            (oe!==nothing && oe.kind=="ORIENTED_EDGE") || return false
-            ecref=nothing
-            for a in oe.args
-                a isa Tuple && a[1]===:ref && (ecref=a)
-            end
-            ec=BRep._deref_entity(entities,ecref)
-            (ec!==nothing && ec.kind=="EDGE_CURVE" &&
-             length(ec.args)>=4) || return false
-            cv=BRep._deref_entity(entities,ec.args[4])
-            BRep._step_straight_edge(entities,cv,0,curvekinds) ||
-                return false
-        end
+        return loop.kind=="POLY_LOOP"
     end
-    return true
 end
 
 # A face whose only bound is a VERTEX_LOOP: OpenCASCADE's STEP writer gives
@@ -1272,9 +1259,9 @@ function _occ_import_whole_sphere_face!(m,entities,surf,vref,caller)
     return ftag
 end
 
-# One STEP face → (ftag, shell_rev). Straight-edged planar faces keep
-# the ring path (identical to earlier revisions); everything else walks
-# the structural conversion.
+# One STEP face → (ftag, shell_rev). A face of polygons gets lines between its
+# points. Any other face has the edges of the file, in their order and direction,
+# so that curves and points are numbered as in Gmsh.
 function _occ_import_step_face(m,d,st,kernel,entities,fe,curvekinds,caller)
     bounds,surf,sense=_occ_import_face_bounds(entities,fe,caller)
     if surf!==nothing && surf.kind=="SPHERICAL_SURFACE"
@@ -1283,7 +1270,7 @@ function _occ_import_step_face(m,d,st,kernel,entities,fe,curvekinds,caller)
             return _occ_import_whole_sphere_face!(m,entities,surf,vref,caller),!sense
     end
     if (surf===nothing || surf.kind=="PLANE") &&
-        _occ_import_face_all_straight(entities,bounds,curvekinds,caller)
+        _occ_import_polygon_face(entities,bounds,caller)
         rings,_,_,_=BRep._step_face_parts(entities,fe,curvekinds,caller)
         rings===nothing && throw(ArgumentError(
             "$caller: $(fe.kind) #$(fe.id) uses an unsupported loop kind"))
@@ -1340,7 +1327,8 @@ end
 # One solid root → [(3, tag)]. Each CLOSED_SHELL becomes a surface loop;
 # `BREP_WITH_VOIDS` cavities (ORIENTED_CLOSED_SHELL voids) become later
 # shells whose face uses carry the void's orientation.
-function _occ_import_step_solid(m,brep,entities,caller)
+# `parts` gets the STEP numbers of the faces and curves with their tags.
+function _occ_import_step_solid(m,brep,entities,caller;parts=Tuple{Int,Tuple{Int,Int}}[],colors=Dict{Int,Any}())
     kernel=m.occ_kernel
     # The unit view scales positions on access. Scale the analytic radius
     # separately, then restore the placement of the sphere's seam and poles.
@@ -1399,6 +1387,7 @@ function _occ_import_step_solid(m,brep,entities,caller)
                 fid===nothing && throw(ArgumentError(
                     "$caller: internal — face tag $ftag unbound"))
                 push!(uses,(fid,xor(rev,flip)))
+                push!(parts,(fe.id,(2,ftag)))
             end
             isempty(uses) && throw(ArgumentError(
                 "$caller: CLOSED_SHELL #$(se.id) is empty"))
@@ -1407,6 +1396,7 @@ function _occ_import_step_solid(m,brep,entities,caller)
     end
     isempty(shell_tags) && throw(ArgumentError(
         "$caller: $(brep.kind) #$(brep.id) has no shells"))
+    _occ_step_curve_parts!(parts,entities,d,st,kernel,colors)
     return [(3,_model_occ_add_volume!(m,shell_tags;autofix=false))]
 end
 
@@ -1416,7 +1406,7 @@ end
 # itself is not a boundable gmsh entity, and the STEP `same_sense` use
 # sign lives in the shell topology, which a free surface does not carry.
 function _occ_import_step_shell_faces(m,d,st,kernel,entities,se,
-                                      curvekinds,caller)
+                                      curvekinds,caller,parts)
     i=BRep._skip_name(se.args)
     i>length(se.args) && throw(ArgumentError(
         "$caller: $(se.kind) #$(se.id) has no face list"))
@@ -1431,7 +1421,7 @@ function _occ_import_step_shell_faces(m,d,st,kernel,entities,se,
             "$caller: $(se.kind) #$(se.id) member is not a face"))
         ftag,_=_occ_import_step_face(m,d,st,kernel,entities,fe,
                                      curvekinds,caller)
-        push!(out,(2,ftag))
+        push!(out,(2,ftag));push!(parts,(fe.id,(2,ftag)))
     end
     isempty(out) && throw(ArgumentError(
         "$caller: $(se.kind) #$(se.id) is empty"))
@@ -1444,8 +1434,10 @@ end
 # the `importShapes`/`_multiBind` surface-tier behavior when a STEP file
 # holds no transferable solids. `d`/`st`/`curvekinds` are shared across
 # roots so faces meeting at a common edge dedupe to one result curve.
-function _occ_import_step_surfaces!(m,entities,out,caller,factors)
+function _occ_import_step_surfaces!(m,entities,out,caller,factors,parts)
     kernel=m.occ_kernel
+    # every number that stands for the faces from place `from` on
+    note!(from,numbers...)=for face in @view(out[from:end]), number in numbers; push!(parts,(number,face)); end
     d=_OCCImportDedupe(); st=_OCCImportStructural()
     curvekinds=Set{String}()
     consumed=Set{Int}()      # face ids already owned by some shell
@@ -1498,9 +1490,10 @@ function _occ_import_step_surfaces!(m,entities,out,caller,factors)
                         "references $(se.kind) #$(se.id) where a shell " *
                         "was expected"))
                 se.id in done_shells && continue
-                push!(done_shells,se.id)
+                push!(done_shells,se.id);from=length(out)+1
                 append!(out,_occ_import_step_shell_faces(
-                    m,d,st,kernel,geometry,se,curvekinds,caller))
+                    m,d,st,kernel,geometry,se,curvekinds,caller,parts))
+                note!(from,e.id,se.id)
             end
         end
     end
@@ -1508,8 +1501,10 @@ function _occ_import_step_surfaces!(m,entities,out,caller,factors)
     for e in sort!([e for e in values(entities)
                     if e.kind in ("OPEN_SHELL","CLOSED_SHELL") &&
                        !(e.id in shells)];by=e->e.id)
+        from=length(out)+1
         append!(out,_occ_import_step_shell_faces(
-            m,d,st,kernel,_occ_step_geometry(entities,factors,e.id),e,curvekinds,caller))
+            m,d,st,kernel,_occ_step_geometry(entities,factors,e.id),e,curvekinds,caller,parts))
+        note!(from,e.id)
     end
     # stray faces outside every shell
     for e in sort!([e for e in values(entities)
@@ -1517,7 +1512,7 @@ function _occ_import_step_surfaces!(m,entities,out,caller,factors)
                        !(e.id in consumed)];by=e->e.id)
         ftag,_=_occ_import_step_face(m,d,st,kernel,_occ_step_geometry(entities,factors,e.id),e,
                                      curvekinds,caller)
-        push!(out,(2,ftag))
+        push!(out,(2,ftag));note!(length(out),e.id)
     end
     return out
 end
@@ -1532,10 +1527,8 @@ end
 
 _occ_step_curve_set(kind)=kind=="GEOMETRIC_CURVE_SET" || kind=="GEOMETRIC_SET"
 
-# Move imported roots by an assembly occurrence's placement and name them by
-# its product path (Gmsh 4.15.2 names the solids only: free curves and
-# points of a wireframe product stay unnamed).
-function _occ_step_place_roots!(m,roots,occ,caller;name=true)
+# Move imported roots by an assembly occurrence's placement.
+function _occ_step_place_roots!(m,roots,occ,caller)
     if occ.rotation!=BRep._STEP_OCCURRENCE_IDENTITY[1] ||
             occ.translation!=BRep._STEP_OCCURRENCE_IDENTITY[2]
         R=occ.rotation
@@ -1544,11 +1537,6 @@ function _occ_step_place_roots!(m,roots,occ,caller;name=true)
         t=_AffineTransform(linear,occ.translation,
             NTuple{16,Float64}[],(linear=linear,loc=occ.translation))
         _model_occ_transform!(m,roots,t,caller)
-    end
-    if name
-        for r in roots
-            m.entity_names[r]=occ.name
-        end
     end
     return roots
 end
@@ -1947,14 +1935,13 @@ function _model_occ_import_shapes(m::GeoModel,path;highest_dim_only=true,
     scratch=_occ_import_staging(m)
     roots=selected=="iges" ?
         _model_occ_import_iges(scratch,path;highest_dim_only,caller) :
-        _model_occ_import_step(scratch,path,caller;highest_dim_only)
+        _model_occ_import_step(scratch,path,caller;highest_dim_only,labels=m.meshing.rules.import_labels)
     result=_occ_import_results(scratch,roots,highest_dim_only,caller)
     m.occ_kernel=scratch.occ_kernel
-    merge!(m.entity_names,scratch.entity_names)
     return result
 end
 
-function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false)
+function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,labels=true)
     source=read(path,String)
     occursin("ISO-10303-21",source) || throw(ArgumentError(
         "$caller: $path is not an ISO-10303-21 STEP file"))
@@ -1970,12 +1957,17 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false)
         (units["LENGTH_UNIT"].factor,get(units,"PLANE_ANGLE_UNIT",(factor=1.0,)).factor)
     end
     occurrences=_occ_step_assembly_occurrences(entities,representation_factors)
+    colors=labels ? _occ_step_colors(entities) : Dict{Int,NTuple{2,Union{Nothing,NTuple{4,Int}}}}()
+    names,together=labels ? _occ_step_part_names(entities) : (Dict{Int,String}(),Set{Int}())
     # free curve and point sets with their placement (`nothing`: unplaced)
     curve_sets=Tuple{BRep.StepEntity,Union{Nothing,_OCCStepOccurrence}}[]
     if occurrences===nothing
         for brep in breps
             geometry=_occ_step_geometry(entities,factors,brep.id)
-            append!(out,_occ_import_step_solid(m,brep,geometry,caller))
+            parts=Tuple{Int,Tuple{Int,Int}}[]
+            solids=_occ_import_step_solid(m,brep,geometry,caller;parts,colors)
+            append!(out,solids)
+            labels && _occ_step_label!(m,only(solids),brep.id,get(names,brep.id,""),colors,parts)
         end
         for e in sort!([e for e in values(entities) if _occ_step_curve_set(e.kind)];
                        by=e->e.id)
@@ -1990,8 +1982,11 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false)
                 push!(curve_sets,(occ.brep,occ)); continue
             end
             geometry=_occ_step_geometry(entities,factors,occ.brep.id)
-            solids=_occ_import_step_solid(m,occ.brep,geometry,caller)
+            parts=Tuple{Int,Tuple{Int,Int}}[]
+            solids=_occ_import_step_solid(m,occ.brep,geometry,caller;parts,colors)
             _occ_step_place_roots!(m,solids,occ,caller)
+            labels && _occ_step_label!(m,only(solids),occ.brep.id,
+                occ.brep.id in together ? "" : occ.name,colors,parts)
             append!(out,solids)
         end
     end
@@ -2002,8 +1997,11 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false)
     # after the solids: a free face next to a solid is never bound (Gmsh
     # 4.15.2 imports a box and a free rectangle as the box alone), so no tag
     # is consumed for it either.
-    (highest_dim_only && !isempty(out)) ||
-        _occ_import_step_surfaces!(m,entities,out,caller,factors)
+    if !(highest_dim_only && !isempty(out))
+        parts=Tuple{Int,Tuple{Int,Int}}[]
+        _occ_import_step_surfaces!(m,entities,out,caller,factors,parts)
+        labels && _occ_step_label_faces!(m,names,colors,parts)
+    end
     # Free curves, then free points: `_multiBind`'s edge and vertex tiers,
     # each reached only below an empty higher tier when highestDimOnly is set.
     for points in (false,true)
@@ -2012,7 +2010,7 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false)
             got=_occ_import_curve_set!(m,_occ_step_geometry(entities,factors,set.id),
                                        set,points,caller)
             isempty(got) && continue
-            occ===nothing || _occ_step_place_roots!(m,got,occ,caller;name=false)
+            occ===nothing || _occ_step_place_roots!(m,got,occ,caller)
             append!(out,got)
         end
     end

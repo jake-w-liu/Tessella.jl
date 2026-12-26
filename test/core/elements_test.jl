@@ -3190,7 +3190,7 @@ end
     cases=Dict(
         "missing-format.msh" => "\$Nodes\n0\n\$EndNodes\n",
         "bad-version.msh" =>
-            "\$MeshFormat\n3.0 0 8\n\$EndMeshFormat\n",
+            "\$MeshFormat\n5.0 0 8\n\$EndMeshFormat\n",
         "bad-data-size.msh" =>
             "\$MeshFormat\n4.1 0 4\n\$EndMeshFormat\n",
         "bad-file-type.msh" =>
@@ -3433,7 +3433,7 @@ end
     @test_throws ArgumentError ElementsUnderTest.write_mixed_msh(target,invalid)
     @test read(target,String)=="sentinel"
     @test_throws ArgumentError ElementsUnderTest.write_mixed_msh(
-        target,mixed_io_fixture(escaped_name=false);version=3.0)
+        target,mixed_io_fixture(escaped_name=false);version=5.0)
     @test read(target,String)=="sentinel"
     @test_throws ArgumentError ElementsUnderTest.write_mixed_msh(
         target,mixed_io_fixture(escaped_name=false);version=true)

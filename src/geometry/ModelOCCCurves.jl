@@ -103,6 +103,7 @@ function _model_occ_curve_geometry(family,controls;degree=3,weights=Float64[],
     family in (:bezier,:bspline) || throw(ArgumentError("$caller: unknown curve family"))
     count=length(controls)
     count>=2 || throw(ArgumentError("$caller: at least two controls are required"))
+    degree=_whole(degree)
     degree isa Integer && !(degree isa Bool) || throw(ArgumentError(
         "$caller: degree must be an integer"))
     actual_degree=family===:bezier ? count-1 : min(degree<=0 ? 3 : degree,count-1)

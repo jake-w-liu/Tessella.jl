@@ -274,11 +274,10 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller;geo
 end
 
 # Versioned MSH filename aliases. `.msh` stays `Mesh.MshFileVersion`-driven;
-# `.msh2`/`.msh22` force MSH 2.2 and `.msh4`/`.msh41` force MSH 4.1. MSH 1.x
-# and 3.x never shipped writable support and MSH 4.0 is not a stable public
-# dialect, so those aliases reject loudly rather than guessing a version.
+# the others select a version, as in Gmsh.
 const _MSH_EXTENSION_VERSIONS=Dict{String,Union{Nothing,Float64}}(
-    ".msh"=>nothing,".msh2"=>2.2,".msh22"=>2.2,".msh4"=>4.1,".msh41"=>4.1)
+    ".msh"=>nothing,".msh1"=>1.0,".msh2"=>2.2,".msh22"=>2.2,".msh3"=>3.0,
+    ".msh4"=>4.1,".msh40"=>4.0,".msh41"=>4.1)
 
 # Whether a group of the model holds an entity reversed.
 _model_has_reversed_member(model)=
@@ -327,7 +326,6 @@ function _model_export_write(filename;extension=nothing)
     filename isa AbstractString && !isempty(filename) && !occursin('\0',filename) ||
         throw(ArgumentError("$caller: filename must be a nonempty NUL-free string"))
     extension===nothing && (extension=lowercase(splitext(filename)[2]))
-    _model_export_reject_msh(extension,caller)
     _model_export_known(extension) || throw(ArgumentError(
         "$caller: current-model export supports .msh, .msh2/.msh22, " *
         ".msh4/.msh41, .unv, .mesh, .meshb, .stl, .su2, .bdf, .nas, .inp, " *
@@ -340,13 +338,6 @@ function _model_export_write(filename;extension=nothing)
             OPTIONS,MODEL_NAME[],_session_unrolled_options,_session_option_lines,
             _session_text_option),caller;extension)
     end
-end
-
-function _model_export_reject_msh(extension,caller)
-    extension in (".msh1",".msh3",".msh40") && throw(ArgumentError(
-        "$caller: unsupported MSH extension `$extension` (supported " *
-        "aliases: .msh, .msh2/.msh22 for MSH 2.2, .msh4/.msh41 for MSH 4.1)"))
-    return nothing
 end
 
 # The session's size fields and options for an unrolled script.
@@ -446,11 +437,10 @@ function _model_export_file(filename,state::_ModelExportState,caller;
     save_all=_model_export_flag(state,"Mesh.SaveAll")
     binary=_model_export_flag(state,"Mesh.Binary")
     if haskey(_MSH_EXTENSION_VERSIONS,extension)
-        version=something(_MSH_EXTENSION_VERSIONS[extension],
-            _model_export_option(state,"Mesh.MshFileVersion"))
-        version in (2.2,4.1) || throw(ArgumentError(
-            "$caller: MSH version must be 2.2 or 4.1"))
-        target=_model_export_mesh(state,version,save_all,caller;geometry=true)
+        version=Elements._msh_format(Float64(something(_MSH_EXTENSION_VERSIONS[extension],
+            _model_export_option(state,"Mesh.MshFileVersion"))),binary)
+        # Before MSH 4 a file has only the nodes of its elements.
+        target=_model_export_mesh(state,version<4 ? 2.2 : 4.1,save_all,caller;geometry=true)
         # `Mesh.PreserveNumberingMsh2`, `Mesh.SaveParametric` and
         # `Mesh.SaveTopology` change MSH 2.2 files only: an MSH 4.1 file always
         # has the tags and the entities, and `target` the parameters it writes.
@@ -624,7 +614,6 @@ GEO `Save` and `Print` and the command line use the same writers.
 
 CELUM (`.celum`) writes the triangles to `<name>.celum_f` and their nodes with
 normals and curvatures to `<name>.celum_s`. PLOT3D (`.p3d`) has the structured
-grids of transfinite Surfaces and Volumes. Unsupported extensions such as
-`.msh1`, `.msh3` and `.msh40` fail before writing.
+grids of transfinite Surfaces and Volumes.
 """
 write(filename)=_model_export_write(filename)

@@ -3,7 +3,7 @@ module occ
 import ....Model
 import ....GeoExec
 import ...API
-using ...API: OPTIONS, _native_diagnostic_emit_locked,LAST_MESH,LAST_MESH_CLASS,CURRENT
+using ...API: OPTIONS, _native_diagnostic_emit_locked,_native_mesh_input_error_locked,LAST_MESH,LAST_MESH_CLASS,CURRENT
 
 # The tags of a dimension that has no shape yet start at `Geometry.FirstEntityTag`.
 # With `parts`, what a transformation has left without a tag gets one first: for
@@ -27,16 +27,15 @@ end
 
 # Recoverable OCC `Msg::Error` diagnostics the operation survives — e.g.
 # `_multiBind`'s "Cannot bind multiple volumes to single tag" — ride the
-# `msg_out` sink and emit through the native Msg channel like upstream.
+# `msg_out` sink and emit through the native Msg channel like upstream:
+# `General.AbortOnError` decides whether the call then raises.
 function _occ_boolean_msgs(f)
     msgs=String[];warnings=String[]
     out=f((msg_out=msgs,warn_out=warnings))
     for text in warnings
         _native_diagnostic_emit_locked(:warning,text)
     end
-    for msg in msgs
-        _native_diagnostic_emit_locked(:error,msg)
-    end
+    foreach(_native_mesh_input_error_locked,msgs)
     return out
 end
 
@@ -221,8 +220,8 @@ end
 
 # Gmsh's form: `chamfer(volumeTags, curveTags, surfaceTags, distances)`,
 # the first distance of each curve measured on its surface.
-chamfer(volume_tags,curve_tags,surface_tags::AbstractVector,
-        distances::AbstractVector;removeVolume=true)=_with_model() do m
+chamfer(volume_tags,curve_tags,surface_tags::Union{AbstractVector,Tuple},
+        distances::Union{AbstractVector,Tuple};removeVolume=true)=_with_model() do m
     _edit_volumes(m,volume_tags,removeVolume,"OCC.chamfer") do stage,vols,mapped
         Model._model_occ_chamfer(stage,vols,Int[mapped(1,t) for t in curve_tags],
             Int[mapped(2,t) for t in surface_tags],Float64[Float64(d) for d in distances])
@@ -232,7 +231,8 @@ end
 """Round volume edges. With `removeVolume=false`, keep the original solid and return the new tags."""
 fillet(volume_tags,curve_tags,radii;removeVolume=true)=_with_model() do m
     _edit_volumes(m,volume_tags,removeVolume,"OCC.fillet") do stage,vols,mapped
-        Model._model_occ_fillet(stage,vols,Int[mapped(1,t) for t in curve_tags],radii)
+        Model._model_occ_fillet(stage,vols,Int[mapped(1,t) for t in curve_tags],
+            radii isa Tuple ? collect(radii) : radii)
     end
 end
 
