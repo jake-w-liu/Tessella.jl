@@ -42,6 +42,16 @@ end
 _occ_conic_reparam_inv(mapping::_ModelOCCScaledReparam,s)=
     first(_occ_parameter_inverse_d2(mapping,s))
 
+# The whole turns by which `t` lies beyond a map of a closed conic: a face can run over
+# the seam of its surface.
+_occ_map_turns(mapping,t)=0.0
+function _occ_map_turns(mapping::_ModelOCCConicReparam,t)
+    lower,upper=_occ_conic_reparam_range(mapping);turn=upper-lower
+    lower<=t<=upper || !isapprox(turn,2π;rtol=1e-12) ? 0.0 : turn*floor((t-lower)/turn)
+end
+_occ_map_turns(mapping::_ModelOCCScaledReparam,t)=
+    mapping.base===nothing ? 0.0 : mapping.scale*_occ_map_turns(mapping.base,t/mapping.scale)
+
 # Restore the analytic coordinates for closed-form integration. The
 # geometry is the same exact conic; only the integration chart changes.
 function _occ_pcurve_d2(pc::NamedTuple{(:brep_analytic2d,)},t::Float64)
@@ -50,7 +60,8 @@ function _occ_pcurve_d2(pc::NamedTuple{(:brep_analytic2d,)},t::Float64)
     states=ntuple(2) do axis
         map=axis==1 ? maps.u : maps.v
         map===nothing && return (point[axis],tangent[axis],acceleration[axis])
-        value,first,second=_occ_parameter_inverse_d2(map,point[axis])
+        turns=_occ_map_turns(map,point[axis])
+        value,first,second=_occ_parameter_inverse_d2(map,point[axis]-turns);value+=turns
         return value,first*tangent[axis],second*tangent[axis]^2+first*acceleration[axis]
     end
     return ntuple(i->states[i][1],2),ntuple(i->states[i][2],2),ntuple(i->states[i][3],2)

@@ -160,3 +160,28 @@ end
     @test occ.heal_shapes() == healed                     # nothing is left to heal
     @test collect(occ.get_center_of_mass(3, v)) ≈ [0.5, 0.5, 0.5] atol = 1e-12
 end
+
+@testset "heal_shapes joins curved borders" begin
+    # examples/api/bspline_bezier_patches.py: two patches with one border, which the
+    # second one runs along or against, or with other parameters. The control points go.
+    patch(side, rows) = occ.add_bezier_surface([occ.add_point(side * x, y, 0.3y * (x == 0) + 0.5(x == 2 && y == 2))
+        for y in rows for x in 0:4], 5)
+    for rows in (0:3, 3:-1:0), stretched in (false, true)
+        fresh()
+        patch(1, 0:3)
+        other = patch(-1, rows)
+        stretched && occ.convert_to_nurbs([(2, other)])
+        healed = occ.heal_shapes()
+        @test counts() == [6, 7, 2, 0] && length(healed) == 15
+        shared = only(e for (_, e) in A.model.get_entities(1) if length(A.model.get_adjacencies(1, e)[1]) == 2)
+        @test mass(1, shared) ≈ sqrt(9 + 0.81) rtol = 1e-9
+        @test [mass(2, 1), mass(2, other)] ≈ [12.2586202, 12.2586202] rtol = 1e-7
+        for f in (1, other), t in (0.1, 0.8)
+            lo, hi = only.(A.model.get_parametrization_bounds(1, shared)); s = [lo + t * (hi - lo)]
+            @test A.model.get_value(2, f, A.model.reparametrize_on_surface(1, shared, s, f)) ≈ A.model.get_value(1, shared, s) atol = 1e-9
+        end
+        A.option("Mesh.MeshSizeMax", 0.4); A.mesh.generate(2)
+        nodes = [Set(reduce(vcat, A.mesh.get_elements(2, f)[3])) for f in (1, other)]
+        @test Set(A.mesh.get_nodes(1, shared, true)[1]) == intersect(nodes...)
+    end
+end

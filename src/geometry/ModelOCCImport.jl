@@ -157,7 +157,7 @@ end
 
 # Reverse a NURBSCurve so its forward param runs against the stored
 # edge direction (STEP `same_sense` `.F.`): knot mirror + pole/weight
-# reversal, same transform `_occ_heal_pcurve_reverse` uses for spl2d.
+# reversal, same transform `_occ_reversed_pcurve` uses for spl2d.
 function _occ_import_reverse_nurbs(curve)
     T=curve.knots[1]+curve.knots[end]
     return NURBS.NURBSCurve(curve.degree,
@@ -470,6 +470,20 @@ function _occ_import_pc_shift(pc,du::Float64,dv::Float64)
         "_occ_import_pc_shift: unsupported pcurve kind"))
 end
 
+# Reverse a pcurve onto an oppositely directed edge: `pc'(s)=pc(T−s)` with `T=t0+t1`.
+function _occ_reversed_pcurve(pc,T::Float64,caller)
+    # pc(t)=inner(−t) reverses to pc'(s)=inner(s−T), an advance of the inner parameter
+    hasproperty(pc,:neg2d) && return _occ_import_pc_paramshift(pc.neg2d[1],-T,caller)
+    if hasproperty(pc,:lin2d)
+        o,d=pc.lin2d
+        return (lin2d=((o[1]+T*d[1],o[2]+T*d[2]),(-d[1],-d[2])),)
+    elseif hasproperty(pc,:spl2d)
+        knots,p,cps=pc.spl2d
+        return (spl2d=(T .- reverse(knots),p,reverse(cps)),)
+    end
+    throw(ArgumentError("$caller: cannot reverse this kind of pcurve"))
+end
+
 # A pcurve reversed in the edge parameter: `pc'(t)=pc(t0+t1−t)`. A closed
 # edge on a periodic face wires down the same uv strip the wire climbed —
 # its copy must run backwards to close the polygon (the rim circles of a
@@ -498,7 +512,7 @@ function _occ_import_pc_reverse(pc,t0::Float64,t1::Float64,caller)
             (circ2d=(o,x2,rest[1])) : (ellips2d=(o,x2,rest[1],rest[2]))
         return (neg2d=(inner,),)
     end
-    return _occ_heal_pcurve_reverse(pc,T,nothing,caller)
+    return _occ_reversed_pcurve(pc,T,caller)
 end
 
 # Advance a pcurve's parameter: `pc'(t)=pc(t+s)`. Circles/ellipses roll
@@ -2039,46 +2053,22 @@ include("ModelOCCBREP.jl")
 
 # ── `healShapes` ──────────────────────────────────────────────────────────────
 #
-# `OCC_Internals::healShapes`: weld coincident-but-distinct vertices and
-# edges in the target entities' topology within `tolerance`
-# (`Precision::Confusion` default), then — with `sewFaces` and `makeSolids` —
-# bind a solid for every closed shell the loose faces form. Returns the healed
-# entities, highest dimension first. Entities keep their tags, where Gmsh
-# numbers the whole model again, and solids that are already there stay, where
-# Gmsh 4.15.2 leaves two boxes as twelve faces. Healing works on the stored
-# graph: vertex entities cluster by position, edge children rewire to
-# the cluster's canonical vertex, and line edges sharing both endpoints
-# collapse to one curve entity. Faces/curves are not re-fit — tolerance
-# healing moves topology, not geometry.
-# Reverse a pcurve onto an oppositely-directed replacement edge:
-# `pc'(s)=pc(T−s)` with `T=t0+t1` over the shared `[0,L]` line range —
-# lin2d via affine reparam, spl2d by knot-mirror + pole reversal.
-function _occ_heal_pcurve_reverse(pc,T::Float64,kernel,caller)
-    if hasproperty(pc,:neg2d)
-        # pc(t)=inner(−t) reverses to pc'(s)=inner(s−T) — a plain
-        # parameter advance of the inner record, no wrapper needed;
-        # `_occ_import_pc_paramshift` covers every representable kind
-        # and still throws its classified reject for unknown ones.
-        return _occ_import_pc_paramshift(pc.neg2d[1],-T,caller)
-    end
-    if hasproperty(pc,:lin2d)
-        o,d=pc.lin2d
-        return (lin2d=((o[1]+T*d[1],o[2]+T*d[2]),(-d[1],-d[2])),)
-    elseif hasproperty(pc,:spl2d)
-        knots,p,cps=pc.spl2d
-        return (spl2d=(T .- reverse(knots),p,reverse(cps)),)
-    end
-    throw(ArgumentError(caller*
-        ": cannot weld edge — unsupported pcurve kind for reversal"))
-end
-
+# `OCC_Internals::healShapes`: vertices within `tolerance` of each other
+# (`Precision::Confusion` default) become one, and so do edges with the same ends that
+# run within `tolerance` of each other. Then, with `sewFaces` and `makeSolids`, every
+# closed shell of loose faces becomes a solid. Returns the healed entities, highest
+# dimension first. Of the shapes that become one the lowest tag stays. Entities keep
+# their tags, where Gmsh numbers the whole model again, and solids that are already
+# there stay, where Gmsh 4.15.2 leaves two boxes as twelve faces. As in Gmsh, sewing the
+# whole model drops the points and curves that no face uses. Faces and curves are not
+# fitted again: healing moves topology, not geometry.
 function _model_occ_heal_shapes(m::GeoModel,dim_tags;tolerance=-1.0,
                                 fixDegenerated=true,fixSmallEdges=true,
                                 fixSmallFaces=true,sewFaces=true,
                                 makeSolids=true,
                                 caller="OCC.healShapes")
     kernel=m.occ_kernel
-    tol=tolerance>0.0 ? tolerance : _OCC_CONFUSION
+    tol=tolerance>0.0 ? Float64(tolerance) : _OCC_CONFUSION
     roots=Tuple{Int,Int}[]
     if isempty(dim_tags)
         for (d,t) in keys(kernel.bindings)
@@ -2092,132 +2082,56 @@ function _model_occ_heal_shapes(m::GeoModel,dim_tags;tolerance=-1.0,
             push!(roots,(d,t))
         end
     end
-    # Reachable-vertex weld: gather every vertex id under the roots
-    # (shapes' children), cluster positions within `tol`, rewire edges.
-    vids=UInt64[]
-    stack=UInt64[kernel.bindings[r] for r in roots]
-    seen=Set{UInt64}()
-    while !isempty(stack)
-        id=pop!(stack)
-        id in seen && continue; push!(seen,id)
-        sh=kernel.shapes[id]
-        if sh.dimension==0
-            push!(vids,id); continue
-        end
-        append!(stack,sh.children)
-        hasproperty(sh.geometry,:uses) || continue
-        for (uid,_) in sh.geometry.uses
-            uid in seen || push!(stack,uid)
+    seen=_model_occ_closure(kernel,UInt64[kernel.bindings[r] for r in roots])
+    # those of one dimension, by their tags
+    order(d)=sort!(UInt64[id for id in seen if kernel.shapes[id].dimension==d];
+                   by=id->(get(kernel.shape_tags,id,(d,typemax(Int))),id))
+    # vertices
+    canon=Dict{UInt64,UInt64}();ids=order(0)
+    if !isempty(ids)
+        at(id)=kernel.shapes[id].geometry.point
+        near=_PointIndex{UInt64}(max(tol,_point_index_cell(maximum(id->maximum(abs,at(id)),ids;init=1.0))))
+        for id in ids
+            rep=Ref(UInt64(0))
+            _point_index_near((_,k)->rep[]==0 && (rep[]=k),near,at(id),tol)
+            rep[]==0 ? _point_index_add!(near,at(id),id) : (canon[id]=rep[])
         end
     end
-    # Cluster by position — canonical = first member.
-    canon=Dict{UInt64,UInt64}()
-    reps=UInt64[]
-    for id in vids
-        p=kernel.shapes[id].geometry.point
-        hit=0
-        for r in reps
-            _occ_modulus(_occ3_sub(kernel.shapes[r].geometry.point,p))<=tol &&
-                (hit=r; break)
-        end
-        if hit==0
-            push!(reps,id); canon[id]=id
-        else
-            canon[id]=hit
-        end
-    end
-    # Rewire edge children to canonical vertices.
     for id in seen
         sh=kernel.shapes[id]
-        sh.dimension==1 || continue
-        ch=sh.children
-        nc=UInt64[get(canon,c,c) for c in ch]
-        nc==ch && continue
-        kernel.shapes[id]=_ModelOCCShape(1,sh.geometry,nc)
+        sh.dimension==1 && any(c->haskey(canon,c),sh.children) &&
+            (kernel.shapes[id]=_ModelOCCShape(1,sh.geometry,UInt64[get(canon,c,c) for c in sh.children]))
     end
-    # Edge dedupe: two lines sharing both endpoints collapse — faces
-    # then share the curve entity (needed for shell validation).
+    # edges, with the map from the parameter of the one that stays
     ecanon=Dict{UInt64,UInt64}()
     if fixSmallEdges || sewFaces
-        sig=Dict{NTuple{2,UInt64},UInt64}()
+        turned=_occ_weld_edges!(ecanon,kernel,order(1),tol)
+        # wires and shells take the edge that stays, and faces its trace
         for id in seen
             sh=kernel.shapes[id]
-            sh.dimension==1 || continue
-            get(sh.geometry.geometry,:occ,nothing)==:line || continue
-            a,b=sh.children; key=a<b ? (a,b) : (b,a)
-            prev=get(sig,key,0)
-            if prev==0
-                sig[key]=id
-            else
-                ecanon[id]=prev
-            end
+            sh.dimension==2 && _occ_move_traces!(kernel,id,ecanon,turned,caller)
         end
-        if !isempty(ecanon)
-            # Re-key face pcurves while wires still reference the
-            # face's own edges: each pcurve's key moves from the old
-            # edge tag to the canonical edge's tag. When the canonical
-            # edge runs opposite the dropped one, `fwd` — parametrized
-            # along the edge's own direction — must be reversed.
-            for id in seen
-                sh=kernel.shapes[id]
-                sh.dimension==2 || continue
-                fr=sh.geometry.geometry
-                hasproperty(fr,:pcurves) || continue
-                pc=Dict{Int,NamedTuple}()
-                for cid in sh.children
-                    wsh=kernel.shapes[cid]
-                    hasproperty(wsh.geometry,:uses) || continue
-                    for (u,_) in wsh.geometry.uses
-                        ot=kernel.shape_tags[u][2]
-                        nu=get(ecanon,u,u)
-                        nt=kernel.shape_tags[nu][2]
-                        ent=fr.pcurves[ot]
-                        if nu!=u && kernel.shapes[u].children[1]!=
-                                kernel.shapes[nu].children[1]
-                            eg=kernel.shapes[u].geometry.geometry
-                            ent=(fwd=_occ_heal_pcurve_reverse(ent.fwd,
-                                     eg.t0+eg.t1,kernel,caller),
-                                 rev=nothing)
-                        end
-                        pc[nt]=ent
-                    end
-                end
-                kernel.shapes[id]=_ModelOCCShape(2,
-                    merge(sh.geometry,(geometry=merge(fr,(pcurves=pc,)),)),
-                    sh.children)
-            end
-            # Rewire wire/shell `uses` to canonical edges — flipping
-            # `rev` when the dropped edge's stored direction opposes
-            # the canonical edge's.
-            for id in seen
-                sh=kernel.shapes[id]
-                hasproperty(sh.geometry,:uses) || continue
-                uses=Tuple{UInt64,Bool}[]
-                for (u,r) in sh.geometry.uses
-                    nu=get(ecanon,u,u)
-                    if nu==u
-                        push!(uses,(u,r))
-                    else
-                        och=kernel.shapes[u].children
-                        nch=kernel.shapes[nu].children
-                        push!(uses,(nu,och[1]==nch[1] ? r : !r))
-                    end
-                end
-                uses==sh.geometry.uses && continue
-                kernel.shapes[id]=_ModelOCCShape(sh.dimension,
-                    merge(sh.geometry,(uses=uses,)),
-                    UInt64[u for (u,_) in uses])
-            end
+        for id in seen
+            sh=kernel.shapes[id]
+            hasproperty(sh.geometry,:uses) && any(((u,_),)->haskey(ecanon,u),sh.geometry.uses) || continue
+            uses=Tuple{UInt64,Bool}[(get(ecanon,u,u),r⊻get(turned,u,false)) for (u,r) in sh.geometry.uses]
+            kernel.shapes[id]=_ModelOCCShape(sh.dimension,merge(sh.geometry,(uses=uses,)),first.(uses))
         end
     end
-    # Unbind welded-away entities: duplicates no longer exist as
-    # distinct geometry once every reference points at a canonical.
-    for (id,rep) in Iterators.flatten((pairs(canon),pairs(ecanon)))
-        id==rep && continue
+    points=Dict{Int,Int}(last(kernel.shape_tags[id])=>last(kernel.shape_tags[rep]) for (id,rep) in canon
+                         if haskey(kernel.shape_tags,id) && haskey(kernel.shape_tags,rep))
+    isempty(points) || _model_occ_rekey_pcurves!(kernel,Dict(id=>kernel.shapes[id] for id in seen
+        if kernel.shapes[id].dimension==2),Dict{Int,Int}();tagmap0=points)
+    # what is welded away loses its tag, and in a sewn model what no face uses
+    gone=collect(UInt64,Iterators.flatten((keys(canon),keys(ecanon))))
+    if isempty(dim_tags) && sewFaces && any(id->kernel.shapes[id].dimension==2,seen)
+        used=Set(_model_occ_closure(kernel,UInt64[id for id in seen if kernel.shapes[id].dimension>=2]))
+        append!(gone,id for id in seen if !(id in used) && kernel.shapes[id].dimension in (0,1))
+    end
+    for id in gone
         entry=get(kernel.shape_tags,id,nothing)
         entry===nothing && continue
-        _model_occ_entity_map_unbind!(
-            kernel.entity_maps[first(entry)+3],last(entry))
+        _model_occ_entity_map_unbind!(kernel.entity_maps[first(entry)+3],last(entry))
         delete!(kernel.bindings,entry);delete!(kernel.shape_tags,id)
         push!(kernel.removed,entry);kernel.changed=true
     end
@@ -2232,6 +2146,66 @@ function _model_occ_heal_shapes(m::GeoModel,dim_tags;tolerance=-1.0,
         end
     end
     return sort!(collect(healed);by=entry->(-entry[1],entry[2]))
+end
+
+# Edges with the same ends that run within `tol` of each other: `ecanon` gets the one that
+# stays for each of the others. Returns whether they run against it.
+function _occ_weld_edges!(ecanon,kernel,ids,tol)
+    turned=Dict{UInt64,Bool}();between=Dict{NTuple{2,UInt64},Vector{UInt64}}()
+    record(id)=kernel.shapes[id].geometry.geometry
+    for id in ids
+        get(record(id),:occ,nothing) in (nothing,:degenerate) && continue
+        a,b=first(kernel.shapes[id].children),last(kernel.shapes[id].children)
+        others=get!(Vector{UInt64},between,minmax(a,b))
+        c2,lo2,hi2=_brep_record_curve(record(id))
+        for other in others
+            c1,lo1,hi1=_brep_record_curve(record(other))
+            on(s)=(P=_brep_curve_eval(c2,lo2+(hi2-lo2)*s);_brep_curve_distance(c1,P,lo1,hi1)<=tol)
+            all(on,(0.13,0.31,0.5,0.72,0.89)) || continue
+            ecanon[id]=other
+            turned[id]=a!=b ? a!=first(kernel.shapes[other].children) :
+                _b3dot(last(_brep_curve_d1(c1,lo1)),last(_brep_curve_d1(c2,lo2)))<0
+            break
+        end
+        haskey(ecanon,id) || push!(others,id)
+    end
+    return turned
+end
+
+# The face `id` takes over the traces of its welded edges for those that stay.
+function _occ_move_traces!(kernel,id,ecanon,turned,caller)
+    sh=kernel.shapes[id];rec=sh.geometry.geometry
+    rec isa NamedTuple && hasproperty(rec,:pcurves) || return nothing
+    traces=copy(rec.pcurves);tag(e)=last(kernel.shape_tags[e])
+    moved=unique(u for w in sh.children for (u,_) in kernel.shapes[w].geometry.uses if haskey(ecanon,u))
+    isempty(moved) && return nothing
+    for u in moved
+        entry=pop!(traces,tag(u),nothing);entry===nothing && continue
+        old=kernel.shapes[u].geometry.geometry;new=kernel.shapes[ecanon[u]].geometry.geometry
+        c1,lo,hi=_brep_record_curve(new);c2,t0,t1=_brep_record_curve(old)
+        turned[u] && ((t0,t1)=(t1,t0))
+        # one curve over other parameters, or another curve of the same course
+        α=(t1-t0)/(hi-lo);β=t0-α*lo
+        same=all(s->_b3dist(_brep_curve_eval(c1,s),_brep_curve_eval(c2,α*s+β))<=1e-9*max(1.0,_b3norm(_brep_curve_eval(c1,s))),
+                 (lo+0.21(hi-lo),lo+0.5(hi-lo),lo+0.83(hi-lo)))
+        function trace(pc)
+            pc===nothing && return nothing
+            plain,against=if same && _brep_pc_reparamable(pc,α,_BREP_TOL)
+                _brep_pc_reparam(pc,α,β,_BREP_TOL,caller)
+            else
+                p,neg=_brep_pc_on_surface(rec,c1,lo,hi,_BREP_TOL,caller)
+                at=_brep_pc_eval(p,neg ? -lo : lo);want=_brep_pc_eval(pc,t0)
+                pu,pv=_brep_uperiod(rec),_brep_vperiod(rec)
+                pu>0 && (p=_brep_shift_pc(p,pu*round((at[1]-want[1])/pu)))
+                pv>0 && (p=_brep_shift_pc_v(p,pv*round((at[2]-want[2])/pv)))
+                p,neg
+            end
+            return against ? (neg2d=(plain,),) : plain
+        end
+        traces[tag(ecanon[u])]=(fwd=trace(entry.fwd),rev=trace(entry.rev))
+    end
+    kernel.shapes[id]=_ModelOCCShape(2,merge(sh.geometry,(geometry=merge(rec,(pcurves=traces,)),)),sh.children)
+    return nothing
 end
 
 # A solid for every closed shell among `faces` that no solid uses yet: faces

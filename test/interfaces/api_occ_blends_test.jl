@@ -134,8 +134,9 @@ drilled() = (occ.cut([(3, occ.add_box(0, 0, 0, 1, 1, 1))], [(3, occ.add_cylinder
     end
     fresh(); drilled()
     top, rim = between(1, (0, 0, 1), (1, 0, 1)), between(1, (0.3, 0.3, 1), (0.7, 0.7, 1))
-    # refused after faces were rebuilt (Gmsh builds 0.8730879495171546)
-    unchanged("mixes line and circle edges", () -> occ.fillet([1], [top; rim], [0.05]))
+    occ.fillet([1], [top; rim], [0.05])
+    @test mass(3, 1) ≈ 0.8730879495171546 rtol = 1e-10
+    fresh(); drilled()
     occ.fillet([1], rim, [0.05])
     @test counts() == [11, 17, 8, 1]
     @test mass(3, 1) ≈ 0.8736244541086609 rtol = 1e-10
@@ -168,13 +169,13 @@ function prism(P, d)
     return occ.extrude([(2, s)], d...)
 end
 
-@testset "a concave edge" begin
-    # Gmsh adds material there; it was cut like a convex edge
+@testset "a concave edge gains material" begin
     fresh()
     prism(((0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)), (0, 0, 1)); occ.synchronize()
-    unchanged("concave", () -> occ.fillet([1], between(1, (1, 1, 0), (1, 1, 1)), [0.1]))
+    occ.fillet([1], between(1, (1, 1, 0), (1, 1, 1)), [0.1])
+    @test mass(3, 1) ≈ 3 + 0.01Q rtol = 1e-12
     occ.fillet([1], between(1, (2, 0, 0), (2, 0, 1)), [0.1])
-    @test mass(3, 1) ≈ 3 - 0.01Q rtol = 1e-12
+    @test mass(3, 1) ≈ 3 rtol = 1e-12
 end
 
 @testset "chamfers that meet at a corner" begin
@@ -259,19 +260,21 @@ three_circles(x=0) = loft(occ.add_circle(x, 0, 0, 0.5), occ.add_circle(x + 0.1, 
     boxes(2)
     for op in (:fillet, :chamfer), (message, volumes, edges, d) in (
             ("unknown OCC Volume", [9], [1], [0.1]), ("must be positive", [1], [1], [0.0]),
-            ("not an edge", [1], [13], [0.1]), ("listed twice", [1, 1], [1], [0.1]), ("overruns", [1], [1], [1.1]))
+            ("not an edge", [1], [13], [0.1]), ("listed twice", [1, 1], [1], [0.1]), ("over", [1], [1], [1.1]))
         op === :chamfer && message == "must be positive" && (message = "degenerate chamfer")
         unchanged(message, () -> blend(op, volumes, edges, d))
     end
     unchanged("unknown OCC Curve", () -> occ.fillet([1], [99], 0.1))
     unchanged("unknown OCC Curve", () -> occ.chamfer([1], [99], 0.1, 0.1))
     fresh()
-    occ.add_cylinder(10, 0, 0, 0, 0, 2, 0.5; angle=π); occ.synchronize()
-    arc = first(e for (_, e) in occ.get_entities(1) if A.model.get_type(1, e) == "Circle")
-    unchanged("full 2π circle", () -> occ.fillet([1], [arc], 0.1))
-    fresh()
     oval = occ.add_ellipse(0.05, 0.02, 1, 0.4, 0.25); loft(occ.add_circle(0, 0, 0, 0.5), oval); occ.synchronize()
     unchanged("must be a line or a full circle", () -> occ.fillet([1], [oval], 0.05))
+    fresh()                                 # two round bodies that cross
+    occ.fuse([(3, occ.add_cylinder(0, 0, -1, 0, 0, 2, 0.3))], [(3, occ.add_cylinder(0, 0, 0, 1, 0, 0, 0.2))]); occ.synchronize()
+    crossing = first(e for (_, e) in occ.get_entities(1) if !(A.model.get_type(1, e) in ("Circle", "Line")))
+    before = counts()
+    @test_throws "neither straight nor an arc" occ.chamfer([1], [crossing], faces([crossing]), [0.02])
+    @test counts() == before
     # a smooth loft has rims of its own; the circles it was built from stay free
     fresh()
     three_circles(); occ.synchronize()
@@ -364,3 +367,86 @@ end
     @test sum(sum(A.mesh.get_element_qualities(t, "volume")) for t in A.mesh.get_elements(3)[2]) ≈ 11.2 rtol = 0.02
     A.finalize()
 end
+
+# Edges that need tools: concave ones, rims, arcs, and edges that go on in one another.
+# Between faces at right angles a blend by d has the section `area`, whose centroid lies
+# at the distance `off` from the edge along either face; two that meet at a right angle
+# share `corner`.
+area(op, d) = op === :fillet ? Q * d^2 : d^2 / 2
+off(op, d) = op === :fillet ? (5 / 6 - π / 4) / Q * d : d / 3
+corner(op, d) = op === :fillet ? (5 / 3 - π / 2) * d^3 : d^3 / 3
+ring(op, d, r, out) = area(op, d) * 2π * (r + out * off(op, d))
+result(out) = out[1][1][2]
+plate(z=0.5) = occ.add_box(0, 0, 0, 2, 2, z)
+boss() = result(occ.fuse([(3, plate())], [(3, occ.add_cylinder(1, 1, 0.5, 0, 0, 0.4, 0.3))]))
+hole() = result(occ.cut([(3, plate())], [(3, occ.add_cylinder(1, 1, -1, 0, 0, 3, 0.3))]))
+shaft() = result(occ.fuse([(3, occ.add_cylinder(0, 0, 0, 0, 0, 1, 0.5))], [(3, occ.add_cylinder(0, 0, 1, 0, 0, 1, 0.3))]))
+bracket() = result(occ.fuse([(3, occ.add_box(0, 0, 0, 2, 1, 0.4))], [(3, occ.add_box(0, 0, 0.4, 0.4, 1, 1.2))]))
+block() = result(occ.fuse([(3, plate())], [(3, occ.add_box(0.5, 0.5, 0.5, 1, 1, 0.5))]))
+pocket() = result(occ.cut([(3, plate(1))], [(3, occ.add_box(0.5, 0.5, 0.5, 1, 1, 1))]))
+half() = occ.add_cylinder(0, 0, 0, 0, 0, 1, 0.5; angle=π)
+function rounded()                  # a plate 2 x 1 x 0.3 with corners of radius 0.4
+    p = [occ.add_point(x, y, 0) for (x, y) in ((0.4, 0), (1.6, 0), (2, 0.4), (2, 0.6), (1.6, 1), (0.4, 1), (0, 0.6), (0, 0.4))]
+    c = [occ.add_point(x, y, 0) for (x, y) in ((1.6, 0.4), (1.6, 0.6), (0.4, 0.6), (0.4, 0.4))]
+    l = [isodd(k) ? occ.add_line(p[k], p[k+1]) : occ.add_circle_arc(p[k], c[k÷2], p[mod1(k + 1, 8)]) for k in 1:8]
+    s = occ.add_plane_surface([occ.add_curve_loop(l)])
+    return only(t for (d, t) in occ.extrude([(2, s)], 0, 0, 0.3) if d == 3)
+end
+square(z) = [(1, 0.5, z), (1.5, 1, z), (1, 1.5, z), (0.5, 1, z)]
+posts(z) = [(x, y, z) for x in (0.5, 1.5) for y in (0.5, 1.5)]
+const FRONT = [(1, 0, 0), (2, 0, 0.2), (1.2, 0, 0.4), (0.4, 0, 1), (0.2, 0, 1.6), (0, 0, 0.8)]
+const ROUND = 0.3 * (2 - 0.16 * (4 - π))
+edges_at(v, places) = unique!([e for f in adjacent(3, v) for e in adjacent(2, f) if
+    any(p -> maximum(abs, collect(occ.get_center_of_mass(1, e)) .- p) < 1e-6, places)])
+
+@testset "$op by $d of $body at $(places[1])" for (body, places, d, counted, volume) in (
+        (boss, [(1, 1, 0.5)], 0.1, [11, 17, 9, 1], op -> 2 + 0.036π + ring(op, 0.1, 0.3, 1)),
+        (boss, [(1, 1, 0.9)], 0.1, [11, 17, 9, 1], op -> 2 + 0.036π - ring(op, 0.1, 0.3, -1)),
+        # a straight and a round edge on one face
+        (hole, [(1, 1, 0.5), (1, 0, 0.5)], 0.1, [13, 20, 9, 1], op -> 2 - 0.045π - ring(op, 0.1, 0.3, 1) - 2area(op, 0.1)),
+        # the shoulder of a shaft, and its foot with it
+        (shaft, [(0, 0, 1)], 0.05, [6, 10, 7, 1], op -> 0.34π + ring(op, 0.05, 0.3, 1) - ring(op, 0.05, 0.5, -1)),
+        (bracket, [(0.4, 0.5, 0.4)], 0.2, [14, 21, 9, 1], op -> 1.28 + area(op, 0.2)),
+        # all edges of a face with an inner corner
+        (bracket, FRONT, 0.05, [18, 30, 14, 1], op -> 1.28 - 7.2area(op, 0.05) + 4corner(op, 0.05)),
+        (block, square(0.5), 0.1, [20, 32, 15, 1], op -> 2.5 + 4area(op, 0.1) + 4corner(op, 0.1)),
+        (block, posts(0.75), 0.1, [24, 36, 15, 1], op -> 2.5 - 2area(op, 0.1)),
+        (pocket, square(0.5), 0.1, [20, 32, 15, 1], op -> 3.5 + 4area(op, 0.1) - 4corner(op, 0.1)),
+        # one edge brings the whole rim with it
+        (rounded, [(1, 0, 0.3)], 0.1, [28, 40, 18, 1], op -> ROUND - 2.8area(op, 0.1) - ring(op, 0.1, 0.4, -1)),
+        (half, [(0, 1 / π, 1)], 0.1, [8, 12, 6, 1], op -> π / 8 - ring(op, 0.1, 0.5, -1) / 2)), op in (:fillet, :chamfer)
+    fresh()
+    v = body()
+    occ.synchronize()
+    @test blend(op, [v], edges_at(v, places), [d]) == [(3, v)]
+    @test counts() == counted
+    @test mass(3, v) ≈ volume(op) rtol = 1e-7
+end
+
+@testset "corners of three concave blends, and rounds that meet on a round body" begin
+    for (body, places, d, op, counted, volume) in (             # volumes of Gmsh 4.15.2
+            (pocket, [square(0.5); posts(0.75)], 0.1, :fillet, [28, 52, 23, 1], 3.51220649),
+            (pocket, [square(0.5); posts(0.75)], 0.1, :chamfer, [28, 48, 23, 1], 3.52733333),
+            (half, [(0, 1 / π, 1), (0.25, 0, 1), (-0.25, 0, 1)], 0.05, :fillet, [9, 15, 8, 1], 0.39136287),
+            (half, [(0, 1 / π, 1), (0.25, 0, 1), (-0.25, 0, 1)], 0.05, :chamfer, [9, 15, 8, 1], 0.38963550))
+        fresh()
+        v = body()
+        occ.synchronize()
+        blend(op, [v], edges_at(v, places), [d])
+        @test counts() == counted
+        @test mass(3, v) ≈ volume atol = 1e-7
+    end
+    A.option("Mesh.MeshSizeMax", 0.1)
+    A.mesh.generate(3)
+    @test minimum(A.mesh.get_element_qualities(reduce(vcat, A.mesh.get_elements(3)[2]), "minSICN")) > 0.1
+end
+
+@testset "a blend that runs over an edge leaves the model as it was" begin
+    fresh()
+    v = boss()
+    occ.synchronize()
+    foot = edges_at(v, [(1, 1, 0.5)])
+    unchanged("runs over", () -> occ.fillet([v], foot, [0.45]))
+    unchanged("runs over", () -> occ.chamfer([v], foot, faces(foot), [0.8]))
+end
+A.finalize()

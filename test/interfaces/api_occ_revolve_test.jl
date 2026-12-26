@@ -243,6 +243,12 @@ end
     @test [last.(boundary(1, t)) for t in 1:4] == [[1, 3], [1, 4], [3, 3], [4, 3]]
     @test value(0, 4) ≈ [0, 1, 0] atol = 1e-15
     @test mass(2, 1) ≈ 1.741868289430764 rtol = 1e-10
+    # half a spline sweeps its half of the surface
+    fresh()
+    whole = spline([(x / 4, 0.3 + 0.1sin(3x / 4)) for x in 0:8]...)
+    occ.fragment([(1, whole)], [(0, point(1, 0.3 + 0.1sin(3)))])
+    out = occ.revolve([(1, whole)], 0, 0, 0, 1, 0, 0, π / 2); occ.synchronize()
+    @test mass(2, only(t for (d, t) in out if d == 2)) ≈ 0.587058104 rtol = 1e-8                     # Gmsh: 0.587058010
 end
 
 # OpenCASCADE turns the face of a circle into a sphere (centre within

@@ -510,9 +510,9 @@ function _model_occ_plane_pcurve(g,center,X,Y)
             return (spl2d=(nc.knots,nc.degree,
                            NTuple{2,Float64}[uv(c) for c in nc.controls]),)
         end
-        ts=[g.t0+(g.t1-g.t0)*i/32 for i in 0:32]
-        return (spl2d=_pchip_bspline_2d(ts,
-            [uv(first(_model_occ_curve_d2(g.curve,t))) for t in ts]),)
+        # and of a rational one, with its weights
+        return (brep_nurbs2d=_ModelOCCNURBSCurve(:bspline,NURBS.NURBSCurve(nc.degree,nc.knots,
+            NTuple{3,Float64}[(uv(c)...,0.0) for c in nc.controls],nc.weights)),)
     end
     # `ProjLib_Plane` projects the 3-D directions and hands them to
     # `gp_Dir2d`, which divides by their norm: a unit 3-D direction off the

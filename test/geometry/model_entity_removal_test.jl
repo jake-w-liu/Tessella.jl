@@ -301,7 +301,7 @@ end
         model->remove_entities!(model,[(0,1,2)]),
         model->remove_entities!(model,[1]),
         model->remove_entities!(model,"bad"),
-        model->remove_entities!(model,[(0,1)],1),
+        model->remove_entities!(model,[(0,1)],"yes"),
     )
     for call in calls
         model=_removal_two_triangles()

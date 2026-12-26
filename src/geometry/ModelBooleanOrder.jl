@@ -59,7 +59,7 @@ function _brep_face_orders(S,f,regions,arcs,cycles,tol;sections=(),joined=(),
         middle=_brep_pc_eval(ar.pc,(ar.t0+ar.t1)/2)
         for w in f.wires, (e,_,pc) in w
             ed=S.edges[e]
-            _brep_pc_same_carrier(ar.pc,pc,tol) || continue
+            _brep_pc_along(ar.pc,ar.t0,ar.t1,pc,ed.t0,ed.t1,tol) || continue
             t=_brep_pc_param(pc,middle,minmax(ed.t0,ed.t1)...,tol)
             t===nothing || return e,t
         end

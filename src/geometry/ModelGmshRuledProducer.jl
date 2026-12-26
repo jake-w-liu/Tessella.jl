@@ -381,7 +381,7 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         mesh.coords[1,row]=physical[1,row];mesh.coords[2,row]=physical[2,row]
         mesh.coords[3,row]=physical[3,row]
     end
-    diagnostic=validate(mesh)
+    diagnostic=_model_validate_surface(m,tag,mesh,product.node_owners)
     diagnostic.ok || throw(ErrorException(
         "$caller: invalid native ruled Surface[$tag] — "*join(diagnostic.messages,"; ")))
     return _ModelSurfaceProduction(mesh,product.node_tags,product.node_owners,

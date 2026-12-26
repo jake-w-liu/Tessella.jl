@@ -192,6 +192,10 @@ function _ld_face_hit(sm::GeoModel,f::Int,q::NTuple{3,Float64},lc::Float64,
         return _brep_uv_in_face(edges,face,uv,_BREP_TOL) ? :in : :off
     end
     g.occ===:plane && return _ld_plane_inside(sm,f,q) ? :in : :off
+    # the turn of the chart that the face covers, which may run over its seam
+    ulo,_,vlo,_=_occ_uvbounds(sm,f,g);uper=_brep_uperiod(g);vper=_brep_vperiod(g)
+    uper>0 && (u+=uper*ceil((ulo-1e-9-u)/uper))
+    vper>0 && (v+=vper*ceil((vlo-1e-9-v)/vper))
     st=_occ_face_state(sm,f,g,(u,v),_occ_confusion())
     return st===:in ? :in : st===:on ? :on : :off
 end

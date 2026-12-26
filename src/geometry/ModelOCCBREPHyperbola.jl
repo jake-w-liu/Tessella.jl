@@ -102,8 +102,9 @@ function _occ_pcurve_d2(pc::NamedTuple{(:brep_conversion2d,)},t::Float64)
     states=ntuple(2) do axis
         mapping=axis==1 ? output.u : output.v
         mapping===nothing && return (point[axis],tangent[axis],acceleration[axis])
-        value,d,dd=_occ_conic_reparam(mapping,point[axis])
-        return (value,d*tangent[axis],dd*tangent[axis]^2+d*acceleration[axis])
+        turns=_occ_map_turns(mapping,point[axis])
+        value,d,dd=_occ_conic_reparam(mapping,point[axis]-turns)
+        return (value+turns,d*tangent[axis],dd*tangent[axis]^2+d*acceleration[axis])
     end
     return ntuple(i->states[i][1],2),ntuple(i->states[i][2],2),ntuple(i->states[i][3],2)
 end

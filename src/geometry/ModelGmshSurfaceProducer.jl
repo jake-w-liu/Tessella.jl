@@ -1122,14 +1122,20 @@ function _gmsh_free_surface_point_tags(source,m,tag,caller)
     return free
 end
 
-# A planar face can include a touching inner loop or a single loop that
-# visits the same CAD Point twice. Recover the exact number of boundary
-# fans from distinct incident Curves, never from the output triangles.
+# A face can include a touching inner loop or a single loop that visits the
+# same CAD Point twice. Recover the exact number of boundary fans from
+# distinct incident Curves, never from the output triangles. A Curve that the
+# loops use twice (a seam) has triangles on both sides and bounds no fan.
 # Embedded curves and merely coincident coordinates cannot grant a waiver.
 function _model_boundary_fan_counts(m::GeoModel,tag::Int)
     degree=Dict{Int,Int}()
-    haskey(m.surfaces,tag) && _surface_type(m,tag)===:plane || return degree
-    for curve in _gmsh_native_surface_curves(m,tag)
+    haskey(m.surfaces,tag) || return degree
+    uses=Dict{Int,Int}()
+    for signed in _model_surface_boundary_curves(m,tag,"mesh_model_surface";orient_holes=true)
+        uses[abs(signed)]=get(uses,abs(signed),0)+1
+    end
+    for (curve,n) in uses
+        n==1 && _curve_type(m,curve)!==:degenerate || continue
         for point in m.curves[curve]
             degree[point]=get(degree,point,0)+1
         end

@@ -22,6 +22,36 @@ function _brep_section_owners(solids,sec,tol)
     return owners,owned
 end
 
+# The sections, those along an edge of their operands cut where an edge of a third one on
+# the same curve ends.
+function _brep_cut_at_other_ends(sections,solids,beside,boxes,reach,tol)
+    out=NamedTuple[]
+    for sec in sections
+        ends=NTuple{3,Float64}[]
+        if !isempty(first(_brep_section_owners(solids,sec,tol)))
+            box=_brep_curve_box(sec.curve,minimum(first,sec.spans),maximum(last,sec.spans))
+            apart(b)=box!==nothing && b!==nothing && _brep_boxes_apart(box,b,reach)
+            for k in union(beside[sec.oi],beside[sec.oj])
+                (k==sec.oi || k==sec.oj || apart(boxes[k])) && continue
+                for e in solids[k].edges
+                    (e.curve.kind===:degenerate || apart(_brep_curve_box(e.curve,minmax(e.t0,e.t1)...))) && continue
+                    _brep_same_curve3d(sec.curve,e.curve,tol) || continue
+                    p,q=_brep_curve_eval(e.curve,e.t0),_brep_curve_eval(e.curve,e.t1)
+                    _b3dist(p,q)<=tol || push!(ends,p,q)
+                end
+            end
+        end
+        isempty(ends) && (push!(out,sec);continue)
+        for (lo,hi) in sec.spans
+            cuts=filter(!isnothing,[_brep_curve_param(sec.curve,p,(lo+hi)/2) for p in ends])
+            for span in _brep_split_ranges(lo,hi,Float64.(cuts),tol)
+                push!(out,merge(sec,(spans=[span],)))
+            end
+        end
+    end
+    return out
+end
+
 # How the operands `solids` (their faces and edges; `isvol` tells the solids
 # from the sheets) meet: the section edges, the splits of every operand's edges,
 # and what is drawn on each face. `touched` marks the operands that take part.
@@ -55,7 +85,9 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
             (apart || _brep_faces_apart(Si,fI,Sj,fJ,trim_cache)) && continue
             P=_brep_touch_point(fI.sg,fJ.sg)
             P===nothing || (push!(touches,(i,fi,j,fj,P));continue)
-            for s in _brep_face_sections(fI,fJ,caller;Sa=Si,Sb=Sj)
+            pair=_brep_face_sections(fI,fJ,caller;Sa=Si,Sb=Sj)
+            pair===nothing && (push!(coinc,(i,fi,j,fj));continue)
+            for s in pair
                 spansI=_brep_trim_section(Si,fI,s.pcA,s.closed,tol;
                                           scrv=s.curve)
                 spansJ=_brep_trim_section(Sj,fJ,s.pcB,s.closed,tol;
@@ -87,6 +119,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
             end
         end
     end
+    N>2 && (sections=_brep_cut_at_other_ends(sections,solids,beside,boxes,reach,tol))
     !mixed && op in (:fragments,:union) && _brep_vertex_vertex_touch!(touched,solids,tol)
     # operand edges piercing other operands' faces split those edges
     esplits=[Dict{Int,Vector{Float64}}() for _ in 1:N]
@@ -109,8 +142,8 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                     gap>_occ_confusion() && (touched[i]=true)
                     # A tangent contact at an end is found the root of the
                     # rounding away from it: that is the vertex.
-                    push!(ps,gap<=_BREP_TANGENT_REACH && _brep_on_surface(of.sg,ends[near],
-                        16*_brep_position_eps(maximum(abs,ends[near]))) ?
+                    size=_brep_position_eps(maximum(abs,ends[near]))
+                    push!(ps,gap<=max(_BREP_TANGENT_REACH,8sqrt(size)) && _brep_on_surface(of.sg,ends[near],16size) ?
                         Float64(near==1 ? e.t0 : e.t1) : t)
                 end
             end
@@ -229,40 +262,56 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                 for (tk,tf,spc) in targets
                     bounded(tk,tf) && continue
                     tface=solids[tk].faces[tf]
-                    pc,neg = if spc!==nothing
-                        α=(sb-sa)/(tb-ta);β=sa-α*ta
-                        _brep_pc_reparam(spc,α,β,tol,caller)
-                    else
-                        _brep_pc_on_surface(tface.sg,we.curve,wlo,whi,
-                                            tol,caller)
+                    α=(sb-sa)/(tb-ta);β=sa-α*ta
+                    # the section's trace in the edge's parameter, where that is only a
+                    # change of scale (between a circle and a spline it is not)
+                    scaled=spc!==nothing && all((0.21,0.5,0.83)) do x
+                        t=wlo+x*(whi-wlo);P=_brep_curve_eval(we.curve,t)
+                        _b3dist(_brep_surface_eval(tface.sg,_brep_pc_eval(spc,α*t+β)...),P)<=100tol*max(1.0,maximum(abs,P))
                     end
-                    sslo,sshi=neg ? (-whi,-wlo) : (wlo,whi)
-                    _brep_imprint_contacts_n!(solids,tk,tf,w,weidx,pc,neg,
-                                              sslo,sshi,esplits,sec_cuts,
-                                              sections,onface,tol,si)
-                    for te in (sslo,sshi)
-                        uv=_brep_pc_eval(pc,te)
-                        for wire in tface.wires,(e2,_,epc2) in wire
-                            e2r=solids[tk].edges[e2]
-                            lo2,hi2=minmax(e2r.t0,e2r.t1)
-                            tp=_brep_pc_param(epc2,uv,lo2,hi2,10tol)
-                            (tp===nothing || tp<=lo2+tol || tp>=hi2-tol) &&
-                                continue
-                            push!(get!(Vector{Float64},esplits[tk],e2),tp)
-                            touched[tk]=true
+                    # a patch of a third operand need not hold the whole span
+                    for (plo,phi) in (scaled ? [(wlo,whi)] : _brep_ranges_on(tface.sg,_BrepEdge(we.curve,wlo,whi),tol))
+                        pc,neg=scaled ? _brep_pc_reparam(spc,α,β,tol,caller) :
+                            _brep_pc_on_surface(tface.sg,we.curve,plo,phi,tol,caller)
+                        plo==wlo && phi==whi || push!(esplits[w][weidx],plo,phi)
+                        sslo,sshi=neg ? (-phi,-plo) : (plo,phi)
+                        _brep_imprint_contacts_n!(solids,tk,tf,w,weidx,pc,neg,
+                                                  sslo,sshi,esplits,sec_cuts,
+                                                  sections,onface,tol,si)
+                        for te in (sslo,sshi)
+                            uv=_brep_pc_eval(pc,te)
+                            for wire in tface.wires,(e2,_,epc2) in wire
+                                e2r=solids[tk].edges[e2]
+                                lo2,hi2=minmax(e2r.t0,e2r.t1)
+                                tp=_brep_pc_param(epc2,uv,lo2,hi2,10tol)
+                                (tp===nothing || tp<=lo2+tol || tp>=hi2-tol) &&
+                                    continue
+                                push!(get!(Vector{Float64},esplits[tk],e2),tp)
+                                touched[tk]=true
+                            end
                         end
-                    end
-                    ex_i=findfirst(es->es.wside==w && es.weidx==weidx &&
-                                       es.neg==neg && es.pc==pc,
-                                   esec_imps[tk][tf])
-                    if ex_i===nothing
-                        push!(esec_imps[tk][tf],
-                              (pc=pc,spans=[(wlo,whi)],neg=neg,
-                               wside=w,weidx=weidx,crv=we.curve))
-                    else
-                        es=esec_imps[tk][tf][ex_i]
-                        any(sp->abs(sp[1]-wlo)<tol && abs(sp[2]-whi)<tol,
-                            es.spans) || push!(es.spans,(wlo,whi))
+                        ex_i=findfirst(es->es.wside==w && es.weidx==weidx &&
+                                           es.neg==neg && es.pc==pc,
+                                       esec_imps[tk][tf])
+                        # the other face pair along this edge has drawn it already, with
+                        # its own trace of the same curve
+                        ex_i===nothing && any(esec_imps[tk][tf]) do es
+                            es.wside==w && es.weidx==weidx && es.neg==neg &&
+                                any(sp->abs(sp[1]-plo)<tol && abs(sp[2]-phi)<tol,es.spans) &&
+                                all((0.0,0.31,1.0)) do x
+                                    s=sslo+x*(sshi-sslo)
+                                    hypot((_brep_pc_eval(es.pc,s).-_brep_pc_eval(pc,s))...)<=100tol
+                                end
+                        end && continue
+                        if ex_i===nothing
+                            push!(esec_imps[tk][tf],
+                                  (pc=pc,spans=[(plo,phi)],neg=neg,
+                                   wside=w,weidx=weidx,crv=we.curve))
+                        else
+                            es=esec_imps[tk][tf][ex_i]
+                            any(sp->abs(sp[1]-plo)<tol && abs(sp[2]-phi)<tol,
+                                es.spans) || push!(es.spans,(plo,phi))
+                        end
                     end
                 end
             end
@@ -301,6 +350,9 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                     push!(seamcuts,(t,side))
                 end
             end
+            # where the section touches a rim, the cut beside its end is that end
+            image(t)=_brep_curve_eval(sec.curve,t)
+            filter!(t->!any(x->abs(t-x)<=1e-3*(hi-lo) && _b3dist(image(t),image(x))<100tol,(lo,hi)),cuts)
             for (s0,s1) in _brep_split_ranges(lo,hi,cuts,tol)
                 a0=s0-lo<tol ? va : _brep_sec_seam_vertex(solids,sec.oi,sec.oj,
                     esplits[sec.oi],esplits[sec.oj],sec,s0,seamcuts,tol,mscale)
@@ -388,13 +440,17 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                                                  by_winner[w],esplits[w],
                                                  w,tol))
                     end
-                    arcs=copy(ea)
+                    # one piece of an edge once, however many sections run along it
+                    middle(x)=_brep_pc_eval(x.pc,(x.t0+x.t1)/2)
+                    once(list)=NamedTuple[x for (k,x) in enumerate(list) if !any(y->y.key==x.key &&
+                        hypot((middle(y).-middle(x))...)<=1e3tol,view(list,1:k-1))]
+                    ea=once(ea);arcs=copy(ea)
                     for j in sort!(collect(keys(imps[i][fidx])))
                         append!(arcs,_brep_imprint_arcs(
                             S,solids[j],f,imps[i][fidx][j],esplits[j],
                             secs_pf[i][fidx],j,arcs,tol))
                     end
-                    arcs
+                    once(arcs)
                 end for fidx in eachindex(S.faces)]
     end
     return (;esplits,secs_pf,sec_edges,sec_ops,imps,extra_arcs,coinc_by_face,

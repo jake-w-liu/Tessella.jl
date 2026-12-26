@@ -107,7 +107,10 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
             # value: a face in a plane through the origin has p·n = 0 up to
             # that noise. |p||n| also bounds it but overflows for a solid
             # stretched along one axis whose own p·n stays of order one.
-            rm=weight*_occ_dot_magnitude(q,normal)
+            # In a plane through `origin` q·n is the rounding of the coordinates
+            # alone: the last term lets the test of convergence pass 20 ulps of them.
+            rm=weight*(_occ_dot_magnitude(q,normal)+
+                4e-3*max(maximum(abs,p),maximum(abs,origin))*_occ_modulus(normal))
             area+=wa;volume+=rn/3
             first=_occ3_add(first,_occ3_scale(p,wa))
             div_first=_occ3_add(div_first,_occ3_scale(q,rn))

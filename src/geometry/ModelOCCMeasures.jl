@@ -546,11 +546,43 @@ end
 # NURBS-converted disk measured one panel across them was 2e-4 off, a
 # converted sphere piece 2e-4). Returns the panel subdivision a spline
 # trace's degree needs.
+# Where the trace `base` crosses a knot of the maps from the patch's parameters to the
+# angles, which are smooth between knots only.
+function _model_occ_map_breaks!(cuts,base,maps,lo,hi)
+    ts=range(lo,hi,33);points=[_occ_pcurve_d0(base,t) for t in ts]
+    for (axis,map) in ((1,maps.u),(2,maps.v))
+        while map isa _ModelOCCScaledReparam;map=map.base;end
+        map isa _ModelOCCConicReparam || continue
+        turn=last(map.knots)-first(map.knots)
+        for knot in map.knots, shift in (-turn,0.0,turn), k in 1:32
+            a,b=points[k][axis]-knot-shift,points[k+1][axis]-knot-shift
+            a*b<0 || continue
+            x,y=ts[k],ts[k+1]
+            for _ in 1:60
+                m=(x+y)/2
+                (_occ_pcurve_d0(base,m)[axis]-knot-shift)*a>0 ? (x=m) : (y=m)
+            end
+            push!(cuts,(x+y)/2)
+        end
+    end
+    return cuts
+end
+
+# The panels a knot span of a spline needs for the products of three coordinates that the
+# measures integrate. Those of a rational one have poles beside the span, the nearer the
+# more its weights differ (half a circle in one cubic span: 9e-6 off with one panel).
+function _occ_measure_span_panels(curve)
+    count=cld(3curve.degree,15);lo,hi=extrema(curve.weights)
+    return lo==hi || lo<=0 ? count : count+2+ceil(Int,sqrt(hi/lo))
+end
+
 function _model_occ_pcurve_breaks!(cuts,pc,lo,hi,to)
     if hasproperty(pc,:neg2d)
         return _model_occ_pcurve_breaks!(cuts,pc.neg2d[1],lo,hi,t->to(-t))
     elseif hasproperty(pc,:brep_analytic2d)
-        return _model_occ_pcurve_breaks!(cuts,pc.brep_analytic2d[1],lo,hi,to)
+        base,maps=pc.brep_analytic2d
+        to===identity && _model_occ_map_breaks!(cuts,base,maps,lo,hi)
+        return 2_model_occ_pcurve_breaks!(cuts,base,lo,hi,to)
     elseif hasproperty(pc,:brep_map2d)
         base,a,b,_,_=pc.brep_map2d
         return _model_occ_pcurve_breaks!(cuts,base,lo,hi,s->to((s-b)/a))
@@ -560,7 +592,7 @@ function _model_occ_pcurve_breaks!(cuts,pc,lo,hi,to)
             t=to(knot)
             lo<t<hi && push!(cuts,t)
         end
-        return 1+cld(3curve.degree,15)      # a rational trace is no polynomial
+        return _occ_measure_span_panels(curve)
     elseif hasproperty(pc,:brep_inverse2d)
         # The trace of the edge itself, as smooth as the edge.
         edge=pc.brep_inverse2d[1]
@@ -569,7 +601,7 @@ function _model_occ_pcurve_breaks!(cuts,pc,lo,hi,to)
             t=to(knot)
             lo<t<hi && push!(cuts,t)
         end
-        return cld(3edge.curve.curve.degree,15)
+        return _occ_measure_span_panels(edge.curve.curve)
     elseif hasproperty(pc,:brep_conversion2d)
         base,input,_=pc.brep_conversion2d
         input===nothing &&
@@ -579,7 +611,7 @@ function _model_occ_pcurve_breaks!(cuts,pc,lo,hi,to)
             t=to(knot)
             lo<t<hi && push!(cuts,t)
         end
-        return _model_occ_pcurve_breaks!(cuts,base,lo,hi,
+        return 2_model_occ_pcurve_breaks!(cuts,base,lo,hi,
             k->to(first(_occ_conic_reparam(input,k))))
     elseif hasproperty(pc,:spl2d)
         for knot in pc.spl2d[1]

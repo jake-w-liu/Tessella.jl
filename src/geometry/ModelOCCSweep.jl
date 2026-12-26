@@ -1045,7 +1045,8 @@ end
 # Su x Sv points away from the axis where the profile runs along it.
 function _model_occ_revol_spline!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
     haskey(sw.fmap,src_id) && return sw.fmap[src_id]
-    profile=kernel.shapes[src_id].geometry.geometry.curve.curve
+    # the part under the edge: a cut spline keeps the whole curve
+    profile,_=_model_occ_sweep_generatrix(kernel.shapes[src_id].geometry.geometry,caller)
     vals,qs,ws,U,urep=_occ_nurbs_conic_axis(0.0,a)
     nu,nv=length(vals),length(profile.controls)
     controls=Matrix{NTuple{3,Float64}}(undef,nu,nv)

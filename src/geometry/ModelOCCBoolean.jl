@@ -1341,7 +1341,14 @@ function _model_occ_boolean_upper(m::GeoModel,op::Symbol,in_dt,objects,tools,cal
     omass=Float64[_model_occ_boolean_measure(kernel,kernel.bindings[(3,t)]) for t in in_tags]
     added=_model_occ_boolean_show_staged!(kernel,pub)
     try
-        _model_occ_boolean_sanity(kernel,op,omass,objects,tools,tops,images,caller;obounds=obounds)
+        # (`sm` has used its operands up)
+        _model_occ_boolean_sanity(kernel,op,omass,objects,tools,tops,images,caller;obounds=obounds,within=function ()
+            operands=GeoModel();met=Set{UInt64}()
+            return map(in_tags) do t
+                _model_occ_dist_materialize!(operands,kernel,3,kernel.bindings[(3,t)],met,caller;untyped_defaults=true)
+                _brep_points_box(_brep_extract(operands,t,caller))
+            end
+        end)
     finally
         _model_occ_boolean_hide_staged!(kernel,added)
     end
@@ -1399,7 +1406,7 @@ end
 # once returned one of them unchanged; this raises instead. A solid outside the
 # kernel has no volume to check.
 function _model_occ_boolean_sanity(kernel,op,omass,objects,tools,out_ids,img_ids,
-                                   caller;obounds=NTuple{6,Float64}[])
+                                   caller;obounds=NTuple{6,Float64}[],within=()->obounds)
     all(isfinite,omass) || return nothing
     measured=Dict{UInt64,Float64}()
     vol(id)=get!(()->_model_occ_boolean_measure(kernel,id),measured,id)
@@ -1440,22 +1447,21 @@ function _model_occ_boolean_sanity(kernel,op,omass,objects,tools,out_ids,img_ids
     inbox(a,b)=all(a[k]>=b[k]-btol && a[k+3]<=b[k+3]+btol for k in 1:3)
     if ok && length(rmass)==1 && length(obounds)==length(omass) &&
             (op===:union || op===:intersection)
-        for i in eachindex(omass)
+        inside(boxes)=all(eachindex(omass)) do i
             same=64eps(max(abs(M),abs(omass[i])))
-            abs(M-omass[i])<=same || continue
+            abs(M-omass[i])<=same || return true
             if op===:union
                 # A body below the precision of the sum cannot be tested
                 # for containment from the sum alone.
-                any(v->abs(v)<=same,omass) && continue
-                ok&=all(b->inbox(b,obounds[i]),obounds)
-            else
-                own,other=i in objects ? (objects,tools) : (tools,objects)
-                (length(own)==1 && !(i in other)) || continue
-                hull=ntuple(k->(k<=3 ? minimum : maximum)(
-                    obounds[j][k] for j in other),6)
-                ok&=inbox(obounds[i],hull)
+                return any(v->abs(v)<=same,omass) || all(b->inbox(b,boxes[i]),boxes)
             end
+            own,other=i in objects ? (objects,tools) : (tools,objects)
+            (length(own)==1 && !(i in other)) || return true
+            hull=ntuple(k->(k<=3 ? minimum : maximum)(boxes[j][k] for j in other),6)
+            return inbox(boxes[i],hull)
         end
+        # the box of a spline holds its poles and can reach further than the body
+        ok=inside(obounds) || inside(within())
     end
     ok || throw(ErrorException("$caller: the Boolean result's volume " *
         "($(M)) contradicts its operands' volumes ($(omass)); the operation " *
@@ -1527,7 +1533,7 @@ function _occ_sheet_rep(m::GeoModel,tag::Int,caller;listing=nothing)
     stag=tag;orev=1
     sg=get(m.surface_geometry,stag,nothing);patched=_brep_patched_plane(sg)
     occ_face=patched===nothing && sg!==nothing && hasproperty(sg,:occ)
-    occ_face || (sg=patched===nothing ? _brep_plane_record(m,stag,caller) : patched)
+    sg=occ_face ? _brep_analytic_face(sg) : patched===nothing ? _brep_plane_record(m,stag,caller) : patched
     wires=Vector{Tuple{Int,Int,NamedTuple}}[]
     for loop_tag in m.surfaces[stag]
         wire=Tuple{Int,Int,NamedTuple}[]
@@ -1683,16 +1689,17 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
     # canonical arc's record, so a relabeled arc whose own record runs
     # opposite must flip `fwd` to keep `fwd⊻neg` signed against the
     # canonical direction.
-    # Arcs of one segment have the same two ends and the same middle.
+    # Arcs of one segment have the same two ends, and so the same middle of these.
     arcs=[specs[s].wires[w][a] for (s,w,a) in locs]
     ends=map(arcs) do ar
         ar.crv.kind===:degenerate ? nothing : (_brep_vertex_eval(ar.crv,ar.vt0),
             _brep_vertex_eval(ar.crv,ar.vt1),_brep_vertex_eval(ar.crv,(ar.vt0+ar.vt1)/2))
     end
+    between(e)=(e[1].+e[2])./2
     scale=maximum(e->e===nothing ? 0.0 : maximum(abs,e[3]),ends;init=1.0)
     middles=_PointIndex{Int}(_point_index_cell(scale))
     for (x,e) in enumerate(ends)
-        e===nothing || _point_index_add!(middles,e[3],x)
+        e===nothing || _point_index_add!(middles,between(e),x)
     end
     uf=collect(eachindex(locs));par=zeros(Int,length(locs))
     function findr(x)
@@ -1706,7 +1713,7 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
     for x in eachindex(locs)
       ends[x]===nothing && continue
       empty!(beside)
-      _point_index_near((_,y)->y>x && push!(beside,y),middles,ends[x][3],
+      _point_index_near((_,y)->y>x && push!(beside,y),middles,between(ends[x]),
         1e-6*max(1.0,_b3norm(ends[x][3])))
       for y in sort!(beside)
         sx=locs[x][1];sy=locs[y][1]
@@ -1729,8 +1736,10 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         end
         # two arcs of one closed conic can share both endpoints and still be
         # different edges — the two halves of a great circle between a
-        # sphere's poles; the same segment also shares its midpoint
-        _b3dist(pm1,pm2)<1e-6*max(1.0,_b3norm(pm1)) || continue
+        # sphere's poles; on the same segment the middle of one is a point of the
+        # other (two splines need not reach theirs at one place)
+        _b3dist(pm1,pm2)<1e-6*max(1.0,_b3norm(pm1)) || a2.crv.kind===:bspline &&
+            _brep_curve_distance(a2.crv,pm1,minmax(a2.vt0,a2.vt1)...)<1e-6*max(1.0,_b3norm(pm1)) || continue
         ra,pa=findr(x);rb,pb=findr(y)
         ra!=rb && (uf[ra]=rb;par[ra]=pa⊻pb⊻d)
       end
@@ -1760,7 +1769,7 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
                 # coincident edges do), and a pcurve left in its own
                 # parameter traces the shared edge from the wrong end on this
                 # face — the wire then encloses a wrong area.
-                moved=_occ_rim_reparam(ar,canon_arc[r],ck,tol)
+                moved=_occ_rim_reparam(ar,canon_arc[r],ck,tol,spec.sg)
                 moved===nothing || return moved
                 # flip `fwd` when this arc's own record is anti-parallel to
                 # the canonical record that the emitted edge materializes
@@ -1781,13 +1790,26 @@ end
 
 # Re-express a rim arc on the canonical arc's curve record `ca.crv` — the
 # member→canonical affine parameter map composed into the pcurve, exactly as
-# `_brep_join_runs` relabels joined pieces. Returns `nothing` when the
-# two records afford no affine map or the pcurve no reparametrization (the
-# caller then keeps the key-only relabel).
-function _occ_rim_reparam(ar,ca,ck,tol)
+# `_brep_join_runs` relabels joined pieces. A circle and a spline that draws it
+# have no such map: the canonical curve is then traced on the face `sg` anew.
+# Returns `nothing` when the pcurve has no reparametrization (the caller then
+# keeps the key-only relabel).
+function _occ_rim_reparam(ar,ca,ck,tol,sg)
     ar.crv===ca.crv && return merge(ar,(key=ck,))
     mp=_brep_canonical_map(ar.crv,ca.crv,ar.vt0,tol)
-    mp===nothing && return nothing
+    if mp===nothing
+        lo,hi=minmax(ca.vt0,ca.vt1)
+        pc,f=_brep_pc_on_surface(sg,ca.crv,lo,hi,tol,"OCC Boolean")
+        t0,t1=f ? (-hi,-lo) : (lo,hi)
+        # on the turn of the chart where the old trace is
+        old=_brep_pc_eval(ar.pc,(ar.t0+ar.t1)/2);new=_brep_pc_eval(pc,(t0+t1)/2)
+        turns=map((x,y,p)->p>0 ? p*round((x-y)/p) : 0.0,old,new,(_brep_uperiod(sg),_brep_vperiod(sg)))
+        turns==(0.0,0.0) || (pc=_brep_pc_shift(pc,turns...))
+        # which way the canonical curve runs along this one
+        P=_brep_curve_eval(ar.crv,ar.vt0+0.05*(ar.vt1-ar.vt0));near(x)=_b3dist(_brep_curve_eval(ca.crv,x),P)
+        back=minimum(k->near(lo+(hi-lo)*k/64),0:32)>minimum(k->near(lo+(hi-lo)*k/64),32:64)
+        return merge(ar,(key=ck,fwd=xor(ar.fwd,back,ar.neg,f),pc=pc,crv=ca.crv,vt0=lo,vt1=hi,neg=f,t0=t0,t1=t1))
+    end
     α,β=mp
     abs(abs(α)-1.0)<=1e-12 && (α=α<0 ? -1.0 : 1.0)
     vlo,vhi=minmax(α*ar.vt0+β,α*ar.vt1+β)
@@ -1980,7 +2002,7 @@ function _occ_spec_on_sheet(repi,spec,P,tol)
             # curved carriers coincide only for verbatim same records here
             spec.stag==of.stag || continue
         end
-        uv=_brep_surface_uv(of.sg,P)
+        uv=_brep_wrap_uv(_brep_surface_uv(of.sg,P),repi.edges,of)
         _brep_uv_in_face(repi.edges,of,uv,10tol) && return true
     end
     return false

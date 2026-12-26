@@ -95,11 +95,12 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   the reason when it is first changed.
 - Flow solutions of CGNS files, fields of MED files and names and colors of IGES
   files are not read, and nothing is written as IGES.
-- `model.occ.fillet` takes one radius for each edge, not two.
+- `model.occ.fillet` and `model.occ.chamfer` take straight edges and arcs between
+  faces whose section does not change along the edge: planes, cylinders along
+  it, and faces around its axis. An edge where two round bodies cross at an
+  angle is refused, and so are two radii for one edge.
 - Pointed cones cannot be meshed with `Mesh.MeshSizeFromCurvature`, as in
   Gmsh: the curvature at the apex has no bound.
-- `occ.chamfer` takes convex solids with planar faces only. Chamfer a block
-  before you drill it.
 - A Boolean that cuts an imported part along one of its edges is refused when the
   file places that edge more than about 1e-6 of the part's size beside its faces.
 
