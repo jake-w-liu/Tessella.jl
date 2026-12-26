@@ -180,7 +180,7 @@ heal_shapes(dim_tags=Tuple{Int,Int}[];tolerance=-1.0,fixDegenerated=true,
 # the operation on a copied shape graph, translating subshape tags by identity.
 # Publish the copy only after success so an invalid edge cannot leak a solid.
 function _edit_volumes(f,m,volume_tags,remove_volume,caller)
-    remove_volume isa Bool || throw(ArgumentError("$caller: removeVolume must be Bool"))
+    remove_volume=Model._flag(remove_volume,caller,"removeVolume")
     tag(t)=abs(Model._model_occ_requested_tag(t,caller))
     volumes=Int[tag(t) for t in volume_tags]
     remove_volume && return f(m,volumes,(d,t)->tag(t))
@@ -344,26 +344,21 @@ revolve(dim_tags,x,y,z,ax,ay,az,angle;numElements=Int[],
 # `Geometry.OCCBooleanSimplify` and `Geometry.OCCBooleanPreserveNumbering`
 _occ_boolean_rules()=(simplify=Int(OPTIONS["Geometry.OCCBooleanSimplify"]),
     preserve=!iszero(OPTIONS["Geometry.OCCBooleanPreserveNumbering"]))
+function _occ_boolean(kind::Symbol,caller,objects,tools,tag,removeObject,removeTool)
+    remove_object=Model._flag(removeObject,caller,"removeObject")
+    remove_tool=Model._flag(removeTool,caller,"removeTool")
+    return _with_model(m->_occ_boolean_msgs(
+        msgs->Model._model_occ_boolean(m,kind,objects,tools,tag,remove_object,remove_tool,
+            caller;msgs...,_occ_boolean_rules()...)))
+end
 fuse(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
-    _with_model(m->_occ_boolean_msgs(
-        msgs->Model._model_occ_boolean(
-            m,:union,objectDimTags,toolDimTags,tag,removeObject,removeTool,
-            "OCC.fuse";msgs...,_occ_boolean_rules()...)))
+    _occ_boolean(:union,"OCC.fuse",objectDimTags,toolDimTags,tag,removeObject,removeTool)
 cut(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
-    _with_model(m->_occ_boolean_msgs(
-        msgs->Model._model_occ_boolean(
-            m,:difference,objectDimTags,toolDimTags,tag,removeObject,
-            removeTool,"OCC.cut";msgs...,_occ_boolean_rules()...)))
+    _occ_boolean(:difference,"OCC.cut",objectDimTags,toolDimTags,tag,removeObject,removeTool)
 intersect(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
-    _with_model(m->_occ_boolean_msgs(
-        msgs->Model._model_occ_boolean(
-            m,:intersection,objectDimTags,toolDimTags,tag,removeObject,
-            removeTool,"OCC.intersect";msgs...,_occ_boolean_rules()...)))
+    _occ_boolean(:intersection,"OCC.intersect",objectDimTags,toolDimTags,tag,removeObject,removeTool)
 fragment(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
-    _with_model(m->_occ_boolean_msgs(
-        msgs->Model._model_occ_boolean(
-            m,:fragments,objectDimTags,toolDimTags,tag,removeObject,removeTool,
-            "OCC.fragment";msgs...,_occ_boolean_rules()...)))
+    _occ_boolean(:fragments,"OCC.fragment",objectDimTags,toolDimTags,tag,removeObject,removeTool)
 remove_all_duplicates()=_with_model(
     m->Model._model_occ_remove_all_duplicates(m,"OCC.removeAllDuplicates"))
 fillet_2d(edge_tag1,edge_tag2,radius;tag=-1,pointTag=-1,reverse=false)=

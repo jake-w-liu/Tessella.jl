@@ -37,7 +37,7 @@ function _model_occ_add_surface_loop!(m::GeoModel,face_tags;tag=-1,
                                       sewing=false,autofix=true)
     caller="OCC.add_surface_loop"
     kernel=m.occ_kernel
-    sewing isa Bool || throw(ArgumentError("$caller: sewing must be Bool"))
+    sewing=_flag(sewing,caller,"sewing")
     allocated=_model_occ_next_tag(kernel,-2,
         _model_occ_requested_tag(tag,caller),caller)
     haskey(kernel.bindings,(-2,allocated)) && throw(ArgumentError(

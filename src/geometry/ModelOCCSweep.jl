@@ -591,14 +591,6 @@ function _model_occ_extrude_check_edge(kernel,edge_id,d,caller,what)
     return nothing
 end
 
-# Gmsh reads `recombine` as an int: any nonzero value recombines
-# (`recombine=2` raised InexactError from Bool(2)).
-function _model_occ_sweep_flag(value,caller)
-    value isa Bool && return value
-    value isa Real && isfinite(value) && return !iszero(value)
-    throw(ArgumentError("$caller: recombine must be a Bool or a number"))
-end
-
 # `numElements`/`heights`/`recombine` — the OCC sweep meshing options.
 # Upstream attaches `ExtrudeParams` (`mesh.ExtrudeMesh`) to every entity the
 # sweep creates; here the equivalent `_GeoExtrudeParams` record plus the
@@ -634,7 +626,7 @@ function _model_occ_sweep_mesh_params(num_elements,heights,recombine,caller)
         "$caller: heights must be normalized to 1 — the last cumulative " *
         "layer boundary is the swept cap"))
     return (layers=layers,heights=hs,scale_last=false,
-            recombine=_model_occ_sweep_flag(recombine,caller),
+            recombine=_flag(recombine,caller,"recombine"),
             quad_to_tri=:none,
             recomb_laterals=false)::_GeoExtrudeParams
 end

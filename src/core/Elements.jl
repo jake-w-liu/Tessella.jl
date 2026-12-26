@@ -43,6 +43,15 @@ export lagrange_nodes, add_block!, validate
 @inline _whole(value)=value
 @inline _whole(value::AbstractFloat)=isinteger(value) && abs(value)<=2.0^53 ? Int(value) : value
 
+# Gmsh takes a flag as an integer: any whole number will do, and zero is false.
+# `gmsh.onelab.getNumber` returns the state of a check box as 0.0 or 1.0.
+@inline _flag(value::Bool,caller,name)=value
+function _flag(value,caller,name)
+    whole=_whole(value)
+    whole isa Integer || throw(ArgumentError("$caller: $name must be true or false"))
+    return !iszero(whole)
+end
+
 # The (dimension, tag) pairs of a list of entities: tuples, `Pair`s or vectors of two, or
 # all numbers one after the other as in Gmsh's interfaces.
 _dim_tag_pairs(list::AbstractVector{<:Tuple{Integer,Integer}},caller::AbstractString)=list

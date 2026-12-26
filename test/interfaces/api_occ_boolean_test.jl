@@ -139,7 +139,7 @@ end
             ("Union failed - BOPAlgo_AlertTooFewArguments", () -> occ.fuse([(3, 1), (3, 2)], [])),
             ("Difference failed - BOPAlgo_AlertTooFewArguments", () -> occ.cut([(3, 1)], [])),
             ("tag must be an integer", () -> occ.fuse([(3, 1)], [(3, 2)]; tag=1.5)),
-            ("removeObject must be Bool", () -> occ.fuse([(3, 1)], [(3, 2)]; removeObject=1)),
+            ("removeObject must be true or false", () -> occ.fuse([(3, 1)], [(3, 2)]; removeObject="yes")),
             ("Difference failed - BOPAlgo_AlertBOPNotAllowed", () -> occ.cut([(3, 1)], [(2, 20)])),
             ("Union failed - BOPAlgo_AlertBOPNotAllowed", () -> occ.fuse([(3, 1)], [(2, 20)])))
         unchanged(message, call)

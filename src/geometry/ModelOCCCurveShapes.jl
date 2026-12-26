@@ -70,7 +70,7 @@ function _model_occ_add_circle_arc!(m::GeoModel,start,middle,stop;
     allocated=_model_occ_next_tag(kernel,1,_model_occ_requested_tag(tag,caller),caller)
     haskey(kernel.bindings,(1,allocated)) && throw(ArgumentError(
         "$caller: OCC Curve[$allocated] already exists"))
-    center isa Bool || throw(ArgumentError("$caller: center must be a boolean"))
+    center=_flag(center,caller,"center")
     ids=UInt64[]; points=NTuple{3,Float64}[]
     for raw in (start,middle,stop)
         current=_model_occ_requested_tag(raw,caller)

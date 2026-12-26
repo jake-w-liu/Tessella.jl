@@ -1353,7 +1353,7 @@ function _model_occ_trimmed_surface_build(m::GeoModel,tag,wire_tag,surface_tag;
     allocated=_model_occ_next_tag(kernel,2,requested,caller)
     haskey(kernel.bindings,(2,allocated)) && throw(ArgumentError(
         "$caller: OCC Surface[$allocated] already exists"))
-    wire_3d isa Bool || throw(ArgumentError("$caller: wire_3d must be Bool"))
+    wire_3d=_flag(wire_3d,caller,"wire3D")
     wires=wire_tag isa Integer ? (wire_tag,) : wire_tag
     wids=_trim_wire_ids(kernel,wires,caller)
     isempty(wids) && throw(ArgumentError("$caller: a bounded trim requires a wire"))

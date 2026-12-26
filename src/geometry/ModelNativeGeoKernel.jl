@@ -634,7 +634,7 @@ function _native_geo_kernel_add_curve_loop!(m::GeoModel,curves,tag,reorient=fals
     kernel=m.meshing.native_geo_kernel
     all(value->value!=0 && haskey(kernel.curves,abs(value)),definition) ||
         throw(ArgumentError("$caller: unknown built-in GEO Curve"))
-    reorient isa Bool || throw(ArgumentError("$caller: reorient must be Bool"))
+    reorient=_flag(reorient,caller,"reorient")
     # Follow connected endpoints even when the input tags are shuffled.
     ends(c)=c>0 ? kernel.curves[c].endpoints : reverse(kernel.curves[-c].endpoints)
     for i in 2:length(definition)

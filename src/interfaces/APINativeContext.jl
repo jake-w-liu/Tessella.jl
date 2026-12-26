@@ -212,7 +212,7 @@ end
 
 function _native_geo_remove(dim_tags,recursive=false)
     caller="API.model.geo.remove"
-    recursive isa Bool || throw(ArgumentError("$caller: recursive must be Bool"))
+    recursive=_flag(recursive,caller,"recursive")
     entities=_native_geo_dim_tags(dim_tags,caller)
     all(entity->0<=entity[1]<=3,entities) || throw(ArgumentError(
         "$caller: dimensions must be 0, 1, 2 or 3"))
@@ -253,8 +253,8 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
                                             recombine=false,second=false,viewIndex=-1)
     caller="API.model.geo.extrude_boundary_layer"
     entities=_native_geo_dim_tags(dim_tags,caller)
-    (second isa Bool && recombine isa Bool) || throw(ArgumentError(
-        "$caller: recombine and second must be Bool"))
+    recombine=_flag(recombine,caller,"recombine")
+    second=_flag(second,caller,"second")
     viewIndex isa Integer || throw(ArgumentError("$caller: viewIndex must be an integer"))
     layers=Int[]
     for e in numElements

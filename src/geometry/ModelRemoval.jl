@@ -305,8 +305,7 @@ boundary entities, so recursive removal stops at the Volume.
 """
 function remove_entities!(m::GeoModel,dim_tags,recursive=false)
     caller="remove_entities!"
-    recursive isa Bool || throw(ArgumentError(
-        "$caller: recursive must be Bool"))
+    recursive=_flag(recursive,caller,"recursive")
     requested=_model_removal_dim_tags(dim_tags,caller)
     removed=_model_removal_plan(m,requested,recursive,caller)
     isempty(removed) && return 0

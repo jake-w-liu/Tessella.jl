@@ -654,7 +654,7 @@ function _model_occ_unbind_tree!(kernel,id,recursive,dimensions,freed,preserve)
 end
 
 function _model_occ_remove!(m::GeoModel,dim_tags,recursive=false)
-    recursive isa Bool || throw(ArgumentError("OCC.remove: recursive must be Bool"))
+    recursive=_flag(recursive,"OCC.remove","recursive")
     entities=_model_removal_dim_tags(dim_tags,"OCC.remove")
     kernel=m.occ_kernel
     for (dimension,tag) in entities

@@ -264,7 +264,7 @@ function set_reverse!(m::GeoModel,dim,tag,val=true)
     t=_tag(tag,caller,dimension)
     dimension in (1,2,3) || throw(ArgumentError(
         "$caller: reverse applies to curves, surfaces, or volumes"))
-    val isa Bool || throw(ArgumentError("$caller: val must be Bool"))
+    val=_flag(val,caller,"val")
     _mesh_attr_entity!(m,dimension,t,caller)
     # `setReverseMesh` stores the flag on GEdges and GFaces only, and
     # Generator.cpp leaves every volume element positive: a stored Volume flag
@@ -686,8 +686,7 @@ function set_transfinite_automatic!(m::GeoModel,dim_tags=NTuple{2,Int}[],
     (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
         "$caller: dim_tags must be a vector or tuple of (dim, tag) pairs"))
     angle=_mesh_attr_finite(corner_angle,caller,"corner_angle")
-    recombine isa Bool || throw(ArgumentError(
-        "$caller: recombine must be Bool"))
+    recombine=_flag(recombine,caller,"recombine")
     pairs=Tuple{Int,Int}[]
     for entry in dim_tags
         pair=if entry isa Pair
@@ -1654,10 +1653,8 @@ accepted; native CAD entities are retained.
 function create_topology!(m::GeoModel;make_simply_connected=true,
                           export_discrete=true)
     caller="create_topology!"
-    make_simply_connected isa Bool || throw(ArgumentError(
-        "$caller: make_simply_connected must be Bool"))
-    export_discrete isa Bool || throw(ArgumentError(
-        "$caller: export_discrete must be Bool"))
+    _flag(make_simply_connected,caller,"make_simply_connected")
+    _flag(export_discrete,caller,"export_discrete")
     # Gmsh's createTopologyFromMesh for first-order discrete meshes; other
     # element families keep the derivation below.
     _topo_supported(m) && return _create_topology_from_mesh!(m)
@@ -1836,9 +1833,8 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
         (value isa Real && !(value isa Bool) && isfinite(value)) ||
             throw(ArgumentError("$caller: $name must be a finite real number"))
     end
-    boundary isa Bool || throw(ArgumentError("$caller: boundary must be Bool"))
-    for_reparametrization isa Bool || throw(ArgumentError(
-        "$caller: for_reparametrization must be Bool"))
+    boundary=_flag(boundary,caller,"boundary")
+    for_reparametrization=_flag(for_reparametrization,caller,"for_reparametrization")
     _find_discrete_curvatures!(m)
     if _classify_faces_gmsh!(m, Float64(angle), boundary, Float64(curve_angle),
                              for_reparametrization,Int(max_triangles))

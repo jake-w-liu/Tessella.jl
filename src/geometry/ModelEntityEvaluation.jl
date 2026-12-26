@@ -2186,8 +2186,7 @@ finds no point inside a built-in Volume.
 """
 function model_is_inside(m::GeoModel,dim,tag,coordinates,parametric=false)
     caller="model_is_inside"
-    parametric isa Bool || throw(ArgumentError(
-        "$caller: parametric must be Bool"))
+    parametric=_flag(parametric,caller,"parametric")
     dimension,entity_tag=_model_evaluation_entity(
         m,dim,tag,(0,1,2,3),caller)
     if dimension==3

@@ -22,7 +22,7 @@ mass(d, t) = occ.get_mass(d, t)
     for (message, call) in (
             ("already exists", () -> occ.add_circle_arc(s, c, e; tag=7)),
             ("unknown OCC Point[99]", () -> occ.add_circle_arc(99, c, e)),
-            ("center must be a boolean", () -> occ.add_circle_arc(s, c, e; center=1)),
+            ("center must be true or false", () -> occ.add_circle_arc(s, c, e; center="yes")),
             ("Could not create circle arc", () -> occ.add_circle_arc(s, c, point(0, 2, 0))),
             ("Could not build circle through three points",
              () -> occ.add_circle_arc(s, point(2, 0, 0), point(3, 0, 0); center=false)),

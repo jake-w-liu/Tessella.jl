@@ -470,11 +470,12 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
     caller="OCC.addThruSections"
     kernel=m.occ_kernel
     requested=_model_occ_requested_tag(tag,caller)
+    make_solid=_flag(make_solid,caller,"makeSolid")
+    make_ruled=_flag(make_ruled,caller,"makeRuled")
+    smoothing=_flag(smoothing,caller,"smoothing")
     dim=make_solid ? 3 : 2
     nsec=length(wire_tags)
     nsec>=2 || throw(ArgumentError("$caller: ThruSections require at least 2 wires"))
-    make_solid isa Bool && make_ruled isa Bool && smoothing isa Bool ||
-        throw(ArgumentError("$caller: makeSolid, makeRuled and smoothing must be Bool"))
     smoothing && throw(ArgumentError("$caller: smoothing loft is not implemented"))
     max_degree isa Integer && !(max_degree isa Bool) ||
         throw(ArgumentError("$caller: maxDegree must be an integer"))

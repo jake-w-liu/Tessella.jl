@@ -31,7 +31,7 @@ last_error() = A.NATIVE_MSG_LAST_ERROR[]
         @test V.get_list_data(used)[1] == ["SL", "ST", "SQ"]
         second = V.add_alias(alias); V.add_list_data(second, "SP", 1, [0.0, 0, 0, 42])
         @test V.get_list_data(v)[1] == ["SP", "SL", "ST", "SQ"]
-        for (message, args) in (("unknown view tag", (99999,)), ("tag must be", (v, false, "x")), ("copyOptions must be Bool", (v, 1)))
+        for (message, args) in (("unknown view tag", (99999,)), ("tag must be", (v, false, "x")), ("copyOptions must be true or false", (v, "yes")))
             @test accepted(message, Any[(V.add_alias, args)]) == []
         end
         V.remove(v); data = V.get_list_data(alias)
@@ -59,7 +59,7 @@ end
         A.clear(); a, b = triangle("a", 6), triangle("b", 7); V.set_number(a, "Scale", 3.25); V.combine("elements", "all", false, true)
         @test V.get_tags()[1:2] == [a, b] && V.get_number(added(a, b), "Scale") == 3.25
         V.remove(b); tags = V.get_tags(); V.combine("elements", "name"); @test V.get_tags() == tags     # groups of one
-        for (message, args) in (("what must be", ("bogus", "all")), ("how must be", ("elements", "bogus")), ("remove must be Bool", ("elements", "all", 1)))
+        for (message, args) in (("what must be", ("bogus", "all")), ("how must be", ("elements", "bogus")), ("remove must be true or false", ("elements", "all", "yes")))
             @test accepted(message, Any[(V.combine, args)]) == []
         end
     end
