@@ -54,7 +54,7 @@ the physical times. Arrays `step_0`, `step_1` and so on use `SCALARS`,
 
 A view has as many steps as its record type with the fewest steps, and
 every format writes these steps. Files contain the [imported
-times](view_time.md) where available and the step index for missing times.
+times](view_data.md#Time-steps) where available and the step index for missing times.
 MSH, TXT, CSV and VTK omit text annotations.
 
 See the [Gmsh list-data tutorial](https://gmsh.info/doc/texinfo/gmsh.html#x3),

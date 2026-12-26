@@ -170,7 +170,7 @@ MSH 2.2 has no partition entities. In such a file each element of a
 partitioned mesh names its partition and the partitions with a ghost copy of
 it. The generated interface cells are left out, and the export logs a
 warning. With `Mesh.PartitionSplitMeshFiles = 1` a partitioned mesh is
-written to [one MSH file for each partition](partitioned_tets.md).
+written to [one MSH file for each partition](partitions.md).
 
 Like Gmsh, the file holds no parametric node coordinates by default. The
 command-line flag `-save_parametric` or `Mesh.SaveParametric = 1` in a GEO file
