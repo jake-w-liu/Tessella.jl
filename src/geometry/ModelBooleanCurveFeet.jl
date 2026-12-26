@@ -106,9 +106,10 @@ function _brep_curve_descend(curve,P,t,a,b)
 end
 
 # The point of the spline curve `crv` between `lo` and `hi` nearest to P: its parameter,
-# the point and the distance.
-function _brep_curve_nearest(crv,P,lo=-Inf,hi=Inf)
-    (;pieces,groups)=_brep_curve_pieces(crv);best=(NaN,(NaN,NaN,NaN),Inf)
+# the point and the distance. One that is not nearer than `within` is not searched for;
+# then that is the distance.
+function _brep_curve_nearest(crv,P,lo=-Inf,hi=Inf,within=Inf)
+    (;pieces,groups)=_brep_curve_pieces(crv);best=(NaN,(NaN,NaN,NaN),Float64(within)^2)
     # the groups by the distance of their boxes, the nearest first
     reach(g)=(d=max.(g[2].-P,P.-g[3],0.0);_b3dot(d,d))
     order=length(groups)==1 ? [1] : sortperm([reach(g) for g in groups])

@@ -420,26 +420,27 @@ function _brep_spl_linear_roots(f,pc,order::Int,a::Float64,b::Float64,
         a*pole[1]+b*pole[2]+c
     end
     bounds=Float64[lo]
-    last_knot=NaN
-    for k in knots
-        k==last_knot && continue
-        last_knot=k
-        lo-1e-12<k<hi+1e-12 && push!(bounds,Float64(k))
+    for i in searchsortedlast(knots,lo-1e-12)+1:length(knots)
+        knots[i]<hi+1e-12 || break
+        i>1 && knots[i]==knots[i-1] || push!(bounds,Float64(knots[i]))
     end
     push!(bounds,Float64(hi))
     sort!(bounds)
     spans=length(bounds)-1
     spans>=1 || return full()
-    # bounds of the form on each grid span, from the poles of its knot span
+    # bounds of the form on each grid span, from the poles of its knot span: one walk
+    # over the knots, and over the poles from `before` on, whose values are `forms`
     lows=Vector{Float64}(undef,spans);highs=Vector{Float64}(undef,spans)
-    top=0.0
+    top=0.0;position=1;before=-1;forms=Float64[]
     for k in 1:spans
         mid=clamp((bounds[k]+bounds[k+1])/2,knots[1+order],knots[end-order])
-        sidx=clamp(searchsortedlast(inner,mid),q+1,count-q-1)
+        while position<count && inner[position+1]<=mid;position+=1;end
+        sidx=clamp(position,q+1,count-q-1);poles=max(sidx-q,1):min(sidx,npoles)
+        before<0 && (before=first(poles)-1)
+        while before+length(forms)<last(poles);push!(forms,form(before+length(forms)+1));end
         low=Inf;high=-Inf
-        for i in sidx-q:sidx
-            1<=i<=npoles || continue
-            value=form(i)
+        for i in poles
+            value=forms[i-before]
             low=min(low,value);high=max(high,value)
         end
         (isfinite(low) && isfinite(high)) || return full()
@@ -6993,7 +6994,7 @@ function _brep_splines_share(a,b,tol)
         x0,x1=_model_occ_curve_bounds(x.curve);y0,y1=_model_occ_curve_bounds(y.curve)
         box=_brep_curve_box(y,y0,y1)
         off(t)=(P=_brep_curve_eval(x,t);
-            box===nothing || all(box[1].-near.<=P.<=box[2].+near) ? _brep_curve_distance(y,P,y0,y1) : Inf)
+            box===nothing || all(box[1].-near.<=P.<=box[2].+near) ? _brep_curve_nearest(y,P,y0,y1,2near)[3] : Inf)
         ts=[x0+(x1-x0)*s for s in (0.03,0.16,0.29,0.42,0.55,0.68,0.81,0.97)];hits=[off(t)<=near for t in ts]
         return any(k->hits[k] && hits[k+1] && all(s->off(ts[k]+s*(ts[k+1]-ts[k]))<=near,(0.3,0.7)),1:7)
     end
@@ -7011,7 +7012,7 @@ function _brep_spline_map(a,b,tol;swapped::Bool=false)
     hits=NTuple{2,Float64}[]
     for s in (0.07,0.31,0.5,0.69,0.93)
         t=a0+s*(a1-a0);P=_brep_curve_eval(a,t)
-        u,_,gap=_brep_curve_nearest(b,P)
+        u,_,gap=_brep_curve_nearest(b,P,-Inf,Inf,2near)
         gap<=near && push!(hits,(t,u))
     end
     if length(hits)<2
@@ -7041,8 +7042,8 @@ function _brep_curve_param(crv,p,tref)
         θ=atan(_b3dot(rel,crv.y)/crv.ry,_b3dot(rel,crv.x)/crv.rx)
         return tref+mod(θ-tref+π,_OCC_TWO_PI)-π
     elseif crv.kind===:bspline
-        t,_,gap=_brep_curve_nearest(crv,p)
-        return gap<1e-6*max(1.0,_b3norm(p)) ? t : nothing
+        reach=1e-6*max(1.0,_b3norm(p));t,_,gap=_brep_curve_nearest(crv,p,-Inf,Inf,2reach)
+        return gap<reach ? t : nothing
     end
     return nothing
 end
