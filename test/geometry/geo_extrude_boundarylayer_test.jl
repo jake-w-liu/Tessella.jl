@@ -990,9 +990,13 @@ end
 # a pole. Tags and volumes are those of Gmsh 4.15.2.
 @testset "boundary layers around closed OpenCASCADE faces" begin
     api=Tessella.API
-    for (solid,faces,surfaces,volumes,total) in (
-            ("Cylinder(1)={0,0,0,0,0,1,0.4}","1:3",[1,2,3,12,16,20,25,32,39],1:4,0.8004),
-            ("Sphere(1)={0,0,0,0.6}","1",[1,10,15],1:2,1.2706)), recombine in ("","Recombine;")
+    # `walls`: Surfaces of the first layer Volume as Gmsh 4.15.2 lists them. The wall
+    # over the seam is there once in each direction and drops out of the combined boundary.
+    for (solid,faces,surfaces,volumes,total,walls,combined) in (
+            ("Cylinder(1)={0,0,0,0,0,1,0.4}","1:3",[1,2,3,12,16,20,25,32,39],1:4,0.8004,
+             [25,12,16,20,16,1],[1,12,20,25]),
+            ("Sphere(1)={0,0,0,0.6}","1",[1,10,15],1:2,1.2706,[15,10,10,1],[1,15])),
+            recombine in ("","Recombine;")
         path=joinpath(mktempdir(),"layers.geo")
         write(path,"""SetFactory("OpenCASCADE"); $solid; SetFactory("Built-in");
             Extrude{Surface{$faces}; Layers{{1,1},{0.03,0.08}}; $recombine}
@@ -1012,6 +1016,22 @@ end
             @test all(volumes) do v
                 !isempty(api.mesh.get_elements(3,v)[2])
             end
+            @test api.model.get_adjacencies(3,2)[2]==walls
+            @test [t for (_,t) in api.model.get_boundary([(3,2)],false,false,false)]==walls
+            @test [t for (_,t) in api.model.get_boundary([(3,2)],true,false,false)]==combined
+            @test api.model.get_adjacencies(2,walls[3])[1]==[2]
+            # the nodes of a layer face have no parameters, as in Gmsh
+            nodes,_,parameters=api.mesh.get_nodes(2,walls[1],false,true)
+            @test !isempty(nodes) && isempty(parameters)
+            # the entity record of the file
+            file=joinpath(dirname(path),"layers.msh")
+            api.write(file)
+            lines=readlines(file)
+            first_entity=findfirst(==("\$Entities"),lines)
+            count=parse.(Int,split(lines[first_entity+1]))
+            volume=split(lines[first_entity+1+sum(count[1:3])+2])
+            @test volume[1]=="2"
+            @test abs.(parse.(Int,volume[end-length(walls)+1:end]))==walls
         finally
             api.finalize()
         end

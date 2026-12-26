@@ -6993,9 +6993,11 @@ function _model_projection_volume_surface_faces!(
     return output
 end
 
+# The Surfaces around a Volume, for `inner_walls` also those that a shell lists once in
+# each direction: its boundary in the sense of Gmsh names them, but they bound no cells.
 function _model_volume_boundary_surfaces(
     m::GeoModel,volume::Int,caller::AbstractString;
-    orient_cavities::Bool=true,certify_shells::Bool=true)
+    orient_cavities::Bool=true,certify_shells::Bool=true,inner_walls::Bool=false)
     boundaries=Int[]
     seen=Set{Int}()
     # Unmerged (Geometry.AutoCoherence=0) sweeps own their copied Curves once
@@ -7017,14 +7019,14 @@ function _model_volume_boundary_surfaces(
             end
         end
         shell_sign=orient_cavities && shell_index>1 ? -1 : 1
-        inner=_inner_walls(surfaces)
+        inner=inner_walls ? Set{Int}() : _inner_walls(surfaces)
         for signed_surface in surfaces
             surface=abs(signed_surface)
             (haskey(m.surfaces,surface) || haskey(m.discrete,(2,surface))) ||
                 throw(ArgumentError(
                     "$caller: Surface Loop[$shell] references unknown Surface[$surface]"))
             surface in inner && continue
-            certify_shells && !unmerged && surface in seen && throw(ArgumentError(
+            certify_shells && !unmerged && !inner_walls && surface in seen && throw(ArgumentError(
                 "$caller: Surface[$surface] belongs to multiple Volume[$volume] shells"))
             push!(seen,surface)
             push!(boundaries,shell_sign*signed_surface)
@@ -7038,7 +7040,8 @@ function _model_volume_embedding_inventory(
     point_tags=Int[];curve_tags=Int[];surface_tags=Int[]
     surface_embedded_points=Dict{Int,Vector{Int}}()
     surface_embedded_curves=Dict{Int,Vector{Int}}()
-    boundary_surfaces=_model_volume_boundary_surfaces(m,volume,caller)
+    # A wall that a shell lists in both directions lies inside like an embedded Surface.
+    boundary_surfaces=_model_volume_boundary_surfaces(m,volume,caller;inner_walls=true)
     function register_surface!(surface::Int)
         native=haskey(m.surfaces,surface)
         (native || haskey(m.discrete,(2,surface))) || throw(ArgumentError(
@@ -7064,9 +7067,7 @@ function _model_volume_embedding_inventory(
         append!(curve_tags,nested_curves)
         return nothing
     end
-    for signed_surface in boundary_surfaces
-        register_surface!(abs(signed_surface))
-    end
+    foreach(register_surface!,unique(abs.(boundary_surfaces)))
     for (embedded_dim,embedded_tag) in
             get(m.embeds,(3,volume),NTuple{2,Int}[])
         if embedded_dim==0
