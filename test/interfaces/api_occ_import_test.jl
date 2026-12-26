@@ -337,6 +337,49 @@ end
     @test all(k -> isapprox(box(3, k)[1:3], corners[k]; atol=1e-9), eachindex(corners))
 end
 
+# A file can hold faces, loops and edges that run against the rest of their solid. Reading
+# STEP turns them as OpenCASCADE does: volumes are positive and normals look outwards.
+@testset "a solid with turned parts: $name" for (name, volume) in (
+        ("brep_occ_nurbs_bump_plate.step", 2 + 1 / 9), ("brep_occ_nurbs_rational_bump.step", 2.066041),
+        ("brep_occ_ellipse_hole_plate.step", 20 - π / 2),
+        ("brep_occ_cylinder.step", 4π), ("brep_occ_frustum.step", 7π))      # both rims run one way
+    @test load(file(name)) == [(3, 1)]
+    @test mass(3, 1) ≈ volume rtol = 1e-6
+    middle = center(3, 1)
+    for (_, f) in A.model.get_entities(2)
+        lo, hi = bounds(2, f); uv = (lo + hi) / 2
+        occursin("hole", name) && type(2, f) == "Unknown" && continue     # looks into the hole
+        @test dot(A.model.get_normal(f, uv), value(2, f, uv...) - middle) > 0
+    end
+end
+
+@testset "a box with turned faces, loops and edges" begin
+    solid = text("brep_occ_box.step")
+    turned(source, ids...) = foldl(ids; init=source) do s, id
+        line = match(Regex("(?m)^#$id = .*;"), s).match
+        i = last(collect(eachmatch(r"\.[TF]\.", line))).offset + 1
+        replace(s, line => line[1:i-1] * (line[i] == 'T' ? "F" : "T") * line[i+1:end])
+    end
+    boundary(d) = [[t for (_, t) in A.model.get_boundary([e], false, true)] for e in A.model.get_entities(d)]
+    load(file("brep_occ_box.step")); loops, ends = boundary(2), boundary(1)
+    # every face; the loop of a face; an edge from its end to its start along the same curve
+    for source in (turned(solid, 17, 137, 237, 284, 331, 338), turned(solid, 18),
+            turned(replace(solid, "#22,#24,#26,.T." => "#24,#22,#26,.F."), 20, 261))
+        @test source != solid
+        load(edited(source))
+        @test mass(3, 1) ≈ 1 rtol = 1e-12
+        @test boundary(2) == loops && boundary(1) == ends
+    end
+    for ids in ((17,), (237, 338))                             # some faces only
+        load(edited(turned(solid, ids...)))
+        @test counts() == [8, 12, 6, 1]
+        @test mass(3, 1) ≈ 1 rtol = 1e-12
+        @test center(3, 1) ≈ fill(0.5, 3)
+        A.option("Mesh.MeshSizeMax", 0.5); A.mesh.generate(3)
+        @test sum(A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]), "volume")) ≈ 1
+    end
+end
+
 # An elliptic cylinder of radii 2 and 1, a plate with a spline side, and a closed spline turned
 # by 1.3 about the z axis, whose ends the file joins to 13 digits only. Types of Gmsh.
 @testset "a face swept by a curve: $name" for (name, kind, size) in (

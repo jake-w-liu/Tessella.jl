@@ -155,9 +155,8 @@ function _occ_import_placement(entities,ent,caller)
     return loc,n,X,Y
 end
 
-# Reverse a NURBSCurve so its forward param runs against the stored
-# edge direction (STEP `same_sense` `.F.`): knot mirror + pole/weight
-# reversal, same transform `_occ_reversed_pcurve` uses for spl2d.
+# Reverse a NURBSCurve (a TRIMMED_CURVE against its basis curve): knot mirror
+# and poles and weights in the other order, as `_occ_reversed_pcurve` does.
 function _occ_import_reverse_nurbs(curve)
     T=curve.knots[1]+curve.knots[end]
     return NURBS.NURBSCurve(curve.degree,
@@ -176,10 +175,10 @@ end
 
 # EDGE_CURVE → (edge shape id, align). `st.edge_map` dedupes shared
 # STEP entities; `align` reports whether the bound edge's stored
-# direction agrees with STEP's `vertex_start → vertex_end` — only
-# edges materialized fresh here carry STEP-ordered children, so a line
-# edge reused from the ring path may need its use flipped. `same_sense`
-# `.F.` reverses the parametrization so `eval(t0)` lands on v1.
+# direction agrees with STEP's `vertex_start → vertex_end`. An edge runs
+# along its curve, as in OpenCASCADE: with `same_sense` `.F.` from the end
+# vertex to the start vertex. A line edge reused from the ring path runs as
+# it was stored there.
 function _occ_import_step_edge!(m,d,st,entities,eref,curvekinds,caller)
     kernel=m.occ_kernel
     ec=BRep._deref_entity(entities,eref)
@@ -189,14 +188,15 @@ function _occ_import_step_edge!(m,d,st,entities,eref,curvekinds,caller)
     hit!==nothing && return hit
     length(ec.args)>=4 || throw(ArgumentError(
         "$caller: EDGE_CURVE #$(ec.id) is truncated"))
-    pa=BRep._step_vertex_point(entities,ec.args[2])
-    pb=BRep._step_vertex_point(entities,ec.args[3])
-    (pa===nothing || pb===nothing) && throw(ArgumentError(
-        "$caller: EDGE_CURVE #$(ec.id) has unresolvable vertex geometry"))
     sense=length(ec.args)>=5 ? BRep._brep_enum(ec.args[5]) : nothing
     sense===nothing && (sense=true)
-    va=_occ_import_vertex_id!(m,d,st,entities,ec.args[2],caller)
-    vb=_occ_import_vertex_id!(m,d,st,entities,ec.args[3],caller)
+    first_ref,last_ref=sense ? (ec.args[2],ec.args[3]) : (ec.args[3],ec.args[2])
+    pa=BRep._step_vertex_point(entities,first_ref)
+    pb=BRep._step_vertex_point(entities,last_ref)
+    (pa===nothing || pb===nothing) && throw(ArgumentError(
+        "$caller: EDGE_CURVE #$(ec.id) has unresolvable vertex geometry"))
+    va=_occ_import_vertex_id!(m,d,st,entities,first_ref,caller)
+    vb=_occ_import_vertex_id!(m,d,st,entities,last_ref,caller)
     closed=_model_occ_vertices_coincide(pa,pb)
     curve=BRep._step_curve_base(entities,
         BRep._deref_entity(entities,ec.args[4]),0)
@@ -216,7 +216,7 @@ function _occ_import_step_edge!(m,d,st,entities,eref,curvekinds,caller)
             # A straight edge shared with a ring-routed face — reuse it
             # so the shell validator sees one edge, two faces. The ring
             # path's stored stop vertex decides `align`.
-            entry=(prev[1],prev[2]==btag)
+            entry=(prev[1],(prev[2]==btag)==sense)
             st.edge_map[ec.id]=entry
             return entry
         end
@@ -230,9 +230,6 @@ function _occ_import_step_edge!(m,d,st,entities,eref,curvekinds,caller)
         kind=:line
     elseif curve.kind=="CIRCLE"
         C,n,X,Y,r=_occ_import_conic(entities,curve,caller)
-        if !sense
-            n=(-n[1],-n[2],-n[3]); Y=(-Y[1],-Y[2],-Y[3])
-        end
         g=(center=C,X=X,Y=Y)
         ta=_occ_import_theta(g,pa); tb=_occ_import_theta(g,pb)
         if closed
@@ -247,9 +244,6 @@ function _occ_import_step_edge!(m,d,st,entities,eref,curvekinds,caller)
     elseif curve.kind=="ELLIPSE"
         C,n,X,Y,r1r2=_occ_import_conic(entities,curve,caller;r2=true)
         rx,ry=r1r2
-        if !sense
-            n=(-n[1],-n[2],-n[3]); Y=(-Y[1],-Y[2],-Y[3])
-        end
         g=(center=C,X=X,Y=Y)
         ta=_occ_import_theta(g,pa;rx=rx,ry=ry)
         tb=_occ_import_theta(g,pb;rx=rx,ry=ry)
@@ -268,7 +262,6 @@ function _occ_import_step_edge!(m,d,st,entities,eref,curvekinds,caller)
         nc===nothing && throw(ArgumentError(
             "$caller: EDGE_CURVE #$(ec.id) uses $(curve.kind) — only " *
             "LINE/CIRCLE/ELLIPSE/B_SPLINE curves import currently"))
-        sense || (nc=_occ_import_reverse_nurbs(nc))
         cv=_ModelOCCNURBSCurve(:bspline,nc)
         # The curve's domain is [u_(p+1), u_(m-p)]: an unclamped (closed or
         # periodic) knot vector extends past it on both sides.
@@ -290,14 +283,14 @@ function _occ_import_step_edge!(m,d,st,entities,eref,curvekinds,caller)
     _model_occ_bind_shape!(kernel,1,allocated,id,
         _ModelOCCShape(1,(kind=kind,geometry=geometry),UInt64[va,vb]))
     kernel.next_shape=id+UInt64(1)
-    st.edge_map[ec.id]=(id,true)
+    st.edge_map[ec.id]=(id,sense)
     if kind===:line
         atag=_model_occ_shape_tag(kernel,va,caller)
         btag=_model_occ_shape_tag(kernel,vb,caller)
         key=atag<btag ? (atag,btag) : (btag,atag)
         d.edge[key]=(id,btag)
     end
-    return (id,true)
+    return (id,sense)
 end
 
 # CIRCLE/ELLIPSE record → (center, axis, X, Y, radius(es)). `r2=true`
@@ -421,7 +414,8 @@ function _occ_pole_angle(face_g,edge,t,away)
 end
 
 # STEP leaves out the edge into which the parameters of a surface stretch a pole.
-# This puts one between the edges that meet there, and notes the side of the pole.
+# This puts one between the edges that meet there, and notes the side of the pole,
+# also of an edge that the file has there.
 function _occ_import_pole_edges!(m,kernel,face_g,uses,sides,caller)
     get(face_g,:occ,nothing) in (:sphere,:cone) || return uses
     out=Tuple{UInt64,Bool}[]
@@ -429,10 +423,10 @@ function _occ_import_pole_edges!(m,kernel,face_g,uses,sides,caller)
         push!(out,(eid,rev))
         next,turned=uses[mod1(i+1,length(uses))]
         g,h=(kernel.shapes[id].geometry.geometry for id in (eid,next))
-        (g.occ===:degenerate || h.occ===:degenerate) && continue
         vertex=kernel.shapes[eid].children[rev ? 1 : 2]
         side=_occ_pole_side(face_g,_occ_import_vertex_pos(kernel,vertex))
-        side==0 && continue
+        g.occ===:degenerate && (sides[eid]=side)
+        (side==0 || g.occ===:degenerate || h.occ===:degenerate) && continue
         came=_occ_pole_angle(face_g,g,rev ? g.t0 : g.t1,rev ? 1.0 : -1.0)
         goes=_occ_pole_angle(face_g,h,turned ? h.t1 : h.t0,turned ? -1.0 : 1.0)
         next==eid || abs(rem2pi(goes-came,RoundNearest))>1e-9 || continue
@@ -482,37 +476,6 @@ function _occ_reversed_pcurve(pc,T::Float64,caller)
         return (spl2d=(T .- reverse(knots),p,reverse(cps)),)
     end
     throw(ArgumentError("$caller: cannot reverse this kind of pcurve"))
-end
-
-# A pcurve reversed in the edge parameter: `pc'(t)=pc(t0+t1−t)`. A closed
-# edge on a periodic face wires down the same uv strip the wire climbed —
-# its copy must run backwards to close the polygon (the rim circles of a
-# slit lateral face travel opposite senses around the window). Lines and
-# splines reverse natively; conics wrap in `neg2d` — a right-handed 2-D
-# circle cannot write the reversed trace, so the record carries the
-# period-rolled forward copy and `_occ_pcurve_d0` evaluates `inner(−t)`.
-function _occ_import_pc_reverse(pc,t0::Float64,t1::Float64,caller)
-    T=t0+t1
-    if hasproperty(pc,:neg2d)
-        # `pc(t)=inner(−t)` reverses to `pc'(t)=inner(t−T)` — a pure
-        # parameter shift of the inner record, no wrapper needed.
-        inner=pc.neg2d[1]
-        return _occ_import_pc_paramshift(inner,-T,caller)
-    end
-    if hasproperty(pc,:circ2d) || hasproperty(pc,:ellips2d)
-        o,x,rest=if hasproperty(pc,:circ2d)
-            pc.circ2d[1],pc.circ2d[2],pc.circ2d[3:end]
-        else
-            pc.ellips2d[1],pc.ellips2d[2],pc.ellips2d[3:end]
-        end
-        y=(-x[2],x[1])
-        co,si=cos(T),sin(T)
-        x2=(co*x[1]+si*y[1],co*x[2]+si*y[2])
-        inner=hasproperty(pc,:circ2d) ?
-            (circ2d=(o,x2,rest[1])) : (ellips2d=(o,x2,rest[1],rest[2]))
-        return (neg2d=(inner,),)
-    end
-    return _occ_reversed_pcurve(pc,T,caller)
 end
 
 # Advance a pcurve's parameter: `pc'(t)=pc(t+s)`. Circles/ellipses roll
@@ -938,12 +901,9 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         # canonical projection is period-shifted into the running window.
         # `shift_extra` adds a fixed uv offset to one use's copy — the
         # seam-pair repair below uses it to move a retraversed seam copy
-        # a full period. `rev_extra` swaps a use's copy for its
-        # t-reversed twin — a closed edge wired through the second rim
-        # of a slit face traverses its window backwards.
+        # a full period.
         # Returns (wire-start uv, wire-end uv).
-        function chain_pass!(anchor;shift_extra=Dict{Int,Float64}(),
-                             rev_extra=Set{Int}())
+        function chain_pass!(anchor;shift_extra=Dict{Int,Float64}())
             empty!(slot); empty!(pending); pending_start=nothing
             uprev=anchor; first_start=nothing
             for (ui,(eid,rev)) in enumerate(uses)
@@ -954,15 +914,10 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
                     continue
                 end
                 pc=if nurbs
-                    pcp=_occ_import_project_pcurve(m,kernel,base_g,eid,
-                                                 uprev,rev,caller)
-                    ui in rev_extra ?
-                        _occ_import_pc_reverse(pcp,eg.t0,eg.t1,caller) :
-                        pcp
+                    _occ_import_project_pcurve(m,kernel,base_g,eid,
+                                               uprev,rev,caller)
                 else
                     pc0=base_pc[eid]
-                    ui in rev_extra && (pc0=_occ_import_pc_reverse(
-                        pc0,eg.t0,eg.t1,caller))
                     s0=rev ? _occ_pcurve_d0(pc0,eg.t1) :
                         _occ_pcurve_d0(pc0,eg.t0)
                     side=isempty(pending) ? 0 : get(poles,uses[pending[end]][1],0)
@@ -1089,17 +1044,12 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
             end
             isempty(shift_extra) ||
                 chain_pass!(chain_anchor;shift_extra)
-            # Wrapped-window repair — a closed edge (both endpoints the
-            # same vertex, like a rim circle) on a periodic face can run
-            # its uv trace either direction around the window; the
-            # greedy anchor keeps the forward sense, so a slit wire like
-            # a frustum's lateral face wraps the window twice — the
-            # second rim circle retraverses the first's strip and the
-            # wire's closing edge overlaps the sampled trace (duplicate
-            # CDT constraints, doubled face mass). When the wire's
-            # u-extent exceeds one period, try each closed use's
-            # t-reversed copy and keep the reversal that best shrinks
-            # the span; repeat while a single reversal still helps.
+            # Wrapped-window repair — a file can run a closed edge (both
+            # ends the same vertex, like a rim circle) the wrong way. On a
+            # periodic face the wire then does not close: with both rims of
+            # a frustum in the same direction it goes around twice. While
+            # the wire's u-extent exceeds one period, use the closed edge
+            # that shrinks it most in the other direction.
             function wire_uspan()
                 lo=Inf; hi=-Inf
                 for (eid2,rev2) in uses
@@ -1116,26 +1066,26 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
             end
             uspan=wire_uspan()
             if uspan>1.5*period_u
+                turn!(ui)=(uses[ui]=(uses[ui][1],!uses[ui][2]))
                 closed=[ui for (ui,(eid,rev)) in enumerate(uses)
                         if kernel.shapes[eid].geometry.geometry.occ!==
                            :degenerate &&
                            length(kernel.shapes[eid].children)>=2 &&
                            kernel.shapes[eid].children[1]==
-                           kernel.shapes[eid].children[2]]
-                rev_extra=Set{Int}()
+                           kernel.shapes[eid].children[2] &&
+                           count(use->use[1]==eid,uses)==1]
                 while uspan>1.5*period_u && !isempty(closed)
                     best_ui=0; best=uspan
                     for ui in closed
-                        chain_pass!(chain_anchor;shift_extra,
-                                    rev_extra=union(rev_extra,(ui,)))
-                        s2=wire_uspan()
+                        turn!(ui); chain_pass!(chain_anchor;shift_extra)
+                        s2=wire_uspan(); turn!(ui)
                         s2<best && (best=s2;best_ui=ui)
                     end
                     best_ui==0 && break
-                    push!(rev_extra,best_ui); uspan=best
+                    turn!(best_ui); uspan=best
                     filter!(!=(best_ui),closed)
                 end
-                chain_pass!(chain_anchor;shift_extra,rev_extra)
+                chain_pass!(chain_anchor;shift_extra)
             end
         end
         # Slot bookkeeping: both-direction uses split into fwd/rev;
@@ -1224,6 +1174,17 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         # turn over, and the two curves of a seam change places.
         wire_uses=[[(eid,!rev) for (eid,rev) in Iterators.reverse(uses)] for uses in wire_uses]
         for (etag,entry) in pcurves
+            entry.rev===nothing || (pcurves[etag]=merge(entry,(fwd=entry.rev,rev=entry.fwd)))
+        end
+    end
+    # OpenCASCADE also turns a loop that a file runs the wrong way: the outer one
+    # goes counterclockwise in the parameters of the surface, a hole clockwise.
+    for (k,uses) in enumerate(wire_uses)
+        area=_model_occ_wire_uv_area(kernel,merge(base_g,(pcurves=pcurves,)),uses)
+        (area===nothing || (k==1 ? area>=0.0 : area<=0.0)) && continue
+        wire_uses[k]=[(eid,!rev) for (eid,rev) in Iterators.reverse(uses)]
+        for etag in unique(_model_occ_shape_tag(kernel,eid,caller) for (eid,_) in uses)
+            entry=pcurves[etag]
             entry.rev===nothing || (pcurves[etag]=merge(entry,(fwd=entry.rev,rev=entry.fwd)))
         end
     end
@@ -1409,9 +1370,12 @@ end
 
 # Bind one shell with explicit per-face use signs — `rev` carries the
 # STEP `same_sense` flip the divergence/Green paths fold into the face
-# normal.
+# normal. A file can hold faces that look the other way than their neighbours:
+# OpenCASCADE turns them on reading STEP (ShapeFix_Shell), so that an edge
+# between two faces runs once each way. It leaves the faces of BREP files alone.
 function _occ_import_bind_shell!(m,uses,caller)
     kernel=m.occ_kernel
+    _model_occ_shell_oriented(kernel,uses) || (uses=_model_occ_fix_shell_orientation(kernel,uses))
     allocated=_model_occ_next_tag(kernel,-2,-1,caller)
     face_ids=UInt64[fid for (fid,_) in uses]
     id=only(_model_occ_reserve_shapes(kernel,1,caller))
@@ -1523,7 +1487,14 @@ function _occ_import_step_solid(m,brep,entities,caller;parts=Tuple{Int,Tuple{Int
     isempty(shell_tags) && throw(ArgumentError(
         "$caller: $(brep.kind) #$(brep.id) has no shells"))
     _occ_step_curve_parts!(parts,entities,d,st,kernel,colors)
-    return [(3,_model_occ_add_volume!(m,shell_tags;autofix=false))]
+    solid=_model_occ_add_volume!(m,shell_tags)
+    # The normal of a face looks out of its solid.
+    for shell in kernel.shapes[kernel.bindings[(3,solid)]].children, (fid,rev) in kernel.shapes[shell].geometry.uses
+        shape=kernel.shapes[fid];record=shape.geometry.geometry
+        get(record,:reversed,false)==rev || (kernel.shapes[fid]=_ModelOCCShape(2,
+            merge(shape.geometry,(geometry=merge(record,(reversed=rev,)),)),shape.children))
+    end
+    return [(3,solid)]
 end
 
 # One shell entity (`OPEN_SHELL`/`CLOSED_SHELL`) of a surface root → the

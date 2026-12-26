@@ -53,8 +53,8 @@ function _model_occ_add_surface_loop!(m::GeoModel,face_tags;tag=-1,
     sewing && !isempty(face_ids) &&
         return _model_occ_sew_surface_loop!(m,face_ids,allocated,caller)
     id=only(_model_occ_reserve_shapes(kernel,1,caller))
-    uses=autofix ? _model_occ_fix_shell_orientation(kernel,face_ids) :
-        Tuple{UInt64,Bool}[(fid,false) for fid in face_ids]
+    uses=Tuple{UInt64,Bool}[(fid,false) for fid in face_ids]
+    autofix && (uses=_model_occ_fix_shell_orientation(kernel,uses))
     _model_occ_bind_shape!(kernel,-2,allocated,id,
         _ModelOCCShape(-2,(uses=uses,),UInt64[f for (f,_) in uses]))
     kernel.next_shape=id+UInt64(1)
@@ -201,15 +201,19 @@ end
 # the shell — always the first listed face sharing an edge with those
 # already placed (a disconnected face starts a new run) — each used so that
 # every edge it shares with a placed face runs the other way there; the
-# first face keeps its orientation. Gmsh 4.15.2 lists a box's faces
+# first face keeps its orientation. An edge of more than two faces, along which
+# a shell touches itself, tells nothing. Gmsh 4.15.2 lists a box's faces
 # [1..6] as 1, 3, 2, 4, 5, 6 and its [6..1] as 6, 4, 5, 3, 2, 1.
-function _model_occ_fix_shell_orientation(kernel,face_ids)
-    n=length(face_ids)
-    senses=[_model_occ_face_edge_senses(kernel,f) for f in face_ids]
+# `faces` are pairs of a face and whether it is used reversed.
+function _model_occ_fix_shell_orientation(kernel,faces)
+    n=length(faces)
+    senses=[Pair{UInt64,Bool}[e=>xor(s,reversed) for (e,s) in _model_occ_face_edge_senses(kernel,f)]
+            for (f,reversed) in faces]
     edge_faces=Dict{UInt64,Vector{Int}}()
     for i in 1:n, (e,_) in senses[i]
         push!(get!(()->Int[],edge_faces,e),i)
     end
+    foreach(s->filter!(((e,_),)->length(edge_faces[e])<=2,s),senses)
     placed=falses(n); owner=Dict{UInt64,Bool}()   # edge => sense in the shell
     candidates=Int[]                                # min-heap of face indices
     uses=Tuple{UInt64,Bool}[]
@@ -232,7 +236,7 @@ function _model_occ_fix_shell_orientation(kernel,face_ids)
             break
         end
         placed[i]=true
-        push!(uses,(face_ids[i],flag))
+        push!(uses,(faces[i][1],xor(faces[i][2],flag)))
         for (e,s) in senses[i]
             haskey(owner,e) || (owner[e]=xor(s,flag))
             for j in edge_faces[e]
@@ -245,13 +249,12 @@ end
 
 # Whether every edge between two faces of a shell runs once each way.
 function _model_occ_shell_oriented(kernel,uses)
-    first_sense=Dict{UInt64,Bool}()
+    runs=Dict{UInt64,NTuple{2,Int}}()   # edge => uses along it and against it
     for (face,reversed) in uses,(edge,sense) in _model_occ_face_edge_senses(kernel,face)
-        sense=xor(sense,reversed)
-        haskey(first_sense,edge) && first_sense[edge]==sense && return false
-        first_sense[edge]=sense
+        along,against=get(runs,edge,(0,0))
+        runs[edge]=xor(sense,reversed) ? (along,against+1) : (along+1,against)
     end
-    return true
+    return all(run->sum(run)!=2 || run==(1,1),values(runs))
 end
 
 # Point on a stored edge record — used to probe the traversal direction of

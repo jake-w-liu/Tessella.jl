@@ -64,6 +64,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - MSH 1, 3 and 4.0 files are read and written besides 2.2 and 4.1. The parts of
   a partitioned mesh are kept only by 4.1 (and, for each cell, by 2.2).
 - STEP files can have faces swept by ellipses and splines, and mapped parts.
+  Faces, loops and edges that a file holds the wrong way round are turned on
+  reading, so that volumes are positive and normals look out of the solid.
 - STEP files give their parts names and colors (`Geometry.OCCImportLabels`).
   Small edges and faces are left out, faces sewn and closed shells made solid
   under `Geometry.OCCFixSmallEdges`, `OCCFixSmallFaces`, `OCCSewFaces` and
