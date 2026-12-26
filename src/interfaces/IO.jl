@@ -13493,31 +13493,7 @@ end
 
 # Largest entity tag over every dimension of the merge target — upstream's
 # `getMaxElementaryNumber(-1)` before the file's own entities exist.
-function _model_max_entity_tag(model)
-    mod=getfield(parentmodule(@__MODULE__),:Model)
-    result=0
-    for (_,tag) in mod.model_entities(model)
-        result=max(result,Int(tag))
-    end
-    for (_,tag) in keys(model.discrete)
-        result=max(result,Int(tag))
-    end
-    for (_,tag) in keys(model.meshing.imported_entities)
-        result=max(result,Int(tag))
-    end
-    authority=model.meshing.mesh_authority
-    if authority!==nothing
-        for mesh in (authority.mesh,authority.carrier)
-            if mesh!==nothing && hasproperty(mesh,:entity_data) &&
-                    mesh.entity_data!==nothing
-                for (_,tag) in keys(mesh.entity_data.entities)
-                    result=max(result,Int(tag))
-                end
-            end
-        end
-    end
-    return result
-end
+_model_max_entity_tag(model)=maximum(_model_entity_maxima(model))
 
 # The files that `open`, `merge` and a script read, besides scripts, views and
 # MSH: meshes that come as an MSH file made here, and CAD.
@@ -13548,7 +13524,9 @@ function _with_mesh_bridge(f,path,model,context,caller)
     option(family,member,default)=
         something(_geo_option_number(context,family,0,member),default)
     stl=lowercase(splitext(path)[2])==".stl"
-    surface=stl || _foreign_surface(path) ? _stl_merge_surface_tag(model) : 1
+    extension=lowercase(splitext(path)[2])
+    surface=extension in (".ply",".ply2") ? _model_max_entity_tag(model)+1 :
+        stl || _foreign_surface(path) ? _stl_merge_surface_tag(model) : 1
     unv_groups=_unv_extra_groups(path)
     names=Dict{Tuple{Int,Int},String}()
     solids=String[];corners=0
@@ -13561,6 +13539,14 @@ function _with_mesh_bridge(f,path,model,context,caller)
             read_unv_groups=!iszero(option("Mesh","ReadGroupsOfElements",1.0)),
             switch_tags=!iszero(option("Mesh","SwitchElementTags",0.0)),
             entity_base=_model_max_entity_tag(model))
+        # The entities of these files follow those of the model: after its largest tag
+        # for VRML, after the largest of their dimension for VTK.
+        if extension in (".wrl",".vtk")
+            maxima=_model_entity_maxima(model)
+            shift(dim)=extension==".wrl" ? maximum(maxima) : maxima[dim+1]
+            records=[_TextMeshCell(cell.label,cell.msh,cell.nodes,
+                cell.elementary+shift(msh_dimension(cell.msh)),cell.physical) for cell in records]
+        end
     end
     offsets=(node_offset=Int64(context.mesh_node_max),element_offset=Int64(context.mesh_element_max))
     bridge=_foreign_surface(path) && !isempty(node_labels) ?
@@ -13945,32 +13931,27 @@ function _stl_name_surfaces!(model,tag::Integer,names)
 end
 
 # `GModel::readSTL` numbers a merged surface `getMaxElementaryNumber(2) + 1`:
-# one past the largest Surface of the model, its discrete and imported
-# entities and the live mesh, so it never reuses the tag of an earlier one.
-function _stl_merge_surface_tag(model)
+# one past the largest Surface of the model, so it never reuses the tag of an
+# earlier one.
+_stl_merge_surface_tag(model)=_model_entity_maxima(model)[3]+1
+
+# The largest tag of each dimension among the entities of the model, its discrete
+# and imported entities and those of the live mesh.
+function _model_entity_maxima(model)
     mod=getfield(parentmodule(@__MODULE__),:Model)
-    occupied=Set{Int}()
-    for (dim,tag) in mod.model_entities(model)
-        dim==2 && push!(occupied,Int(tag))
+    result=zeros(Int,4)
+    note(entities)=for (dim,tag) in entities
+        result[dim+1]=max(result[dim+1],Int(tag))
     end
-    for (dim,tag) in keys(model.discrete)
-        dim==2 && push!(occupied,Int(tag))
-    end
-    for (dim,tag) in keys(model.meshing.imported_entities)
-        dim==2 && push!(occupied,Int(tag))
-    end
+    note(mod.model_entities(model))
+    note(keys(model.discrete))
+    note(keys(model.meshing.imported_entities))
     authority=model.meshing.mesh_authority
-    if authority!==nothing
-        for mesh in (authority.mesh,authority.carrier)
-            if mesh!==nothing && hasproperty(mesh,:entity_data) &&
-                    mesh.entity_data!==nothing
-                for (dim,tag) in keys(mesh.entity_data.entities)
-                    dim==2 && push!(occupied,Int(tag))
-                end
-            end
-        end
+    authority===nothing || for mesh in (authority.mesh,authority.carrier)
+        mesh!==nothing && hasproperty(mesh,:entity_data) && mesh.entity_data!==nothing &&
+            note(keys(mesh.entity_data.entities))
     end
-    return maximum(occupied;init=0)+1
+    return result
 end
 
 """
@@ -18207,16 +18188,23 @@ function _wrl_v1_sets(tokens::Vector{String},caller::AbstractString)
 end
 
 # Emit each set's faces as `_TextMeshCell` records. Per set, two-index faces
-# become lines on that set's curve entity and 3+-index faces become triangles
-# (V2 sliding strip, V1 4→quad/≥5→fan) on its surface entity; the source
-# point index stays the node label so sparse point usage keeps its tag gaps.
+# become lines on a curve and 3+-index faces become triangles (V2 sliding
+# strip, V1 4→quad/≥5→fan) on a surface, both with the number of the set. The
+# source point index stays the node label so sparse point usage keeps its tag
+# gaps. V1 sets that use the same `Coordinate3` share its nodes.
 function _wrl_records(v2::Bool,sets::Vector{_WrlGeometry},
                       caller::AbstractString,node_limit::Int,element_limit::Int)
     node_labels=Int64[];coords=Float64[];records=_TextMeshCell[]
-    stag=0;ctag=0;base=Int64(0);label=Int64(0);saw_index=false
+    entity=0;last_label=Int64(0);label=Int64(0);saw_index=false
+    lists=IdDict{Any,Tuple{Int64,Dict{Int32,Int32}}}()
     for set in sets
         np=set.points===nothing ? 0 : div(length(set.points),3)
-        set.coord_index_seen || (base+=np;continue)
+        base,rows=get!(lists,set.points) do
+            first_label=last_label
+            last_label+=np
+            (first_label,Dict{Int32,Int32}())
+        end
+        set.coord_index_seen || continue
         saw_index=true
         used1=Int32[];used2=Int32[]
         dim1=Vector{NTuple{2,Int32}}();dim2=Vector{NTuple{4,Int32}}()
@@ -18258,7 +18246,7 @@ function _wrl_records(v2::Bool,sets::Vector{_WrlGeometry},
                 end
             end
         end
-        (isempty(dim1) && isempty(dim2)) && (base+=np;continue)
+        isempty(dim1) && isempty(dim2) && continue
         for (a,b) in dim1
             push!(used1,a);push!(used1,b)
         end
@@ -18268,36 +18256,25 @@ function _wrl_records(v2::Bool,sets::Vector{_WrlGeometry},
             end
         end
         sort!(unique!(used1));sort!(unique!(used2))
-        rows=Dict{Int32,Int32}()
-        for p in used1
-            push!(node_labels,base+Int64(p)+1);rows[p]=Int32(length(node_labels))
-            append!(coords,@view(set.points[3p+1:3p+3]))
-        end
-        for p in used2
-            p in used1 && continue
+        for p in Iterators.flatten((used1,used2))
+            haskey(rows,p) && continue
             push!(node_labels,base+Int64(p)+1);rows[p]=Int32(length(node_labels))
             append!(coords,@view(set.points[3p+1:3p+3]))
         end
         length(node_labels)>node_limit && throw(ArgumentError(
             "$caller: node count exceeds max_nodes=$node_limit"))
-        base+=np
-        if !isempty(dim1)
-            ctag+=1
-            for (a,b) in dim1
-                label+=1
-                push!(records,_TextMeshCell(label,1,
-                    Int32[rows[a],rows[b]],Int64(ctag),Int64(0)))
-            end
+        entity+=1
+        for (a,b) in dim1
+            label+=1
+            push!(records,_TextMeshCell(label,1,
+                Int32[rows[a],rows[b]],Int64(entity),Int64(0)))
         end
-        if !isempty(dim2)
-            stag+=1
-            for (cell,msh) in zip(dim2,dim2msh)
-                arity=msh==Int8(3) ? 4 : 3
-                label+=1
-                push!(records,_TextMeshCell(label,Int(msh),
-                    Int32[rows[cell[e]] for e in 1:arity],
-                    Int64(stag),Int64(0)))
-            end
+        for (cell,msh) in zip(dim2,dim2msh)
+            arity=msh==Int8(3) ? 4 : 3
+            label+=1
+            push!(records,_TextMeshCell(label,Int(msh),
+                Int32[rows[cell[e]] for e in 1:arity],
+                Int64(entity),Int64(0)))
         end
         length(records)>element_limit && throw(ArgumentError(
             "$caller: element count exceeds max_elements=$element_limit"))
@@ -18335,8 +18312,8 @@ end
     WrlFile
 
 Result of [`read_wrl`](@ref): the compact `mesh` (an MSH2-style `MixedMesh`
-whose per-cell `elementary_entities` hold the VRML geometry-set entity tag —
-one surface and/or one curve tag per `IndexedFaceSet`/`IndexedLineSet`),
+whose per-cell `elementary_entities` hold the number of their
+`IndexedFaceSet`/`IndexedLineSet` as the tag of a surface or a curve),
 the source `node_tags` (1-based point indices, preserving gaps left by
 unused points), the per-block `element_tags`, and the parsed VRML `version`
 (1 or 2).
@@ -18358,8 +18335,8 @@ current sibling `Coordinate3`) and the `-1`-separated `coordIndex` faces.
 Two-index faces become line cells; V2 faces of three or more indices become a
 sliding-window alternating-orientation triangle strip, V1 three-index faces a
 triangle, four a quad, and five or more a vertex-0 fan — all matching the
-observed upstream element walk. Elements land on one entity per dimension per
-geometry set, node tags are the 1-based source point indices, and missing
+observed upstream element walk. Elements land on a surface or a curve with the
+number of their set, node tags are the 1-based source point indices, and missing
 `-1` terminators, comma-free separators and multi-shape files are accepted as
 documented leniencies where upstream's reader is stricter or buggy. Index
 overruns, `coord USE` references, malformed structure, and files with no
