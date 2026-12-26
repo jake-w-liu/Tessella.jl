@@ -163,15 +163,15 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
 end
 
 # The DocRecord points carry a perturbation of 1e-9 times the chart diagonal
-# while the BDS points keep their exact parameters. On a small cylinder
-# (radius 5e-5) that perturbation is large next to the seam spacing, and the
-# perturbed Delaunay triangulation joins three consecutive seam points: a
-# face of exactly zero area in the parameter plane, which the insertion
-# kernel's orientation invariant refuses ("real triangle 1 not CCW"). Gmsh
-# keeps such a face until a cavity removes it. Each one is swapped here
-# across its long edge, the edge whose opposite point lies between its ends,
-# when the swap gives two strictly convex halves. Collinear seam runs make
-# fans of such faces whose long edges border one another, so the sweep
+# while the BDS points keep their exact parameters. The perturbed Delaunay
+# triangulation can therefore join three points in a row of the boundary: a face
+# without area in the parameter plane, or one that is turned over by the rounding
+# of the parameters (a cylinder wall far from the origin). The insertion kernel's
+# orientation invariant refuses both; Gmsh keeps them until a cavity removes them.
+# Each one is swapped here across its long edge when the swap gives two proper
+# faces: a flat face has its third point between the ends of that edge, and a
+# face that is turned over lies on the same side of it as its neighbour. Seam runs
+# make fans of such faces whose long edges border one another, so the sweep
 # repeats while a swap succeeds.
 function _gmsh_bds_swap_flat_faces!(m::_GmshBDS)
     swapped=false
@@ -180,13 +180,19 @@ function _gmsh_bds_swap_flat_faces!(m::_GmshBDS)
         for f in copy(m.triangles)
             m.face_deleted[f] && continue
             a,b,c=_gmsh_bds_nodes(m,f)
-            pa=(m.u[a],m.v[a]);pb=(m.u[b],m.v[b]);pc=(m.u[c],m.v[c])
-            Predicates.orient2(pa,pb,pc)==0 || continue
+            at(p)=(m.u[p],m.v[p])
+            side=Predicates.orient2(at(a),at(b),at(c))
             for (p,q,r) in ((a,b,c),(b,c,a),(c,a,b))
-                _strictly_between((m.u[p],m.v[p]),(m.u[q],m.v[q]),(m.u[r],m.v[r])) || continue
+                side==0 && !_strictly_between(at(p),at(q),at(r)) && continue
                 e=_gmsh_bds_find_edge(m,p,q)
-                e!=0 && m.edge_deg[e]!=1 && _gmsh_bds_swap!(m,e,false;recover=true) &&
-                    (changed=true)
+                (e!=0 && m.edge_deg[e]!=1 && length(m.edge_faces[e])==2) || continue
+                if side!=0
+                    f0,f1=m.edge_faces[e]
+                    s=_gmsh_bds_opposite(m,f0==f ? f1 : f0,p,q)
+                    side*Predicates.orient2(at(p),at(q),at(s))>0 || continue
+                end
+                _gmsh_bds_swap!(m,e,false;recover=true) || continue
+                changed=true
                 break
             end
         end

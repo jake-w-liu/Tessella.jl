@@ -591,6 +591,8 @@ end
 # counterclockwise in the plane.
 function _gmsh_periodic_sheet_cells!(sheet::_GmshPeriodicSheet,metric)
     Mesh2D._gmsh_bds_delaunayize!(sheet.bds,metric)
+    # Its test of a swap compares areas and lets rounding turn a flat face over.
+    Mesh2D._gmsh_bds_swap_flat_faces!(sheet.bds)
     faces=Mesh2D._gmsh_bds_faces(sheet.bds)
     at(p)=(sheet.u[p],sheet.v[p])
     return faces,NTuple{3,Int32}[orient2(at(a),at(b),at(c))>0 ? (a,b,c) : (a,c,b)

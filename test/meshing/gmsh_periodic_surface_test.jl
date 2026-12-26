@@ -104,6 +104,24 @@ end
         end
     end
 end
+# Three boundary points in a row can also make a face that the rounding of the
+# parameters turned over: the wall of a cylinder at 8e7 from the origin, trimmed by
+# a Boolean, was refused ("edge mismatch"). The sweep joins the middle point to the
+# neighbour across the long edge.
+@testset "meshGeneratorPeriodic swaps faces without area and turned over" begin
+    M=Tessella.Mesh2D
+    for low in (0.0,-1e-16)
+        m=M._GmshBDS()
+        for (i,(u,v)) in enumerate(((0.0,0.0),(1.0,0.0),(2.0,low),(1.0,1.0)))
+            M._gmsh_bds_add_point!(m,i,u,v,u,v,0.0;deg=Int8(1),tag=1)
+        end
+        M._gmsh_bds_add_triangle!(m,Int32(1),Int32(2),Int32(3))
+        M._gmsh_bds_add_triangle!(m,Int32(1),Int32(3),Int32(4))
+        @test M._gmsh_bds_swap_flat_faces!(m)
+        @test sort!([sort!(collect(f)) for f in M._gmsh_bds_faces(m)])==[[1,2,4],[2,3,4]]
+        @test !M._gmsh_bds_swap_flat_faces!(m)
+    end
+end
 # meshGFace remeshes an OCC face whose Delaunay-family mesh fails isMeshValid
 # with MeshAdapt (Mesh.AlgorithmSwitchOnFailure). A cone with top radius 1e-3
 # at Mesh.MeshSizeMax 0.3 is such a face in Gmsh 4.15.2 (654 frontal
