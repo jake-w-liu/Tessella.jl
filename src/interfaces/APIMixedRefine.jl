@@ -250,8 +250,8 @@ function _mixed_refine_check_support_conflicts!(edges,edge_conflicts,face_confli
     for key in edge_conflicts
         edges[key][1]>=2 && delete!(edges,key)
     end
-    filter!(key->haskey(edges,key),edge_conflicts)
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
+    # Entities can share whole cells too. The lowest tag then has the new nodes, as in Gmsh.
+    foreach(empty!,(edge_conflicts,face_conflicts,quad_conflicts))
     return nothing
 end
 

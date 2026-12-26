@@ -2176,6 +2176,8 @@ function _api_support_insert!(owners::Dict{K,Tuple{Int,Int32}},
         owners[key]=candidate
         isempty(conflicts) || delete!(conflicts,key)
     elseif candidate[1]==previous[1] && candidate!=previous
+        # Of entities that share the side, the lowest tag comes first, as in Gmsh.
+        candidate[2]<previous[2] && (owners[key]=candidate)
         push!(conflicts,key)
     end
     return nothing
@@ -2278,7 +2280,8 @@ function _api_projected_support_entities(mesh::MixedMesh)
     return edges,faces,quads
 end
 
-function _api_mesh_support_entities(mesh::Mesh,segs,tris,tets)
+# With `shared`, a side of cells on several entities belongs to the lowest tag.
+function _api_mesh_support_entities(mesh::Mesh,segs,tris,tets;shared::Bool=false)
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
@@ -2290,7 +2293,7 @@ function _api_mesh_support_entities(mesh::Mesh,segs,tris,tets)
     for (msh,cells,owners) in ((1,mesh.segs,segs),(2,mesh.tris,tris),(4,mesh.tets,tets))
         _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,msh,cells,owners)
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
+    shared || _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     return edges,faces,quads
 end
 
@@ -6063,7 +6066,8 @@ function _inherit_refined_classification(class::_MeshClassification,
     end
     midpoint_ids=Dict(edge=>Int32(compact_nodes+index) for (index,edge) in pairs(edges))
     parent_edges,parent_faces,parent_quads=isempty(class.edge_entities) ?
-        _api_mesh_support_entities(mesh,class.seg_entities,class.tri_entities,class.tet_entities) :
+        _api_mesh_support_entities(mesh,class.seg_entities,class.tri_entities,
+            class.tet_entities;shared=true) :
         (class.edge_entities,class.face_entities,class.quad_entities)
     edge_entities=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     face_entities=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
@@ -6101,7 +6105,6 @@ function _inherit_refined_classification(class::_MeshClassification,
             end
         end
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     all(owner->owner!=(0,Int32(0)),node_entities) || throw(ArgumentError(
         "API.mesh.refine: actual primary-edge carrier metadata is incomplete"))
     parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(refined)]
