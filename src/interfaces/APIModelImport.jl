@@ -191,7 +191,7 @@ _import_scale(options)=(get(SESSION_OPTIONS[].strings,("Geometry",0,"OCCTargetUn
 function _model_import_stage_cad_file(path,options;model=nothing,seed=nothing,
                                       caller="API.open")
     staged=model===nothing ? GeoModel() : model
-    model===nothing && (staged.name=splitext(basename(path))[1])
+    model===nothing && (staged.name=_model_import_name(path))
     context=GeoExec._GeoNumericContext()
     seed===nothing || GeoExec._geo_seed_mesh_context!(context,seed)
     context.file_name=String(path)
@@ -392,6 +392,8 @@ function _model_import_publish!(plan;legacy=false,preserve_namespace=legacy)
     end
     return nothing
 end
+
+_model_import_name(path)=String(splitext(basename(path))[1])
 
 function _model_import_filename(filename,caller;geo_only=false)
     filename isa AbstractString && !isempty(filename) && !occursin('\0',filename) ||
