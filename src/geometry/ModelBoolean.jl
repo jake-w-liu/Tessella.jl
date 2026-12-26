@@ -4756,7 +4756,7 @@ function _brep_trim_section(solid,face,pc,closed,tol;scrv=nothing)
     on_rim=false
     if closed && hasproperty(pc,:lin2d)
         o,d=pc.lin2d
-        for (k,base,period,range) in ((1,ulo,uper,_brep_pc_vrange),(2,vlo,vper,_brep_pc_urange))
+        for (k,base,period,extent) in ((1,ulo,uper,_brep_pc_vrange),(2,vlo,vper,_brep_pc_urange))
             (period>0 && d[3-k]==0 && abs(d[k])==1) || continue
             dlo,dhi=minmax((base-o[k])/d[k],(base+period-o[k])/d[k])
             # At the limit of the face the line runs along the rim.
@@ -4767,7 +4767,7 @@ function _brep_trim_section(solid,face,pc,closed,tol;scrv=nothing)
             for (eidx,_,epc) in face.wires[1]
                 e=solid.edges[eidx]
                 coincident |= _brep_pc_same_carrier(pc,epc,tol)
-                lo,hi=range(epc,e.t0,e.t1)
+                lo,hi=extent(epc,e.t0,e.t1)
                 least=min(least,lo);most=max(most,hi)
             end
             on_rim=coincident && (abs(o[3-k]-least)<=tol || abs(o[3-k]-most)<=tol)
@@ -4929,8 +4929,9 @@ end
 # has no scalar level to root, so track the closest-foot point instead —
 # g(t)=⟨C(t)−S(u(t),v(t)),n(u(t),v(t))⟩ with (u(t),v(t)) the projection foot.
 # A transversal piercing changes g's sign; bisect each sign-change bracket.
-# A discontinuous foot jump can mimic a sign change at a large residual, so
-# a candidate is kept only when g re-evaluates ~0 at the root. Tangential
+# A discontinuous foot jump can mimic a sign change at a large residual, and
+# beside the rim of the patch g vanishes where the curve passes it by: a
+# candidate is kept only when the curve is on the patch there. Tangential
 # grazes (g touches 0 without crossing) are not piercings. Of a stretch that
 # runs along the patch, where rounding makes roots everywhere, the ends inside
 # the curve count.
@@ -4957,11 +4958,11 @@ function _brep_edge_pierce_tensor(sg,crv,lo,hi,tol)
          cmin[3]>smax[3]+margin || cmax[3]<smin[3]-margin) && return Float64[]
     end
     feet=_brep_patch_feet(sg)
-    # the signed distance along the normal, and whether the point is on the patch
+    # the signed distance along the normal, whether the point is on the patch, and how far it is
     function foot(t)
         P=_brep_curve_eval(crv,t);S,du,dv,_=_brep_patch_foot(feet,P)
-        r=_b3(P,S);n=_b3cross(du,dv);nn=_b3norm(n)
-        return nn<=eps(Float64) ? Inf : _b3dot(r,n)/nn,_b3norm(r)<=10tol*max(1.0,maximum(abs,P))
+        r=_b3(P,S);n=_b3cross(du,dv);nn=_b3norm(n);far=_b3norm(r)
+        return nn<=eps(Float64) ? Inf : _b3dot(r,n)/nn,far<=10tol*max(1.0,maximum(abs,P)),far
     end
     footlvl(t)=foot(t)[1]
     ts=unique!(_brep_curve_grid(crv,lo,hi));count=length(ts)
@@ -4998,8 +4999,8 @@ function _brep_edge_pierce_tensor(sg,crv,lo,hi,tol)
             signbit(fm)==signbit(fa) ? (a=m;fa=fm) : (b=m)
         end
         r=(a+b)/2
-        fr=footlvl(r)
-        isfinite(fr) && abs(fr)<=ftol && push!(out,r)
+        fr,_,far=foot(r)
+        isfinite(fr) && far<=ftol && push!(out,r)
     end
     return out
 end
@@ -5310,7 +5311,7 @@ end
 # two images of a vertex on either side of a periodic seam are a period
 # apart and stay two nodes.
 function _brep_wire_junctions!(idx,pts,arcs)
-    seen=Dict{Any,Int}()
+    seen=Dict{Any,Vector{Int}}()
     lo1=lo2=Inf;hi1=hi2=-Inf
     for p in pts
         lo1=min(lo1,p[1]);hi1=max(hi1,p[1]);lo2=min(lo2,p[2]);hi2=max(hi2,p[2])
@@ -5321,21 +5322,32 @@ function _brep_wire_junctions!(idx,pts,arcs)
     for (i,ar) in enumerate(arcs), (k,j) in ((2i-1,get(ar,:j0,nothing)),
                                              (2i,get(ar,:j1,nothing)))
         j===nothing && continue
-        o=get(seen,j,0)
-        if o==0
-            seen[j]=k
-        else
+        ends=get!(Vector{Int},seen,j)
+        for o in ends
             p,q=pts[o],pts[k]
             ra,rb=root(idx[o]),root(idx[k])
             ra!=rb && hypot(p[1]-q[1],p[2]-q[2])<=bound &&
                 (parent[rb]=ra)
         end
+        push!(ends,k)
     end
     isempty(parent) && return idx
     for k in eachindex(idx)
         idx[k]=root(idx[k])
     end
     return idx
+end
+
+# The ends of `arcs` numbered by their places in space, as such junctions: there the
+# traces of a merged face meet, also those of a fit.
+function _brep_space_junctions(arcs,tol)
+    ends=NTuple{3,Float64}[_brep_vertex_eval(ar.crv,t) for ar in arcs for t in (ar.neg ? (ar.vt1,ar.vt0) : (ar.vt0,ar.vt1))]
+    at=_PointIndex{Int}(_point_index_cell(maximum(p->maximum(abs,p),ends)));place=collect(eachindex(ends))
+    for (k,P) in enumerate(ends)
+        _point_index_near((_,i)->(place[k]=min(place[k],place[i])),at,P,10tol)
+        _point_index_add!(at,P,k)
+    end
+    return [(j0=place[2i-1],j1=place[2i]) for i in eachindex(arcs)]
 end
 
 # Departure tangent of arc at a node it leaves from (a-leaving or b-leaving).
@@ -6829,30 +6841,30 @@ end
 # lift of a chart with the periods `pu` and `pv`
 function _brep_pc_same_carrier_of(a,b,tol,pu=0.0,pv=0.0)::Bool
     a,_=_brep_pc_unneg(a);b,_=_brep_pc_unneg(b)
+    lifts=vec([(i*pu,j*pv) for i in (pu>0 ? (0,1,-1) : 0:0), j in (pv>0 ? (0,1,-1) : 0:0)])
+    # two centres that are the same up to whole turns
+    near(p,q)=any(((δu,δv),)->abs(p[1]+δu-q[1])<100tol && abs(p[2]+δv-q[2])<100tol,lifts)
     if hasproperty(a,:lin2d) && hasproperty(b,:lin2d)
         (o1,d1),(o2,d2)=a.lin2d,b.lin2d
         n1=d1[1]*d1[1]+d1[2]*d1[2];n2=d2[1]*d2[1]+d2[2]*d2[2]
         (n1<tol*tol || n2<tol*tol) && return false
         abs(d1[1]*d2[2]-d1[2]*d2[1])>100tol*sqrt(n1*n2) && return false
         w1=o2[1]-o1[1];w2=o2[2]-o1[2]
-        return abs(w1*d1[2]-w2*d1[1])<100tol*sqrt(n1)
+        return any(((δu,δv),)->abs((w1+δu)*d1[2]-(w2+δv)*d1[1])<100tol*sqrt(n1),lifts)
     elseif hasproperty(a,:circ2d) && hasproperty(b,:circ2d)
         c1,x1,r1=a.circ2d;c2,x2,r2=b.circ2d
-        return abs(c1[1]-c2[1])<100tol && abs(c1[2]-c2[2])<100tol &&
-               abs(r1-r2)<100tol
+        return near(c1,c2) && abs(r1-r2)<100tol
     elseif hasproperty(a,:ellips2d) && hasproperty(b,:ellips2d)
         o1,x1,a1,b1=a.ellips2d;o2,x2,a2,b2=b.ellips2d
         # run backwards, in a chart seen from the other side, its second radius is < 0
         a1,b1,a2,b2=abs.((a1,b1,a2,b2))
-        (abs(o1[1]-o2[1])<100tol && abs(o1[2]-o2[2])<100tol &&
-         abs(a1-a2)<100tol && abs(b1-b2)<100tol) || return false
+        near(o1,o2) && abs(a1-a2)<100tol && abs(b1-b2)<100tol || return false
         # a circle's x direction is arbitrary; a true ellipse needs the
         # first semi-axis directions ±parallel
         abs(a1-b1)<100tol &&
             return true
         return abs(x1[1]*x2[1]+x1[2]*x2[2])>1-100tol
     end
-    lifts=vec([(i*pu,j*pv) for i in (pu>0 ? (0,1,-1) : 0:0), j in (pv>0 ? (0,1,-1) : 0:0)])
     # a spline lies on a line if its poles do
     line,other=hasproperty(b,:lin2d) ? (b,a) : (a,b)
     if hasproperty(line,:lin2d) && hasproperty(other,:spl2d)
@@ -7771,6 +7783,13 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
             end
         end
     end
+    # As in OpenCASCADE, the joined face goes on past the seam only when all of it then
+    # fits into one turn. The seam cuts a larger one: a face that covers a part of the
+    # chart twice has no inside that one place of a point could tell.
+    if any(!iszero,values(ushift))
+        spans=[_brep_pc_urange(ar.pc,ar.t0,ar.t1).+get(ushift,mi,0.0) for mi in comp for w in kept[mi].wires for ar in w]
+        maximum(last,spans)-minimum(first,spans)>uper-1e-5 && empty!(ushift)
+    end
     marcs=NamedTuple[]
     test_arcs=NamedTuple[]
     member_cycles=Vector{Vector{Vector{Tuple{Int,Bool}}}}()
@@ -7980,6 +7999,7 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
         push!(pts,_brep_pc_eval(ar.pc,ar.t1))
     end
     nodes,idx=_brep_uv_nodes(pts,tol)
+    _brep_wire_junctions!(idx,pts,_brep_space_junctions(marcs,tol))
     narcs=[merge(ar,(a=idx[2i-1],b=idx[2i])) for (i,ar) in enumerate(marcs)]
     cycles=_brep_uv_arrange(narcs,length(nodes),tol,caller)
     areas=[_brep_cycle_area(narcs,cy) for cy in cycles]
@@ -8367,7 +8387,8 @@ function _brep_imprint_contacts_n!(solids,si,fidx,oi,eOidx,mpc,neg,slo,shi,
         for t in _brep_pc_intersect(epc2,mpc,slo,shi,tol;turns...)
             # Mirrored conics report an equivalent negative angle. Store
             # its lift in the actual edge domain so the shared wire is split.
-            cut=_brep_pc_iscirc(epc2) ? _brep_snap_theta(t,lo2,hi2,tol) : t
+            # (On a line the other turns of the chart lie outside the edge.)
+            cut=_brep_pc_iscirc(epc2) ? _brep_snap_theta(t,lo2,hi2,tol) : lo2-tol<=t<=hi2+tol ? t : nothing
             cut===nothing || push!(get!(Vector{Float64},es_S,eidx2),cut)
         end
         for s in _brep_pc_intersect(mpc,epc2,lo2,hi2,tol;turns...)

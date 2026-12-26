@@ -466,23 +466,24 @@ function _model_occ_boolean_wire!(pub::_ModelOCCBooleanPub,loop_tag::Int,
     return id
 end
 
-# Newell normal (unnormalized) + sample centroid of a scratch wire's 3D
-# traversal. The face's natural normal is the wire's winding normal —
-# `_brep_wire_pts` and the BRep area vector follow the same traversal. The
-# engine's fitted `axis` can disagree with it.
-function _model_occ_boolean_wire_normal(sm::GeoModel,loop_tag::Int)
-    pts=_brep_wire_pts(sm,loop_tag)
-    c=(0.0,0.0,0.0)
-    for p in pts
-        c=c.+p
+# The natural normal of a plane face of the kernel: the one its outer wire runs around
+# counterclockwise. That is the normal of the chart, or the one against it where the
+# wire encloses a negative area there. The engine's `axis` can be either.
+function _model_occ_boolean_natural_normal(sm::GeoModel,s::Int)
+    g=sm.surface_geometry[s]
+    haskey(g,:pcurves) || return BRep._newell_normal(_brep_wire_pts(sm,first(sm.surfaces[s])))
+    area=sum(sm.loops[first(sm.surfaces[s])];init=0.0) do c
+        _,t0,t1=_brep_edge_curve(sm,abs(c));entry=_brep_pc_slot(g.pcurves[abs(c)])
+        c>0 ? _brep_pc_arc_area(entry.fwd,t0,t1) :
+            _brep_pc_arc_area(entry.rev===nothing ? entry.fwd : entry.rev,t1,t0)
     end
-    return BRep._newell_normal(pts),c./length(pts)
+    n=_b3cross(g.X,g.Y)
+    return area<0 ? .-n : n
 end
 
 # 3-D sample points of a scratch wire's traversal, dense along curved edges:
-# the interior probes below are polygon tests, and a closed circle sampled
-# at four points put a "point inside the outer wire" of an annulus inside
-# its hole (boolean.geo: the box face around a cylinder).
+# a closed circle sampled at four points put a "point inside the outer wire"
+# of an annulus inside its hole (boolean.geo: the box face around a cylinder).
 function _model_occ_boolean_wire_pts(sm::GeoModel,loop_tag::Int)
     pts=NTuple{3,Float64}[]
     for ce in sm.loops[loop_tag]
@@ -498,80 +499,6 @@ function _model_occ_boolean_wire_pts(sm::GeoModel,loop_tag::Int)
         end
     end
     return pts
-end
-
-# 3-D points strictly inside a scratch face's outer wire (and outside
-# its hole wires) plus the face's unit winding normal. Concave faces put
-# the polygon centroid outside the polygon, so candidates are edge
-# midpoints nudged along the in-plane perpendicular until the projected
-# point-in-polygon test accepts one.
-# Every accepted interior probe candidate of a scratch face (edge-midpoint
-# nudges first, wire centroid last) — `face_rev` walks the list because one
-# candidate can sit where the face is not a true boundary (e.g. a result
-# face region covered by another kept piece of the same solid), giving
-# inside-inside on both offset sides.
-function _model_occ_boolean_face_probe_cands(sm::GeoModel,stag::Int,caller)
-    loops=sm.surfaces[stag]
-    nw,cw=_model_occ_boolean_wire_normal(sm,loops[1])
-    L=sqrt(_dot3(nw,nw))
-    L==0.0 && throw(ErrorException(
-        "$caller: degenerate wire on Surface[$stag] " *
-        "(loop $(loops[1]): $(sm.loops[loops[1]]))"))
-    n=(nw[1]/L,nw[2]/L,nw[3]/L)
-    k=argmax(abs.(collect(n)))
-    pr=k==3 ? (1,2) : k==2 ? (1,3) : (2,3)
-    outer=_model_occ_boolean_wire_pts(sm,loops[1])
-    ox=[p[pr[1]] for p in outer];oy=[p[pr[2]] for p in outer]
-    oidx=collect(1:length(outer))
-    wpts=copy(outer)
-    holes=map(loops[2:end]) do lp
-        h=_model_occ_boolean_wire_pts(sm,lp)
-        append!(wpts,h)
-        ([p[pr[1]] for p in h],[p[pr[2]] for p in h],collect(1:length(h)))
-    end
-    function inside(q)
-        _point_in_polygon(q[pr[1]],q[pr[2]],ox,oy,oidx) || return false
-        for (hx,hy,indices) in holes
-            _point_in_polygon(q[pr[1]],q[pr[2]],hx,hy,indices) && return false
-        end
-        return true
-    end
-    cands=NTuple{3,Float64}[]
-    for (i,p) in enumerate(outer)
-        q=outer[mod1(i+1,length(outer))]
-        e=(q[1]-p[1],q[2]-p[2],q[3]-p[3])
-        el=sqrt(_dot3(e,e));el==0.0 && continue
-        perp=_b3cross(n,(e[1]/el,e[2]/el,e[3]/el))
-        mid=((p[1]+q[1])/2,(p[2]+q[2])/2,(p[3]+q[3])/2)
-        for sgn in (1.0,-1.0),sc in (1e-3,1e-4,1e-5)
-            cand=mid.+sgn*sc*el.*perp
-            inside(cand) && push!(cands,cand)
-        end
-    end
-    inside(cw) && push!(cands,cw)
-    # chord midpoints across the outer wire reach the middle of the face
-    no=length(outer)
-    for i in 1:no
-        q=outer[mod1(i+div(no,2),no)]
-        mid=((outer[i][1]+q[1])/2,(outer[i][2]+q[2])/2,(outer[i][3]+q[3])/2)
-        inside(mid) && push!(cands,mid)
-    end
-    isempty(cands) && throw(ErrorException(
-        "$caller: no interior probe on boolean result face"))
-    # farthest from the wires first: a probe a nudge off an edge reads the
-    # neighbouring face's trim on its ray, where a STEP edge lies off its
-    # pcurve (component8.step cut by a plane oriented the cut face into
-    # both pieces)
-    clear=Vector{Float64}(undef,length(cands))
-    for (k,c) in enumerate(cands)
-        d=Inf
-        for p in wpts
-            d=min(d,(c[1]-p[1])^2+(c[2]-p[2])^2+(c[3]-p[3])^2)
-        end
-        clear[k]=d
-    end
-    cands=cands[sortperm(clear;rev=true)]
-    return cands,n
 end
 
 # Reprojection as a circle is exact only for orthonormal, coplanar
@@ -678,8 +605,7 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
     # normal (X×Y, unchanged) still round-trips the face normal.
     kind=get(pub.sm.surface_types,s,:plane)
     if kind===:plane && haskey(g,:axis)
-        nw,_=_model_occ_boolean_wire_normal(pub.sm,pub.sm.surfaces[s][1])
-        _dot3(nw,g.axis)<0 &&
+        _dot3(_model_occ_boolean_natural_normal(pub.sm,s),g.axis)<0 &&
             (g=merge(g,(axis=(.-g.axis),reversed=!get(g,:reversed,false))))
     end
     record=(kind=kind,geometry=_model_occ_boolean_corners(pub,s,g))
@@ -712,55 +638,21 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
     return id
 end
 
-# Whether the scratch face `stag` is used reversed in the result solid
-# `sv`. The engine's surface-loop signs track provenance (which operand
-# use a piece came from), not a consistent outward orientation — under
-# untyped-default materialization the record axes don't reflect it
-# either — so the use direction is measured directly: a probe offset
-# along the outer wire's winding normal lands inside the solid exactly
-# when that normal points into it. A single interior sample can sit
-# where the face is not a true outer boundary (a piece of the same solid
-# covers it on both sides — inside-inside answers); walk every accepted
-# wire-interior candidate before declaring the face unorientable.
-function _model_occ_boolean_face_rev(pub::_ModelOCCBooleanPub,stag::Int,
-                                     sv::_BrepSolid,diag::Float64,
-                                     sm_rev::Bool,caller)
-    get(pub.sm.surface_types,stag,:plane)===:plane || return sm_rev
-    cands,n=_model_occ_boolean_face_probe_cands(pub.sm,stag,caller)
-    saw_in=false
-    for c in cands
-        previous=0.0
-        for scale in (1e-6,1e-7,1e-8)
-            # Keep the probe outside the classifier boundary band.
-            ε=max(scale*diag,8*_BREP_TOL)
-            ε==previous && break
-            previous=ε
-            pin=_brep_point_side(sv,c.+ε.*n,_BREP_TOL)
-            pout=_brep_point_side(sv,c.-ε.*n,_BREP_TOL)
-            pin===true && pout===false && return true
-            pin===false && pout===true && return false
-            pin===pout===true && (saw_in=true)
-        end
-    end
-    # Every decisive candidate read inside on both sides — the face is
-    # covered everywhere it was sampled: it is interior to the solid
-    # (like a shared wall between two kept cells, or a boundary piece
-    # engulfed by the partner operand's material). sm_rev's provenance
-    # sign is the best available answer. Both-outside (and a mix with no
-    # inside-inside at all) stays a hard failure — the face does not
-    # touch the result volume and something upstream is broken.
-    saw_in ||
-        throw(ErrorException("$caller: cannot orient boolean result face"))
-    return sm_rev
+# Whether a result solid uses the face `s` against its natural normal. The sign in a
+# surface loop refers to the normal of the chart; a face without one, a plane given by
+# its lines, has its wire's.
+function _model_occ_boolean_face_rev(sm::GeoModel,s::Int,against_chart::Bool)
+    get(sm.surface_types,s,:plane)===:plane && haskey(sm.surface_geometry,s) || return against_chart
+    g=sm.surface_geometry[s]
+    return xor(against_chart,_b3dot(_model_occ_boolean_natural_normal(sm,s),_b3cross(g.X,g.Y))<0)
 end
 
-function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,
-                                   sv::_BrepSolid,diag::Float64,caller)
+function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,caller)
     uses=Tuple{UInt64,Bool}[]
     for sf in pub.sm.surface_loops[sl]
         stag=abs(sf)
         push!(uses,(_model_occ_boolean_face!(pub,stag,caller;stored_rev=true),
-                    _model_occ_boolean_face_rev(pub,stag,sv,diag,sf<0,caller)))
+                    _model_occ_boolean_face_rev(pub.sm,stag,sf<0)))
     end
     return first(_model_occ_boolean_stage!(pub,-2,(uses=uses,),UInt64[first(u) for u in uses]))
 end
@@ -776,12 +668,7 @@ end
 function _model_occ_boolean_solid!(pub::_ModelOCCBooleanPub,v::Int,caller)
     skey=(3,v)
     haskey(pub.ids,skey) && return pub.ids[skey]
-    sv=_brep_extract(pub.sm,v,caller)
-    lo=ntuple(i->minimum(p[i] for p in sv.pts),3)
-    hi=ntuple(i->maximum(p[i] for p in sv.pts),3)
-    diag=sqrt((hi[1]-lo[1])^2+(hi[2]-lo[2])^2+(hi[3]-lo[3])^2)
-    diag==0.0 && (diag=1.0)
-    children=UInt64[_model_occ_boolean_shell!(pub,sl,sv,diag,caller) for sl in pub.sm.volumes[v]]
+    children=UInt64[_model_occ_boolean_shell!(pub,sl,caller) for sl in pub.sm.volumes[v]]
     geometry=_model_occ_boolean_primitive(pub.sm,v)
     # internal faces: no children of the solid; `synchronize` embeds them
     internal=UInt64[_model_occ_boolean_face!(pub,s,caller)
@@ -1804,7 +1691,7 @@ function _occ_rim_reparam(ar,ca,ck,tol,sg)
         # on the turn of the chart where the old trace is
         old=_brep_pc_eval(ar.pc,(ar.t0+ar.t1)/2);new=_brep_pc_eval(pc,(t0+t1)/2)
         turns=map((x,y,p)->p>0 ? p*round((x-y)/p) : 0.0,old,new,(_brep_uperiod(sg),_brep_vperiod(sg)))
-        turns==(0.0,0.0) || (pc=_brep_pc_shift(pc,turns...))
+        pc=_brep_shift_pc_v(_brep_shift_pc(pc,-turns[1]),-turns[2])
         # which way the canonical curve runs along this one
         P=_brep_curve_eval(ar.crv,ar.vt0+0.05*(ar.vt1-ar.vt0));near(x)=_b3dist(_brep_curve_eval(ca.crv,x),P)
         back=minimum(k->near(lo+(hi-lo)*k/64),0:32)>minimum(k->near(lo+(hi-lo)*k/64),32:64)
@@ -2656,7 +2543,8 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         # each face as its wires store it (`_brep_face_orders`)
         laid=NamedTuple[spec for spec in kept];flipped=falses(length(kept))
         for (fi,spec) in enumerate(kept)
-            (laid[fi],flipped[fi])=_brep_in_own_sense(spec)
+            laid[fi],turned=_brep_in_own_sense(spec)
+            flipped[fi]=turned && !reuse[fi]       # a face that stays keeps its sense
         end
         for (fi,spec) in enumerate(kept)
             if reuse[fi]

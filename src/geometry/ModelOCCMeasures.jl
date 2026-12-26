@@ -1488,6 +1488,13 @@ function _green_basis!(N,D,lower,knots,p,span,x)
     return N,D
 end
 
+# The knot lines of a closed patch on the turns that a trace over `(lo,hi)` runs through.
+function _green_turned_breaks(breaks,period,(lo,hi))
+    period>0.0 && (lo<breaks[1] || hi>breaks[end]) || return breaks
+    first,last=floor(Int,(lo-breaks[1])/period),ceil(Int,(hi-breaks[end])/period)
+    return [breaks[1]+first*period;[b+k*period for k in first:last for b in breaks[2:end]]]
+end
+
 # `cuts` and the parameters between them at which the trace `uv` crosses a
 # knot line of the patch.
 function _occ_green_knot_cuts(uv,cuts,ubreaks,vbreaks)
@@ -1530,22 +1537,28 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     ulo=ku[pu+1]; uhi=ku[end-pu]
     kv=surface.knots_v; pv=surface.degree_v
     vlo=kv[pv+1]; vhi=kv[end-pv]
-    # A closed patch does as well while the wires stay inside its domain.
-    closed=_brep_uperiod(rec)>0.0 || _brep_vperiod(rec)>0.0
-    inside(range,lo,hi)=range[1]>=lo-1e-9*(hi-lo) && range[2]<=hi+1e-9*(hi-lo)
-    inner=_GreenRows(rec,NTuple{3,Float64}(origin))
-    ubreaks,vbreaks=inner.ubreaks,inner.vbreaks
-    g16=_occ_natural_gauss_rule(16)
+    # A closed patch goes on over its seam: the integral along a row grows by that of
+    # the whole row with each turn.
+    P=_brep_uperiod(rec)>0.0 ? uhi-ulo : 0.0;Q=_brep_vperiod(rec)>0.0 ? vhi-vlo : 0.0
+    closed=P>0.0 || Q>0.0
+    rows=_GreenRows(rec,NTuple{3,Float64}(origin))
+    ubreaks,vbreaks=rows.ubreaks,rows.vbreaks
+    function inner(u,v)
+        vlo<=v<=vhi || Q==0.0 || (v-=Q*floor((v-vlo)/Q))
+        ulo<=u<=uhi || P==0.0 || (k=floor((u-ulo)/P);return rows(u-k*P,v).+k.*rows(uhi,v))
+        return rows(u,v)
+    end
+    points=_occ_natural_gauss_rule(8)
     scratch=_model_nurbs_scratch(rec.patch)
     patch_d1(u,v)=_occ_quadrature_d1(rec,u,v,scratch)
     boundary_uv(eg,pc,t)=_occ_green_boundary_uv(patch_d1,eg,pc,t)
     function panel(eg,pc,a,b)
         acc=_GREEN_ZERO
         h=(b-a)/2; mid=(a+b)/2
-        for i in eachindex(g16[1]),si in (-1,1)
-            t=mid+si*h*g16[1][i]
+        for i in eachindex(points[1]),si in (-1,1)
+            t=mid+si*h*points[1][i]
             u,v,dvt=boundary_uv(eg,pc,t)
-            acc=acc.+(g16[2][i]*h*dvt).*inner(u,v)
+            acc=acc.+(points[2][i]*h*dvt).*inner(u,v)
         end
         return acc
     end
@@ -1566,9 +1579,9 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     function gap(p,q)
         acc=_GREEN_ZERO
         dv=q[2]-p[2]
-        for i in eachindex(g16[1]),si in (-1,1)
-            s=0.5+si*0.5*g16[1][i]
-            acc=acc.+(g16[2][i]*0.5*dv).*inner(p[1]+s*(q[1]-p[1]),p[2]+s*dv)
+        for i in eachindex(points[1]),si in (-1,1)
+            s=0.5+si*0.5*points[1][i]
+            acc=acc.+(points[2][i]*0.5*dv).*inner(p[1]+s*(q[1]-p[1]),p[2]+s*dv)
         end
         return acc
     end
@@ -1588,11 +1601,11 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
             pc===nothing && return nothing
             eg=kernel.shapes[eid].geometry.geometry
             t0,t1=rev ? (eg.t1,eg.t0) : (eg.t0,eg.t1)
-            closed && !(inside(_brep_pc_urange(pc,t0,t1),ulo,uhi) &&
-                inside(_brep_pc_vrange(pc,t0,t1),vlo,vhi)) && return nothing
             cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(false,false))
             # the row integrals are smooth between the knot lines only
-            cuts=_occ_green_knot_cuts(t->_occ_pcurve_d0(pc,t),cuts,ubreaks,vbreaks)
+            cuts=_occ_green_knot_cuts(t->_occ_pcurve_d0(pc,t),cuts,
+                _green_turned_breaks(ubreaks,P,_brep_pc_urange(pc,t0,t1)),
+                _green_turned_breaks(vbreaks,Q,_brep_pc_vrange(pc,t0,t1)))
             for c in 1:length(cuts)-1
                 a,b=cuts[c],cuts[c+1]
                 push!(panels,(;index,eg,pc,a,b,whole=panel(eg,pc,a,b)))

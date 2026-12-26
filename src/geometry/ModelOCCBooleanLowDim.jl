@@ -204,7 +204,7 @@ end
 # sampled wire polygons projected on the plane's dominant axes.
 function _ld_plane_inside(sm::GeoModel,f::Int,q::NTuple{3,Float64})
     loops=sm.surfaces[f]
-    n,_=_model_occ_boolean_wire_normal(sm,loops[1])
+    n=BRep._newell_normal(_brep_wire_pts(sm,loops[1]))
     k=argmax((abs(n[1]),abs(n[2]),abs(n[3])))
     pr=k==3 ? (1,2) : k==2 ? (1,3) : (2,3)
     for (i,l) in enumerate(loops)

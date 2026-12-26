@@ -650,6 +650,10 @@ function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tens
                 g,(patch=nothing,reparam=nothing)),t,caller,what;
                 tensor_cache=tensor_cache)
             merge(analytic,(patch=patch,reparam=g.reparam))
+        elseif g.occ===:plane
+            # a converted plane keeps its plane beside the patch, over the same u and v
+            merge(g,_transform_occ_surface_record(Base.structdiff(g,(patch=nothing,)),
+                t,caller,what;tensor_cache),(patch=patch,))
         else
             merge(g,(patch=patch,))
         end
