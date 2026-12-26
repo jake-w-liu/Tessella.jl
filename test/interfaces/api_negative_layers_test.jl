@@ -1,6 +1,6 @@
 module APINegativeLayersTest
 using Test
-using Tessella: gmsh
+using Tessella: API, gmsh
 
 measure(dim)=sum(sum(gmsh.model.mesh.getElementQualities(tags,"volume"))
     for tags in gmsh.model.mesh.getElements(dim)[2])
@@ -26,6 +26,14 @@ measure(dim)=sum(sum(gmsh.model.mesh.getElementQualities(tags,"volume"))
             gmsh.finalize()
         end
     end
+end
+
+# Three facets meet in the point at distance one from each. More need not, and then the
+# layer follows their mean normal.
+@testset "the direction of a layer over a corner" begin
+    walls=[(0.6,0.0,0.8),(-0.6,0.0,0.8),(0.0,0.28,0.96),(0.0,-0.28,0.96)]
+    @test all(API._blv_direction(walls[1:3],(),nothing,"test").≈(0.0,-0.2/0.28,1.25))
+    @test all(isapprox.(API._blv_direction(walls,(),nothing,"test"),(0.0,0.0,1/0.88);atol=1e-12))
 end
 
 end
