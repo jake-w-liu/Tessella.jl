@@ -450,3 +450,76 @@ end
     unchanged("runs over", () -> occ.chamfer([v], foot, faces(foot), [0.8]))
 end
 A.finalize()
+
+# A blend leaves the rest of the solid as it is. The old solid and the new one share it, and
+# so do the solid beside it and the new one. Counts of Gmsh 4.15.2.
+@testset "shared shapes: $op, $name" for op in (:fillet, :chamfer), (name, solid, at, keep, n) in (
+        ("one edge", () -> occ.add_box(0, 0, 0, 1, 1, 1), (0.5, 0, 1), true, [12, 20, 11, 2]),
+        ("the rim of a rod", () -> occ.add_cylinder(0, 0, 0, 0, 0, 1, 0.5), (0, 0, 1), true, [4, 7, 6, 2]),
+        ("the foot of a boss", () -> last(only(occ.fuse([(3, occ.add_box(0, 0, 0, 1, 1, 1))],
+            [(3, occ.add_cylinder(0.5, 0.5, 1, 0, 0, 0.4, 0.2))])[1])), (0.5, 0.5, 1), true, [12, 19, 11, 2]),
+        ("one of two joined boxes", nothing, (0, 0.5, 1), true, [16, 28, 16, 3]),
+        ("one of two joined boxes, which goes", nothing, (0, 0.5, 1), false, [14, 23, 12, 2]))
+    fresh()
+    v = solid === nothing ? last(first(occ.fragment([(3, occ.add_box(0, 0, 0, 1, 1, 1))],
+        [(3, occ.add_box(1, 0, 0, 1, 1, 1))])[1])) : solid()
+    occ.synchronize()
+    before = Set(occ.get_entities())
+    edge = only(t for (_, t) in occ.get_entities(1) if A.model.get_type(1, t) in ("Line", "Circle") &&
+        maximum(abs, occ.get_center_of_mass(1, t) .- at) < 1e-9)
+    out = op === :fillet ? occ.fillet([v], [edge], [0.1]; removeVolume=!keep) :
+        occ.chamfer([v], [edge], faces([edge]), [0.1]; removeVolume=!keep)
+    @test counts() == n
+    keep && @test before ⊆ Set(occ.get_entities()) && only(out)[2] == length(occ.get_entities(3))
+    # the common wall is one face with one mesh
+    solid === nothing && !keep || continue
+    A.mesh.generate(3)
+    @test isempty(A.mesh.get_duplicate_nodes())
+end
+
+# Two radii for a curve: the radius runs from the first at its start to the second at its end,
+# r + d (3t + 12t^2 - 8t^3)/7 for a change d along an edge that ends free, and the blend takes
+# Q r^2 off every section between two planes at right angles. Volumes and counts are Gmsh's.
+@testset "a radius that varies along the edge: $name" for (name, solid, at, radii, volume, n) in (
+        ("up", () -> occ.add_box(0, 0, 0, 1, 1, 1), [(0.5, 0, 1)], [0.1, 0.2], 1 - Q * (0.02 + 991 / 280000), [10, 15, 7, 1]),
+        ("down", () -> occ.add_box(0, 0, 0, 1, 1, 1), [(0.5, 0, 1)], [0.2, 0.1], 1 - Q * (0.02 + 991 / 280000), [10, 15, 7, 1]),
+        ("two edges", () -> occ.add_box(0, 0, 0, 1, 1, 1), [(0.5, 0, 1), (0.5, 1, 1)], [0.1, 0.2, 0.3, 0.1],
+            1 - Q * (0.02 + 991 / 280000 + 0.03 + 4 * 991 / 280000), [12, 18, 8, 1]),
+        ("a concave edge", () -> last(only(occ.cut([(3, occ.add_box(0, 0, 0, 1, 1, 1))], [(3, occ.add_box(0.5, -1, 0.5, 2, 3, 2))])[1])),
+            [(0.5, 0.5, 0.5)], [0.1, 0.2], 0.75 + Q * (0.02 + 991 / 280000), [14, 21, 9, 1]),
+        # equal ones, and those of a closed curve, of which the first counts
+        ("equal", () -> occ.add_box(0, 0, 0, 1, 1, 1), [(0.5, 0, 1)], [0.1, 0.1], 1 - 0.01Q, [10, 15, 7, 1]),
+        ("a rim", () -> occ.add_cylinder(0, 0, 0, 0, 0, 1, 0.5), [(0, 0, 1)], [0.1, 0.2], 0.7789574332643463, [3, 5, 4, 1]))
+    fresh(); v = solid(); occ.synchronize()
+    picked = [only(t for (_, t) in occ.get_entities(1) if maximum(abs, occ.get_center_of_mass(1, t) .- p) < 1e-9 &&
+        length(A.model.get_adjacencies(1, t)[1]) == 2) for p in at]
+    out = last(only(occ.fillet([v], picked, radii)))
+    @test mass(3, out) ≈ volume rtol = 1e-7
+    @test counts() == n
+    A.option("Mesh.MeshSizeMax", 0.15); A.mesh.generate(3)
+    cells = only(A.mesh.get_elements(3)[2])
+    @test minimum(A.mesh.get_element_qualities(cells, "volume")) > 0
+    @test sum(A.mesh.get_element_qualities(cells, "volume")) ≈ volume rtol = 0.025    # the chords of the round faces
+end
+
+@testset "a contour with several radii" begin
+    # an edge, and the rounded one that it goes on in: at their common point the later radius counts
+    function body()
+        fresh()
+        p = [occ.add_point(x, y, 0) for (x, y) in ((0, 0), (2, 0), (3, 1), (3, 2), (0, 2))]; c = occ.add_point(2, 1, 0)
+        l = [occ.add_line(p[1], p[2]), occ.add_circle_arc(p[2], c, p[3]), occ.add_line(p[3], p[4]), occ.add_line(p[4], p[5]), occ.add_line(p[5], p[1])]
+        v = last(occ.extrude([(2, occ.add_plane_surface([occ.add_curve_loop(l)]))], 0, 0, 1)[2]); occ.synchronize()
+        edge(kind, y) = only(t for (_, t) in occ.get_entities(1) if A.model.get_type(1, t) == kind &&
+            abs(occ.get_center_of_mass(1, t)[3] - 1) < 1e-9 && occ.get_center_of_mass(1, t)[2] < y)
+        return v, edge("Line", 0.1), edge("Circle", 0.9)
+    end
+    for radii in ([0.1, 0.2], nothing)
+        v, straight, bent = body()
+        out = radii === nothing ? occ.fillet([v], [straight], [0.1, 0.2]) : occ.fillet([v], [straight, bent], radii)
+        @test mass(3, last(only(out))) ≈ 5.75294343 rtol = 1e-7
+        @test counts() == [15, 22, 10, 1]
+    end
+    boxes(1)
+    unchanged("meet in a corner", () -> occ.fillet([1], [1, 4], [0.1, 0.2, 0.1, 0.2]))
+    unchanged("one per curve or two", () -> occ.fillet([1], [1, 4], [0.1, 0.2, 0.1]))
+end

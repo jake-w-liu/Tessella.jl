@@ -1411,8 +1411,11 @@ end
 # Curved faces reject loudly (analytic curved offsets remain with the
 # 3-D fillet backlog). The offset solid's points, faces and shells bind
 # before `add_volume` can refuse the requested tag.
-_model_occ_thick_solid(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
-    ()->_model_occ_thick_solid_build(m,args...;kwargs...),m)
+_model_occ_thick_solid(m::GeoModel,tag,volume_tag,exclude_tags,offset;caller="OCC.addThickSolid")=
+    last(only(_model_occ_share_unchanged!(m,[volume_tag],false,caller;
+            requested=max(_model_occ_requested_tag(tag,caller),0)) do stage
+        [_model_occ_thick_solid_build(stage,tag,volume_tag,exclude_tags,offset;caller)]
+    end))
 
 function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
                                 offset;caller="OCC.addThickSolid")
@@ -2001,11 +2004,11 @@ end
 # every curve, one per curve, or a pair per curve (on the given surface,
 # then on the other face of the edge). A surface tag 0 leaves the choice
 # to the first face that uses the edge.
-_model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
-                   surface_tags::AbstractVector,distances::AbstractVector;
-                   kwargs...)=_model_occ_transaction(
-    ()->_model_occ_chamfer_build(m,volume_tags,curve_tags,surface_tags,
-                                 distances;kwargs...),m)
+_model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,surface_tags::AbstractVector,
+                   distances::AbstractVector;remove::Bool=true,caller="OCC.chamfer")=
+    _model_occ_share_unchanged!(m,volume_tags,remove,caller) do stage
+        last.(_model_occ_chamfer_build(stage,volume_tags,curve_tags,surface_tags,distances;caller))
+    end
 
 function _model_occ_chamfer_build(m::GeoModel,volume_tags,curve_tags,
                             surface_tags::AbstractVector,
@@ -3939,8 +3942,10 @@ end
 
 # A fillet rebuilds faces and releases the old shell before its later
 # checks (mixed rim kinds, corner blends) can still refuse the request.
-_model_occ_fillet(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
-    ()->_model_occ_fillet_build(m,args...;kwargs...),m)
+_model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;remove::Bool=true,caller="OCC.fillet")=
+    _model_occ_share_unchanged!(m,volume_tags,remove,caller) do stage
+        last.(_model_occ_fillet_build(stage,volume_tags,curve_tags,radii;caller))
+    end
 
 function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
                            caller="OCC.fillet")
@@ -3949,26 +3954,34 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
         fill(Float64(radii),length(curve_tags))
     # `OCC_Internals::_fillet`: one radius serves every curve
     length(rs)==1 && (rs=fill(rs[1],length(curve_tags)))
-    length(rs)==2length(curve_tags) && throw(ArgumentError(
-        "$caller: two radii per curve (a radius that varies along the curve) are not supported"))
-    length(rs)==length(curve_tags) || throw(ArgumentError(
-        "$caller: radii and curveTags must have the same length"))
-    all(>(0.0),rs) || throw(ArgumentError(
+    # two per curve: at its start and at its end
+    count=length(curve_tags)
+    second=length(rs)==2count && count>0 ? rs[2:2:end] : rs
+    second===rs || (rs=rs[1:2:end])
+    length(rs)==count || throw(ArgumentError(
+        "$caller: radii must hold one value, one per curve or two per curve"))
+    all(>(0.0),rs) && all(>(0.0),second) || throw(ArgumentError(
         "$caller: fillet radii must be positive"))
     # The builder takes each edge once (Gmsh 4.15.2 ignores a repeat); a
     # repeated curve registered twice at its corners and failed.
     keep=_occ_first_occurrences(curve_tags,caller)
-    curve_tags=curve_tags[keep]; rs=rs[keep]
+    curve_tags=curve_tags[keep]; rs=rs[keep]; second=second[keep]
+    # around a closed curve the radius is the first one, as in OpenCASCADE
+    ends(ct)=(id=get(kernel.bindings,(1,abs(_model_occ_requested_tag(ct,caller))),nothing);
+              id===nothing ? UInt64[] : unique(kernel.shapes[id].children))
+    amounts=Tuple{Float64,Vararg{Float64}}[a==b || length(ends(ct))==1 ? (a,) : (a,b,0.0)
+        for (a,b,ct) in zip(rs,second,curve_tags)]
     # Every volume is planned before any is rebuilt (the transaction
     # restores the model when a rebuild still refuses).
     vts,vids,groups=_occ_blend_groups(kernel,volume_tags,curve_tags,caller)
     plans=Any[]
     for (vt,vid,g) in zip(vts,vids,groups)
-        push!(plans,isempty(g) ? nothing : try
+        push!(plans,isempty(g) ? nothing : any(_occ_blend_varies,amounts[g]) ?
+            _occ_blend_wanted(kernel,vid,vt,curve_tags[g],zeros(Int,length(g)),amounts[g],caller) : try
             _occ_fillet_plan(kernel,vid,vt,curve_tags[g],rs[g],g,caller)
         catch e
             e isa _OCCBlendRefusal || rethrow()
-            _occ_blend_wanted(kernel,vid,vt,curve_tags[g],zeros(Int,length(g)),tuple.(rs[g]),caller)
+            _occ_blend_wanted(kernel,vid,vt,curve_tags[g],zeros(Int,length(g)),amounts[g],caller)
         end)
     end
     # A same-face seam edge is skipped per-edge (OCC `Add` treats it as

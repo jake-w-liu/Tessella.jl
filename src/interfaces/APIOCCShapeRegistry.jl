@@ -177,28 +177,6 @@ function heal_shapes(dim_tags=Tuple{Int,Int}[];tolerance=-1.0,fixDegenerated=tru
     return _with_model(m->Model._model_occ_heal_shapes(m,dim_tags;tolerance,flags...))
 end
 
-# A retained source volume must still own its original faces and edges. Run
-# the operation on a copied shape graph, translating subshape tags by identity.
-# Publish the copy only after success so an invalid edge cannot leak a solid.
-function _edit_volumes(f,m,volume_tags,remove_volume,caller)
-    remove_volume=Model._flag(remove_volume,caller,"removeVolume")
-    tag(t)=abs(Model._model_occ_requested_tag(t,caller))
-    volumes=Int[tag(t) for t in volume_tags]
-    remove_volume && return f(m,volumes,(d,t)->tag(t))
-    stage=Model.GeoModel()
-    stage.occ_kernel=deepcopy(m.occ_kernel)
-    tags=Dict{Tuple{Int,Int},Int}()
-    copies=Model._model_occ_copy!(stage,[(3,t) for t in volumes],caller;tag_map=tags)
-    function mapped(d,t)
-        get(tags,(d,tag(t))) do
-            throw(ArgumentError("$caller: entity ($d,$t) is outside the selected volumes"))
-        end
-    end
-    out=f(stage,last.(copies),mapped)
-    m.occ_kernel=stage.occ_kernel
-    return out
-end
-
 function _defeature_volumes(volume_tags,tags;removeVolume=true)
     remove=Model._flag(removeVolume,"OCC.defeature","removeVolume")
     return _with_model() do m
@@ -221,18 +199,21 @@ end
 # the first distance of each curve measured on its surface.
 chamfer(volume_tags,curve_tags,surface_tags::Union{AbstractVector,Tuple},
         distances::Union{AbstractVector,Tuple};removeVolume=true)=_with_model() do m
-    _edit_volumes(m,volume_tags,removeVolume,"OCC.chamfer") do stage,vols,mapped
-        Model._model_occ_chamfer(stage,vols,Int[mapped(1,t) for t in curve_tags],
-            Int[mapped(2,t) for t in surface_tags],Float64[Float64(d) for d in distances])
-    end
+    Model._model_occ_chamfer(m,volume_tags,collect(curve_tags),
+        Int[abs(Model._model_occ_requested_tag(t,"OCC.chamfer")) for t in surface_tags],
+        Float64[Float64(d) for d in distances];remove=Model._flag(removeVolume,"OCC.chamfer","removeVolume"))
 end
 
-"""Round volume edges. With `removeVolume=false`, keep the original solid and return the new tags."""
+"""
+    fillet(volume_tags, curve_tags, radii; removeVolume=true)
+
+Round edges of volumes with one radius for all, one per curve, or two per curve: at its start and
+at its end. With `removeVolume=false`, keep the original solids. They share with the new ones what
+the blends leave as it is. Returns the new dim-tags.
+"""
 fillet(volume_tags,curve_tags,radii;removeVolume=true)=_with_model() do m
-    _edit_volumes(m,volume_tags,removeVolume,"OCC.fillet") do stage,vols,mapped
-        Model._model_occ_fillet(stage,vols,Int[mapped(1,t) for t in curve_tags],
-            radii isa Tuple ? collect(radii) : radii)
-    end
+    Model._model_occ_fillet(m,volume_tags,collect(curve_tags),radii isa Tuple ? collect(radii) : radii;
+        remove=Model._flag(removeVolume,"OCC.fillet","removeVolume"))
 end
 
 add_surface_loop(surface_tags;tag=-1,sewing=false)=_with_model() do m

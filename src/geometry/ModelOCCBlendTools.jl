@@ -190,6 +190,7 @@ end
 # The section of an edge's sliver: the feet of the blend on the two sides, and the centre
 # of the arc between them (nothing for a chamfer).
 function _occ_blend_section(e,amount,caller)
+    _occ_blend_varies(amount) && return _occ_blend_section(e,(max(amount[1],amount[2]),),caller)
     size=max(e.rim[1],amount...)
     feet,center=if length(amount)==2
         (_occ_blend_step(e,e.sides[1],amount[1],caller),
@@ -214,8 +215,9 @@ end
 _occ_blend_unit(v)=_fillet_sc2(v,1/_fillet_norm2(v))
 
 # Refuse a blend that runs over another edge of its two faces. `parts` holds the blends
-# of the solid; those that meet `e` at a vertex are treated there.
-function _occ_blend_check(kernel,B,e,sec,parts,caller)
+# of the solid; those that meet `e` at a vertex are treated there. `share(s)` is the part of
+# its width that the blend has at the parameter s.
+function _occ_blend_check(kernel,B,e,sec,parts,caller;share=s->1.0)
     lo,hi=e.range;gap=1e-7*(hi-lo)
     notch=e.convex ? -1.0 : 1.0
     sides=map(s->merge(s,(nin=_fillet_sc2(s.out,notch),)),e.sides)
@@ -226,7 +228,7 @@ function _occ_blend_check(kernel,B,e,sec,parts,caller)
         function covered(x)
             q,s=_occ_blend_coords(e,x)
             a,h=_occ_fillet_strip_coords(p,e.rim,other.nin,q)
-            return tol<a<reach+tol && abs(h)<=1e-6*max(reach,abs(a)) &&
+            return tol<a<reach*share(s)+tol && abs(h)<=1e-6*max(reach,abs(a)) &&
                 (_occ_blend_closed(e) || lo+gap<s<hi-gap)
         end
         for w in kernel.shapes[f].children,(u,_) in kernel.shapes[w].geometry.uses
@@ -270,10 +272,42 @@ function _occ_blend_edges(kernel,B,wanted,caller)
             g1,g2=B.around[next]
             m=_occ_blend_normal(kernel,B,g1,next,u,caller)
             same=n!==nothing && m!==nothing && _dot3(n,m)>1-1e-9
-            pushfirst!(queue,(next,same ? (g1,g2) : (g2,g1),amount))
+            # beyond the end of an edge with two radii the last one stays
+            amount_next=_occ_blend_varies(amount) ? (amount[v==e.ends[1] ? 1 : 2],) : amount
+            given=findfirst(x->x[1]==next,wanted)
+            if given!==nothing
+                asked=wanted[given][3];there=kernel.shapes[next].children[1]==v ? 1 : 2
+                length(amount)!=2 && (_occ_blend_varies(asked) ? asked[there] : asked[1])!=amount_next[1] &&
+                    throw(ArgumentError("$caller: Curve[$(e.tag)] goes on in Curve[$(_model_occ_shape_tag(kernel,next,caller))], " *
+                        "and their radii differ where they meet"))
+                _occ_blend_varies(asked) && (amount_next=asked)
+            end
+            pushfirst!(queue,(next,same ? (g1,g2) : (g2,g1),amount_next))
         end
     end
     return parts
+end
+
+# The same edges with one radius where two of them go on in one another: that of the later
+# one, as OpenCASCADE sets the radii of a contour vertex by vertex.
+function _occ_blend_joint_radii(kernel,B,wanted,caller)
+    any(x->length(x[3])==2,wanted) && return wanted                  # chamfers
+    at(k,v)=(ends=kernel.shapes[wanted[k][1]].children;ends[1]==ends[end] ? 0 : v==ends[1] ? 1 : 2)
+    radii=[_occ_blend_varies(a) ? [a[1],a[2]] : [a[1],a[1]] for (_,_,a) in wanted]
+    for k in eachindex(wanted), v in unique(kernel.shapes[wanted[k][1]].children)
+        at(k,v)==0 && continue
+        next=_occ_blend_next(kernel,B,wanted[k][1],v,caller)
+        j=next===nothing ? nothing : findfirst(x->x[1]==next,wanted)
+        j===nothing || j<k || at(j,v)==0 || (radii[k][at(k,v)]=radii[j][at(j,v)])
+    end
+    # (a radius that a later edge has taken from one after it is passed on)
+    for k in reverse(eachindex(wanted)), v in unique(kernel.shapes[wanted[k][1]].children)
+        at(k,v)==0 && continue
+        next=_occ_blend_next(kernel,B,wanted[k][1],v,caller)
+        j=next===nothing ? nothing : findfirst(x->x[1]==next,wanted)
+        j===nothing || j>k || at(j,v)==0 || (radii[j][at(j,v)]=radii[k][at(k,v)])
+    end
+    return eltype(wanted)[(id,faces,a==b ? (a,) : (a,b,0.0)) for ((id,faces,_),(a,b)) in zip(wanted,radii)]
 end
 
 # The edge that goes on from `id` at its vertex v: the only other sharp edge there, in
@@ -417,6 +451,14 @@ function _occ_blend_block!(m,P,n,size)
     return only(t for (d,t) in _model_occ_extrude(m,[(2,face)],_occ3_scale(n,size)...) if d==3)
 end
 
+# The law of the radius of an edge with two radii (`_occ_blend_law`).
+function _occ_blend_ramp_law(kernel,B,e,amount,caller)
+    !e.round && all(s->s.kind===:line,e.sides) || throw(ArgumentError(
+        "$caller: two radii are taken for straight edges between planes, not for Curve[$(e.tag)]"))
+    free=map(v->_occ_blend_next(kernel,B,e.id,v,caller)===nothing,e.ends)
+    return _occ_blend_law(amount,free...)
+end
+
 # What three blends leave at their corner V: OpenCASCADE closes it with the triangle
 # through the crossings of the feet, or with the ball that touches the three faces.
 function _occ_blend_corner!(m,kernel,B,parts,secs,js,V,caller)
@@ -479,17 +521,27 @@ end
 # those to add.
 function _occ_blend_slivers!(m::GeoModel,kernel,vid,vt,wanted,caller)
     B=_occ_blend_body(kernel,vid)
-    parts=_occ_blend_edges(kernel,B,wanted,caller)
+    parts=_occ_blend_edges(kernel,B,_occ_blend_joint_radii(kernel,B,wanted,caller),caller)
     secs=[_occ_blend_section(e,amount,caller) for (e,amount) in parts]
+    laws=[_occ_blend_varies(amount) ? _occ_blend_ramp_law(kernel,B,e,amount,caller) : nothing for (e,amount) in parts]
+    for i in eachindex(parts), j in 1:i-1
+        (laws[i]===nothing && laws[j]===nothing) && continue
+        e,h=parts[i][1],parts[j][1]
+        for v in intersect(e.ends,h.ends)
+            _occ_blend_next(kernel,B,e.id,v,caller)==h.id || throw(ArgumentError("$caller: the blends of Curve[$(e.tag)] " *
+                "and Curve[$(h.tag)] meet in a corner, where both need one constant radius"))
+        end
+    end
     for (i,(e,_)) in enumerate(parts)
-        _occ_blend_check(kernel,B,e,secs[i],[(parts[j][1],secs[j]) for j in eachindex(parts)],caller)
+        _occ_blend_check(kernel,B,e,secs[i],[(parts[j][1],secs[j]) for j in eachindex(parts)],caller;
+            share=laws[i]===nothing ? s->1.0 : s->_occ_blend_radius(laws[i],s/e.range[2])/secs[i].radius)
     end
     stops=[_occ_blend_closed(e) ? nothing :
         ntuple(k->_occ_blend_end(kernel,B,parts,secs,i,k,caller),2) for (i,(e,_)) in enumerate(parts)]
     slivers=(Int[],Int[])
     for (i,(e,_)) in enumerate(parts)
         lo,hi=stops[i]===nothing ? e.range : (stops[i][1][1],stops[i][2][1])
-        t=_occ_blend_sliver!(m,e,secs[i],lo,hi,caller)
+        t=laws[i]===nothing ? _occ_blend_sliver!(m,e,secs[i],lo,hi,caller) : _occ_blend_ramp!(m,e,laws[i],lo,hi,caller)
         if stops[i]!==nothing
             reach=2maximum(q->_fillet_norm2(_fillet_sub2(q,e.rim)),_occ_blend_outline(e,secs[i]))+
                 (e.round ? e.rim[1] : 1.0)*max(e.range[1]-lo,hi-e.range[2],0.0)
@@ -505,6 +557,8 @@ function _occ_blend_slivers!(m::GeoModel,kernel,vid,vt,wanted,caller)
     for v in unique(v for (e,_) in parts for v in e.ends)
         js=findall(p->v in p[1].ends && !_occ_blend_closed(p[1]),parts)
         length(js)==3 || continue
+        any(j->laws[j]!==nothing,js) && throw(ArgumentError(
+            "$caller: the corner of Curve[$(parts[js[1]][1].tag)], where three blends meet, needs one constant radius"))
         push!(slivers[parts[js[1]][1].convex ? 1 : 2],
               _occ_blend_corner!(m,kernel,B,parts,secs,js,kernel.shapes[v].geometry.point,caller))
     end
@@ -563,7 +617,8 @@ function _occ_blend_wanted(kernel,vid,vt,curve_tags,surface_tags,amounts,caller)
                 "$caller: Surface[$(abs(Int(st)))] is not a face of Curve[$tag]")) :
                 f==f2 && ((f1,f2)=(f2,f1))
         end
-        all(>(0),amount) || throw(ArgumentError("$caller: the distances must be positive"))
+        all(>(0),_occ_blend_varies(amount) ? amount[1:2] : amount) ||
+            throw(ArgumentError("$caller: the distances must be positive"))
         push!(W.edges,(id,(f1,f2),amount))
     end
     isempty(W.edges) && throw(ArgumentError("$caller: no valid edges to blend"))

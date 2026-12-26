@@ -2428,6 +2428,8 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
         _model_nurbs_surface(S) || return nothing
         lo,hi=_model_nurbs_surface_bounds(S);(hi[1]-lo[1],hi[2]-lo[2])
     end
+    limits=map(S->_model_nurbs_surface(S) ? _model_nurbs_surface_bounds(S) : nothing,(sg,sgB))
+    beyond(side,uv)=limits[side]!==nothing && any(k->!(-0.5<=(uv[k]-limits[side][1][k])/spans[side][k]<=1.5),1:2)
     function chart_velocity(side,uv,Su,Sv,V)
         a,b,c=_b3dot(Su,Su),_b3dot(Su,Sv),_b3dot(Sv,Sv);det=a*c-b*b
         det>1e-12*a*c || return nothing
@@ -2525,8 +2527,10 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
         if fits
             A=_quintic_poles(h,ends(x,y,1,h)...);B=_quintic_poles(h,ends(x,y,2,h)...)
             fits=all((0.3,0.5,0.7)) do s
-                _b3dist(_brep_surface_eval(sg,_quintic_point(A,s)...),
-                        _brep_surface_eval(sgB,_quintic_point(B,s)...))<=tolfit
+                a,b=_quintic_point(A,s),_quintic_point(B,s)
+                # a long piece from a point where the surfaces touch can leave the patches far behind
+                (beyond(1,a) || beyond(2,b)) && return false
+                _b3dist(_brep_surface_eval(sg,a...),_brep_surface_eval(sgB,b...))<=tolfit
             end
         end
         if fits
@@ -8948,7 +8952,10 @@ function _brep_vertex_contacts!(touched,esplits,solids,coinc,touches,boxes,besid
             t=_brep_edge_param_at(e,P,tol)
             t===nothing && continue
             on_edge=touched[j]=true
-            push!(get!(Vector{Float64},esplits[j],eidx),t)
+            # a crossing with a face that touches the edge there is found beside the vertex
+            splits=get!(Vector{Float64},esplits[j],eidx)
+            filter!(s->_b3dist(_brep_curve_eval(e.curve,s),P)>_BREP_TANGENT_REACH,splits)
+            push!(splits,t)
         end
         on_edge && continue
         for (fj,f) in enumerate(S.faces)
