@@ -4,7 +4,7 @@ The positional `Metric3` overload constructs a structured tetrahedral box using
 three directional interval counts:
 
 ```julia
-metric = Metric3(9.0, 1.0, 1.0)
+metric = Metric3(9.0, 1.0, 1.0, 0.0, 0.0, 0.0)  # m11, m22, m33, m12, m13, m23
 mesh = mesh_box(0, 1, 0, 1, 0, 1, metric; max_metric_edge=1.0)
 ```
 

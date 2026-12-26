@@ -100,7 +100,7 @@ Surface Loop(1)={1,2,3,4,5,6};Volume(1)={1};""")
         restarted=joinpath(directory,"restarted.msh")
         Tessella.CLI.main([line_geo,"-new",line2_geo,"-1","-o",restarted])
         @test dim_cells(E.read_mixed_msh(restarted),1)==dim_cells(baseline,1)
-        @test_throws ArgumentError Tessella.CLI.main([line_geo,line2_geo])
+        @test Tessella.CLI.main([line_geo,line2_geo])==line_geo             # merged too
         # A trailing marker with no following file is a no-op.
         @test Tessella.CLI.main([line_geo,"-merge"])==line_geo
 
@@ -174,6 +174,18 @@ SP(1,0,0){2};
             "-string","Printf(\"%.17g\", x) > \"$(replace(string_out,'\\'=>'/'))\";"])
         @test parse(Float64,read(string_out,String))==7.0
 
+        # A name with a slash is that of an ONELAB parameter.
+        onelab_geo=joinpath(directory,"onelab.geo")
+        write(onelab_geo,"DefineConstant[ x = {1, Name \"Parameters/1Length\"} s = {\"a\", Name \"Parameters/Text\"} ];"*
+            "Point(1)={0,0,0,0.25};Point(2)={x+(StrCmp(s,\"b\") ? 0 : 1),0,0,0.25};Line(1)={1,2};")
+        for (flags,length) in ((String[],1),(["-setnumber","Parameters/1Length","2"],2),
+                (["-setnumber","/Parameters/1Length","2","-setstring","Parameters/Text","b"],3)),
+                extra in (String[],["-part","2"])
+            onelab_out=joinpath(directory,"onelab.msh")
+            Tessella.CLI.main([onelab_geo,flags...,"-1",extra...,"-o",onelab_out])
+            @test maximum(E.read_mixed_msh(onelab_out).coords[1,:])==length
+        end
+
         list_geo=joinpath(directory,"list.geo")
         write(list_geo,"Point(1)={0,0,0,0.25};Point(2)={xs(1),0,0,0.25};Line(1)={1,2};")
         list_out=joinpath(directory,"list.msh")
@@ -208,6 +220,32 @@ SP(1,0,0){2};
         f_out=joinpath(directory,"f.msh")
         Tessella.CLI.main([line_geo,"-1","-f","msh2","-o",f_out])
         @test occursin("\$MeshFormat\n2.2",read(f_out,String))
+
+        # The version of the file: from the name of the output, a flag or the script,
+        # which overrides the flag. Gmsh 4.15.2 writes the same versions.
+        header(path)=(lines=readlines(path);lines[1]=="\$NOD" ? "1" : lines[2])
+        script(name,text)=(path=joinpath(directory,name);write(path,LINE*text);path)
+        old_geo,text_geo=script("old.geo","Mesh.MshFileVersion=2.2;"),script("text.geo","Mesh.Binary=0;")
+        bits_geo=script("bits.geo","Mesh.Binary=1;Mesh.MshFileVersion=2;")
+        for (input,flags,name,expected) in (
+                (line_geo,[],"o.msh1","1"),(line_geo,[],"o.msh2","2.2 0 8"),(line_geo,[],"o.msh3","3 0 8"),
+                (line_geo,[],"o.msh40","4 0 8"),(line_geo,[],"o.msh41","4.1 0 8"),
+                (line_geo,["-vmsh","1"],"o.msh","1"),(line_geo,["-vmsh","2"],"o.msh","2.2 0 8"),
+                (line_geo,["-vmsh","3"],"o.msh","3 0 8"),(line_geo,["-vmsh","4"],"o.msh","4 0 8"),
+                (old_geo,[],"o.msh","2.2 0 8"),(old_geo,["-format","msh4"],"o.msh","2.2 0 8"),
+                (old_geo,[],"o.msh4","4.1 0 8"),(bits_geo,[],"o.msh","2.2 1 8"),(text_geo,["-bin"],"o.msh","4.1 0 8"),
+                (line_geo,["-setnumber","Mesh.MshFileVersion","2.2"],"o.msh","2.2 0 8"),
+                (line_geo,["-string","Mesh.MshFileVersion=3;"],"o.msh","3 0 8")),
+                session in ([],["-part","2"])
+            session==["-part","2"] && startswith(expected,"3") && continue      # parts need MSH 4
+            path=joinpath(directory,name)
+            Tessella.CLI.main(String[input,"-1",flags...,session...,"-o",path]); @test header(path)==expected
+        end
+        @test_throws "-vmsh needs" Tessella.CLI.main([line_geo,"-1","-vmsh","5","-o",v2_out])
+        # Further files are merged into the first.
+        more_geo=joinpath(directory,"more.geo");write(more_geo,"Point(11)={0,1,0,1};Point(12)={3,1,0,1};Line(9)={11,12};")
+        Tessella.CLI.main([line_geo,more_geo,"-1","-o",f_out])
+        @test maximum(E.read_mixed_msh(f_out).coords[1,:])==3
 
         # Informational flags.
         @test occursin("tessella",Tessella.CLI.main(["-info"]))

@@ -53,8 +53,7 @@ function _fltk_set_status_message(message,graphics)
     caller="API.fltk.set_status_message"
     message isa AbstractString || throw(ArgumentError(
         "$caller: message must be a string"))
-    graphics isa Bool || throw(ArgumentError(
-        "$caller: graphics must be a Bool"))
+    _flag(graphics,caller,"graphics")
     return _fltk_check(nothing,caller)
 end
 

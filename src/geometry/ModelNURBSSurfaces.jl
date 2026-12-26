@@ -410,7 +410,7 @@ function _model_tensor_surface!(m,points,num_points_u,family,tag,degree_u,degree
     end
     isempty(wire_tags) || throw(ArgumentError(
         "$caller: trimmed tensor-product Surface wires are not implemented"))
-    wire_3d isa Bool || throw(ArgumentError("$caller: wire_3d must be Bool"))
+    _flag(wire_3d,caller,"wire3D")
     grid=reshape(tags,nu,nv)
     family===:bspline && (all(grid[1,j]==grid[end,j] for j in 1:nv) ||
      all(grid[i,1]==grid[i,end] for i in 1:nu)) && throw(ArgumentError(

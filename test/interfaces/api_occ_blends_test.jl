@@ -346,3 +346,21 @@ end
     A.mesh.generate(3)
     @test all(A.mesh.get_elements(3, v)[1] == [4] for v in (1, pipe))
 end
+
+# Whether the vertex of the rim lies at the angle 0 or -4e-16 depends on how the
+# centre of the hole rounds. The new rim must cover the turn of the wall either way:
+# it began at 2π, and the wall could not be meshed. The bounds and the mass are Gmsh's.
+@testset "fillet of the rim of a hole about $centre" for centre in ((2.0, 1.5), (1.9, 1.3), (0.7, 1.1), (1.0, 1.0))
+    fresh()
+    block = occ.cut([(3, occ.add_box(0, 0, 0, 4, 3, 1))], [(3, occ.add_cylinder(centre..., -1, 0, 0, 3, 0.5))])[1][1][2]; occ.synchronize()
+    rim = only(between(1, [centre .- 0.5..., 1], [centre .+ 0.5..., 1]))
+    occ.fillet([block], [rim], [0.1]); occ.synchronize()
+    @test mass(3, block) ≈ 11.2075587355 rtol = 1e-10
+    wall = only(t for (_, t) in A.model.get_entities(2) if A.model.get_type(2, t) == "Cylinder")
+    low, high = A.model.get_parametrization_bounds(2, wall)
+    @test low ≈ [0, 1] atol = 1e-12
+    @test high ≈ [2π, 1.9]
+    A.option("Mesh.MeshSizeMax", 0.4); A.mesh.generate(3)
+    @test sum(sum(A.mesh.get_element_qualities(t, "volume")) for t in A.mesh.get_elements(3)[2]) ≈ 11.2 rtol = 0.02
+    A.finalize()
+end

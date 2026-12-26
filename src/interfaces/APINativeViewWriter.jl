@@ -935,7 +935,7 @@ include("APINativeModelViewFormats.jl")
 function _view_write(tag,filename,append=false)
     caller="API.view.write"
     filename isa AbstractString || throw(ArgumentError("$caller: fileName must be a string"))
-    append_value=_mesh_query_bool(append,caller,"append")
+    append_value=_flag(append,caller,"append")
     return lock(STATE_LOCK) do
         _slot_capture_locked!()
         # Aliases export the shared data under their own per-view name.

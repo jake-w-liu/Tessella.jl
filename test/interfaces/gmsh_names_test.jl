@@ -267,7 +267,7 @@ end
         @test surface == 1
         mesh.addNodes(2,surface,[1,2,3],[0.,0,0,1,0,0,0,1,0])
         mesh.addElementsByType(surface,2,[1],[1,2,3])
-        @test_throws ArgumentError mesh.classifySurfaces(1.,true,false,pi,42)
+        @test_throws ArgumentError mesh.classifySurfaces(1.,true,false,pi,"yes")
         @test mesh.classifySurfaces(1.,true,false,pi,true) === nothing
         points = gmsh.model.getEntities(0)
         @test !isempty(points)
@@ -1450,6 +1450,74 @@ end
     m.mesh.addElementsByType(1, 2, UInt64(5):UInt64(6), [1, 2, 3, 1, 3, 4])
     @test m.mesh.getElementQualities(UInt64(5):UInt64(6)) == m.mesh.getElementQualities([5, 6])
     @test m.mesh.getElements(2, 1)[3] == [[1, 2, 3, 1, 3, 4], [1, 2, 3, 4]]
+    gmsh.finalize()
+end
+
+# Gmsh's Julia interface takes a flag as a C integer. Its tutorial t13 passes the
+# state of a check box, which `gmsh.onelab.getNumber` returns as 0.0 or 1.0.
+@testset "flags given as numbers: $yes and $no" for (yes, no) in ((true, false), (1, 0), (1.0, 0.0), (2, 0))
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); m = gmsh.model; occ = m.occ
+    occ.addBox(0, 0, 0, 1, 1, 1); occ.addBox(0.5, 0, 0, 1, 1, 1)
+    @test occ.cut([(3, 1)], [(3, 2)], -1, no, yes)[1] == [(3, 2)]   # the tag of the removed tool
+    occ.synchronize(); @test m.getEntities(3) == [(3, 1), (3, 2)]
+    @test length(m.getBoundary([(3, 1)], yes, no, yes)) == 8        # recursive: the Points
+    @test all(>(0) ∘ last, m.getBoundary([(3, 1)], yes, no)) && any(<(0) ∘ last, m.getBoundary([(2, 1)], yes, yes))
+    occ.remove([(3, 1)], yes); occ.synchronize(); @test length(m.getEntities(2)) == 6
+    m.removeEntities([(3, 2)], yes); @test isempty(m.getEntities())
+    m.add("strip"); g = m.geo; g.addPoint(0, 0, 0, 0.5); g.addPoint(1, 0, 0, 0.5); g.addLine(1, 2)
+    g.extrude([(1, 1)], 0, 1, 0, [2], [1.0], yes); g.synchronize(); m.mesh.generate(2)
+    @test m.mesh.getElementTypes(2) == [3]                          # quadrangles
+    @test length(m.mesh.getNodes(2, -1, yes, no)[1]) > length(m.mesh.getNodes(2, -1, no, no)[1])
+    @test length(m.mesh.getKeys(3, "Lagrange", -1, yes)[3]) == 3length(m.mesh.getKeys(3, "Lagrange", -1, no)[2]) > 0
+    @test isempty(m.mesh.getKeysForElement(1, "Lagrange", no)[3])
+    @test m.mesh.getElementEdgeNodes(3, -1, yes) == m.mesh.getElementEdgeNodes(3) && !isempty(m.mesh.getElementFaceNodes(3, 4, -1, yes))
+    m.mesh.classifySurfaces(0.7, yes, no, 3.1); @test !isempty(m.getEntities(2))
+    occ.addBox(0, 0, 0, 1, 1, 1); @test occ.healShapes(Tuple{Int,Int}[], 1e-8, yes, no, no, no, yes) isa Vector
+    for flag in ("yes", 0.5, nothing)
+        @test_throws "must be true or false" m.getBoundary([(2, 1)], flag)
+        @test_throws "must be true or false" occ.remove([(3, 2)], flag)
+    end
+    gmsh.finalize()
+end
+
+# Gmsh's tutorial t6 sets a constraint on Curve 14, which does not exist.
+@testset "mesh constraints on entities that the built-in kernel does not have" begin
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); g = gmsh.model.geo; gmsh.logger.start()
+    g.addPoint(0, 0, 0, 1); g.addPoint(1, 0, 0, 1); g.addLine(1, 2)
+    calls = (() -> g.mesh.setTransfiniteCurve(14, 10), () -> g.mesh.setTransfiniteSurface(9), () -> g.mesh.setTransfiniteVolume(9),
+        () -> g.mesh.setRecombine(2, 9), () -> g.mesh.setSmoothing(2, 9, 3), () -> g.mesh.setReverse(1, 14),
+        () -> g.mesh.setAlgorithm(2, 9, 5), () -> g.mesh.setSize([(0, 99)], 0.1))
+    @test all(call -> call() === nothing, calls)
+    @test count(contains("The built-in kernel has no"), gmsh.logger.get()) == length(calls)
+    g.synchronize(); @test_throws "unknown entity" gmsh.model.mesh.setTransfiniteCurve(14, 10)      # an error in Gmsh too
+    gmsh.finalize()
+end
+
+# Two tetrahedra beside the small rounding are folded by their curved nodes. Gmsh 4.15.2
+# has the same two, with the same smallest scaled Jacobian, keeps them and warns.
+@testset "second order on a coarse mesh of a small rounding" begin
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); occ = gmsh.model.occ; gmsh.logger.start()
+    occ.fillet([occ.addBox(0, 0, 0, 1, 1, 1)], [1], [0.05]); occ.synchronize(); gmsh.option.setNumber("Mesh.MeshSizeMax", 0.5)
+    gmsh.model.mesh.generate(3); gmsh.model.mesh.setOrder(2)
+    types, tags, _ = gmsh.model.mesh.getElements(3); @test types == [11]
+    @test minimum(gmsh.model.mesh.getElementQualities(tags[1], "minSJ")) ≈ -1.2208998 atol = 1e-6
+    @test count(contains("2 second-order tet cells are folded"), gmsh.logger.get()) == 1
+    gmsh.finalize()
+end
+
+# Gmsh's examples tube_boundary_layer.py and remesh_cavity.py do this.
+@testset "layers counted in floats, and a geometry for Volumes" begin
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); m = gmsh.model
+    m.occ.addRectangle(0, 0, 0, 1, 1); m.occ.synchronize(); gmsh.option.setNumber("Mesh.MeshSizeMax", 0.5)
+    @test !isempty(m.geo.extrudeBoundaryLayer([(2, 1)], range(1, 1, 3), [0.1, 0.2, 0.3], true))
+    @test_throws "positive integers" m.geo.extrudeBoundaryLayer([(2, 1)], [1.5], [0.1], true)
+    m.add("cell"); m.addDiscreteEntity(3, 1); m.mesh.addNodes(3, 1, 1:4, [0.0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])
+    m.mesh.addElementsByType(1, 4, [1], 1:4); @test m.mesh.createGeometry([(3, 1)]) === nothing
+    @test_throws "no discrete Volume" m.mesh.createGeometry([(3, 9)])
+    @test_throws "only Points" m.geo.mesh.setSize([(2, 1)], 0.5)
+    gmsh.logger.start(); view = gmsh.view.add("v"); gmsh.view.addListData(view, "SP", 1, [0.0, 0, 0, 1])
+    @test gmsh.view.getListData(view, true) == gmsh.view.getListData(view)
+    @test count(contains("not refined adaptively"), gmsh.logger.get()) == 1; gmsh.logger.stop()
     gmsh.finalize()
 end
 

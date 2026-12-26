@@ -42,7 +42,7 @@ merge(values...)=Base.merge(values...)
 using ..Predicates: orient3, O3DERRBOUND_A
 using ..Recombine: recombine_triangles, _recombine_triangles
 using ..Elements: ElementBlock, msh_family, msh_dimension, msh_spec, NodeParameter, NodeParameterColumn, _whole,
-                  _dim_tag_pairs
+                  _flag, _dim_tag_pairs
 using ..Model: GeoModel, add_point!, add_line!, add_curve_loop!, add_plane_surface!
 using ..Mesh3D: _gopt_gamma
 import ..MeshTypes, ..Mesh3D, ..Recombine
@@ -1076,21 +1076,21 @@ end
 # (see `model_boundary`); only this result drops them.
 function _get_boundary(dim_tags,combined=true,oriented=false,recursive=false)
     caller="API.model.get_boundary"
-    combined isa Bool || throw(ArgumentError("$caller: combined must be Bool"))
-    oriented isa Bool || throw(ArgumentError("$caller: oriented must be Bool"))
-    recursive isa Bool || throw(ArgumentError("$caller: recursive must be Bool"))
+    joint=_flag(combined,caller,"combined")
+    signed=_flag(oriented,caller,"oriented")
+    deep=_flag(recursive,caller,"recursive")
     return _read_model() do current
         boundaries=Tuple{Int,Int}[]
         for (dimension,signed_tag) in Model._model_topology_dim_tags(dim_tags,caller,current)
             tag=abs(signed_tag)
             if dimension==0
-                recursive && _model_entity_known(current,0,tag) && push!(boundaries,(0,tag))
+                deep && _model_entity_known(current,0,tag) && push!(boundaries,(0,tag))
             elseif dimension==1
                 for (_,point) in Model._model_direct_boundary(
                         current,1,signed_tag,caller;canonical_orientation=true)
                     push!(boundaries,(0,abs(point)))
                 end
-            elseif recursive
+            elseif deep
                 points=Int[abs(point) for (_,point) in
                     Model._model_recursive_boundary(current,dimension,tag,caller)]
                 for point in sort!(unique!(points))
@@ -1099,11 +1099,11 @@ function _get_boundary(dim_tags,combined=true,oriented=false,recursive=false)
             else
                 for (child_dimension,child) in Model._model_direct_boundary(
                         current,dimension,tag,caller;canonical_orientation=true)
-                    push!(boundaries,(child_dimension,oriented ? child : abs(child)))
+                    push!(boundaries,(child_dimension,signed ? child : abs(child)))
                 end
             end
         end
-        combined ? Model._model_combined_boundary(boundaries) : boundaries
+        joint ? Model._model_combined_boundary(boundaries) : boundaries
     end
 end
 
@@ -3174,12 +3174,6 @@ function _mesh_query_dimension(value,caller::AbstractString)
     return dimension
 end
 
-@inline function _mesh_query_bool(value,caller::AbstractString,
-                                  name::AbstractString)
-    value isa Bool || throw(ArgumentError("$caller: $name must be Bool"))
-    return value
-end
-
 function _mesh_element_offsets(mesh::Mesh)
     return mesh_element_offsets(mesh)
 end
@@ -3384,7 +3378,7 @@ end
 function _get_element_type(family_name,order,serendip=false)
     caller="API.mesh.get_element_type"
     polynomial_order=_mesh_query_integer(order,caller,"order")
-    incomplete=_mesh_query_bool(serendip,caller,"serendip")
+    incomplete=_flag(serendip,caller,"serendip")
     # `ElementType::getType` answers 0, with a warning, for a family name it
     # does not know ("Quadrilateral" is the name in the element properties,
     # "Quadrangle" the family).
@@ -3463,7 +3457,7 @@ function _get_element_by_coordinates(x,y,z,dim=-1,strict=false)
         cached,class=_mesh_query_pair_locked(caller)
         p=_mesh_query_point(x,y,z,caller)
         dimension=_mesh_query_dimension(dim,caller)
-        strict_mode=_mesh_query_bool(strict,caller,"strict")
+        strict_mode=_flag(strict,caller,"strict")
         # Gmsh's own search: the element `MElementOctree::find` returns and
         # the reference coordinates `MElement::xyz2uvw` gives for it.
         tree=_location_octree_locked(cached,class,caller)
@@ -3495,7 +3489,7 @@ function _get_elements_by_coordinates(x,y,z,dim=-1,strict=false)
         cached,class=_mesh_query_pair_locked(caller)
         p=_mesh_query_point(x,y,z,caller)
         dimension=_mesh_query_dimension(dim,caller)
-        strict_mode=_mesh_query_bool(strict,caller,"strict")
+        strict_mode=_flag(strict,caller,"strict")
         table=class===nothing ? nothing : class.public_tags
         # `MElementOctree::findAll`, in the order it lists the elements.
         tree=_location_octree_locked(cached,class,caller)
@@ -3826,8 +3820,9 @@ function _hierarchical_key_catalog_needs(function_space_type,family::Symbol)
 end
 
 function _get_keys(element_type,function_space_type,tag=-1,
-                   return_coord=true)
+                   with_coord=true)
     caller="API.mesh.get_keys"
+    return_coord=_flag(with_coord,caller,"returnCoord")
     return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         if _mesh_query_integer(element_type,caller,"element_type")==15
@@ -3882,8 +3877,9 @@ function _get_keys(element_type,function_space_type,tag=-1,
 end
 
 function _get_keys_for_element(element_tag,function_space_type,
-                               return_coord=true)
+                               with_coord=true)
     caller="API.mesh.get_keys_for_element"
+    return_coord=_flag(with_coord,caller,"returnCoord")
     return _read_session(;moves=true) do
         public_tag=_mesh_query_uid(element_tag,caller,"element_tag")
         _native_lookup_require_element_locked(public_tag,caller)===nothing &&
@@ -4968,8 +4964,8 @@ function _get_nodes(dim=-1,tag=-1,include_boundary=false,
         model=_model_locked()
         dimension=_mesh_query_dimension(dim,caller)
         entity=_mesh_query_integer(tag,caller,"tag")
-        boundary=_mesh_query_bool(include_boundary,caller,"include_boundary")
-        parametric=_mesh_query_bool(
+        boundary=_flag(include_boundary,caller,"include_boundary")
+        parametric=_flag(
             return_parametric_coord,caller,"return_parametric_coord")
         _get_nodes_locked(model,dimension,entity,boundary,parametric,caller)
     end
@@ -5730,7 +5726,7 @@ function _get_nodes_by_element_type(element_type,tag=-1,
     caller="API.mesh.get_nodes_by_element_type"
     return _read_session() do
         model=_model_locked()
-        parametric=_mesh_query_bool(
+        parametric=_flag(
             return_parametric_coord,caller,"return_parametric_coord")
         entity=_mesh_query_integer(tag,caller,"tag")
         msh32=try
@@ -5876,8 +5872,8 @@ function _get_barycenters(element_type,tag,fast,primary,task=0,num_tasks=1)
             throw(ArgumentError(
                 "$caller: element_type exceeds the Int32 range"))
         end
-        fast_mode=_mesh_query_bool(fast,caller,"fast")
-        primary_mode=_mesh_query_bool(primary,caller,"primary")
+        fast_mode=_flag(fast,caller,"fast")
+        primary_mode=_flag(primary,caller,"primary")
         primary_count=msh_properties(msh).num_primary_nodes
         task_index,task_count=_mesh_query_tasks(task,num_tasks,caller)
         if entity>=0
@@ -5970,16 +5966,16 @@ end
 # `patterns` has the places of the nodes of each edge or face in an element.
 function _get_element_side_nodes(patterns_of,element_type,tag,primary,task,num_tasks,caller)
     return _read_session(;moves=true) do
-        _mesh_query_bool(primary,caller,"primary")
+        corners=_flag(primary,caller,"primary")
         _,nodes=_elements_by_type(element_type,tag,task,num_tasks,caller)
-        return _mesh_pattern_nodes(nodes,Int(msh_spec(Int(element_type)).nnodes),patterns_of())
+        return _mesh_pattern_nodes(nodes,Int(msh_spec(Int(element_type)).nnodes),patterns_of(corners))
     end
 end
 
 function _get_element_edge_nodes(element_type,tag=-1,primary=false,task=0,num_tasks=1)
     caller="API.mesh.get_element_edge_nodes"
-    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do
-        _mesh_query_edge_patterns(Int(element_type),primary,caller)
+    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do corners
+        _mesh_query_edge_patterns(Int(element_type),corners,caller)
     end
 end
 
@@ -5988,8 +5984,8 @@ function _get_element_face_nodes(element_type,face_type,tag=-1,primary=false,tas
     face=_mesh_query_integer(face_type,caller,"face_type")
     face in (3,4) || throw(ArgumentError(
         "$caller: face_type must be 3 (triangle) or 4 (quadrangle)"))
-    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do
-        _mesh_query_face_patterns(Int(element_type),face,primary,caller)
+    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do corners
+        _mesh_query_face_patterns(Int(element_type),face,corners,caller)
     end
 end
 
@@ -8124,8 +8120,8 @@ end
 
 function _create_topology(make_simply_connected=true,export_discrete=true)
     caller="API.mesh.create_topology"
-    flag1=_mesh_query_bool(make_simply_connected,caller,"make_simply_connected")
-    flag2=_mesh_query_bool(export_discrete,caller,"export_discrete")
+    flag1=_flag(make_simply_connected,caller,"make_simply_connected")
+    flag2=_flag(export_discrete,caller,"export_discrete")
     return lock(STATE_LOCK) do
         Model._model_has_topology(_model_locked()) && return nothing
         create_topology!(_model_locked();
@@ -8143,9 +8139,9 @@ function _classify_surfaces(angle=40*pi/180,boundary=true,
         (value isa Real && !(value isa Bool) && isfinite(value)) ||
             throw(ArgumentError("$caller: $name must be a finite real number"))
     end
-    flag1=_mesh_query_bool(boundary,caller,"boundary")
-    flag2=_mesh_query_bool(for_reparametrization,caller,"for_reparametrization")
-    publish=_mesh_query_bool(export_discrete,caller,"export_discrete")
+    flag1=_flag(boundary,caller,"boundary")
+    flag2=_flag(for_reparametrization,caller,"for_reparametrization")
+    publish=_flag(export_discrete,caller,"export_discrete")
     return lock(STATE_LOCK) do
         current=_model_locked()
         classify_surfaces!(current;angle=Float64(angle),
@@ -8211,7 +8207,7 @@ function _optimize_mesh(method="",force=false,niter=1,dim_tags=())
                "HighOrder","HighOrderElastic") ||
         throw(ArgumentError(
             "$caller: unknown or unsupported optimizer \"$method\""))
-    force isa Bool || throw(ArgumentError("$caller: force must be Bool"))
+    force=_flag(force,caller,"force")
     iterations=_mesh_query_integer(niter,caller,"niter")
     native_default=method in ("","Gmsh","Optimize")
     native_netgen=method=="Netgen"
@@ -9378,7 +9374,7 @@ _get_last_node_error()=UInt64[]
 
 function _rebuild_node_cache(only_if_necessary=true)
     caller="API.mesh.rebuild_node_cache"
-    flag=_mesh_query_bool(only_if_necessary,caller,"only_if_necessary")
+    flag=_flag(only_if_necessary,caller,"only_if_necessary")
     lock(STATE_LOCK) do
         _model_locked()
         _native_lookup_rebuild_nodes_locked!(flag)
@@ -9388,7 +9384,7 @@ end
 
 function _rebuild_element_cache(only_if_necessary=true)
     caller="API.mesh.rebuild_element_cache"
-    flag=_mesh_query_bool(only_if_necessary,caller,"only_if_necessary")
+    flag=_flag(only_if_necessary,caller,"only_if_necessary")
     lock(STATE_LOCK) do
         _model_locked()
         _native_lookup_rebuild_elements_locked!(flag)
@@ -9469,7 +9465,7 @@ end
 function _get_periodic_nodes(dim,slave_entity,include_high_order_nodes=false)
     return _read_session() do
         current=_model_locked()
-        include_high_order=_mesh_query_bool(include_high_order_nodes,
+        include_high_order=_flag(include_high_order_nodes,
             "API.mesh.get_periodic_nodes","include_high_order_nodes")
         if dim==2
             caller="API.mesh.get_periodic_nodes"
@@ -9850,7 +9846,7 @@ function _get_periodic_keys_native_lookup_live(element_type,function_space_type,
     function_space_type isa AbstractString || throw(ArgumentError(
         "$caller: functionSpaceType must be a string"))
     entity_tag=_mesh_query_integer(tag,caller,"tag")
-    flag=_mesh_query_bool(return_coord,caller,"return_coord")
+    flag=_flag(return_coord,caller,"return_coord")
     dimension=spec.dim
     return lock(STATE_LOCK) do
         m=_model_locked()
@@ -10284,7 +10280,7 @@ end
 # upstream `view.addAlias`.
 function _view_add_alias(ref_tag,copy_options=false,tag=-1)
     caller="API.view.add_alias"
-    copy_options_value=_mesh_query_bool(copy_options,caller,"copyOptions")
+    copy_options_value=_flag(copy_options,caller,"copyOptions")
     value=_mesh_query_integer(tag,caller,"tag")
     return lock(STATE_LOCK) do
         source=_session_view(ref_tag,caller)
@@ -10333,9 +10329,11 @@ end
 
 function _view_get_list_data(tag,return_adaptive=false;with_counts=false)
     caller="API.view.get_list_data"
-    _mesh_query_bool(return_adaptive,caller,"returnAdaptive")
+    adaptive=_flag(return_adaptive,caller,"returnAdaptive")
     return lock(STATE_LOCK) do
         view=_session_view_data(tag,caller)
+        adaptive && _native_diagnostic_emit_locked(:warning,
+            "$caller: views are not refined adaptively, these are the stored data")
         if view.model_kind!==nothing
             message="View with tag $(Int(tag)) does not contain list data"
             NATIVE_LOOKUP_QUERY_ERRORS[]+=1;NATIVE_MSG_LAST_ERROR[]=message
@@ -10616,7 +10614,7 @@ function _view_get_list_data_strings(tag,num_ele,dim=-1,return_coord=false)
     caller="API.view.get_list_data_strings"
     ne=_mesh_query_integer(num_ele,caller,"numEle")
     _mesh_query_integer(dim,caller,"dim")
-    _mesh_query_bool(return_coord,caller,"returnCoord")
+    _flag(return_coord,caller,"returnCoord")
     return lock(STATE_LOCK) do
         view=_session_view_data(tag,caller)
         for key in view.list_string_types
@@ -10968,8 +10966,8 @@ function _view_combine(what,how,remove=true,copy_options=true)
         "$caller: what must be \"elements\" or \"steps\""))
     how_value in ("all","visible","name") || throw(ArgumentError(
         "$caller: how must be \"all\", \"visible\" or \"name\""))
-    remove_value=_mesh_query_bool(remove,caller,"remove")
-    copy_options_value=_mesh_query_bool(copy_options,caller,"copyOptions")
+    remove_value=_flag(remove,caller,"remove")
+    copy_options_value=_flag(copy_options,caller,"copyOptions")
     return lock(STATE_LOCK) do
         labels=String[];groups=Dict{String,Vector{Int}}()
         for tag in SESSION_VIEWS.order

@@ -41,7 +41,7 @@ end
     for (message, call) in (
             ("unknown OCC Surface[-1]", () -> occ.add_surface_loop([-1])), ("unknown OCC Surface[77]", () -> occ.add_surface_loop([1, 77])),
             ("unknown OCC Surface[77]", () -> occ.add_surface_loop([1, 77]; sewing=true)),
-            ("sewing must be Bool", () -> occ.add_surface_loop([1]; sewing=1)),
+            ("sewing must be true or false", () -> occ.add_surface_loop([1]; sewing="yes")),
             ("OCC Surface Loop[5] already exists", () -> occ.add_surface_loop([1]; tag=5)),
             ("unknown OCC Surface Loop[42]", () -> occ.add_volume([6, 42])),
             ("OCC Volume[8] already exists", () -> occ.add_volume([6]; tag=8)))

@@ -465,4 +465,11 @@ function _labels!(labels,mesh,topo,roots,vertices,dim)
     end
 end
 
+# Gridap and its dependencies define methods that invalidate a large part of the
+# compiled mesher: the first mesh of a session took two minutes. The extension is
+# compiled with Gridap loaded, so it keeps the common meshing calls once more.
+if Tessella.PrecompileTools.workload_enabled(Tessella)
+    Tessella.PrecompileTools.@compile_workload Tessella._precompile_meshing_workload()
+end
+
 end # module

@@ -179,12 +179,12 @@ function _write_model_msh(path,mesh::MixedMesh,model,group_lists;version,split::
             "the partitions of each element and leaves out the elements between partitions"
         partitions=labels===nothing ? nothing : Elements._Msh2Partitions(
             mesh.entity_data.block_entities,labels.owners,Dict{UInt64,Vector{Int32}}())
-        return Elements._write_mixed_msh(path,mesh,group_lists;version,partitions,ungrouped,
+        return Elements._write_mixed_msh(path,mesh,group_lists;version,partitions,ungrouped,repeated_cells=true,
             parts=split ? count : 0,
             first_tags=(settings.first_node_tag,settings.first_element_tag),options...)
     end
     publish(path,mesh)=Elements._write_mixed_msh(path,settings.save_without_orphans ?
-        _without_orphans(mesh,ungrouped) : mesh,group_lists;version,options...)
+        _without_orphans(mesh,ungrouped) : mesh,group_lists;version,repeated_cells=true,options...)
     split && count>0 || return publish(path,mesh)
     starts=Elements._block_cell_starts(mesh)
     for part in 1:count

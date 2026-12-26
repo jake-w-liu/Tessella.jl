@@ -14,8 +14,7 @@ end
 
 function _model_entity_state_targets(
     m::GeoModel,dim_tags,recursive,caller::AbstractString)
-    recursive isa Bool || throw(ArgumentError(
-        "$caller: recursive must be Bool"))
+    recursive=_flag(recursive,caller,"recursive")
     requested=_model_removal_dim_tags(dim_tags,caller)
     targets=Set{Tuple{Int,Int}}()
     function add_entity!(dimension::Int,tag::Int)

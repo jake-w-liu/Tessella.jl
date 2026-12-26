@@ -98,6 +98,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - `model.occ.fillet` takes one radius for each edge, not two.
 - Pointed cones cannot be meshed with `Mesh.MeshSizeFromCurvature`, as in
   Gmsh: the curvature at the apex has no bound.
+- `occ.chamfer` takes convex solids with planar faces only. Chamfer a block
+  before you drill it.
 - A Boolean that cuts an imported part along one of its edges is refused when the
   file places that edge more than about 1e-6 of the part's size beside its faces.
 

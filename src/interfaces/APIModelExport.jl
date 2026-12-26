@@ -327,11 +327,9 @@ function _model_export_write(filename;extension=nothing)
         throw(ArgumentError("$caller: filename must be a nonempty NUL-free string"))
     extension===nothing && (extension=lowercase(splitext(filename)[2]))
     _model_export_known(extension) || throw(ArgumentError(
-        "$caller: current-model export supports .msh, .msh2/.msh22, " *
-        ".msh4/.msh41, .unv, .mesh, .meshb, .stl, .su2, .bdf, .nas, .inp, " *
-        ".neu, .p3d, .mail, .ir3, .diff, .vtk, .off, .obj, .ply2, .dat, .m, " *
-        ".wrl/.vrml, .key, .rad, .x3d, .celum, .med, .cgns, .pos, " *
-        ".geo_unrolled, .opt, .brep, .xao and .step/.stp"))
+        "$caller: unknown output format \"$extension\"; the known extensions are " *
+        join(sort!([keys(_MSH_EXTENSION_VERSIONS)...,IO._HDF_MESH_EXTENSIONS...,
+            StepExport.EXTENSIONS...,_MODEL_EXPORT_EXTENSIONS...])," ")))
     return _session_call() do
         model=_model_locked()
         _model_export_file(filename,_ModelExportState(model,LAST_MESH[],LAST_MESH_CLASS[],
@@ -575,8 +573,9 @@ built-in kernel can be written as STEP if its volumes have planar faces and
 straight edges.
 
 The extension is case insensitive. `.msh` uses `Mesh.MshFileVersion` (default
-4.1). Use `.msh2` or `.msh22` to force 2.2, and `.msh4` or `.msh41` to force
-4.1. `Mesh.Binary` selects binary output for MSH and STL.
+4.1). Use `.msh2` or `.msh22` to force 2.2, `.msh4` or `.msh41` to force 4.1,
+and `.msh1`, `.msh3` or `.msh40` for programs that read an older version.
+`Mesh.Binary` selects binary output for MSH and STL.
 
 Physical groups select mesh elements unless there are no memberships or
 `Mesh.SaveAll` is enabled. `Mesh.ScalingFactor` scales mesh coordinates.

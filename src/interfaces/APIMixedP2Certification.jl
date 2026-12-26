@@ -120,6 +120,9 @@ _api_p2_exact_coefficients(coords,cells,column,::Val{11})=HighOrder._p2_bernstei
 _api_p2_exact_coefficients(coords,cells,column,::Val{12})=HighOrder._p2hex_bernstein_coeffs(coords,cells,column)[1]
 _api_p2_exact_coefficients(coords,cells,column,::Val{13})=HighOrder._p2pri_bernstein_coeffs(coords,cells,column)[1]
 
+# Whether the Jacobian of a new second-order cell keeps its sign. Corners that span
+# nothing are an error. A cell that its curved nodes fold is kept, as in Gmsh, which
+# warns: `optimize("HighOrder")` and `Mesh.HighOrderOptimize` can repair it.
 function _api_p2_cell_certify(v::NTuple{N,NTuple{3,Float64}},kind::Val{MSH},caller;
                               coords=nothing,cells=nothing,column=1) where {N,MSH}
     all(point->all(isfinite,point),v) || throw(ArgumentError(
@@ -131,9 +134,9 @@ function _api_p2_cell_certify(v::NTuple{N,NTuple{3,Float64}},kind::Val{MSH},call
         "$caller: newly constructed MSH $MSH has degenerate primary reference orientation"))
     if MSH==14
         HighOrder._p2_pyramid_jacobian_certify(v,orientation,caller)
-        return nothing
+        return true
     end
-    _api_p2_interval_positive(v,kind,orientation) && return nothing
+    _api_p2_interval_positive(v,kind,orientation) && return true
     if coords===nothing
         coords=Matrix{Float64}(undef,3,N)
         cells=Matrix{Int32}(undef,N,1)
@@ -146,17 +149,20 @@ function _api_p2_cell_certify(v::NTuple{N,NTuple{3,Float64}},kind::Val{MSH},call
         column=1
     end
     coefficients=_api_p2_exact_coefficients(coords,cells,column,kind)
-    certified=orientation==1 ? all(>(0),coefficients) : all(<(0),coefficients)
-    certified || throw(ArgumentError(
-        "$caller: newly constructed MSH $MSH lacks a whole-domain P2 Jacobian certificate"))
-    return nothing
+    return orientation==1 ? all(>(0),coefficients) : all(<(0),coefficients)
 end
 
+_api_p2_warn_folded(caller,msh,folded)=iszero(folded) || _native_diagnostic_emit_locked(
+    :warning,"$caller: $folded second-order $(msh_family(msh)) cells are folded by their " *
+    "curved nodes: use smaller cells there, or set Mesh.HighOrderOptimize")
+
 function _api_p2_block_certify(coords,cells,kind::Val{MSH},caller) where MSH
+    folded=0
     for column in axes(cells,2)
         vertices=ntuple(node->ntuple(axis->coords[axis,cells[node,column]],Val(3)),_api_p2_node_count(kind))
-        _api_p2_cell_certify(vertices,kind,caller;coords,cells,column)
+        folded+=!_api_p2_cell_certify(vertices,kind,caller;coords,cells,column)
     end
+    _api_p2_warn_folded(caller,MSH,folded)
     return nothing
 end
 

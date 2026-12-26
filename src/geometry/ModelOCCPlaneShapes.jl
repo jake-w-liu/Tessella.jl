@@ -275,8 +275,7 @@ end
 function _model_occ_add_wire!(m::GeoModel,curve_tags;tag=-1,check_closed=false)
     caller="OCC.add_wire"
     kernel=m.occ_kernel
-    check_closed isa Bool || throw(ArgumentError(
-        "$caller: checkClosed must be a boolean"))
+    check_closed=_flag(check_closed,caller,"checkClosed")
     allocated=_model_occ_next_tag(kernel,-1,
         _model_occ_requested_tag(tag,caller),caller)
     haskey(kernel.bindings,(-1,allocated)) && throw(ArgumentError(

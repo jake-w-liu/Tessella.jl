@@ -478,10 +478,9 @@ function _mixed_refine_detached(m,cached::MixedMesh,stored_class,max_nodes,max_c
     caller="API.mesh.refine"
     node_limit=_mixed_refine_limit(max_nodes,"max_nodes")
     cell_limit=_mixed_refine_limit(max_cells,"max_cells")
-    # Point cells are distinct elements even when they reference one vertex.
-    # meshRefine.cpp preserves their identities; other duplicate cells remain
-    # invalid under this operation's existing structural admission contract.
-    diagnostic=validate(cached;reject_duplicate_point_cells=false)
+    # Several entities can hold the same cell. Each one is refined; Curves that
+    # share an edge are refused below, as in Gmsh.
+    diagnostic=validate(cached;reject_duplicate_cells=false)
     diagnostic.ok || throw(ArgumentError("$caller: input mesh is invalid — "*join(diagnostic.messages,"; ")))
     linear_nodes || _mixed_require_linear_cad(m,stored_class,caller)
     # The staged model shares the mesh authority with its source: nothing
@@ -667,7 +666,7 @@ function _mixed_refine_detached(m,cached::MixedMesh,stored_class,max_nodes,max_c
         return (;mesh=plan.mesh,class=plan.class,plan)
     end
     refined=MixedMesh(quadratic.coords,blocks;physical_names=cached.physical_names)
-    diagnostic=validate(refined;reject_duplicate_point_cells=false)
+    diagnostic=validate(refined;reject_duplicate_cells=false)
     diagnostic.ok || throw(ArgumentError("$caller: refinement produced an invalid mesh — "*join(diagnostic.messages,"; ")))
     cache=_copy_mesh(refined)
     new_class=stored_class===nothing ? nothing : _mixed_refine_support_class(

@@ -1353,7 +1353,7 @@ function _model_occ_trimmed_surface_build(m::GeoModel,tag,wire_tag,surface_tag;
     allocated=_model_occ_next_tag(kernel,2,requested,caller)
     haskey(kernel.bindings,(2,allocated)) && throw(ArgumentError(
         "$caller: OCC Surface[$allocated] already exists"))
-    wire_3d isa Bool || throw(ArgumentError("$caller: wire_3d must be Bool"))
+    wire_3d=_flag(wire_3d,caller,"wire3D")
     wires=wire_tag isa Integer ? (wire_tag,) : wire_tag
     wids=_trim_wire_ids(kernel,wires,caller)
     isempty(wids) && throw(ArgumentError("$caller: a bounded trim requires a wire"))
@@ -2813,14 +2813,24 @@ function _occ_fillet_circle_frames(s)
     return merge(s,(X_t=X_t,vlo=vlo,vhi=vhi,vA=vA,vB=vB))
 end
 
-# (u0, du, v_t) of a fresh tangent-circle edge `nc_eid` on face record `sg`:
-# u0 lands on the [0,2π] period boundary for the seam azimuth, du is the
-# azimuth direction sign, v_t the face's own v-coordinate at the tangent.
-function _occ_fillet_face_uv(sg,nc_eid,kernel,caller)
+# (u0, du, v_t) of a fresh tangent-circle edge `nc_eid` that replaces the rim
+# `eid` on face record `sg`: du is the azimuth direction sign, v_t the face's
+# own v-coordinate at the tangent. It covers the same turn as the rim. The angle
+# of its vertex cannot tell 0 from 2π: it is -4e-16 where the coordinates round.
+function _occ_fillet_face_uv(sg,eid,nc_eid,kernel,caller)
     ng=kernel.shapes[nc_eid].geometry.geometry
     u0=atan(_dot3(ng.X,sg.Y),_dot3(ng.X,sg.X))
     du=sign(_dot3(ng.n,sg.axis))
     u0n=mod(u0,_OCC_TWO_PI)
+    rim=hasproperty(sg,:pcurves) ?
+        get(sg.pcurves,_model_occ_shape_tag(kernel,eid,caller),nothing) : nothing
+    line=rim===nothing ? nothing : get(something(rim.fwd,rim.rev),:lin2d,nothing)
+    if line!==nothing
+        eg=kernel.shapes[eid].geometry.geometry
+        ends=(line[1][1]+eg.t0*line[2][1],line[1][1]+eg.t1*line[2][1])
+        start=du<0 ? maximum(ends) : minimum(ends)
+        abs(rem(u0-start,_OCC_TWO_PI,RoundNearest))<1e-6 && (u0n=start)
+    end
     cen=ng.center; rt=ng.r
     vt=if sg.occ===:cone
         h=_dot3(_arc_sub(cen,sg.center),sg.axis)
@@ -2857,7 +2867,7 @@ function _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,frev_of,
             nc_eid=kernel.bindings[(1,nct)]
             nc_vid=kernel.shapes[nc_eid].children[1]
             u0,du,vt=sg.occ===:plane ? (0.0,1.0,0.0) :
-                _occ_fillet_face_uv(sg,nc_eid,kernel,caller)
+                _occ_fillet_face_uv(sg,eid,nc_eid,kernel,caller)
             rim_repl[(fid,eid)]=(eid_new=nc_eid,etag=nct,vid=nc_vid,
                 vtag=_model_occ_shape_tag(kernel,nc_vid,caller),
                 u0=u0,du=du,vt=vt)

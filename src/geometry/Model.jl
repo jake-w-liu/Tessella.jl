@@ -32,7 +32,7 @@ using ..MeshTypes: Mesh, validate, nnodes, nsegs, ntris, ntets, boundary_faces,
 using ..Elements: ElementBlock, MixedElementBlock, MixedEntity,
                   MixedEntityData, MixedPeriodicLink, MixedPartitionData, MixedMesh,
                   msh_num_nodes, msh_family, msh_dimension,
-                  _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES, _native_mixed_entity, _whole, _dim_tag_pairs
+                  _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES, _native_mixed_entity, _whole, _flag, _dim_tag_pairs
 using ..Refine: Refine
 using ..Mesh2D: constrained_delaunay, refine!, classify_interior, to_mesh,
                 _vert, _is_ghost_tri, _is_ghost_v

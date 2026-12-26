@@ -300,12 +300,9 @@ Boolean subentities or encodings without stored topology raise an error.
 function model_boundary(
     m::GeoModel,dim_tags,combined=true,oriented=false,recursive=false)
     caller="model_boundary"
-    combined isa Bool || throw(ArgumentError(
-        "$caller: combined must be Bool"))
-    oriented isa Bool || throw(ArgumentError(
-        "$caller: oriented must be Bool"))
-    recursive isa Bool || throw(ArgumentError(
-        "$caller: recursive must be Bool"))
+    combined=_flag(combined,caller,"combined")
+    oriented=_flag(oriented,caller,"oriented")
+    recursive=_flag(recursive,caller,"recursive")
     normalized=_model_topology_dim_tags(dim_tags,caller,m)
     boundaries=Tuple{Int,Int}[]
     for (dimension,signed_tag) in normalized

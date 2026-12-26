@@ -177,7 +177,7 @@ end
             ("Could not create wire", () -> occ.add_wire([far; e])),
             ("Could not create wire", () -> occ.add_curve_loop([e; far])),
             ("unknown OCC Curve[99]", () -> occ.add_wire([99])),
-            ("checkClosed must be a boolean", () -> occ.add_wire(e; checkClosed=1)),
+            ("checkClosed must be true or false", () -> occ.add_wire(e; checkClosed="yes")),
             ("Curve loop is not closed", () -> occ.add_wire([1, 2]; checkClosed=true)),
             ("Curve loop is not closed", () -> occ.add_curve_loop([1, 2])),
             ("Curve loop is not closed", () -> occ.add_curve_loop([1, 3, 2, 4])),

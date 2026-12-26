@@ -82,8 +82,10 @@ end
 # Magnitude Σ|a_k b_k| that bounds the rounding of `_dot3(a,b)`.
 @inline _occ_dot_magnitude(a,b)=abs(a[1]*b[1])+abs(a[2]*b[2])+abs(a[3]*b[3])
 
+# The divergence integrals (`volume`, `div_first`, `div_second`) are about `origin`,
+# the others about the global origin.
 function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
-        centered=false,center=nothing)
+        centered=false,center=nothing,origin=(0.0,0.0,0.0))
     length(upanels)<=div(65536,max(1,length(vpanels))) || throw(ArgumentError(
         "OCC natural face: quadrature capacity exceeded"))
     scratch=_model_nurbs_surface(g) ? _model_nurbs_scratch(g.patch) : nothing
@@ -99,23 +101,24 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
             p,du,dv=_occ_quadrature_d1(g,u,v,scratch)
             normal=_occ_cross(du,dv)
             weight=weights[i]*weights[j]*hu*hv
-            wa=weight*_occ_modulus(normal);rn=weight*_dot3(p,normal)
+            q=_occ3_sub(p,origin)
+            wa=weight*_occ_modulus(normal);rn=weight*_dot3(q,normal)
             # p·n rounds within a few ulps of Σ|p_k n_k|, not of its own
             # value: a face in a plane through the origin has p·n = 0 up to
             # that noise. |p||n| also bounds it but overflows for a solid
             # stretched along one axis whose own p·n stays of order one.
-            rm=weight*_occ_dot_magnitude(p,normal)
+            rm=weight*_occ_dot_magnitude(q,normal)
             area+=wa;volume+=rn/3
             first=_occ3_add(first,_occ3_scale(p,wa))
-            div_first=_occ3_add(div_first,_occ3_scale(p,rn))
+            div_first=_occ3_add(div_first,_occ3_scale(q,rn))
             absolute_volume+=rm/3
             absolute_first=_occ3_add(absolute_first,abs.(_occ3_scale(p,wa)))
-            absolute_div_first=_occ3_add(absolute_div_first,abs.(_occ3_scale(p,rm)))
+            absolute_div_first=_occ3_add(absolute_div_first,abs.(_occ3_scale(q,rm)))
             for a in 1:3,b in 1:3
-                surface_term=wa*p[a]*p[b];volume_term=rn*p[a]*p[b]/5
+                surface_term=wa*p[a]*p[b];volume_term=rn*q[a]*q[b]/5
                 second[a,b]+=surface_term;div_second[a,b]+=volume_term
                 absolute_second[a,b]+=abs(surface_term)
-                absolute_div_second[a,b]+=abs(rm*p[a]*p[b]/5)
+                absolute_div_second[a,b]+=abs(rm*q[a]*q[b]/5)
             end
         end
     end
@@ -183,11 +186,12 @@ function _occ_natural_integrals_converged(previous,current,fields)
     return true
 end
 
-function _occ_natural_surface_integrals(g;centered=false,center=nothing,fields=nothing)
+function _occ_natural_surface_integrals(g;centered=false,center=nothing,fields=nothing,
+        origin=(0.0,0.0,0.0))
     upanels=_occ_natural_measure_panels(g,1);vpanels=_occ_natural_measure_panels(g,2)
     if !_model_nurbs_surface(g)
         return _occ_natural_surface_integrals_rule(g,upanels,vpanels,
-            _OCC_GL_T,_OCC_GL_W;centered,center)
+            _OCC_GL_T,_OCC_GL_W;centered,center,origin)
     end
     surface=g.patch.surface
     # A polynomial tensor's divergence second moments have degree at most
@@ -202,7 +206,7 @@ function _occ_natural_surface_integrals(g;centered=false,center=nothing,fields=n
         "OCC natural face: adaptive quadrature capacity exceeded"))
     work=pairs*order^2
     nodes,weights=_occ_natural_gauss_rule(order)
-    previous=_occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;centered,center)
+    previous=_occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;centered,center,origin)
     order*=2
     nodes,weights=_occ_natural_gauss_rule(order)
     for refinement in 0:8
@@ -210,7 +214,7 @@ function _occ_natural_surface_integrals(g;centered=false,center=nothing,fields=n
         pairs<=div(33554432-work,order^2) || throw(ArgumentError(
             "OCC natural face: adaptive quadrature capacity exceeded"))
         work+=pairs*order^2
-        current=_occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;centered,center)
+        current=_occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;centered,center,origin)
         _occ_natural_integrals_converged(previous,current,fields) && return current
         refinement<8 || break
         previous=current

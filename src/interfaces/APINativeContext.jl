@@ -37,8 +37,23 @@ function _synchronize_native_context()
     end
 end
 
+# Whether the built-in kernel has no such entity. Gmsh passes over it, and its
+# tutorial t6 names such a Curve. Here a warning says so.
+function _native_geo_absent_locked(m::GeoModel,dim,tag)
+    d=_whole(dim);t=_whole(tag)
+    d isa Integer && t isa Integer && 0<=d<=3 && t!=0 || return false
+    kernel=m.meshing.native_geo_kernel;entity=abs(Int(t))
+    known=d==0 ? haskey(kernel.points,entity) : d==1 ? haskey(kernel.curves,entity) :
+        Model._native_geo_known(m,kernel,Int(d),entity)
+    known && return false
+    _native_diagnostic_emit_locked(:warning,
+        "The built-in kernel has no $(("Point","Curve","Surface","Volume")[d+1]) $t to set a mesh constraint on")
+    return true
+end
+
 function _set_native_geo_transfinite_curve(tag,num_nodes,mesh_type="Progression",coef=1.0)
     return lock(STATE_LOCK) do
+        _native_geo_absent_locked(_model_locked(),1,tag) && return nothing
         Model._native_geo_kernel_set_transfinite_curve!(
             _model_locked(),tag,num_nodes,mesh_type,coef)
     end
@@ -212,7 +227,7 @@ end
 
 function _native_geo_remove(dim_tags,recursive=false)
     caller="API.model.geo.remove"
-    recursive isa Bool || throw(ArgumentError("$caller: recursive must be Bool"))
+    recursive=_flag(recursive,caller,"recursive")
     entities=_native_geo_dim_tags(dim_tags,caller)
     all(entity->0<=entity[1]<=3,entities) || throw(ArgumentError(
         "$caller: dimensions must be 0, 1, 2 or 3"))
@@ -253,11 +268,12 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
                                             recombine=false,second=false,viewIndex=-1)
     caller="API.model.geo.extrude_boundary_layer"
     entities=_native_geo_dim_tags(dim_tags,caller)
-    (second isa Bool && recombine isa Bool) || throw(ArgumentError(
-        "$caller: recombine and second must be Bool"))
+    recombine=_flag(recombine,caller,"recombine")
+    second=_flag(second,caller,"second")
     viewIndex isa Integer || throw(ArgumentError("$caller: viewIndex must be an integer"))
     layers=Int[]
-    for e in numElements
+    for value in numElements
+        e=_whole(value)
         (e isa Integer && !(e isa Bool) && e>0) || throw(ArgumentError(
             "$caller: numElements entries must be positive integers"))
         push!(layers,Int(e))
@@ -293,6 +309,7 @@ end
 function _native_geo_mesh_attribute(set,name::Symbol,dim,tag)
     return lock(STATE_LOCK) do
         m=_model_locked()
+        _native_geo_absent_locked(m,dim,tag) && return nothing
         _native_geo_publish_locked!(m;attributes=false)
         if dim isa Integer && tag isa Integer && dim in 1:3 && name in Model._GEO_ATTRIBUTES[dim]
             Model._geo_declare_attribute!(set,m,name,Int(dim),Int(tag))
@@ -308,10 +325,12 @@ function _native_geo_set_size(dim_tags,size)
     caller="API.model.geo.mesh.set_size"
     entities=_native_geo_dim_tags(dim_tags,caller)
     value=Model._mesh_attr_finite(size,caller,"size")
+    all(entity->entity[1]==0,entities) || throw(ArgumentError(
+        "$caller: only Points of the built-in kernel take a mesh size"))
     lock(STATE_LOCK) do
         kernel=_model_locked().meshing.native_geo_kernel
-        for (dim,tag) in entities
-            dim==0 || continue
+        for (_,tag) in entities
+            _native_geo_absent_locked(_model_locked(),0,tag) && continue
             record=get(kernel.points,tag,nothing)
             record===nothing && throw(ArgumentError(
                 "$caller: unknown built-in GEO Point[$tag]"))

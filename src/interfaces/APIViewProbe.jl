@@ -1113,7 +1113,7 @@ function _view_probe_native(tag,x,y,z,step=-1,num_comp=-1,gradient=false,
     wanted=Int(_mesh_query_integer(num_comp,caller,"numComp"))
     dim=Int(_mesh_query_integer(dimension,caller,"dim"))
     dim<=3 || throw(ArgumentError("$caller: dim must be negative or in 0:3"))
-    grad=_mesh_query_bool(gradient,caller,"gradient")
+    grad=_flag(gradient,caller,"gradient")
     radius=_mesh_query_coordinate(distance_max,caller,"distanceMax")
     vectors=(Model._model_evaluation_values(x_element,1,caller,"xElemCoord"),
         Model._model_evaluation_values(y_element,1,caller,"yElemCoord"),
