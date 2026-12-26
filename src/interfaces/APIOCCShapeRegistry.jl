@@ -169,12 +169,13 @@ import_shapes(file_name;highestDimOnly=true,format="")=_with_model() do m
         highest_dim_only=highestDimOnly,format,caller="OCC.importShapes")
 end
 
-heal_shapes(dim_tags=Tuple{Int,Int}[];tolerance=-1.0,fixDegenerated=true,
-            fixSmallEdges=true,fixSmallFaces=true,sewFaces=true,
-            makeSolids=true)=_with_model() do m
-        Model._model_occ_heal_shapes(m,dim_tags;tolerance,
-            fixDegenerated,fixSmallEdges,fixSmallFaces,sewFaces,makeSolids)
-    end
+function heal_shapes(dim_tags=Tuple{Int,Int}[];tolerance=-1.0,fixDegenerated=true,
+                     fixSmallEdges=true,fixSmallFaces=true,sewFaces=true,
+                     makeSolids=true)
+    repairs=(;fixDegenerated,fixSmallEdges,fixSmallFaces,sewFaces,makeSolids)
+    flags=NamedTuple(name=>Model._flag(value,"OCC.heal_shapes",name) for (name,value) in pairs(repairs))
+    return _with_model(m->Model._model_occ_heal_shapes(m,dim_tags;tolerance,flags...))
+end
 
 # A retained source volume must still own its original faces and edges. Run
 # the operation on a copied shape graph, translating subshape tags by identity.

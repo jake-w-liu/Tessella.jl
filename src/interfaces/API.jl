@@ -3820,8 +3820,9 @@ function _hierarchical_key_catalog_needs(function_space_type,family::Symbol)
 end
 
 function _get_keys(element_type,function_space_type,tag=-1,
-                   return_coord=true)
+                   with_coord=true)
     caller="API.mesh.get_keys"
+    return_coord=_flag(with_coord,caller,"returnCoord")
     return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         if _mesh_query_integer(element_type,caller,"element_type")==15
@@ -3876,8 +3877,9 @@ function _get_keys(element_type,function_space_type,tag=-1,
 end
 
 function _get_keys_for_element(element_tag,function_space_type,
-                               return_coord=true)
+                               with_coord=true)
     caller="API.mesh.get_keys_for_element"
+    return_coord=_flag(with_coord,caller,"returnCoord")
     return _read_session(;moves=true) do
         public_tag=_mesh_query_uid(element_tag,caller,"element_tag")
         _native_lookup_require_element_locked(public_tag,caller)===nothing &&
@@ -5964,16 +5966,16 @@ end
 # `patterns` has the places of the nodes of each edge or face in an element.
 function _get_element_side_nodes(patterns_of,element_type,tag,primary,task,num_tasks,caller)
     return _read_session(;moves=true) do
-        _flag(primary,caller,"primary")
+        corners=_flag(primary,caller,"primary")
         _,nodes=_elements_by_type(element_type,tag,task,num_tasks,caller)
-        return _mesh_pattern_nodes(nodes,Int(msh_spec(Int(element_type)).nnodes),patterns_of())
+        return _mesh_pattern_nodes(nodes,Int(msh_spec(Int(element_type)).nnodes),patterns_of(corners))
     end
 end
 
 function _get_element_edge_nodes(element_type,tag=-1,primary=false,task=0,num_tasks=1)
     caller="API.mesh.get_element_edge_nodes"
-    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do
-        _mesh_query_edge_patterns(Int(element_type),primary,caller)
+    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do corners
+        _mesh_query_edge_patterns(Int(element_type),corners,caller)
     end
 end
 
@@ -5982,8 +5984,8 @@ function _get_element_face_nodes(element_type,face_type,tag=-1,primary=false,tas
     face=_mesh_query_integer(face_type,caller,"face_type")
     face in (3,4) || throw(ArgumentError(
         "$caller: face_type must be 3 (triangle) or 4 (quadrangle)"))
-    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do
-        _mesh_query_face_patterns(Int(element_type),face,primary,caller)
+    return _get_element_side_nodes(element_type,tag,primary,task,num_tasks,caller) do corners
+        _mesh_query_face_patterns(Int(element_type),face,corners,caller)
     end
 end
 

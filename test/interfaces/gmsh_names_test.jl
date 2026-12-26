@@ -1468,7 +1468,11 @@ end
     g.extrude([(1, 1)], 0, 1, 0, [2], [1.0], yes); g.synchronize(); m.mesh.generate(2)
     @test m.mesh.getElementTypes(2) == [3]                          # quadrangles
     @test length(m.mesh.getNodes(2, -1, yes, no)[1]) > length(m.mesh.getNodes(2, -1, no, no)[1])
+    @test length(m.mesh.getKeys(3, "Lagrange", -1, yes)[3]) == 3length(m.mesh.getKeys(3, "Lagrange", -1, no)[2]) > 0
+    @test isempty(m.mesh.getKeysForElement(1, "Lagrange", no)[3])
+    @test m.mesh.getElementEdgeNodes(3, -1, yes) == m.mesh.getElementEdgeNodes(3) && !isempty(m.mesh.getElementFaceNodes(3, 4, -1, yes))
     m.mesh.classifySurfaces(0.7, yes, no, 3.1); @test !isempty(m.getEntities(2))
+    occ.addBox(0, 0, 0, 1, 1, 1); @test occ.healShapes(Tuple{Int,Int}[], 1e-8, yes, no, no, no, yes) isa Vector
     for flag in ("yes", 0.5, nothing)
         @test_throws "must be true or false" m.getBoundary([(2, 1)], flag)
         @test_throws "must be true or false" occ.remove([(3, 2)], flag)
