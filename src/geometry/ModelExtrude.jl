@@ -113,7 +113,7 @@ function _extrude_at(spec,p::NTuple{3,Float64},t::Float64,
         # (`ExtrudeParams::Extrude` — `t = (t-h[N-2])·scale + h[N-2]`).
         if haskey(spec,:scale) && spec.scale!==nothing
             hprev,by=spec.scale
-            t>hprev && (t=hprev+(t-hprev)*by)
+            abs(t)>abs(hprev) && (t=hprev+(t-hprev)*by)
         end
         T=spec.T
         return (p[1]+t*T[1],p[2]+t*T[2],p[3]+t*T[3])
@@ -155,17 +155,18 @@ end
         # displaced column (`x + t·nn` per level, ScaleLast already baked
         # into the last row). `u` is the absolute level height — callers pass
         # the exact stored `us` entries, so the row index resolves by the
-        # first `uvals` hit; `u <= 0` is the source level itself.
-        u<=0 && return p
+        # first `uvals` hit; `u == 0` is the source level itself. A layer on
+        # the other side of its source has negative heights.
+        u==0 && return p
         row=_extrude_bl_row_lookup(spec.levels,p,
             "boundary-layer level evaluation")
-        k=searchsortedfirst(spec.uvals,u)
+        k=searchsortedfirst(spec.uvals,u;by=abs)
         return row[min(k,length(row))]
     end
     if spec.type===:boundary_layer
         # Curve-arm `boundary_layer` records carry only the top row;
         # intermediate-level queries land on it like `_extrude_at`.
-        return u<=0 ? p : _extrude_at(spec,p,u,
+        return u==0 ? p : _extrude_at(spec,p,u,
             "boundary-layer level evaluation")
     end
     if transforms===nothing
@@ -1025,7 +1026,7 @@ function _extrude_bl_ensure_srcmesh!(m::GeoModel,dim::Int,tag::Int,
             if s!=1.0
                 for l in eachindex(uvals)
                     t=uvals[l]
-                    t>ctx.hprev || continue
+                    abs(t)>abs(ctx.hprev) || continue
                     t2=ctx.hprev+(t-ctx.hprev)*s
                     row[l]=(pos[1]+t2*n[1],pos[2]+t2*n[2],
                             pos[3]+t2*n[3])
@@ -1812,7 +1813,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
                 if s!=1.0 && n!=(0.0,0.0,0.0)
                     for l in eachindex(offsets)
                         t=offsets[l]
-                        t>hprev || continue
+                        abs(t)>abs(hprev) || continue
                         t2=hprev+(t-hprev)*s
                         row[l]=(pos[1]+t2*n[1],pos[2]+t2*n[2],
                                 pos[3]+t2*n[3])
@@ -1895,7 +1896,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
                 if s!=1.0 && n!=(0.0,0.0,0.0)
                     for l in eachindex(offsets)
                         t=offsets[l]
-                        t>hprev || continue
+                        abs(t)>abs(hprev) || continue
                         t2=hprev+(t-hprev)*s
                         row[l]=(pos[1]+t2*n[1],pos[2]+t2*n[2],
                                 pos[3]+t2*n[3])
