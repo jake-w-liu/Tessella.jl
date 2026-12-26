@@ -1476,6 +1476,19 @@ end
     gmsh.finalize()
 end
 
+# Gmsh's tutorial t6 sets a constraint on Curve 14, which does not exist.
+@testset "mesh constraints on entities that the built-in kernel does not have" begin
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); g = gmsh.model.geo; gmsh.logger.start()
+    g.addPoint(0, 0, 0, 1); g.addPoint(1, 0, 0, 1); g.addLine(1, 2)
+    calls = (() -> g.mesh.setTransfiniteCurve(14, 10), () -> g.mesh.setTransfiniteSurface(9), () -> g.mesh.setTransfiniteVolume(9),
+        () -> g.mesh.setRecombine(2, 9), () -> g.mesh.setSmoothing(2, 9, 3), () -> g.mesh.setReverse(1, 14),
+        () -> g.mesh.setAlgorithm(2, 9, 5), () -> g.mesh.setSize([(0, 99)], 0.1))
+    @test all(call -> call() === nothing, calls)
+    @test count(contains("The built-in kernel has no"), gmsh.logger.get()) == length(calls)
+    g.synchronize(); @test_throws "unknown entity" gmsh.model.mesh.setTransfiniteCurve(14, 10)      # an error in Gmsh too
+    gmsh.finalize()
+end
+
 @testset "a Boolean with more Volumes than its tag can take" begin
     for abort in (0, 2)
         gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); occ = gmsh.model.occ

@@ -37,8 +37,23 @@ function _synchronize_native_context()
     end
 end
 
+# Whether the built-in kernel has no such entity. Gmsh passes over it, and its
+# tutorial t6 names such a Curve. Here a warning says so.
+function _native_geo_absent_locked(m::GeoModel,dim,tag)
+    d=_whole(dim);t=_whole(tag)
+    d isa Integer && t isa Integer && 0<=d<=3 && t!=0 || return false
+    kernel=m.meshing.native_geo_kernel;entity=abs(Int(t))
+    known=d==0 ? haskey(kernel.points,entity) : d==1 ? haskey(kernel.curves,entity) :
+        Model._native_geo_known(m,kernel,Int(d),entity)
+    known && return false
+    _native_diagnostic_emit_locked(:warning,
+        "The built-in kernel has no $(("Point","Curve","Surface","Volume")[d+1]) $t to set a mesh constraint on")
+    return true
+end
+
 function _set_native_geo_transfinite_curve(tag,num_nodes,mesh_type="Progression",coef=1.0)
     return lock(STATE_LOCK) do
+        _native_geo_absent_locked(_model_locked(),1,tag) && return nothing
         Model._native_geo_kernel_set_transfinite_curve!(
             _model_locked(),tag,num_nodes,mesh_type,coef)
     end
@@ -293,6 +308,7 @@ end
 function _native_geo_mesh_attribute(set,name::Symbol,dim,tag)
     return lock(STATE_LOCK) do
         m=_model_locked()
+        _native_geo_absent_locked(m,dim,tag) && return nothing
         _native_geo_publish_locked!(m;attributes=false)
         if dim isa Integer && tag isa Integer && dim in 1:3 && name in Model._GEO_ATTRIBUTES[dim]
             Model._geo_declare_attribute!(set,m,name,Int(dim),Int(tag))
@@ -312,6 +328,7 @@ function _native_geo_set_size(dim_tags,size)
         kernel=_model_locked().meshing.native_geo_kernel
         for (dim,tag) in entities
             dim==0 || continue
+            _native_geo_absent_locked(_model_locked(),0,tag) && continue
             record=get(kernel.points,tag,nothing)
             record===nothing && throw(ArgumentError(
                 "$caller: unknown built-in GEO Point[$tag]"))
