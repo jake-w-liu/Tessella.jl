@@ -149,8 +149,8 @@ end
 # The parameters of `edge`, whose nodes are `ts`, where it meets `sec`, on any lift of a
 # chart with the periods `pu` and `pv`.
 function _brep_pc_curve_hits(sec,edge,ts,tol;pu=0.0,pv=0.0)
-    slo,shi=_brep_pc_domain(sec);reach=4*_OCC_TWO_PI
-    slo=max(slo,-reach);shi=min(shi,reach)
+    from,to=_brep_pc_domain(sec);reach=4*_OCC_TWO_PI
+    slo=max(from,-reach);shi=min(to,reach)
     ts=unique(Float64.(ts));ss=unique(_brep_pc_grid(sec,slo,shi))
     length(ts)>1 && length(ss)>1 || return Float64[]
     first_,second=_brep_trace_cells(sec,ss),_brep_trace_cells(edge,ts)

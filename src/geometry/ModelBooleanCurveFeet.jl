@@ -60,11 +60,11 @@ function _brep_make_curve_pieces(crv)
         end
     else
         # known by its points only
-        ts=unique!(_brep_curve_grid(crv,lo,hi;subs=4));p=_brep_curve_eval(crv,ts[1])
-        for (a,b) in zip(ts,Iterators.drop(ts,1))
-            q=_brep_curve_eval(crv,b)
-            bulge=maximum(x->_brep_segment_near3(_brep_curve_eval(crv,a+x*(b-a)),p,q)[1],(0.25,0.5,0.75))
-            push!(pieces,_BrepCurvePiece(a,b,p,q,1.5bulge));p=q
+        ts=unique!(_brep_curve_grid(crv,lo,hi;subs=4));points=[_brep_curve_eval(crv,t) for t in ts]
+        for k in 2:length(ts)
+            a,b=ts[k-1],ts[k];ends=points[k-1],points[k]
+            bulge=maximum(x->_brep_segment_near3(_brep_curve_eval(crv,a+x*(b-a)),ends...)[1],(0.25,0.5,0.75))
+            push!(pieces,_BrepCurvePiece(a,b,ends...,1.5bulge))
         end
     end
     groups=map(1:16:length(pieces)) do k

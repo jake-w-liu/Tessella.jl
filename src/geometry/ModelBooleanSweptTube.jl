@@ -245,12 +245,11 @@ function _brep_tube_faces(P,r,segments,balls)
         y=_b3cross(t,x)
         bottom=_tube_section(P[i],r,x,y,0.0,balls[i],bends[i],true)
         top=_tube_section(P[i+1],r,z,_b3cross(t,z),h,balls[i+1],bends[i+1],false)
-        mid=0.0
+        mid=x==z ? 0.0 : (h+reach(i)-reach(i+1))/2
         if x!=z
             # The two bends use different meridian planes. Split the
             # carrier between their trimmed regions and sew both charts
             # to the same circular arcs. No twisted or faceted seam.
-            mid=(h+reach(i)-reach(i+1))/2
             δ=mod2pi(atan(_b3dot(y,z),_b3dot(x,z)))
             min(δ,_OCC_TWO_PI-δ)*r>_BREP_TOL || return nothing
             circle=_tube_circle(_b3add(P[i],_b3mul(t,mid)),x,y,r)
