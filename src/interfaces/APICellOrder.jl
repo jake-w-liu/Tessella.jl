@@ -322,6 +322,7 @@ function _dim01_higher_order_pass!(assembly,m,entities,order;only_visible=false,
     faces=Dict{NTuple{4,UInt64},_NativeOrderFaceSlots}()
     coefficients=Dict{Int,Matrix{Float64}}()
     placement=Dict{Tuple{Symbol,Int},Vector{Vector{Pair{Int,Float64}}}}()
+    folded=Dict{Int,Int}()
     for cell in assembly.cells
         cell.owner[1]==1 || continue
         only_visible && model_entity_visibility(m,1,Int(cell.owner[2]))==0 && continue
@@ -360,11 +361,11 @@ function _dim01_higher_order_pass!(assembly,m,entities,order;only_visible=false,
         cell.nodes=boundary
         cell.msh=target
         cell.tag=_dim01_next_tag!(assembly,false)
-        # The lifted cell only carries a curved map once geometric placement
-        # moved its high-order nodes; the whole-domain Jacobian bound certifies
-        # it exactly like the P2 construction gate. Families whose upstream
-        # determinant space does not exist stay uncertified, as upstream.
-        _ho_constructed_cell_certify(assembly.nodes,cell,assembly.caller)
+        _ho_constructed_cell_certify(assembly.nodes,cell,assembly.caller) ||
+            (folded[target]=get(folded,target,0)+1)
+    end
+    for (msh,count) in sort!(collect(folded))
+        _api_p2_warn_folded(assembly.caller,msh,count)
     end
     return nothing
 end

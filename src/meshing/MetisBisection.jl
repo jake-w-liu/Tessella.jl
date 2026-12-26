@@ -318,6 +318,7 @@ mutable struct _MGCtrl
     pijbm::Vector{Float32}
     no2hop::Bool
     ncuts::Int
+    random::Bool            # METIS_CTYPE_RM instead of METIS_CTYPE_SHEM
 end
 
 # ---------------------------------------------------------------------------
@@ -333,7 +334,7 @@ function _mg_coarsen(ctrl::_MGCtrl,graph::_MGGraph)
     end
     ctrl.maxvwgt=trunc(Int,1.5*Float64(graph.tvwgt)/Float64(ctrl.CoarsenTo))
     while true
-        if eqewgts || graph.nedges==0
+        if ctrl.random || eqewgts || graph.nedges==0
             _mg_match!(ctrl,graph,false)
         else
             _mg_match!(ctrl,graph,true)
@@ -1147,18 +1148,20 @@ function _mg_rb!(ctrl::_MGCtrl,g::_MGGraph,nparts::Int,part::Vector{Int},
 end
 
 """
-    _mg_part_graph_recursive(xadj, adjncy, vwgt, nparts) -> Vector{Int64}
+    _mg_part_graph_recursive(xadj, adjncy, vwgt, nparts; ufactor=1, random=false) -> Vector{Int64}
 
 METIS_PartGraphRecursive as Gmsh calls it (single constraint, unit edge weights,
 uniform target weights, default ubvec, C numbering). `xadj`/`adjncy` are the
-0-based CSR arrays; the result holds 0-based parts.
+0-based CSR arrays; the result holds 0-based parts. `ufactor` is the load
+imbalance in thousandths, `random` takes the random matching.
 """
 function _mg_part_graph_recursive(xadj::Vector{Int64},adjncy::Vector{Int64},
-                                  vwgt::Vector{Int64},nparts::Int)::Vector{Int64}
+                                  vwgt::Vector{Int64},nparts::Int;
+                                  ufactor::Int=1,random::Bool=false)::Vector{Int64}
     nvtxs=length(xadj)-1
     rng=_MGRand(UInt32(4321))
-    ubf=Float32(Float64(Float32(1.0+0.001*1))+0.0000499)
-    ctrl=_MGCtrl(rng,10,20,0,ubf,zeros(Float32,2),false,1)
+    ubf=Float32(Float64(Float32(1.0+0.001*ufactor))+0.0000499)
+    ctrl=_MGCtrl(rng,10,20,0,ubf,zeros(Float32,2),false,1,random)
     tpwgts=fill(Float32(1.0/nparts),nparts)
     g=_MGGraph(nvtxs,copy(xadj),copy(vwgt),adjncy.+1,ones(Int,length(adjncy)))
     g.label=collect(1:nvtxs)

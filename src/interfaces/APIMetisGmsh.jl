@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 # Julia adaptation of Gmsh 4.15.2 src/mesh/meshPartition.cpp, 2026.
 # See LICENSES/README.md and LICENSES/NOTICES.md.
-using ..MetisBisection: _mg_part_graph_recursive, _MGRand, _mg_crand!
+using ..MetisBisection: _mg_part_graph_recursive, _mg_part_graph_kway, _MGRand, _mg_crand!
 
 # ---------------------------------------------------------------------------
 # Gmsh's element graph (meshPartition.cpp)
@@ -22,6 +22,7 @@ function _mg_family(etype::Integer)
 end
 const _MG_NPRIMARY=(1,2,3,4,4,8,6,5,4)
 const _MG_DIM=(0,1,2,2,3,3,3,3,3)
+const _MG_NAMES=(:pnt,:lin,:tri,:qua,:tet,:hex,:pri,:pyr,:trih)
 
 # MElement::numCommonNodesInDualGraph(this = fi, other = fj)
 function _mg_common_nodes(fi::Int,fj::Int)
@@ -41,7 +42,8 @@ end
 
 # makeGraph's element list (families, CSR primary nodes) → the partition of
 # each element, METIS plus the topology correction.
-function _mg_partition_graph_elements(fams,eptr,eind,nnodes::Int,nparts::Int)
+function _mg_partition_graph_elements(fams,eptr,eind,nnodes::Int,nparts::Int;
+                                      options=_gp_options((;)))
     ne=length(fams)
     nparts<=1 && return ones(Int32,ne)
     ne==0 && return Int32[]
@@ -75,42 +77,50 @@ function _mg_partition_graph_elements(fams,eptr,eind,nnodes::Int,nparts::Int)
         end
         xadj[i+1]=length(adj)
     end
-    # fillDefaultWeights with the default -1 weights
-    vwgt=Int64[_MG_DIM[f+1]==meshdim ? 1 : 0 for f in fams]
-    epart=_mg_part_graph_recursive(xadj,adj,vwgt,nparts)
-    # Check and correct the topology
-    for i in 1:3, j in 1:ne
-        dj=_MG_DIM[fams[j]+1]
-        dj==meshdim && continue
-        for k in xadj[j]+1:xadj[j+1]
-            e=adj[k]+1
-            if dj==_MG_DIM[fams[e]+1]-i && epart[j]!=epart[e]
-                epart[j]=epart[e]
+    # fillDefaultWeights
+    vwgt=Int64.(_gp_element_weights(Symbol[_MG_NAMES[f+1] for f in fams],options.weights))
+    random=options.edge_matching==1
+    ufactor=options.ufactor<0 ? _gp_default_ufactor(options.algorithm) : options.ufactor
+    epart=options.algorithm==2 ?
+        _mg_part_graph_kway(xadj,adj,vwgt,ones(Int64,length(adj)),nparts,Float32(1.0+0.001*ufactor);random) :
+        _mg_part_graph_recursive(xadj,adj,vwgt,nparts;ufactor,random)
+    _mg_correct_topology!(epart,Int[_MG_DIM[f+1] for f in fams],meshdim,
+        j->(adj[k]+1 for k in xadj[j]+1:xadj[j+1]))
+    return Int32[part+1 for part in epart]
+end
+
+# "Check and correct the topology" of meshPartition.cpp: a cell below the mesh dimension
+# takes the part of a cell that it bounds. `neighbours(j)` gives the cells that share
+# a side with the cell `j`.
+function _mg_correct_topology!(part,dims,meshdim::Int,neighbours::F) where {F}
+    for i in 1:3, j in eachindex(part)
+        dims[j]==meshdim && continue
+        for e in neighbours(j)
+            if dims[j]==dims[e]-i && part[j]!=part[e]
+                part[j]=part[e]
                 break
             end
         end
     end
-    return Int32[part+1 for part in epart]
+    return part
 end
 
-# The partitioner settings this port covers: Gmsh's defaults (recursive
-# bisection, sorted heavy-edge matching, default imbalance, min-cut).
-function _mg_gmsh_default_options()
-    get(OPTIONS,"Mesh.MetisAlgorithm",1.0)==1 || return false
-    get(OPTIONS,"Mesh.MetisEdgeMatching",2.0)==2 || return false
-    get(OPTIONS,"Mesh.MetisMaxLoadImbalance",-1.0)<0 || return false
-    get(OPTIONS,"Mesh.MetisObjective",1.0)==1 || return false
-    return true
+# The part of each element of a mesh. Gmsh's partitioner runs on a mesh whose elements
+# belong to entities; Mesh.MetisAlgorithm = -1, a value of Tessella, takes a cheaper one.
+function _mg_partition_assignment(mesh,class,nparts::Int;options=nothing)
+    opts=_gp_options(options)
+    class!==nothing && opts.algorithm>=0 &&
+        return _mg_gmsh_partition_assignment(mesh,class,nparts;options=opts)
+    return _partition_lower_inherit(_partition_elements(mesh,nparts;options),mesh)
 end
 
-# Partition a classified mesh as `gmsh.model.mesh.partition(nparts)` does with
-# the default options: the 1-based partition of each element, in the order of
-# `_cache_catalog`. makeGraph lists volumes (tet, hex, prism, pyramid,
-# trihedron), surfaces (triangle, quadrangle), curves and points, entities by tag.
-function _mg_gmsh_partition_assignment(mesh,class,nparts::Int)
+# Partition a classified mesh as `gmsh.model.mesh.partition(nparts)` does: the 1-based
+# partition of each element, in the order of `_cache_catalog`. makeGraph lists volumes
+# (tet, hex, prism, pyramid, trihedron), surfaces (triangle, quadrangle), curves and
+# points, entities by tag.
+function _mg_gmsh_partition_assignment(mesh,class,nparts::Int;options=_gp_options((;)))
     catalog=_cache_catalog(mesh,class)
     assignment=zeros(Int32,sum((size(row[4],2) for row in catalog);init=0))
-    class===nothing && return assignment
     order=Int[];fams=Int[];eptr=Int[0];eind=Int[]
     nodeid=zeros(Int,nnodes(mesh));used=0
     foreach(list->sizehint!(list,length(assignment)),(order,fams))
@@ -133,6 +143,6 @@ function _mg_gmsh_partition_assignment(mesh,class,nparts::Int)
             push!(eptr,length(eind))
         end
     end
-    assignment[order]=_mg_partition_graph_elements(fams,eptr,eind,used,nparts)
+    assignment[order]=_mg_partition_graph_elements(fams,eptr,eind,used,nparts;options)
     return assignment
 end

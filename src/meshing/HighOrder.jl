@@ -2442,10 +2442,16 @@ _p2_exact_positive(::Val{11}, coords, conn, t) = _p2_bernstein_bound(coords, con
 _p2_exact_positive(::Val{12}, coords, conn, t) = _p2hex_bernstein_bound(coords, conn, t)[1]
 _p2_exact_positive(::Val{13}, coords, conn, t) = _p2pri_bernstein_bound(coords, conn, t)[1]
 
-# Every element of the incident list `inc` certified.
-function _p2opt_certified(coords, fams, conns, inc)
+# Whether the step of node `v` from `old` leaves no cell folded that was not folded
+# before it. A cell that enters the pass folded can so be unfolded by several steps.
+function _p2opt_step_certified(coords, fams, conns, inc, v::Integer, old::NTuple{3,Float64})
     @inbounds for (b, t) in inc
-        _p2opt_certify(fams[b].kind, coords, conns[b], t) || return false
+        _p2opt_certify(fams[b].kind, coords, conns[b], t) && continue
+        new = (coords[1,v], coords[2,v], coords[3,v])
+        coords[1,v] = old[1]; coords[2,v] = old[2]; coords[3,v] = old[3]
+        before = _p2opt_certify(fams[b].kind, coords, conns[b], t)
+        coords[1,v] = new[1]; coords[2,v] = new[2]; coords[3,v] = new[3]
+        before && return false
     end
     return true
 end
@@ -2647,7 +2653,7 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
                 f_new = measure(coords, fams, conns, inc_v)
                 evals += 1
                 if f_new > f_old + tolerance &&
-                        _p2opt_certified(coords, fams, conns, inc_v)
+                        _p2opt_step_certified(coords, fams, conns, inc_v, v, (ox, oy, oz))
                     f_old = f_new
                     moved = true
                 else
@@ -2707,9 +2713,32 @@ end
     return (x, y, z)
 end
 
+# The change of each parameter that moves a point of `support` by the length one, at its
+# current parameters. A step of length `h` stays within the parameter range, also where
+# the entity is singular.
+function _p2opt_slide_rates(support::_P2ParametricSupport, h::Float64)
+    d = length(support.u)
+    rates = zeros(d)
+    here = _p2opt_lift(support.lift, support.u)
+    here === nothing && return rates
+    near = copy(support.u)
+    @inbounds for i in 1:d
+        span = support.upper[i] - support.lower[i]
+        span > 0 || continue
+        delta = 1e-4 * span
+        near[i] = support.u[i] + delta <= support.upper[i] ? support.u[i] + delta : support.u[i] - delta
+        point = _p2opt_lift(support.lift, near)
+        near[i] = support.u[i]
+        point === nothing && continue
+        length_moved = hypot(point[1]-here[1], point[2]-here[2], point[3]-here[3])
+        rates[i] = min(delta / length_moved, span / h)
+    end
+    return rates
+end
+
 # One bounded ascent for node `v` in the parameter space of `support`, with
-# incident list `inc_v` and initial step `h` (a fraction of the parameter
-# range).  Mirrors `_p2_opt_relocate!` step-for-step: forward-difference
+# incident list `inc_v` and initial step `h`, a length on the entity.
+# Mirrors `_p2_opt_relocate!` step-for-step: forward-difference
 # gradient, one step of length `h` along it, certificate gate on every
 # incident element, strict improvement to accept, bit-for-bit coordinate
 # restore on rejection, `h` halved each iteration.  The difference is that
@@ -2726,6 +2755,7 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
     evals = 1
     iters = 0
     d = length(support.u)
+    rates = _p2opt_slide_rates(support, h)
     u = copy(support.u)
     grad = Vector{Float64}(undef, d)
     cand = similar(u)
@@ -2736,7 +2766,7 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
             ui = u[i]
             # Forward probe clamped to the bounds box; fall back to a
             # backward probe when the parameter sits on the upper bound.
-            du = min(h, support.upper[i] - ui)
+            du = min(h * rates[i], support.upper[i] - ui)
             if du > 0
                 copyto!(cand, u); cand[i] = ui + du
                 p = _p2opt_lift(support.lift, cand)
@@ -2749,7 +2779,7 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
                     continue
                 end
             end
-            du = min(h, ui - support.lower[i])
+            du = min(h * rates[i], ui - support.lower[i])
             if du > 0
                 copyto!(cand, u); cand[i] = ui - du
                 p = _p2opt_lift(support.lift, cand)
@@ -2775,7 +2805,7 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
             moved_step = false
             for i in 1:d
                 ui = u[i]
-                ci = ui + grad[i] * inv
+                ci = ui + grad[i] * inv * rates[i]
                 ci = min(support.upper[i], max(support.lower[i], ci))
                 cand[i] = ci
                 ci != ui && (moved_step = true)
@@ -2788,7 +2818,7 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
                     f_new = measure(coords, fams, conns, inc_v)
                     evals += 1
                     if f_new > f_old + tolerance &&
-                            _p2opt_certified(coords, fams, conns, inc_v)
+                            _p2opt_step_certified(coords, fams, conns, inc_v, v, (ox, oy, oz))
                         f_old = f_new
                         copyto!(u, cand)
                         moved = true
@@ -2850,11 +2880,11 @@ straight element's (Gmsh's scaled Jacobian), or `threshold_max/high` for an
 upper end `high` beyond the band; otherwise the minimum of `det J/(|c1|·|c2|·|c3|)` for volume families and
 `|c1×c2|/(|c1|·|c2|)` for surface families, sampled at the family's
 interpolation points.  A candidate position is kept only when the exact
-Bernstein certificate stays positive on every touched element *and* the
-sampled minimum strictly improves; otherwise the node is restored
-bit-for-bit.  The pass therefore never creates an inverted element; an
-element entering it without a positive certificate is repaired when one
-move certifies all elements around the node.  `itermax` bounds the per-node descent steps, `passes`
+Bernstein certificate stays positive on every touched element that had it *and*
+the minimum strictly improves; otherwise the node is restored
+bit-for-bit.  The pass therefore never creates an inverted element, and an
+element that enters it folded can be unfolded by several moves.
+`itermax` bounds the per-node descent steps, `passes`
 bounds global sweeps (a sweep without any accepted move stops early),
 `fraction` sets the initial step as a fraction of the supporting length,
 `hmin_fraction` stops the descent below that fraction, and `tolerance` is
@@ -2934,6 +2964,11 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
     conns = Matrix{Int32}[]
     otherref = falses(nn)
     crossref = falses(nn)
+    volumes = any(blocks) do item
+        fam = item isa Tuple && length(item) == 2 && item[1] isa Integer ?
+            _p2opt_family(item[1]) : nothing
+        fam !== nothing && fam.volume
+    end
     for item in blocks
         item isa Tuple && length(item) == 2 || throw(ArgumentError(
             "$caller: blocks must hold (msh_type, connectivity) pairs"))
@@ -2943,12 +2978,15 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
         conn isa AbstractVecOrMat{<:Integer} || throw(ArgumentError(
             "$caller: MSH $msh connectivity must be an integer matrix or vector"))
         fam = _p2opt_family(msh)
-        if fam === nothing
-            onedim = msh_dimension(msh) == 1
+        # Beside volume cells, a surface cell follows the nodes that slide on its
+        # face, as a 1-D cell does on its curve: it is a side of a volume cell.
+        follower = fam !== nothing && volumes && !fam.volume
+        if fam === nothing || follower
+            follows = follower || msh_dimension(msh) == 1
             for v in conn
                 if 1 <= v <= nn
                     otherref[v] = true
-                    onedim || (crossref[v] = true)
+                    follows || (crossref[v] = true)
                 end
             end
             continue
@@ -3083,18 +3121,18 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
             if slide !== nothing && !_p2opt_support_usable(slide)
                 slide = nothing
             end
-            if slide === nothing
-                if haskey(endp, mid)
-                    a, b = endp[mid]
-                    @inbounds begin
-                        ax = coords[1,a]; ay = coords[2,a]; az = coords[3,a]
-                        bx = coords[1,b]; by = coords[2,b]; bz = coords[3,b]
-                    end
-                    elen = hypot(bx-ax, by-ay, bz-az)
-                else
-                    elen = _p2opt_incident_diameter(coords, fams, conns, inc_v)
+            if haskey(endp, mid)
+                a, b = endp[mid]
+                @inbounds begin
+                    ax = coords[1,a]; ay = coords[2,a]; az = coords[3,a]
+                    bx = coords[1,b]; by = coords[2,b]; bz = coords[3,b]
                 end
-                (isfinite(elen) && elen > 0) || continue
+                elen = hypot(bx-ax, by-ay, bz-az)
+            else
+                elen = _p2opt_incident_diameter(coords, fams, conns, inc_v)
+            end
+            (isfinite(elen) && elen > 0) || continue
+            if slide === nothing
                 normal = _p2opt_support_normal(coords, fams, conns, inc_v, mid,
                                                interiors)
                 normal === false && continue
@@ -3102,18 +3140,9 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                     coords, fams, conns, inc_v, mid,
                     frac*elen, hfrac*elen, iters, tol, normal, measure)
             else
-                # Parameter-space step scale: the entity's parameter range
-                # (the widest coordinate bound) plays the role `elen` plays
-                # for free-space relocation.
-                pscale = 0.0
-                for i in eachindex(slide.u)
-                    span = slide.upper[i] - slide.lower[i]
-                    span > pscale && (pscale = span)
-                end
-                (isfinite(pscale) && pscale > 0) || continue
                 node_moved, node_evals = _p2_opt_slide!(
                     coords, fams, conns, inc_v, mid, slide,
-                    frac*pscale, hfrac*pscale, iters, tol, measure)
+                    frac*elen, hfrac*elen, iters, tol, measure)
             end
             evals += node_evals
             node_moved || continue
@@ -3131,9 +3160,23 @@ end
 # The band's objective at a node: the smallest lower end of its elements'
 # scaled Jacobian ranges, and `hi/high` for an upper end beyond the band.
 function _p2opt_node_range(coords, fams, conns, inc, hi)
+    isempty(inc) && return Inf
+    # Mostly all elements around a node are of one family: one call that knows its type.
+    first_block = first(inc)[1]
+    all(entry -> entry[1] == first_block, inc) &&
+        return _p2opt_family_range(coords, fams[first_block], conns[first_block], inc, hi)::Float64
     worst = Inf
     for (b, t) in inc
         low, high = _p2_scaled_range(fams[b], coords, conns[b], t)
+        worst = min(worst, low, high > hi ? hi / high : Inf)
+    end
+    return worst
+end
+
+function _p2opt_family_range(coords, fam, conn, inc, hi)
+    worst = Inf
+    for (_, t) in inc
+        low, high = _p2_scaled_range(fam, coords, conn, t)
         worst = min(worst, low, high > hi ? hi / high : Inf)
     end
     return worst

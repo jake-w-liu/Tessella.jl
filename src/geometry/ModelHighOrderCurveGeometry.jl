@@ -83,14 +83,14 @@ function _model_high_order_arc_point(frame,u)
     @static if Sys.iswindows()
         theta=frame.t1-(frame.t1-frame.t2)*u-frame.incl
         s,c=_model_high_order_curve_sincos(theta)
-        si,ci=_model_high_order_curve_sincos(frame.incl)
+        si,ci=frame.tilt
         x=frame.f1*c*ci-frame.f2*s*si
         y=frame.f1*c*si+frame.f2*s*ci
         return ntuple(axis->(x*frame.u[axis]+y*frame.v[axis])+0.0*frame.n[axis]+frame.center[axis],3)
     else
         theta=fma(-(frame.t1-frame.t2),u,frame.t1)-frame.incl
         s,c=_model_high_order_curve_sincos(theta)
-        si,ci=_model_high_order_curve_sincos(frame.incl)
+        si,ci=frame.tilt
         x=fma(frame.f1*c,ci,-(frame.f2*s*si))
         y=fma(frame.f1*c,si,frame.f2*s*ci)
         return ntuple(axis->fma(0.0,frame.n[axis],fma(x,frame.u[axis],y*frame.v[axis]))+frame.center[axis],3)

@@ -212,21 +212,54 @@ function _elastic_assemble!(rows::Vector{Int},columns::Vector{Int},values::Vecto
     return nothing
 end
 
+# The surface cells that the elastic analogy moves. As in Gmsh, these are the cells whose
+# scaled Jacobian falls below `threshold` and `layers` rings of cells around them; the
+# cells flagged in `always` (faces without a geometry) take part in any case.
+function _elastic_surface_cells(coords, blocks, threshold::Float64, layers::Int, always)
+    taken = [BitVector(fam.volume || (always !== nothing && always[b][t]) ||
+                       _p2_scaled_range(fam,coords,cells,t)[1] < threshold for t in axes(cells,2))
+             for (b,(msh,cells)) in enumerate(blocks) for fam in (_p2opt_family(msh),)]
+    reached = falses(size(coords,2))
+    for _ in 1:layers
+        for (b,(msh,cells)) in enumerate(blocks)
+            fam = _p2opt_family(msh)
+            fam.volume && continue
+            for t in findall(taken[b]), i in 1:fam.primary
+                reached[cells[i,t]] = true
+            end
+        end
+        any(reached) || break
+        for (b,(msh,cells)) in enumerate(blocks)
+            fam = _p2opt_family(msh)
+            fam.volume && continue
+            for t in axes(cells,2)
+                taken[b][t] |= any(i -> reached[cells[i,t]],1:fam.primary)
+            end
+        end
+    end
+    return taken
+end
+
 function elastic_p2!(coords, allblocks; poisson::Real=0.33,
         ownership=nothing, project=nothing, itermax::Int=100,
-        passes::Int=25)
+        passes::Int=25, surface_threshold::Float64=Inf, surface_layers::Int=0,
+        surface_always=nothing)
     isfinite(poisson) && -1 < poisson < 0.5 ||
         throw(ArgumentError("High-order elastic Poisson ratio must lie in (-1, 0.5)"))
     itermax >= 0 && passes >= 0 || throw(ArgumentError("negative elastic iteration limit"))
     allblocks = collect(allblocks)
     original = copy(coords)
-    blocks = [(Int32(msh),cells) for (msh,cells) in allblocks
-              if _p2opt_family(msh) !== nothing && size(cells,2)>0]
+    optimized = [b for (b,(msh,cells)) in enumerate(allblocks)
+                 if _p2opt_family(msh) !== nothing && size(cells,2)>0]
+    blocks = [(Int32(allblocks[b][1]),allblocks[b][2]) for b in optimized]
     isempty(blocks) && return ((0,NaN,NaN,0,0),Dict{Int,Vector{Float64}}())
     before = minimum(_p2opt_elem_jac(coords,_p2opt_family(msh),cells,t)
                      for (msh,cells) in blocks for t in axes(cells,2))
     (itermax == 0 || passes == 0) &&
         return ((0,before,before,0,0),Dict{Int,Vector{Float64}}())
+    taken = _elastic_surface_cells(coords,blocks,surface_threshold,surface_layers,
+        surface_always === nothing ? nothing : surface_always[optimized])
+    any(any,taken) || return ((0,before,before,0,0),Dict{Int,Vector{Float64}}())
     reference = _elastic_reference(coords,blocks)
     used = sort!(unique!([Int(v) for (_,cells) in blocks for v in cells]))
     target = copy(original)
@@ -237,8 +270,8 @@ function elastic_p2!(coords, allblocks; poisson::Real=0.33,
     higher_nodes = Set{Int}()
     accepted_parameters = Dict{Int,Vector{Float64}}()
     for dimension in (3,2)
-        domain = [(msh,cells) for (msh,cells) in blocks
-                  if (_p2opt_family(msh).volume ? 3 : 2) == dimension]
+        domain = [(msh,all(flags) ? cells : cells[:,flags]) for ((msh,cells),flags) in zip(blocks,taken)
+                  if (_p2opt_family(msh).volume ? 3 : 2) == dimension && any(flags)]
         isempty(domain) && continue
         active = Set{Int}(Int(v) for (_,cells) in domain for v in cells)
         if dimension == 2

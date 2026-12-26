@@ -207,22 +207,18 @@ end
     @test all(==(1e16),_p2c_bad_nodes(7)[1,[8,10,12,13]])
 end
 
-@testset "Raw P2 elevation rejects precision folds atomically" begin
+# Gmsh keeps a cell that its new nodes fold and warns; so do all families here.
+@testset "Raw P2 elevation keeps cells that rounding folds, and warns" begin
     for msh in 1:7,renumber in (false,true)
-        fixture=_p2c_raw(msh;offset=1e16,history=true,renumber)
+        _p2c_raw(msh;offset=1e16,history=true,renumber)
         try
-            tags=_P2C.mesh.get_elements_by_type(msh,7)[1]
-            primary_tags=_P2C.mesh.get_elements_by_type(msh,7)[2]
-            _P2C.mesh.set_visibility(tags,5)
-            _P2C.mesh.set_visibility_per_window(only(tags),0,2)
-            before=_p2c_snapshot()
-            @test_throws r"P2.*Jacobian|whole-domain P2" _P2C.mesh.set_order(2)
-            _p2c_unchanged(before)
-            # Failed construction must not consume hidden allocator history.
-            _P2C.mesh.add_nodes(fixture.dim,7,Int[],[100.,100.,100.])
-            @test _P2C.mesh.get_max_node_tag()==before.history[1]+1
-            _P2C.mesh.add_elements_by_type(7,msh,Int[],primary_tags)
-            @test _P2C.mesh.get_max_element_tag()==before.history[2]+1
+            _P2C.logger.start()
+            warnings()=count(line->occursin(": 1 second-order",line) && occursin("folded",line),
+                _P2C.logger.get())
+            earlier=warnings()
+            _P2C.mesh.set_order(2)
+            @test only(_P2C.mesh.get().blocks).msh==_P2C_TYPES[msh]
+            @test warnings()==earlier+1
         finally
             _P2C.finalize()
         end

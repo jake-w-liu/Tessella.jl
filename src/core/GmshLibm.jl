@@ -497,18 +497,29 @@ const _WIN_CLI_PRECISION_KEY = gensym(:TessellaCLIPrecision)
     end
 end
 
+# How many calls of `_with_win_cli_precision` are under way. Without one, no task has the
+# value, and each sine and cosine is spared the search in the task's storage, which took
+# a fifth of the time of MeshAdapt on a sphere.
+const _WIN_CLI_PRECISION_CALLS=Threads.Atomic{Int}(0)
+
 @inline function _with_win_cli_precision(callback::F) where F
     @static if Sys.iswindows() && Sys.ARCH === :x86_64
         # Base restores the previous task-local value in finally, including
         # nested calls and exceptions. Hardware state is untouched here: the
         # callback may yield or migrate to a different OS thread during I/O.
-        return task_local_storage(callback,_WIN_CLI_PRECISION_KEY,true)
+        Threads.atomic_add!(_WIN_CLI_PRECISION_CALLS,1)
+        try
+            return task_local_storage(callback,_WIN_CLI_PRECISION_KEY,true)
+        finally
+            Threads.atomic_sub!(_WIN_CLI_PRECISION_CALLS,1)
+        end
     else
         return callback()
     end
 end
 
 @inline function _win_cli_precision()
+    _WIN_CLI_PRECISION_CALLS[]==0 && return false
     # Reading an absent key must not initialize a task's storage on a hot API
     # path. The task field is nothing until a task-local value has been set.
     storage=current_task().storage

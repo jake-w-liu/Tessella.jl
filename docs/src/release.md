@@ -87,10 +87,19 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   full-quad recombination (`Mesh.RecombinationAlgorithm` 2 and 3).
 - Faces with a period or a seam refuse embedded points and curves and
   full-quad recombination.
+- Full-quad recombination is also refused on a face with a `BoundaryLayer`
+  field.
 - `Mesh.Algorithm` 9 (packing of parallelograms, on which Gmsh 4.15.2 mostly
   crashes) and 11 (quasi-structured quadrangles) are refused.
 - Volume algorithms 4 and 7 are not Netgen and MMG3D. Compare sizes and
   quality with Gmsh's meshes, not counts.
+- `mesh.optimize("HighOrderFastCurving")` is refused. `"HighOrder"` and
+  `"HighOrderElastic"` are available.
+- `mesh.refine` refuses a mesh so coarse on a curved face that a refined cell
+  would be flat or folded, where Gmsh keeps such cells. Generate it with
+  smaller cells first.
+- `Mesh.MetisObjective` and `Mesh.MetisMinConn` do not change a partition: it
+  has the least cut.
 - An option that has an effect in Gmsh and none here prints a warning with
   the reason when it is first changed.
 - Flow solutions of CGNS files, fields of MED files and names and colors of IGES

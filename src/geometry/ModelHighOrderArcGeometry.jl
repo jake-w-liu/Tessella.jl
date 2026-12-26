@@ -75,7 +75,8 @@ function _model_high_order_arc_frame(cps::Vector{NTuple{3,Float64}}, kind::Symbo
     span=A3-A1
     span>1.01π && !rules.long_arcs && throw(ArgumentError(
         "$caller: circle or ellipse arc $tag greater than Pi (angle=$span)"))
-    return (center=C, u=u, v=v, n=n, t1=A1, t2=A3, f1=f1, f2=f2, incl=A4)
+    return (center=C, u=u, v=v, n=n, t1=A1, t2=A3, f1=f1, f2=f2, incl=A4,
+        tilt=_model_high_order_curve_sincos(A4))
 end
 
 function _model_high_order_arc_geometry(model::GeoModel,tag::Int,caller)
