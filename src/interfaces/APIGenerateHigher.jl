@@ -812,11 +812,14 @@ function _higher_append_part!(assembly,m,mesh,class,dimension,tag,discarded;
                 continue
             end
             if parameter===nothing && owner[1] in (1,2)
-                parametrize=get!(()->Model._model_point_parametrizer(m,owner[1],Int(owner[2])),
-                    parametrizers,owner)
+                # Nodes on the walls and the top of a boundary layer have no parameters.
+                parametrize=get!(parametrizers,owner) do
+                    owner[1]==2 && Model._model_boundary_layer_entity(m,2,Int(owner[2])) ? nothing :
+                        Model._model_point_parametrizer(m,owner[1],Int(owner[2]))
+                end
                 # The parametrizers are held untyped: the assertion keeps
                 # the calls below statically dispatched.
-                parameter=parametrize(point)::Vector{Float64}
+                parametrize===nothing || (parameter=parametrize(point)::Vector{Float64})
             end
             empty!(matches)
             if owner[1]<dimension || owner in emitted
@@ -1178,22 +1181,6 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
             "$caller: ordinary Layers embedded Point[$point] is absent from emitted cells"))
     end
     _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
-    if copied
-        # `copyMesh(GFace *from, GFace *to)` carries each copied vertex's
-        # stored par() onto the top — the copy's parametric domain IS the
-        # source face's (upstream `boundaryLayerSurface` likewise keys its
-        # vertex map on source (u,v)). Unbound interior rows therefore
-        # inherit the source row's (u,v) bitwise; re-inverting the
-        # displaced patch through the generated ruled boundary can fail to
-        # converge and is not what upstream stores.
-        for column in axes(production.column_rows,2)
-            row=production.column_rows[1,column]
-            (retained[row] || parameters[row]!==nothing) && continue
-            source_row=source_positions[production.source_node_tags[column]]
-            parameter=source_product.entity_data.node_parametric[source_row]
-            parameter===nothing || (parameters[row]=parameter)
-        end
-    end
     if dimension==2
         boundary,actual_edges=Model._surface_boundary_topology(mesh,caller)
         expected_edges==actual_edges || throw(ArgumentError(
