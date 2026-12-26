@@ -5413,6 +5413,8 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
     # merge can throw before returning the jobs intended for the next phase.
     volume_spawns=Any[]
     curve_node_max=UInt64(0)
+    optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0))
+    optimize_pyramids<0 && Model._model_orient_faces_first!(m)
     try
         try
             if phases.one
@@ -5439,7 +5441,7 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
                     geometry_parts=surface_parts,dimension,geometry_cells,
                     geometry_birth,geometry_alternates,curve_births,periodic_pairs,native_orphan_births,native_recombine_events,
                     surface_constructor_inputs,surface_forward,
-                    optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)))
+                    optimize_pyramids)
             end
         catch crossed
             crossed isa Model._CrossedCurves || rethrow()
@@ -5459,7 +5461,7 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
                         size_field,source_nodes=length(high_order),ranks,old_supports=high_order,
                         geometry_parts,surface_parts,geometry_cells,geometry_birth,native_orphan_births,
                         periodic_surface_pairs=periodic_pairs,
-                        optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)),
+                        optimize_pyramids,
                         retained_surfaces,certified_volumes,sorted_surfaces,
                         surface_constructor_inputs,volume_forward)
                 end
