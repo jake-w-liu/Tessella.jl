@@ -322,8 +322,11 @@ The CLI checks aliases before opening a log or writing statistics.
 This includes both CELUM files (`_f` and `_s`), the numbered mesh files
 requested by `-part_split` and the `_topology.pro` file requested by
 `-savePartTopology`. Unrolled geometry reserves `<output>.xao` for
-OpenCASCADE shapes. The CLI checks partition paths again before export
-because a GEO script or an imported mesh can change which files it writes.
+OpenCASCADE shapes. For MSH output from a GEO script, keep log and statistics
+paths clear of `<stem>_topology.pro` and `<stem>_<part>.msh` even when
+partition flags are absent. The script can enable these files after logging
+starts. A `-part` count greater than one limits the reserved part numbers
+to that count. The CLI checks the actual partition paths again before export.
 A repeated `-o` selects the last destination. A GEO script can still
 write files itself through commands such as `Save`.
 

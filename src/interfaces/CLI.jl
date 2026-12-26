@@ -460,9 +460,10 @@ end
 # Opening the log truncates it immediately. Wait for the entire file list,
 # including -option and -bgm, and the effective output names before doing so.
 function _prepare_cli_outputs(inputs,log_path,statreport,destination=nothing;
-                              format=nothing,parts=nothing,topology=false)
+                              format=nothing,parts=nothing,topology=false,script_parts=nothing)
     protected=copy(inputs)
-    for path in (destination,statreport===nothing ? nothing : first(statreport),log_path)
+    report=statreport===nothing ? nothing : first(statreport)
+    for path in (destination,report,log_path)
         path===nothing && continue
         _check_cli_output(path,protected)
         push!(protected,path)
@@ -478,6 +479,16 @@ function _prepare_cli_outputs(inputs,log_path,statreport,destination=nothing;
             _check_cli_output(destination*".xao",protected)
         elseif format===nothing || format in _MESH_OUTPUT_EXTENSIONS
             _check_cli_partition_outputs(destination,protected,parts,topology)
+            # GEO can enable either output through a prelude, Include or
+            # the script itself. The log and statistics are written before
+            # the final export check, so reserve possible names for them.
+            if script_parts!==nothing && (log_path!==nothing || report!==nothing)
+                diagnostics=String[path for path in (log_path,report) if path!==nothing]
+                stem=splitext(destination)[1]
+                topology || _check_cli_output(stem*"_topology.pro",diagnostics)
+                parts===nothing && _check_cli_parts(stem,script_parts,diagnostics;
+                    check_siblings=false)
+            end
         end
     end
     log_path===nothing || IO._msg_log_open(log_path)
@@ -489,7 +500,11 @@ end
 function _cli_initial_flag(name,numeric_options,preludes)
     value=get(numeric_options,name,0.0)
     for prelude in preludes
-        prelude isa Tuple{String,Float64} && first(prelude)==name && (value=last(prelude))
+        prelude isa Tuple{String,Float64} || continue
+        # API.option accepts an index but stores a single value for Mesh.
+        key=first(prelude)
+        startswith(key,"Mesh[") && (key=replace(key,r"^Mesh\[-?\d+\]\."=>"Mesh."))
+        key==name && (value=last(prelude))
     end
     # Both partition options use Gmsh's integer option storage.
     return !iszero(trunc(value))
@@ -509,12 +524,15 @@ end
 # A part that can collide is a named input/output, or already exists and
 # may be a hard link. For large requests, bound the preflight by the files
 # in the target directory, independently of the unverified part count.
-function _check_cli_parts(stem,count,protected)
+function _check_cli_parts(stem,count,protected;check_siblings=true)
     indices=if count<=256
         1:count
     else
         directory=dirname(abspath(stem))
-        files=isdir(directory) ? readdir(directory;sort=false) : String[]
+        # A new log/report has no existing hard links. Checking its name
+        # suffices when the actual set of part files is not known yet.
+        scan=check_siblings || any(ispath,protected)
+        files=scan && isdir(directory) ? readdir(directory;sort=false) : String[]
         candidates=Set{Int}()
         for name in Iterators.flatten((protected,files))
             m=match(r"_([1-9][0-9]*)\.msh$"i,name)
@@ -528,6 +546,7 @@ function _check_cli_parts(stem,count,protected)
     for index in indices
         path=stem*"_$index.msh"
         _check_cli_output(path,protected)
+        check_siblings || continue
         st=stat(path)
         ispath(st) && st.inode!=0 || continue
         id=(st.device,st.inode)
@@ -1526,7 +1545,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
               splitext(first(inputs))[1]*output_format :
               _default_output(first(inputs))) : outfile)
         protected_paths=_prepare_cli_outputs(protected_inputs,log_path,statreport,destination;
-            format=effective_format,
+            format=effective_format,script_parts=typemax(Int32),
             topology=_cli_initial_flag("Mesh.PartitionTopologyFile",numeric_options,preludes))
         # The `.geo` numeric-option store is internal to the execution;
         # `Mesh.SaveParametric`/`Mesh.SaveTopology` values assigned inside the
@@ -2234,9 +2253,15 @@ function _session_main(files,preludes,numeric_options;
     split_option=_cli_initial_flag("Mesh.PartitionSplitMeshFiles",numeric_options,preludes)
     parts=part!==nothing && part>1 && (part_split===true || split_option) ? part :
         split_option ? typemax(Int32) : nothing
+    # Unknown extensions can also be GEO scripts under IO._import_kind.
+    scripted=_reuse_session || any(files) do (path,_)
+        ext=lowercase(splitext(path)[2])
+        ext==".geo" || !(ext in IO._IMPORT_EXTENSIONS)
+    end
+    script_parts=!scripted ? nothing : part!==nothing && part>1 ? part : typemax(Int32)
     protected_paths=_prepare_cli_outputs(protected_inputs,log_path,statreport,
         need_output ? destination : nothing;format=effective_format,
-        parts,
+        parts,script_parts,
         topology=_cli_initial_flag("Mesh.PartitionTopologyFile",numeric_options,preludes))
     _reuse_session || API.initialize()
     temporary=nothing
