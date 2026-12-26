@@ -6462,27 +6462,69 @@ function _clear_mesh_native_lookup_live(dim_tags=();upward_override=nothing)
     end
 end
 
+@inline function _affine_mesh_point(coords,column,coefficients,translation,caller)
+    p=(coords[1,column],coords[2,column],coords[3,column])
+    return _model_affine_point(coefficients,translation,p,caller,column)
+end
+
 # A map that keeps the orientation only moves nodes, those of the cached mesh
 # and those that records hold beside it.
-function _affine_move_locked!(model,cached::MixedMesh,class,matrix,translation,pairs,caller)
+function _affine_move_locked!(model,cached::MixedMesh,class,coefficients,translation,pairs,caller)
     selected=isempty(pairs) ? nothing : _mesh_selected_entities(model,class,pairs,caller)
     coordinates=copy(cached.coords)
-    move!(coords,column)=(p=(coords[1,column],coords[2,column],coords[3,column]);
-        for axis in 1:3
-            coords[axis,column]=matrix[axis,1]*p[1]+matrix[axis,2]*p[2]+matrix[axis,3]*p[3]+translation[axis]
-        end)
     for column in axes(coordinates,2)
-        (selected===nothing || class.node_entities[column] in selected) && move!(coordinates,column)
+        selected===nothing || class.node_entities[column] in selected || continue
+        coordinates[:,column].=_affine_mesh_point(cached.coords,column,coefficients,translation,caller)
     end
-    all(isfinite,coordinates) || throw(ArgumentError("$caller: node coordinates must stay finite"))
+    # A record may also have nodes added after generation. Check those
+    # before publishing any coordinates, even on a different entity.
+    extra=Tuple{DiscreteEntity,Int,NTuple{3,Float64}}[]
     for records in (model.discrete,model.meshing.attached),(key,record) in records
-        isempty(pairs) || any(pair->(Int(pair[1]),Int(pair[2]))==key,pairs) || continue
+        selected===nothing || key in selected || continue
         for (column,tag) in enumerate(record.node_tags)
-            haskey(class.public_tags.node_indices,tag) || move!(record.node_coords,column)
+            haskey(class.public_tags.node_indices,tag) && continue
+            point=_affine_mesh_point(record.node_coords,column,coefficients,translation,caller)
+            push!(extra,(record,column,point))
         end
     end
     _move_mesh_nodes_locked!(coordinates,class.node_parametric)
-    return LAST_MESH[]
+    for (record,column,point) in extra
+        record.node_coords[:,column].=point
+    end
+    return _copy_mesh(LAST_MESH[])
+end
+
+# Stage the coordinates of discrete records. A cell can use nodes owned
+# by other entities, so reversal depends on its nodes, not its owner.
+function _affine_records!(model,selected,class,coefficients,translation,orientation,caller)
+    records=_discrete_mesh_records(model;include_authoritative=true)
+    isempty(records) && return
+    updates=Tuple{DiscreteEntity,Matrix{Float64}}[]
+    moved=orientation<0 && selected!==nothing ? Set{UInt64}() : nothing
+    for (dim,tag,record) in records
+        selected===nothing || (dim,tag) in selected || continue
+        coords=similar(record.node_coords)
+        for column in axes(coords,2)
+            coords[:,column].=_affine_mesh_point(record.node_coords,column,coefficients,translation,caller)
+        end
+        push!(updates,(record,coords))
+        moved===nothing || union!(moved,record.node_tags)
+    end
+    if moved!==nothing && class!==nothing
+        for (index,key) in enumerate(class.node_entities)
+            key in selected && push!(moved,_cache_node_tag(class.public_tags,index))
+        end
+    end
+    if orientation<0
+        for (_,_,record) in records, i in eachindex(record.element_nodes)
+            nodes=record.element_nodes[i]
+            moved===nothing || all(in(moved),nodes) || continue
+            _record_reverse_connectivity!(record.element_types[i],nodes)
+        end
+    end
+    for (record,coords) in updates
+        record.node_coords=coords
+    end
 end
 
 function _affine_transform_mesh(affine,dim_tags=())
@@ -6499,36 +6541,23 @@ function _affine_transform_mesh(affine,dim_tags=())
                 "$caller: no mesh; call API.mesh.generate first"))
         coefficients,translation,_=_transform_gmsh_affine(affine,caller)
         matrix=reshape(collect(coefficients),3,3)
-        # Discrete and attached records transform with (or instead of) the
-        # generated cache: all records on the global form, selected entities
-        # on the entity-selective form.
-        selected_record_keys=nothing
-        if !isempty(pairs)
-            selected_record_keys=Set{Tuple{Int,Int}}(
-                (Int(p[1]),Int(p[2])) for p in pairs)
-        end
         orientation=_determinant_sign(coefficients,caller)
         class=cached===nothing ? nothing : _cached_classification_locked(cached)
         cached isa MixedMesh && class!==nothing && class.public_tags!==nothing && orientation>0 &&
-            return _affine_move_locked!(model,cached,class,matrix,collect(translation),pairs,caller)
-        # Authoritative records include covered entities: caller-owned entries
-        # on them transform here while mirrored rows are rebuilt from the cache.
-        for (edim,etag,record) in _discrete_mesh_records(model;include_authoritative=true)
-            (selected_record_keys===nothing ||
-             (edim,etag) in selected_record_keys) || continue
-            record.node_coords=matrix*record.node_coords .+
-                               reshape(collect(translation),3,1)
-            if orientation<0
-                for i in eachindex(record.element_nodes)
-                    _record_reverse_connectivity!(
-                        record.element_types[i],record.element_nodes[i])
-                end
+            return _affine_move_locked!(model,cached,class,coefficients,translation,pairs,caller)
+        if cached===nothing
+            for (dim,tag) in pairs
+                Model._model_entity_known(model,dim,tag) || throw(ArgumentError(
+                    "$caller: unknown $(_MESH_ENTITY_LABELS[dim+1])[$tag]"))
             end
+            _affine_records!(model,isempty(pairs) ? nothing : Set(pairs),nothing,
+                             coefficients,translation,orientation,caller)
+            return Mesh(Matrix{Float64}(undef,3,0))
         end
-        cached===nothing && return Mesh(Matrix{Float64}(undef,3,0))
+        selected=nothing
         if isempty(pairs)
             transformed=cached isa MixedMesh ? _mixed_affine_cache(cached,
-                _cached_classification_locked(cached),matrix,translation;orientation) :
+                class,coefficients,translation;orientation) :
                 affine_transform(cached,matrix;translation=translation)
         else
             class=_cached_classification_locked(cached)
@@ -6542,7 +6571,7 @@ function _affine_transform_mesh(affine,dim_tags=())
                 class.node_entities[node] in selected && (mask[node]=true)
             end
             transformed=cached isa MixedMesh ?
-                _mixed_affine_cache(cached,class,matrix,translation,mask;orientation) :
+                _mixed_affine_cache(cached,class,coefficients,translation,mask;orientation) :
                 affine_transform(cached,matrix;translation=translation,node_mask=mask)
         end
         # An affine map preserves connectivity, so the classification stays
@@ -6556,18 +6585,16 @@ function _affine_transform_mesh(affine,dim_tags=())
         if overlay!==nothing
             mid_coordinates=copy(overlay.coords)
             count=nnodes(cached)
-            moved=matrix*(@view overlay.coords[:,count+1:end]) .+
-                reshape(collect(translation),3,1)
             mid_owners=LAST_MESH_HIGH_ORDER_MIDS[]
-            for index in axes(moved,2)
+            for index in 1:size(overlay.coords,2)-count
                 (isempty(pairs) || mid_owners[index] in selected) || continue
-                for axis in 1:3
-                    mid_coordinates[axis,count+index]=moved[axis,index]
-                end
+                mid_coordinates[:,count+index].=_affine_mesh_point(
+                    overlay.coords,count+index,coefficients,translation,caller)
             end
             prepared=_prepare_preserved_high_order_overlay(cache,new_class,cached,
                 overlay,caller;mid_coordinates)
         end
+        _affine_records!(model,selected,class,coefficients,translation,orientation,caller)
         _replace_mesh_cache_with_overlay_locked!(cache,new_class,caller;
             prepared_overlay=prepared,preserve_visibility=true,staged_model)
         # The cache also holds lower-dimensional boundary cells. Return
@@ -8924,7 +8951,7 @@ function _add_nodes_native_lookup_live(dim,tag,node_tags,coord,parametric_coord=
             (coord isa AbstractVector || coord isa Tuple) || throw(ArgumentError(
                 "$caller: tags and coordinates must be vectors or tuples"))
         length(coord)%3==0 || return _native_mesh_input_error_locked("Wrong number of coordinates")
-        count=length(coord)÷3
+        count=Int(length(coord))÷3
         isempty(node_tags) || length(node_tags)==count ||
             return _native_mesh_input_error_locked("Wrong number of coordinates")
         (parametric_coord isa AbstractVector || parametric_coord isa Tuple) ||
@@ -8975,7 +9002,7 @@ function _native_add_element_block_locked!(dim,tag,mtype,requested_tags,nodes,ca
             "$caller: element tags and connectivity must be vectors or tuples"))
     width=msh_spec(mtype).nnodes
     length(nodes)%width==0 || throw(ArgumentError("$caller: invalid element connectivity count"))
-    count=length(nodes)÷width
+    count=Int(length(nodes))÷width
     isempty(requested_tags) || length(requested_tags)==count || throw(ArgumentError(
         "$caller: element tag and connectivity counts differ"))
     model=_model_locked()
@@ -8983,7 +9010,7 @@ function _native_add_element_block_locked!(dim,tag,mtype,requested_tags,nodes,ca
     _publish_cache_tags_locked!()
     connectivity=UInt64[_mesh_query_uid(node,caller,"node tag") for node in nodes]
     tags=Vector{UInt64}(undef,count)
-    _native_element_tags!(tags,connectivity,width,requested_tags,_mesh_entries_locked(model,false,length(nodes)),
+    _native_element_tags!(tags,connectivity,width,requested_tags,_mesh_entries_locked(model,false,count*width),
         _mesh_entries_locked(model,true,count),caller) || return false
     public=_mesh_public_tags(LAST_MESH[])
     public===nothing || _cache_covers_record(public,dim,tag) || any(uid->haskey(public.element_indices,uid),tags) &&
@@ -9029,7 +9056,7 @@ Base.in(uid::UInt64,entries::_MeshEntries)=uid in entries.added ||
     _record_entry(Returns(false),entries.model,uid,entries.elements)!==nothing
 Base.push!(entries::_MeshEntries,uid::UInt64)=(push!(entries.added,uid);entries)
 
-function _mesh_entries_locked(model,elements::Bool,questions::Integer)
+function _mesh_entries_locked(model,elements::Bool,questions::Int)
     public=elements ? nothing : _mesh_public_tags(LAST_MESH[])
     questions<=64 && (elements || public!==nothing || LAST_MESH[]===nothing) &&
         return _MeshEntries(model,public,elements,Set{UInt64}())

@@ -68,6 +68,21 @@ function _optimize_exact_volume(mesh)
     return total
 end
 
+@testset "tetrahedron smoothers leave empty and surface meshes intact" begin
+    triangle=Mesh([0. 1. 0.; 0. 0. 1.; 0. 0. 0.];tris=reshape([1,2,3],3,1),tri_tag=[7])
+    for m in (Mesh(zeros(3,0)),triangle), f in (smooth_laplacian,smooth_odt,smooth_optimize)
+        @test validate(m).ok && mesh_quality(m).n_tets==0
+        result=f(m)
+        @test all(fieldnames(Mesh)) do name
+            a,b=getfield(m,name),getfield(result,name)
+            a==b && a!==b
+        end
+    end
+    @test_throws ArgumentError smooth_optimize(triangle;movable=trues(1))
+    @test_throws ArgumentError smooth_laplacian(triangle;relax=NaN)
+    @test_throws ArgumentError smooth_odt(triangle;iters=-1)
+end
+
 @testset "optimization returns independent buffers and preserves the unit cube" begin
     input=_optimize_tagged_cube_star()
     buffers=fieldnames(Mesh)

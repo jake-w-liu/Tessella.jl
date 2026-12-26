@@ -50,8 +50,9 @@ end
 const _OCC_SIZE_REACH=1e-8
 # The mesh size of a vertex, or `nothing`.
 function _model_occ_vertex_size(kernel,id::UInt64)
+    isempty(kernel.sizes.items) && return nothing
     own=Ref{Union{Nothing,Float64}}(nothing);first_here=Ref{Union{Nothing,Float64}}(nothing)
-    _point_index_near(kernel.sizes,kernel.shapes[id].geometry.point,_OCC_SIZE_REACH) do _,(vertex,size)
+    _point_index_near(kernel.sizes,_model_occ_place(kernel.shapes[id]),_OCC_SIZE_REACH) do _,(vertex,size)
         first_here[]===nothing && (first_here[]=size)
         vertex==id && own[]===nothing && (own[]=size)
     end
@@ -199,104 +200,12 @@ function _model_occ_synchronize!(m::GeoModel)
     kernel=m.occ_kernel
     removed=sort!([(d,t) for (d,t) in kernel.removed if d>=0];by=e->(-e[1],e[2]))
     # A changed entity is made again under its tag, which keeps its name.
-    names=m.entity_names;boxes=copy(m.box_extents)
+    names=copy(m.entity_names)
+    boxes=[t=>m.box_extents[t] for (d,t) in removed if d==3 && haskey(m.box_extents,t)]
     isempty(removed) || remove_entities!(m,removed,false)
     m.entity_names=names
     empty!(kernel.removed)
     kernel.parts_left && _model_occ_bind_parts!(m,kernel,caller)
-    imported=false
-    # OCC synchronizes the bound shape graph, independently of the current
-    # public entity values. Existing public tags are reused without overwrite.
-    for ((dimension,tag),id) in sort!(collect(kernel.bindings);by=first)
-        dimension==0 || continue
-        g=kernel.shapes[id].geometry
-        if !haskey(m.points,tag) && !haskey(m.discrete,(0,tag))
-            m.points[tag]=g.point;m.point_size[tag]=0.0
-            m.next_tag[1]=max(m.next_tag[1],tag)
-            kernel.mirrored_points[tag]=g.point
-            imported=true
-        elseif haskey(m.points,tag)
-            # A public `set_coordinates` move owns the public value — the
-            # kernel record is only authoritative while the public copy
-            # still equals the last value this kernel imported, i.e. the
-            # divergence came from a kernel-side op such as an OCC
-            # transform rewriting `g.point` in place. A record the kernel
-            # never imported (a `.geo`/`gmshVertex` Point sharing the tag)
-            # keeps the public API's priority, the way upstream's vertex
-            # map outranks a colliding OCC vertex. Mirrors upstream
-            # `model.setCoordinates` durability across `occ.synchronize`.
-            last=get(kernel.mirrored_points,tag,nothing)
-            if last!==nothing && m.points[tag]==last && last!=g.point
-                m.points[tag]=g.point
-                kernel.mirrored_points[tag]=g.point
-            end
-        end
-        size=_model_occ_vertex_size(kernel,id)
-        size===nothing || (m.point_size[tag]=size)
-    end
-    for ((dimension,tag),id) in sort!(collect(kernel.bindings);by=first)
-        dimension==1 || continue
-        haskey(m.curves,tag) || haskey(m.discrete,(1,tag)) || begin
-            shape=kernel.shapes[id]
-            a,b=shape.children
-            m.curves[tag]=(_model_occ_shape_tag(kernel,a,caller),
-                           _model_occ_shape_tag(kernel,b,caller))
-            m.curve_types[tag]=shape.geometry.kind
-            m.curve_geometry[tag]=shape.geometry.geometry
-            m.next_tag[2]=max(m.next_tag[2],tag)
-            imported=true
-        end
-    end
-    for ((dimension,tag),id) in sort!(collect(kernel.bindings);by=first)
-        dimension==2 || continue
-        haskey(m.surfaces,tag) || haskey(m.discrete,(2,tag)) || begin
-            shape=kernel.shapes[id]
-            loops=Int[]
-            backwards=_model_occ_reversed_holes(kernel,shape)
-            for (index,wire_id) in enumerate(shape.children)
-                wire=kernel.shapes[wire_id]
-                signed=Int[(reverse ? -1 : 1)*_model_occ_shape_tag(kernel,edge,caller)
-                           for (edge,reverse) in wire.geometry.uses]
-                backwards[index] && (signed=[-s for s in Iterators.reverse(signed)])
-                ordered=try
-                    _sort_curve_loop(m,signed,caller)
-                catch error
-                    error isa ArgumentError || rethrow()
-                    # OCCFace::_setup attempts to recompute the live GEdgeLoop,
-                    # then reports this failure after lower entities were imported.
-                    throw(ArgumentError("$caller: Could not fix wire in surface $tag"))
-                end
-                loop=_alloc_curve_loop_tag(m,0,caller)
-                # The allocator skips the loops of derived (`Extrude`,
-                # `Duplicata`) built-in surfaces; overwriting one would
-                # hand that surface this wire's curves.
-                while haskey(m.loops,loop)
-                    loop+=1
-                end
-                # This loop is the typed GModel carrier of an explicit OCC wire
-                # shape. Its internal slot is not the OCC wire namespace tag.
-                m.loops[loop]=ordered
-                push!(loops,loop)
-            end
-            union!(kernel.face_loops,loops)
-            m.surfaces[tag]=loops
-            m.surface_types[tag]=shape.geometry.kind
-            m.surface_geometry[tag]=shape.geometry.geometry
-            m.next_tag[3]=max(m.next_tag[3],tag)
-            # internal vertices of a Boolean result face (a point contact
-            # with another shape) are embedded points of the surface
-            # (and internal edges: a sheet's cut line inside the face)
-            for vertex in get(shape.geometry,:internal,())
-                entry=get(kernel.shape_tags,vertex,nothing)
-                entry===nothing && continue
-                (entry[1]==0 ? haskey(m.points,entry[2]) :
-                 entry[1]==1 && haskey(m.curves,entry[2])) || continue
-                inner=get!(Vector{NTuple{2,Int}},m.embeds,(2,tag))
-                (entry[1],entry[2]) in inner || push!(inner,(entry[1],entry[2]))
-            end
-            imported=true
-        end
-    end
     # OCC shells are dim -2 in the shape namespace; each becomes a GModel
     # surface loop (signed member faces) consumed by the solid arm. The
     # kernel-side map keeps the binding stable across repeated syncs. A
@@ -311,9 +220,114 @@ function _model_occ_synchronize!(m::GeoModel)
         delete!(shell_loops,id)
         loop in values(shell_loops) || delete!(m.surface_loops,loop)
     end
-    for ((dimension,tag),id) in sort!(collect(kernel.bindings);by=first)
-        dimension==-2 || continue
-        haskey(shell_loops,id) && continue
+    # OCC synchronizes the bound shape graph, independently of the current
+    # public entity values. Existing public tags are reused without overwrite.
+    # A call adds a few entities to what may be thousands: one pass finds what the
+    # model does not have yet, and only that is put in order.
+    points,curves,surfaces,shells,solids=ntuple(_->Tuple{Int,UInt64}[],5)
+    gone=Set{Int}(t for (d,t) in removed if d==0)
+    moved=Set{Int}()                    # points of the model that have a new place
+    for ((dimension,tag),id) in kernel.bindings
+        if dimension==0
+            if haskey(m.points,tag)
+                # A public `set_coordinates` move owns the public value — the
+                # kernel record is only authoritative while the public copy
+                # still equals the last value this kernel imported, i.e. the
+                # divergence came from a kernel-side op such as an OCC
+                # transform rewriting `g.point` in place. A record the kernel
+                # never imported (a `.geo`/`gmshVertex` Point sharing the tag)
+                # keeps the public API's priority, the way upstream's vertex
+                # map outranks a colliding OCC vertex. Mirrors upstream
+                # `model.setCoordinates` durability across `occ.synchronize`.
+                last=get(kernel.mirrored_points,tag,nothing)
+                if last!==nothing && m.points[tag]==last
+                    place=_model_occ_place(kernel.shapes[id])
+                    if last!=place
+                        m.points[tag]=kernel.mirrored_points[tag]=place
+                        push!(moved,tag)
+                    end
+                end
+            elseif !haskey(m.discrete,(0,tag))
+                push!(points,(tag,id))
+                continue
+            end
+            size=_model_occ_vertex_size(kernel,id)
+            size===nothing || (m.point_size[tag]=size)
+        elseif dimension==1
+            haskey(m.curves,tag) || haskey(m.discrete,(1,tag)) || push!(curves,(tag,id))
+        elseif dimension==2
+            haskey(m.surfaces,tag) || haskey(m.discrete,(2,tag)) || push!(surfaces,(tag,id))
+        elseif dimension==3
+            haskey(m.volumes,tag) || haskey(m.discrete,(3,tag)) || push!(solids,(tag,id))
+        elseif dimension==-2
+            haskey(shell_loops,id) || push!(shells,(tag,id))
+        end
+    end
+    foreach(sort!,(points,curves,surfaces,shells,solids))
+    imported=!all(isempty,(points,curves,surfaces,solids))
+    for (tag,id) in points
+        place=_model_occ_place(kernel.shapes[id])
+        m.points[tag]=kernel.mirrored_points[tag]=place
+        m.point_size[tag]=something(_model_occ_vertex_size(kernel,id),0.0)
+        m.next_tag[1]=max(m.next_tag[1],tag)
+        tag in gone && push!(moved,tag)
+    end
+    for (tag,id) in curves
+        shape=kernel.shapes[id]
+        a,b=shape.children
+        m.curves[tag]=(_model_occ_shape_tag(kernel,a,caller),
+                       _model_occ_shape_tag(kernel,b,caller))
+        m.curve_types[tag]=shape.geometry.kind
+        m.curve_geometry[tag]=shape.geometry.geometry
+        m.next_tag[2]=max(m.next_tag[2],tag)
+    end
+    for (tag,id) in surfaces
+        shape=kernel.shapes[id]
+        loops=Int[]
+        backwards=_model_occ_reversed_holes(kernel,shape)
+        for (index,wire_id) in enumerate(shape.children)
+            wire=kernel.shapes[wire_id]
+            signed=Int[(reverse ? -1 : 1)*_model_occ_shape_tag(kernel,edge,caller)
+                       for (edge,reverse) in wire.geometry.uses]
+            backwards[index] && (signed=[-s for s in Iterators.reverse(signed)])
+            ordered=try
+                _sort_curve_loop(m,signed,caller)
+            catch error
+                error isa ArgumentError || rethrow()
+                # OCCFace::_setup attempts to recompute the live GEdgeLoop,
+                # then reports this failure after lower entities were imported.
+                throw(ArgumentError("$caller: Could not fix wire in surface $tag"))
+            end
+            loop=_alloc_curve_loop_tag(m,0,caller)
+            # The allocator skips the loops of derived (`Extrude`,
+            # `Duplicata`) built-in surfaces; overwriting one would
+            # hand that surface this wire's curves.
+            while haskey(m.loops,loop)
+                loop+=1
+            end
+            # This loop is the typed GModel carrier of an explicit OCC wire
+            # shape. Its internal slot is not the OCC wire namespace tag.
+            m.loops[loop]=ordered
+            push!(loops,loop)
+        end
+        union!(kernel.face_loops,loops)
+        m.surfaces[tag]=loops
+        m.surface_types[tag]=shape.geometry.kind
+        m.surface_geometry[tag]=shape.geometry.geometry
+        m.next_tag[3]=max(m.next_tag[3],tag)
+        # internal vertices of a Boolean result face (a point contact
+        # with another shape) are embedded points of the surface
+        # (and internal edges: a sheet's cut line inside the face)
+        for vertex in get(shape.geometry,:internal,())
+            entry=get(kernel.shape_tags,vertex,nothing)
+            entry===nothing && continue
+            (entry[1]==0 ? haskey(m.points,entry[2]) :
+             entry[1]==1 && haskey(m.curves,entry[2])) || continue
+            inner=get!(Vector{NTuple{2,Int}},m.embeds,(2,tag))
+            (entry[1],entry[2]) in inner || push!(inner,(entry[1],entry[2]))
+        end
+    end
+    for (_,id) in shells
         shape=kernel.shapes[id]
         # A shell can outlive its solid and one of its public faces. Keep
         # the OCC shape available to add_volume, but publish no broken loop.
@@ -325,68 +339,67 @@ function _model_occ_synchronize!(m::GeoModel)
         shell_loops[id]=loop
         imported=true
     end
-    for ((dimension,tag),id) in sort!(collect(kernel.bindings);by=first)
-        dimension==3 || continue
-        haskey(m.volumes,tag) || haskey(m.discrete,(3,tag)) || begin
-            shape=kernel.shapes[id]
-            m.volumes[tag]=Int[shell_loops[sid] for sid in shape.children]
-            # internal faces of a Boolean result solid (TopAbs_INTERNAL)
-            # are embedded surfaces of the volume, as Gmsh's synchronize
-            # embeds them
-            # (and internal edges and vertices: a curve or point fragmented
-            # with the solid)
-            # (and the ends of those edges: the explorer meets them as internal)
-            inside=get(shape.geometry,:internal,())
-            ends=UInt64[x for e in inside if kernel.shapes[e].dimension==1
-                          for x in kernel.shapes[e].children]
-            for id in Iterators.flatten((ends,inside))
-                entry=get(kernel.shape_tags,id,nothing)
-                entry===nothing && continue
-                (entry[1]==2 ? haskey(m.surfaces,entry[2]) :
-                 entry[1]==1 ? haskey(m.curves,entry[2]) :
-                 entry[1]==0 && haskey(m.points,entry[2])) || continue
-                inner=get!(Vector{NTuple{2,Int}},m.embeds,(3,tag))
-                (entry[1],entry[2]) in inner || push!(inner,(entry[1],entry[2]))
-            end
-            # A primitive solid carries its compact analytic encoding, like
-            # the geo-pipeline `add_*!` producers.
-            primitive=get(shape.geometry,:primitive,nothing)
-            if primitive!==nothing
-                primitive.occ===:cylinder &&
-                    (m.cylinders[tag]=primitive.record)
-                primitive.occ===:sphere &&
-                    (m.spheres[tag]=primitive.record)
-                primitive.occ===:cone &&
-                    (m.cones[tag]=primitive.record)
-            end
-            # GEO-bound encodings rebound through a transform restore the
-            # same stores `add_*!`/native Booleans maintain.
-            geo_enc=get(shape.geometry,:geo_encodings,nothing)
-            if geo_enc!==nothing
-                haskey(geo_enc,:cylinder) && (m.cylinders[tag]=geo_enc.cylinder)
-                haskey(geo_enc,:sphere) && (m.spheres[tag]=geo_enc.sphere)
-                haskey(geo_enc,:cone) && (m.cones[tag]=geo_enc.cone)
-                haskey(geo_enc,:booleans) && (m.booleans[tag]=geo_enc.booleans)
-                if haskey(geo_enc,:box)
-                    owned=sort!(collect(_model_volume_owned_points(m,tag)))
-                    new=_volume_box_extents(m,owned,geo_enc.box)
-                    new===nothing || (m.box_extents[tag]=new)
-                end
-            end
-            m.next_tag[4]=max(m.next_tag[4],tag)
-            imported=true
+    for (tag,id) in solids
+        shape=kernel.shapes[id]
+        m.volumes[tag]=Int[shell_loops[sid] for sid in shape.children]
+        # internal faces of a Boolean result solid (TopAbs_INTERNAL)
+        # are embedded surfaces of the volume, as Gmsh's synchronize
+        # embeds them
+        # (and internal edges and vertices: a curve or point fragmented
+        # with the solid)
+        # (and the ends of those edges: the explorer meets them as internal)
+        inside=get(shape.geometry,:internal,())
+        ends=UInt64[x for e in inside if kernel.shapes[e].dimension==1
+                      for x in kernel.shapes[e].children]
+        for id in Iterators.flatten((ends,inside))
+            entry=get(kernel.shape_tags,id,nothing)
+            entry===nothing && continue
+            (entry[1]==2 ? haskey(m.surfaces,entry[2]) :
+             entry[1]==1 ? haskey(m.curves,entry[2]) :
+             entry[1]==0 && haskey(m.points,entry[2])) || continue
+            inner=get!(Vector{NTuple{2,Int}},m.embeds,(3,tag))
+            (entry[1],entry[2]) in inner || push!(inner,(entry[1],entry[2]))
         end
+        # A primitive solid carries its compact analytic encoding, like
+        # the geo-pipeline `add_*!` producers.
+        primitive=get(shape.geometry,:primitive,nothing)
+        if primitive!==nothing
+            primitive.occ===:cylinder &&
+                (m.cylinders[tag]=primitive.record)
+            primitive.occ===:sphere &&
+                (m.spheres[tag]=primitive.record)
+            primitive.occ===:cone &&
+                (m.cones[tag]=primitive.record)
+        end
+        # GEO-bound encodings rebound through a transform restore the
+        # same stores `add_*!`/native Booleans maintain.
+        geo_enc=get(shape.geometry,:geo_encodings,nothing)
+        if geo_enc!==nothing
+            haskey(geo_enc,:cylinder) && (m.cylinders[tag]=geo_enc.cylinder)
+            haskey(geo_enc,:sphere) && (m.spheres[tag]=geo_enc.sphere)
+            haskey(geo_enc,:cone) && (m.cones[tag]=geo_enc.cone)
+            haskey(geo_enc,:booleans) && (m.booleans[tag]=geo_enc.booleans)
+            if haskey(geo_enc,:box)
+                owned=sort!(collect(_model_volume_owned_points(m,tag)))
+                new=_volume_box_extents(m,owned,geo_enc.box)
+                new===nothing || (m.box_extents[tag]=new)
+            end
+        end
+        m.next_tag[4]=max(m.next_tag[4],tag)
     end
     # `box_extents` tracks materialized shells, not kernel bindings — a
     # rebound or sub-entity move that leaves the corners off the per-axis
     # extrema drops the encoding (`transform_entities!` contract). A box that
     # was only made again is one still.
     foreach(entry->haskey(m.volumes,first(entry)) && get!(m.box_extents,entry...),boxes)
-    for (tag,ext) in collect(m.box_extents)
-        (haskey(m.volumes,tag) && !isempty(m.volumes[tag])) ||
-            (delete!(m.box_extents,tag);continue)
+    filter!(entry->!isempty(get(m.volumes,first(entry),())),m.box_extents)
+    again=Set{Int}(first.(solids))
+    isempty(moved) || foreach(tag->_model_volume_has_point(m,tag,moved) && push!(again,tag),
+                              keys(m.box_extents))
+    for tag in again
+        haskey(m.box_extents,tag) || continue
         owned=sort!(collect(_model_volume_owned_points(m,tag)))
-        new=_volume_box_extents(m,owned,ext)
+        new=_volume_box_extents(m,owned,m.box_extents[tag])
         new===nothing ? delete!(m.box_extents,tag) : (m.box_extents[tag]=new)
     end
     kernel.changed=false
@@ -512,11 +525,15 @@ function _model_occ_unbind!(kernel,id,recursive,freed=UInt64[];preserve=())
 end
 
 function _model_occ_drop_maxima!(kernel,dimensions)
-    for dimension in dimensions
-        # A tag that is still bound and that no bound tag exceeds is the maximum.
-        haskey(kernel.bindings,(dimension,kernel.maxima[dimension+3])) && isempty(kernel.unbound) && continue
-        kernel.maxima[dimension+3]=_model_occ_highest_tag(kernel,dimension)
+    # A tag that is still bound and that no bound tag exceeds is the maximum.
+    left=Int[dimension for dimension in dimensions if !(isempty(kernel.unbound) &&
+        haskey(kernel.bindings,(dimension,kernel.maxima[dimension+3])))]
+    isempty(left) && return nothing
+    top=zeros(Int,6)
+    for entities in (keys(kernel.bindings),kernel.unbound),(d,tag) in entities
+        top[d+3]=max(top[d+3],tag)
     end
+    foreach(dimension->kernel.maxima[dimension+3]=top[dimension+3],left)
     return nothing
 end
 

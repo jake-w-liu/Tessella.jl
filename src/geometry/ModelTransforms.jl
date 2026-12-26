@@ -733,9 +733,10 @@ function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tens
                 axis=_linear_det(t.linear)<0 ? .-axis : axis,
                 X=_occ_linear_apply(t,g.X),
                 Y=_occ_linear_apply(t,g.Y),
-                reversed=g.reversed,pcurves=g.pcurves,uvb=g.uvb)
-        return hasproperty(g,:primitive) ?
-            merge(record,(primitive=g.primitive,)) : record
+                reversed=g.reversed,pcurves=g.pcurves)
+        # a plane of the Boolean engine has no `uvb`
+        kept=NamedTuple{filter(k->hasproperty(g,k),(:uvb,:primitive))}(g)
+        return merge(record,kept)
     end
     return g
 end
@@ -1107,10 +1108,7 @@ function _coherence_remove_degenerated!(m::GeoModel)
         end
     end
     isempty(removed) && return removed
-    state=_model_removal_state(m,Set(removed);keep_stale_physical=true)
-    for name in propertynames(state)
-        setfield!(m,name,getproperty(state,name))
-    end
+    _model_remove_records!(m,Set(removed);keep_stale_physical=true)
     _native_geo_kernel_forget!(m,removed)
     # Derived loops only carry a removed face's stored generatrices. Dropping
     # its unused loop mirrors the existing surface-duplicate cleanup.

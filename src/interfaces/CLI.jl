@@ -270,8 +270,6 @@ const _UNIMPLEMENTED_FORMATS=Dict{String,String}(
     "tikz"=>"TikZ plot output",
     "ppm"=>"image capture",
     "yuv"=>"video capture",
-    "brep"=>"BREP geometry output",
-    "xao"=>"XAO geometry output",
     "iges"=>"IGES geometry output",
     "igs"=>"IGES geometry output",
     "xmt_txt"=>"Parasolid geometry output")
@@ -461,15 +459,83 @@ end
 
 # Opening the log truncates it immediately. Wait for the entire file list,
 # including -option and -bgm, and the effective output names before doing so.
-function _prepare_cli_outputs(inputs,log_path,statreport,destination=nothing)
+function _prepare_cli_outputs(inputs,log_path,statreport,destination=nothing;
+                              format=nothing,parts=nothing,topology=false)
     protected=copy(inputs)
     for path in (destination,statreport===nothing ? nothing : first(statreport),log_path)
         path===nothing && continue
         _check_cli_output(path,protected)
         push!(protected,path)
     end
+    if destination!==nothing
+        if format==".celum"
+            for suffix in ("_f","_s")
+                path=destination*suffix
+                _check_cli_output(path,protected)
+                push!(protected,path)
+            end
+        elseif format==".geo_unrolled"
+            _check_cli_output(destination*".xao",protected)
+        elseif format===nothing || format in _MESH_OUTPUT_EXTENSIONS
+            _check_cli_partition_outputs(destination,protected,parts,topology)
+        end
+    end
     log_path===nothing || IO._msg_log_open(log_path)
     return protected
+end
+
+# Check the initial command-line options before opening the log. A GEO
+# script can change them, so also check the actual files before exporting.
+function _cli_initial_flag(name,numeric_options,preludes)
+    value=get(numeric_options,name,0.0)
+    for prelude in preludes
+        prelude isa Tuple{String,Float64} && first(prelude)==name && (value=last(prelude))
+    end
+    # Both partition options use Gmsh's integer option storage.
+    return !iszero(trunc(value))
+end
+
+function _check_cli_partition_outputs(destination,protected,parts,topology)
+    stem=splitext(destination)[1]
+    if topology
+        path=stem*"_topology.pro"
+        _check_cli_output(path,protected)
+        protected=vcat(protected,path)
+    end
+    parts===nothing || parts<=0 || _check_cli_parts(stem,parts,protected)
+    return nothing
+end
+
+# A part that can collide is a named input/output, or already exists and
+# may be a hard link. For large requests, bound the preflight by the files
+# in the target directory, independently of the unverified part count.
+function _check_cli_parts(stem,count,protected)
+    indices=if count<=256
+        1:count
+    else
+        directory=dirname(abspath(stem))
+        files=isdir(directory) ? readdir(directory;sort=false) : String[]
+        candidates=Set{Int}()
+        for name in Iterators.flatten((protected,files))
+            m=match(r"_([1-9][0-9]*)\.msh$"i,name)
+            m===nothing && continue
+            i=tryparse(Int,m.captures[1])
+            i!==nothing && i<=count && push!(candidates,i)
+        end
+        candidates
+    end
+    existing=Set{Tuple{UInt64,UInt64}}()
+    for index in indices
+        path=stem*"_$index.msh"
+        _check_cli_output(path,protected)
+        st=stat(path)
+        ispath(st) && st.inode!=0 || continue
+        id=(st.device,st.inode)
+        id in existing && throw(ArgumentError(
+            "tessella: output path '$path' must not alias another partition file"))
+        push!(existing,id)
+    end
+    return nothing
 end
 
 function _help_options()
@@ -1167,6 +1233,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             count=tryparse(Float64,tokens[i])
             count!==nothing && isinteger(count) && count>=1 || throw(ArgumentError(
                 "tessella: -part needs a positive integer partition count"))
+            count<=typemax(Int32) || throw(ArgumentError(
+                "tessella: partition count is outside Int32 bounds"))
             part=Int(count)
         elseif a=="-part_topo"
             part_topo!==nothing && throw(ArgumentError(
@@ -1432,7 +1500,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # Requests for shapes already selected the API session.
             destination=outfile===nothing ?
                 splitext(first(inputs))[1]*".geo_unrolled" : outfile
-            _prepare_cli_outputs(protected_inputs,log_path,nothing,destination)
+            _prepare_cli_outputs(protected_inputs,log_path,nothing,destination;
+                format=".geo_unrolled")
             print_options=Dict("GeoLabels"=>1.0,"GeoOnlyPhysicals"=>0.0)
             result=_execute_cli_geo(first(inputs),injected,0,numeric_options,
                 _print_recorder(print_options))
@@ -1456,7 +1525,9 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
              (output_format!==nothing ?
               splitext(first(inputs))[1]*output_format :
               _default_output(first(inputs))) : outfile)
-        _prepare_cli_outputs(protected_inputs,log_path,statreport,destination)
+        protected_paths=_prepare_cli_outputs(protected_inputs,log_path,statreport,destination;
+            format=effective_format,
+            topology=_cli_initial_flag("Mesh.PartitionTopologyFile",numeric_options,preludes))
         # The `.geo` numeric-option store is internal to the execution;
         # `Mesh.SaveParametric`/`Mesh.SaveTopology` values assigned inside the
         # script or by flags reach the writer through this recorder.
@@ -1503,17 +1574,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         scaling=Float64(get(save_options,"ScalingFactor",1.0))
         # `Mesh.PartitionTopologyFile` (`-savePartTopology`/in-script option)
         # writes `<name>_topology.pro` beside a partitioned MSH output.
-        topology=!iszero(Float64(get(save_options,"PartitionTopologyFile",0.0)))
-        emit_topology=(written)->begin
-            topology && written isa MixedMesh &&
-                written.partition_data!==nothing &&
-                Int(written.partition_data.num_partitions)>0 &&
-                write_partitioned_topology(
-                    joinpath(dirname(destination),
-                        splitext(basename(destination))[1]*"_topology.pro"),
-                    written)
-            return nothing
-        end
+        partition_topology=!iszero(get(save_options,"PartitionTopologyFile",0.0))
         if dim>0
             # `-o <name>.geo_unrolled` / `-format geo_unrolled` writes the
             # executed model script — the same artifact `-0` emits, reached
@@ -1538,7 +1599,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 (out_extension in (".msh2",".msh22") ? 2.2 :
                  out_extension in (".msh4",".msh41") ? 4.1 : version) : version
             result.mesh===nothing && throw(ErrorException("tessella: no mesh produced"))
-            saving=(;version,binary,save_all,split,preserve_numbering,
+            saving=(;version,binary,save_all,split,preserve_numbering,protected_paths,partition_topology,
                     parametric=!iszero(save_parametric),topology=!iszero(save_topology))
             if dim==1
                 authority=result.model.meshing.mesh_authority
@@ -1584,7 +1645,6 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                     mixed_out=_cli_physical_selection(
                         _scaled_mesh_copy(classified,scaling),save_all;version)
                     _cli_write_generated(destination,mixed_out,result.model;saving...)
-                    emit_topology(mixed_out)
                 else
                     version==2.2 && (saving.parametric || saving.topology) &&
                         throw(ArgumentError(
@@ -1626,7 +1686,6 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 projected_out=_cli_physical_selection(
                     _scaled_mesh_copy(projected,scaling),save_all;version)
                 _cli_write_generated(destination,projected_out,result.model;saving...)
-                emit_topology(projected_out)
             end
             failure===nothing || throw(failure)
             return destination
@@ -1733,11 +1792,14 @@ end
 # Where a group holds an entity reversed, the file has the groups as the model
 # has them: in their order and with a minus for the reversed ones.
 function _cli_write_generated(path,mesh::MixedMesh,model;version,binary,save_all,split,
-                              preserve_numbering,parametric,topology)
+                              preserve_numbering,parametric,topology,protected_paths,partition_topology)
+    parts=mesh.partition_data===nothing ? 0 : Int(mesh.partition_data.num_partitions)
+    parts>0 && _check_cli_partition_outputs(path,protected_paths,split ? parts : nothing,partition_topology)
     lists=mesh.entity_data!==nothing && API._model_has_reversed_member(model) ?
         API._model_export_group_lists(model) : nothing
     API._write_model_msh(path,version==4.1 && !parametric ? IO._msh_strip_parametric(mesh) : mesh,
         model,lists;version,binary,split,ungrouped=save_all,preserve_numbering,parametric,topology)
+    parts>0 && partition_topology && write_partitioned_topology(splitext(path)[1]*"_topology.pro",mesh)
     return path
 end
 
@@ -2165,8 +2227,17 @@ function _session_main(files,preludes,numeric_options;
     # caller's open session (its models, meshes, options, views and ONELAB
     # runs) would be lost, so refuse before any file or session is touched.
     _reuse_session || _check_no_caller_session()
+    out_extension=lowercase(splitext(destination)[2])
+    effective_format=output_format===nothing ? out_extension : output_format
+    # -setnumber can also split an already partitioned input. Its count is
+    # unknown until import, so protect candidate names before opening the log.
+    split_option=_cli_initial_flag("Mesh.PartitionSplitMeshFiles",numeric_options,preludes)
+    parts=part!==nothing && part>1 && (part_split===true || split_option) ? part :
+        split_option ? typemax(Int32) : nothing
     protected_paths=_prepare_cli_outputs(protected_inputs,log_path,statreport,
-        need_output ? destination : nothing)
+        need_output ? destination : nothing;format=effective_format,
+        parts,
+        topology=_cli_initial_flag("Mesh.PartitionTopologyFile",numeric_options,preludes))
     _reuse_session || API.initialize()
     temporary=nothing
     # `.geo` inputs record recoverable `Error   :` diagnostics into the
@@ -2270,9 +2341,6 @@ function _session_main(files,preludes,numeric_options;
         if need_output
             # `-part_split` only takes effect on an active partition request —
             # upstream's Mesh.PartitionSplitMeshFiles is inert otherwise.
-            out_extension=lowercase(splitext(destination)[2])
-            effective_format=output_format===nothing ?
-                out_extension : output_format
             _check_output_format(effective_format,unroll)
             if effective_format in StepExport.EXTENSIONS
                 isempty(input_errors) || throw(ArgumentError(join(input_errors,"\n")))
@@ -2295,16 +2363,20 @@ function _session_main(files,preludes,numeric_options;
                         "requires entity metadata"))
                     write_geo_unrolled(destination,mesh)
                 end
-            elseif part_split===true && part!==nothing && part>1 &&
-                   haskey(API._MSH_EXTENSION_VERSIONS,effective_format)
-                # One MSH file for each part. All names are checked before
-                # the first file is written.
-                stem=splitext(destination)[1]
-                for index in 1:part
-                    _check_cli_output(stem*"_$index.msh",protected_paths)
+            elseif haskey(API._MSH_EXTENSION_VERSIONS,effective_format)
+                if part_split===true && part!==nothing && part>1
+                    API.option("Mesh.PartitionSplitMeshFiles",1.0)
                 end
-                API.option("Mesh.PartitionSplitMeshFiles",1.0)
-                API.write(stem*effective_format)
+                split=!iszero(API.option("Mesh.PartitionSplitMeshFiles"))
+                topology=!iszero(API.option("Mesh.PartitionTopologyFile"))
+                if split || topology
+                    count=API.model.get_number_of_partitions()
+                    _check_cli_partition_outputs(destination,protected_paths,
+                        split ? count : nothing,topology && count>0)
+                end
+                # The MSH writer needs the final stem for the numbered files
+                # and the topology file even when -format overrides the name.
+                API._model_export_write(destination;extension=effective_format)
             elseif output_format!==nothing &&
                    out_extension!=output_format
                 # `-format` selects the payload format upstream — the `-o`

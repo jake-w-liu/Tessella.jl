@@ -109,6 +109,12 @@ Explicit element-node rows must follow the element's connectivity order.
 Binary data sections use signed 32-bit tags. For values with time and
 component count, use `API.view.get_model_data_full(tag, step)`.
 
+Views appended by `API.view.write(tag, path, true)` can share the first
+mesh in an MSH 2.x or 4.1 file. If an appended view includes a mesh, its
+layout, tags, coordinates and connectivity must match the first mesh.
+With `PostProcessing.SaveMesh = 0`, the view must use the tags stored in
+the file.
+
 With `Geometry.MatchGeomAndMesh = 1` and existing model entities, opening
 an MSH file matches the mesh to those entities and replaces the mesh on
 matched entities. This preserves the current model and filename. Matching

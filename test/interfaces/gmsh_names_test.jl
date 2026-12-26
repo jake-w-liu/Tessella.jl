@@ -38,6 +38,31 @@ using Tessella: API, gmsh
     end
 end
 
+@testset "Gmsh mesh mutation return values" begin
+    gmsh.initialize()
+    try
+        mesh = gmsh.model.mesh
+        gmsh.model.addDiscreteEntity(0, 1)
+        gmsh.model.addDiscreteEntity(2, 2)
+        @test mesh.embed(0, [1], 2, 2) === nothing
+        @test mesh.getEmbedded(2, 2) == [(0, 1)]
+        mesh.addNodes(0, 1, [9], [1., 2., 3.])
+        @test mesh.affineTransform([1.,0,0,1, 0,1,0,0, 0,0,1,0]) === nothing
+        @test mesh.getNode(9)[1] == [2, 2, 3]
+
+        gmsh.model.add("line")
+        geo = gmsh.model.geo
+        geo.addLine(geo.addPoint(0, 0, 0, 0.5), geo.addPoint(1, 0, 0, 0.5))
+        geo.synchronize()
+        @test mesh.generate(1) === nothing
+        n = length(mesh.getNodes()[1])
+        @test mesh.refine() === nothing
+        @test length(mesh.getNodes()[1]) == 2n - 1
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh session and logger" begin
     gmsh.initialize()
     try

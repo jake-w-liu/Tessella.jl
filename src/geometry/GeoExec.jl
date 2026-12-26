@@ -8337,7 +8337,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         end
         _geo_mark_unbound_occ!(m,allocator_state)         # the kernel of each curve matters
         occ=allocator_state!==nothing && allocator_state.factory===:opencascade
-        surfaces,volumes=m.surfaces,m.volumes
+        surfaces,volumes=occ && recursive ? (copy(m.surfaces),copy(m.volumes)) : (m.surfaces,m.volumes)
         removed=Base.inferencebarrier(_geo_delete_entities!)(m,entities;recursive=recursive)
         occ && recursive && _geo_drop_loops!(m,removed,surfaces,volumes)
         # `GModel::remove` unbinds every OCC-resident entity it deletes —
@@ -10328,6 +10328,17 @@ function _geo_occ_bind_unbound!(m::GeoModel,caller::AbstractString)
         kernel,caller)
     empty!(kernel.unbound)
     return nothing
+end
+
+# Exporting a script must leave its live model and mesh unchanged. Binding
+# existing GEO entities writes only to the kernel. The public records already
+# describe these shapes, so the private kernel has nothing to publish.
+function StepExport._bound_script_model(m::GeoModel)
+    stage=GeoModel(ntuple(i->getfield(m,i),Val(fieldcount(GeoModel)))...)
+    stage.occ_kernel=Model._model_occ_kernel_copy(m.occ_kernel)
+    _geo_occ_bind_unbound!(stage,"CAD export")
+    stage.occ_kernel.changed=false
+    return stage
 end
 
 # `Field[i] = Kind` — `FieldManager::newField` on the live exec map. Duplicate
@@ -13467,10 +13478,8 @@ function _geo_exec_command!(m::GeoModel,word::AbstractString,
         # dispatches on the extension.
         Base.inferencebarrier(_geo_exec_include!)(m,arg,context,caller,allocator_state;
                                                   as_geo=true)
-    elseif word=="Save"
-        Base.inferencebarrier(_geo_exec_save!)(m,arg,context,caller)
-    elseif word=="Print"
-        Base.inferencebarrier(_geo_exec_save!)(m,arg,context,caller;kind="Print")
+    elseif word=="Save" || word=="Print"
+        Base.inferencebarrier(_geo_exec_save!)(m,arg,context,caller,allocator_state;kind=String(word))
     elseif word=="System" || word=="SystemCall"
         _geo_system_call(arg,caller)
     elseif word=="NonBlockingSystemCall"
@@ -14565,13 +14574,14 @@ end
 # writer of `API.write`, so physical groups, `Mesh.SaveAll`, `Mesh.Binary`,
 # `Mesh.ScalingFactor` and every format behave the same on both routes.
 function _geo_exec_save!(m::GeoModel,path::AbstractString,
-                         context::_GeoNumericContext,caller::AbstractString;
+                         context::_GeoNumericContext,caller::AbstractString,allocator_state;
                          kind::String="Save")
     api=getfield(parentmodule(@__MODULE__),:API)
     file=_geo_fix_relative_path(context.file_name,path)
     format=_geo_signed_gmsh_int_value(something(_geo_option_number(context,
         kind=="Print" ? "Print" : "Mesh",0,"Format"),10.0),caller)
     extension=format==10 ? lowercase(splitext(file)[2]) : get(_GEO_OUTPUT_FORMATS,format,"")
+    extension in (".brep",".xao",".geo_unrolled") && _geo_mark_unbound_occ!(m,allocator_state)
     api._model_export_reject_msh(extension,caller)
     if !api._model_export_known(extension)
         # `CreateOutputFile` reports an unrecognized extension as a

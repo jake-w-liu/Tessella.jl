@@ -3549,45 +3549,28 @@ end
 
 # Materialized Boolean results own real entities whose tags predictive claim
 # bookkeeping cannot model exactly (splits, imprints, pseudo-preserved operand
-# reuse). After such a statement executes, the live sets and per-volume
-# boundary records resync to the model: tags that vanished drop from both
-# factories, and untracked tags join the active factory's live set.
+# reuse). After such a statement executes, the live sets resync to the model:
+# tags that vanished drop from both factories, and untracked tags join the
+# active factory's live set.
 function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
-    mtags=(Set{Int}(keys(m.points)),Set{Int}(keys(m.curves)),
-           Set{Int}(keys(m.surfaces)))
-    live_b=(state.live_builtin_points,state.live_builtin_curves,
-            state.live_builtin_surfaces)
-    live_o=(state.live_occ_points,state.live_occ_curves,
-            state.live_occ_surfaces)
     occ=state.factory==:opencascade
     # An untracked entity of an earlier script or of the API says itself
     # whether it belongs to the OpenCASCADE kernel.
     kernel=m.occ_kernel
-    join!(built,opencascade,tags,dim)=begin
-        intersect!(built,tags);intersect!(opencascade,tags)
-        for tag in setdiff(tags,built,opencascade)
-            push!(occ || haskey(kernel.bindings,(dim,tag)) || (dim,tag) in kernel.unbound ?
-                opencascade : built,tag)
+    join!(built,opencascade,live,dim)=begin
+        filter!(tag->haskey(live,tag),built);filter!(tag->haskey(live,tag),opencascade)
+        for tag in keys(live)
+            tag in built || tag in opencascade ||
+                push!(occ || haskey(kernel.bindings,(dim,tag)) || (dim,tag) in kernel.unbound ?
+                    opencascade : built,tag)
         end
     end
-    for k in 1:3
-        join!(live_b[k],live_o[k],mtags[k],k-1)
-    end
-    join!(state.live_builtin_volumes,state.live_occ_volumes,Set{Int}(keys(m.volumes)),3)
+    join!(state.live_builtin_points,state.live_occ_points,m.points,0)
+    join!(state.live_builtin_curves,state.live_occ_curves,m.curves,1)
+    join!(state.live_builtin_surfaces,state.live_occ_surfaces,m.surfaces,2)
+    join!(state.live_builtin_volumes,state.live_occ_volumes,m.volumes,3)
+    # only for the statements up to here: the model has the boundaries now
     empty!(state.volume_boundaries)
-    for (t,shells) in m.volumes
-        isempty(shells) && continue
-        surfs=Set{Int}();curvs=Set{Int}();pts=Set{Int}()
-        for sh in shells,sc in get(m.surface_loops,sh,Int[])
-            s=abs(sc);push!(surfs,s)
-            for lp in get(m.surfaces,s,Int[]),cc in get(m.loops,lp,Int[])
-                c=abs(cc);push!(curvs,c)
-                union!(pts,get(m.curves,c,Int[]))
-            end
-        end
-        state.volume_boundaries[t]=(collect(pts),collect(curvs),
-                                    collect(surfs))
-    end
     # Discrete entities (`Merge`-imported, `CreateTopology`-derived, homology
     # chains) share the per-dimension elementary namespace upstream —
     # `getMaxElementaryNumber` counts them — so the allocation maxima must

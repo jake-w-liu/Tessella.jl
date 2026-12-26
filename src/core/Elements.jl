@@ -4558,7 +4558,49 @@ end
 
 function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Bool,
                             source_identities=nothing,factory_context=nothing;
-                            switch_tags::Bool=false,ignore_periodicity_msh2::Bool=false)
+                            options...)
+    part(begun)=_read_mixed_part(io,limits,tessella_extensions,source_identities,
+                                 factory_context;begun,options...)
+    acc,version,seen_nodes,seen_elements,more=part(false)
+    (seen_nodes||version==4.1) || throw(ArgumentError(
+        "read_mixed_msh: missing \$Nodes section"))
+    # Each appended view starts with its own format header. Its optional
+    # copy of the mesh must describe the same tags, cells and geometry:
+    # all view rows below are resolved against the first mesh.
+    while more
+        next,layout,mesh_again,_,more=part(true)
+        any(s->s.name in ("NodeData","ElementData","ElementNodeData"),next.preserved) ||
+            throw(ArgumentError("read_mixed_msh: duplicate \$MeshFormat without view data"))
+        if mesh_again || !isempty(next.entities) || !isempty(next.physical_names) ||
+           !isempty(next.periodic_links) || next.num_partitions>=0
+            layout==version && _same_msh_content(acc,next) || throw(ArgumentError(
+                "read_mixed_msh: appended view uses a different mesh"))
+        end
+        append!(acc.preserved,next.preserved)
+    end
+    return _finish_mixed_read(acc,version==4.1,source_identities;
+        element_lookup_primed=version==4.1 && seen_elements,
+        node_lookup_primed=version==4.1 && seen_nodes)
+end
+
+# Compare the original records before merging MSH 2 copies or renumbering.
+# The mutable containers in these fields have identity-based equality.
+_same_msh_content(a,b)=isequal(a,b)
+_same_msh_content(a::T,b::T) where T<:Union{_MixedReadBucket,MixedEntity,MixedPeriodicLink,_Msh4ZeroGroups}=
+    all(field->isequal(getfield(a,field),getfield(b,field)),fieldnames(T))
+_same_msh_content(a::Dict{K,V},b::Dict{K,V}) where {K,V<:Union{_MixedReadBucket,MixedEntity}}=
+    keys(a)==keys(b) && all(key->_same_msh_content(a[key],b[key]),keys(a))
+_same_msh_content(a::Vector{MixedPeriodicLink},b::Vector{MixedPeriodicLink})=
+    length(a)==length(b) && all(i->_same_msh_content(a[i],b[i]),eachindex(a))
+_same_msh_content(a::_MixedReadAccum,b::_MixedReadAccum)=
+    all(field->_same_msh_content(getfield(a,field),getfield(b,field)),
+        (:x,:y,:z,:node_map,:buckets,:physical_names,:entity_physical,:entities,
+         :external_node_tags,:node_entities,:node_parametric,:periodic_links,:zero_groups,
+         :num_partitions,:partitioned_entities,:ghost_entities,:ghost_elements))
+
+function _read_mixed_part(io,limits::_MixedReadLimits,tessella_extensions::Bool,
+                          source_identities,factory_context;begun::Bool,
+                          switch_tags::Bool=false,ignore_periodicity_msh2::Bool=false)
     # Per-cell source events only feed the native-factory certificate.
     acc=_MixedReadAccum(factory_context!==nothing,factory_context)
     version=0.0
@@ -4566,10 +4608,13 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
     seen_format=false; seen_names=false; seen_entities=false
     seen_nodes=false; seen_elements=false
     phase=Int32(0)  # canonical-section anchor for preserved sections
-    while !eof(io)
-        header=strip(readline(io)); isempty(header) && continue
+    more=false
+    while begun || !eof(io)
+        header=begun ? "\$MeshFormat" : strip(readline(io))
+        begun=false
+        isempty(header) && continue
         if header=="\$MeshFormat"
-            seen_format && throw(ArgumentError("read_mixed_msh: duplicate \$MeshFormat section"))
+            seen_format && (more=true;break)
             (seen_names||seen_entities||seen_nodes||seen_elements) && throw(ArgumentError(
                 "read_mixed_msh: \$MeshFormat must be the first MSH section"))
             seen_format=true
@@ -4748,11 +4793,7 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
         end
     end
     seen_format || throw(ArgumentError("read_mixed_msh: missing \$MeshFormat section"))
-    (seen_nodes||version==4.1) || throw(ArgumentError(
-        "read_mixed_msh: missing \$Nodes section"))
-    return _finish_mixed_read(acc,version==4.1,source_identities;
-        element_lookup_primed=version==4.1 && seen_elements,
-        node_lookup_primed=version==4.1 && seen_nodes)
+    return acc,version,seen_nodes,seen_elements,more
 end
 
 function _unescape_mixed_name(encoded::AbstractString)

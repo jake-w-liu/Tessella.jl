@@ -25,6 +25,7 @@ end
     @test validate(out).ok
     @test out.coords==coords
     @test out.segs==perturbed.segs
+    @test all(k->getfield(out,k)!==getfield(perturbed,k),fieldnames(Mesh))
     @test perturbed.coords==noisy
     @test mesh_crc(out).sha=="2d4c3e493639ced1a3a2e21a948e73c36b068c18cd37781760faf32eadd8f6f0"
     @test_throws ArgumentError periodic_identify(m,(0,0,0),[1],[2])

@@ -91,8 +91,10 @@ record exactly like `GEO_Internals::addBSpline`. Knots must be finite and
 nondecreasing, and the inferred degree must lie in
 `0 <= degree <= length(points)-1` — outside that range Gmsh's `findSpan`/
 `basisFuns` read the control-point list out of bounds, so Tessella rejects the
-record instead (a degree-zero Nurbs is the piecewise-constant curve
-`findSpan`/`basisFuns` produce). The parameter interval is
+record instead. The active knot interval must have positive width and all
+knots must remain finite at the kernel's Float32 precision. A degree-zero
+Nurbs is the piecewise-constant curve
+`findSpan`/`basisFuns` produce. The parameter interval is
 `[knots[1],knots[end]]` (`Curve::ubeg`/`uend`) and `getValue` evaluates raw
 knot coordinates.
 """
@@ -143,6 +145,9 @@ function add_nurbs!(m::GeoModel, points, knots; tag::Integer=0,
         knot_vector[index]>=knot_vector[index-1] || throw(ArgumentError(
             "$caller: Nurbs knots must be nondecreasing"))
     end
+    rounded=Float64.(Float32.(knot_vector))
+    all(isfinite,rounded) && rounded[degree+1]<rounded[end-degree] ||
+        throw(ArgumentError("$caller: Nurbs needs finite knots and a positive active interval at Float32 precision"))
     t=_alloc_tag!(m,1,_tag(tag,caller,1),caller;literal_zero=_zero_literal)
     (haskey(m.curves,t) || haskey(m.discrete,(1,t))) && throw(ArgumentError(
         "$caller: Curve[$t] already exists"))
@@ -151,7 +156,7 @@ function add_nurbs!(m::GeoModel, points, knots; tag::Integer=0,
     m.curve_types[t]=:nurbs
     # `CreateCurve` keeps `ubeg`/`uend` as the raw doubles but stores the knot
     # vector as `float` — both conversions are preserved bit-for-bit.
-    m.curve_geometry[t]=(knots=Float64.(Float32.(knot_vector)),
+    m.curve_geometry[t]=(knots=rounded,
                          deg=degree,ubeg=first(knot_vector),
                          uend=last(knot_vector))
     return t
@@ -331,26 +336,6 @@ end
 
 # `findSpan`/`basisFuns`/`InterpolateNurbs` — non-rational B-spline evaluation
 # on the float32-rounded knot vector (`Curve::k` is `float*`).
-# `findSpan` — the upstream check is `u <= U[0]`, which never exits the binary
-# search when an unclamped vector leaves `U[0] < u < U[deg]`. The `U[deg]`
-# bound below returns the first span for that input instead; on every
-# (clamped) vector where `U[0] == U[deg]` — and on every input where upstream
-# terminates — the result is identical.
-function _nurbs_findspan(u::Float64,deg::Int,n::Int,knots::Vector{Float64})
-    u>=knots[n+1] && return n-1
-    u<=knots[deg+1] && return deg
-    low=deg;high=n+1;mid=(low+high)÷2
-    while u<knots[mid+1] || u>=knots[mid+2]
-        if u<knots[mid+1]
-            high=mid
-        else
-            low=mid
-        end
-        mid=(low+high)÷2
-    end
-    return mid
-end
-
 function _nurbs_basisfuns(u::Float64,span0::Int,deg::Int,
                           knots::Vector{Float64})
     left=Vector{Float64}(undef,deg+1)
@@ -374,7 +359,7 @@ end
 
 function _nurbs_point(g,u::Float64)
     cps=g.cps;knots=g.knots;deg=g.deg
-    span0=_nurbs_findspan(u,deg,length(cps),knots)
+    span0=NURBS._span(deg,knots,u)
     N=_nurbs_basisfuns(u,span0,deg,knots)
     # The `p += Nb[i]*v` accumulation is `fmla`-fused in the pinned binary.
     x=y=z=0.0
@@ -569,7 +554,7 @@ function _ubs_d2(cps::Vector{NTuple{3,Float64}},closed::Bool,u::Float64)
 end
 
 function _nurbs_eval(cps,knots,deg,u::Float64)
-    span0=_nurbs_findspan(u,deg,length(cps),knots)
+    span0=NURBS._span(deg,knots,u)
     N=_nurbs_basisfuns(u,span0,deg,knots)
     x=y=z=0.0
     for i in deg:-1:0

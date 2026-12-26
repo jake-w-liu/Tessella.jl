@@ -11,14 +11,36 @@ Base.:(==)(a::_ModelOCCShape,b::_ModelOCCShape)=
     a.dimension==b.dimension && _model_occ_geometry_equal(a.geometry,b.geometry) &&
     a.children==b.children
 
+const _MODEL_OCC_NO_PARTS=UInt64[]
+
+# `geometry` has a type of its own for each kind of shape. These two read it without
+# a dynamic call: they run for every shape and every vertex of the model.
+_model_occ_inner(shape)=isdefined(shape.geometry,:internal) ?
+    convert(Vector{UInt64},shape.geometry.internal)::Vector{UInt64} : _MODEL_OCC_NO_PARTS
+
+const _ModelOCCVertexRecord=@NamedTuple{point::NTuple{3,Float64},mesh_size::Float64}
+
+function _model_occ_place(vertex)
+    record=vertex.geometry
+    record isa _ModelOCCVertexRecord && return record.point
+    return convert(NTuple{3,Float64},record.point)::NTuple{3,Float64}
+end
+
 # What a shape is made of: its children, and what a face or a solid holds inside.
-_model_occ_parts(shape)=Iterators.flatten((shape.children,get(shape.geometry,:internal,())))
+# Both lists may be the shape's own: they are for reading.
+function _model_occ_parts(shape)
+    inner=_model_occ_inner(shape)
+    return isempty(inner) ? shape.children : vcat(shape.children,inner)
+end
 # The parts that take a tag with it and lose theirs with it. Gmsh's `_bind` and
 # `_unbind` pass wires and shells, in which the curves inside a face and the faces
 # inside a solid lie, but not points in a face, nor curves and points in a solid:
 # those get their tags in `synchronize`, and stay when the solid is removed.
-_model_occ_tagged_parts(shapes,shape)=Iterators.flatten((shape.children,
-    (x for x in get(shape.geometry,:internal,()) if shapes[x].dimension==shape.dimension-1)))
+function _model_occ_tagged_parts(shapes,shape)
+    inner=_model_occ_inner(shape)
+    isempty(inner) && return shape.children
+    return vcat(shape.children,filter(x->shapes[x].dimension==shape.dimension-1,inner))
+end
 
 # The shapes of a kernel by id. `users` lists the shapes that have a shape as a
 # part, once for each use; it is made when first asked for and kept since.

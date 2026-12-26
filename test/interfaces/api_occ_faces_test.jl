@@ -243,6 +243,20 @@ end
     @test collect(occ.get_bounding_box(2, wall))[[1, 3, 4, 6]] ≈ [-1, 0, 1, 1] atol = 1e-6
 end
 
+@testset "B-spline filling preserves the side opposite an unclamped edge" begin
+    fresh()
+    a, b, c, d = points(box_corners(0, 0, 1))
+    bottom = occ.add_bspline([a, point(0.5, 0, 0), b, b];
+        degree=2, knots=[0., 1., 2.], multiplicities=[3, 2, 2])
+    w = occ.add_wire([bottom, occ.add_line(b, c), occ.add_line(c, d), occ.add_line(d, a)])
+    s = occ.add_bspline_filling(w)
+    occ.synchronize()
+    @test bounds(s) == ([0., 0.], [1., 1.])
+    @test value(2, s, 1, 1) ≈ [1., 1., 0.] atol = 1e-14
+    @test value(2, s, 0.5, 1) ≈ [0.5, 1., 0.] atol = 1e-14
+    @test mass(2, s) ≈ 1.0 atol = 1e-12
+end
+
 # The three styles of OpenCASCADE's patches. Values, areas and node counts are Gmsh 4.15.2's.
 @testset "B-spline and Bezier fillings" begin
     corners = ((0, 0, 0), (1, 0, 0.3), (1.2, 1, 0), (0, 1, 0.5))

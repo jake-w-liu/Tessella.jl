@@ -76,6 +76,19 @@ using Tessella
     @test_throws ArgumentError NURBSSurface(1,1,[0,0,0,0],[0,0,1,1],S.controls)
 end
 
+@testset "Repeated knots at the ends of an unclamped active interval" begin
+    # Only the first three poles support [0,1]. At its right endpoint
+    # the last nonempty span is the quadratic Bezier on those poles.
+    for U in ([0,0,0,1,1,2,2], [0,0,0,1,1,1,2])
+        c=NURBSCurve(2,U,[(i,i*i,0) for i in 1:4])
+        @test nurbs_eval(c,1.0)==nurbs_eval(c,2.0)==(3.0,9.0,0.0)
+        @test [bspline_basis(i,2,U,1.0) for i in 1:4]==[0,0,1,0]
+        s=NURBSSurface(2,2,U,U,[(i,j,i*j) for i in 1:4,j in 1:4])
+        @test nurbs_eval(s,1.0,1.0)==(3.0,3.0,9.0)
+        @test nurbs_eval(s,0.5,1.5)==(2.0,3.0,6.0)
+    end
+end
+
 # `nurbs_eval` reads only the controls of the point's span: p+1 for a curve,
 # (p_u+1)×(p_v+1) for a surface, in one work list per task. It used to build
 # every control row's homogeneous list: 44.6 kB and 101 μs per point on a

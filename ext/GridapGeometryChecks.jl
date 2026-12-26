@@ -15,11 +15,14 @@ end
 function _check_periodic_geometry(mesh, traces)
     x = mesh.coords
     # Use the native periodic matching tolerance relative to the mesh size.
+    # Scale before taking the norm. Even a single axis can span more
+    # than floatmax, in which case scale its endpoints before subtracting.
     spans = ntuple(3) do axis
         lo, hi = extrema(view(x,axis,:))
-        hi - lo
+        span = hi - lo
+        isfinite(span) ? 1e-8 * span : 1e-8 * hi - 1e-8 * lo
     end
-    tolerance = 1e-8 * hypot(spans...)
+    tolerance = hypot(spans...)
     owners = Dict{Int32,Vector{Int}}()
     transforms = map(mesh.periodic_links) do link
         link.affine === nothing ? nothing : Tessella.Transform._periodic_affine_3x4(link.affine)

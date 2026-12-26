@@ -6545,8 +6545,17 @@ function _brep_pc_same_carrier_of(a,b,tol)::Bool
             return true
         return abs(x1[1]*x2[1]+x1[2]*x2[2])>1-100tol
     end
+    # a spline lies on a line if its poles do
+    line,other=hasproperty(b,:lin2d) ? (b,a) : (a,b)
+    if hasproperty(line,:lin2d) && hasproperty(other,:spl2d)
+        o,d=line.lin2d;n=hypot(d[1],d[2])
+        return n>=tol && all(other.spl2d[3]) do q
+            abs((q[1]-o[1])*d[2]-(q[2]-o[2])*d[1])<=10tol*max(1.0,abs(q[1]),abs(q[2]))*n
+        end
+    end
     # mismatched kinds or splines: seven samples of a's locus must each lie
-    # on b — periodic records sample one period, splines their knot domain
+    # on b — periodic records sample one period, splines their knot domain.
+    # They have uneven distances: a symmetric trace crosses a line at even ones.
     dlo,dhi=_brep_pc_domain(a)
     if isinf(dlo)
         dlo,dhi=0.0,_OCC_TWO_PI
@@ -6556,7 +6565,7 @@ function _brep_pc_same_carrier_of(a,b,tol)::Bool
         blo,bhi=-4*_OCC_TWO_PI,4*_OCC_TWO_PI
     end
     for i in 0:6
-        t=fma(dhi-dlo,i/6,dlo)
+        t=fma(dhi-dlo,mod((i+1)*0.6180339887498949,1.0),dlo)
         uv=_brep_pc_eval(a,t)
         _brep_pc_project(b,uv,blo,bhi,tol)===nothing && return false
     end

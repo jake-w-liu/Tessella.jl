@@ -175,10 +175,7 @@ function _imported_unpartition_plan(model,cached,class,caller)
                 "$caller: a surviving element references an untransferred partition vertex"))
     end
     staged=Model._model_mesh_transaction_copy(model)
-    state=Model._model_removal_state(staged,removed)
-    for (name,value) in pairs(state)
-        setfield!(staged,name,value)
-    end
+    Model._model_remove_records!(staged,removed)
     staged.meshing.imported_num_partitions=0
     # Native partition-group names contain underscores. UnpartitionMesh
     # removes these groups while retaining every other surviving membership.

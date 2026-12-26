@@ -88,6 +88,39 @@ end
 cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
                     for j in 1:_block_ncells(block))
 
+@testset "CLI partition files use the final destination stem" begin
+    mktempdir() do directory
+        source=joinpath(directory,"two_tets.msh")
+        write(source,TWO_TETS)
+        out=joinpath(directory,"sample.msh2")
+        @test Tessella.CLI.main([source,"-part","2","-format","msh4",
+            "-o",out,"-savePartTopology"])==out
+        @test startswith(read(out,String),"\$MeshFormat\n4.1 ")
+        @test occursin("D() = {1, 2};",read(joinpath(directory,"sample_topology.pro"),String))
+        # A split requested through an option can also act on imported parts.
+        out=mv(out,joinpath(directory,"sample.msh"))
+        split=joinpath(directory,"parts.dat")
+        flags=["-save","-setnumber","Mesh.PartitionSplitMeshFiles","1",
+               "-o",split,"-format","msh4","-part_topo_pro"]
+        first=joinpath(directory,"parts_1.msh")
+        second=joinpath(directory,"parts_2.msh")
+        write(first,"prior")
+        @test_throws "alias" Tessella.CLI.main([out,flags...,"-log",first])
+        @test read(first,String)=="prior"
+        rm(first)
+        hardlink(out,second)
+        saved=read(out)
+        @test_throws "alias" Tessella.CLI.main([out,flags...])
+        @test read(out)==saved
+        @test !ispath(first)
+        rm(second)
+        @test Tessella.CLI.main([out,flags...])==split
+        @test !ispath(split)
+        @test all(isfile,(first,second))
+        @test occursin("D() = {1, 2};",read(joinpath(directory,"parts_topology.pro"),String))
+    end
+end
+
 @testset "CLI -part_split/-oneFilePerPart/-part_split_files" begin
     mktempdir() do directory
         two_tets=joinpath(directory,"two_tets.msh");write(two_tets,TWO_TETS)

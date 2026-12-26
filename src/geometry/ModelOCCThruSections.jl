@@ -25,7 +25,7 @@ struct _LoftEdge{G,C}
 end
 
 function _loft_edge(kernel,id,reversed,caller)
-    g=kernel.shapes[id].geometry.geometry
+    g=_model_occ_splined(kernel.shapes[id].geometry.geometry)
     a,b=Float64(g.t0),Float64(g.t1);chart=nothing
     flip=if g.occ===:line
         0.0

@@ -12,12 +12,12 @@
 # transformed compound.
 function _model_occ_closure(kernel:: _ModelNativeOCCKernel, roots)
     order=UInt64[]; seen=Set{UInt64}()
-    stack=UInt64[reverse(collect(roots))...;]
+    stack=reverse!(collect(UInt64,roots))
     while !isempty(stack)
         id=pop!(stack)
         id in seen && continue
         push!(seen,id); push!(order,id)
-        append!(stack,Iterators.reverse(collect(_model_occ_parts(kernel.shapes[id]))))
+        append!(stack,Iterators.reverse(_model_occ_parts(kernel.shapes[id])))
     end
     return order
 end
@@ -655,7 +655,7 @@ function _model_occ_tagged_closure(kernel,root::UInt64)
         id=pop!(stack)
         id in seen && continue
         push!(seen,id);push!(order,id)
-        append!(stack,Iterators.reverse(collect(_model_occ_tagged_parts(kernel.shapes,kernel.shapes[id]))))
+        append!(stack,Iterators.reverse(_model_occ_tagged_parts(kernel.shapes,kernel.shapes[id])))
     end
     return order
 end
