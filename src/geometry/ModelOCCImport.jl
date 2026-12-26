@@ -1919,7 +1919,8 @@ function _occ_import_staging(m::GeoModel)
 end
 
 function _model_occ_import_shapes(m::GeoModel,path;highest_dim_only=true,
-                                  format="",caller="OCC.importShapes")
+                                  format="",caller="OCC.importShapes",
+                                  labels=m.meshing.rules.import_labels)
     format isa AbstractString || throw(ArgumentError(
         "$caller: format must be a string"))
     format in ("","step","iges","brep") || throw(ArgumentError(
@@ -1935,10 +1936,23 @@ function _model_occ_import_shapes(m::GeoModel,path;highest_dim_only=true,
     scratch=_occ_import_staging(m)
     roots=selected=="iges" ?
         _model_occ_import_iges(scratch,path;highest_dim_only,caller) :
-        _model_occ_import_step(scratch,path,caller;highest_dim_only,labels=m.meshing.rules.import_labels)
+        _model_occ_import_step(scratch,path,caller;highest_dim_only,labels)
     result=_occ_import_results(scratch,roots,highest_dim_only,caller)
     m.occ_kernel=scratch.occ_kernel
     return result
+end
+
+# Shapes that `StepExport.repaired_shapes` has written, with the labels of the original
+# file and, if asked, a solid for every closed shell of free faces.
+function _model_occ_import_repaired(m::GeoModel,path,solids;labels,caller,highest_dim_only=true)
+    listed=_model_occ_import_shapes(m,path;format="step",caller,highest_dim_only=false,labels=false)
+    kernel=m.occ_kernel;append!(kernel.labels,labels)
+    made=solids ? _model_occ_loose_solids!(m,UInt64[kernel.bindings[entry] for entry in listed if entry[1]==2]) :
+        Tuple{Int,Int}[]
+    result=[made;listed]
+    highest_dim_only || return result
+    top=maximum(first,result)
+    return Tuple{Int,Int}[entry for entry in result if entry[1]==top]
 end
 
 function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,labels=true)

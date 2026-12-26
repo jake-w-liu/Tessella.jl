@@ -82,6 +82,17 @@ curves. As in Gmsh, `synchronize` finds the entity by its bounding box, so a par
 keeps both after a Boolean. `Geometry.OCCImportLabels = 0` leaves them out. Names
 and colors of IGES files are not read.
 
+These options repair an imported CAD file. They work with the distance
+`Geometry.Tolerance` (default 1e-8), so set it to the size of the gaps first.
+
+| Option | Effect when it is 1 |
+| --- | --- |
+| `Geometry.OCCSewFaces` | Surfaces that are not connected share the points and curves that lie closer than the tolerance. A plane surface that is there twice is kept once. |
+| `Geometry.OCCMakeSolids` | Every closed shell of surfaces becomes a volume. |
+| `Geometry.OCCFixSmallEdges`, `Geometry.OCCFixSmallFaces` | Curves shorter and surfaces narrower than the tolerance are left out. |
+
+Unlike Gmsh, sewing keeps the volumes of the file.
+
 An invalid STEP or IGES root leaves the existing OCC model unchanged.
 The importer rejects cycles in STEP assemblies and IGES composite curves
 before publishing any shapes.

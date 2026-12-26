@@ -186,7 +186,7 @@ end
 
 # The unit and the factor for the coordinates of CAD files.
 _import_scale(options)=(get(SESSION_OPTIONS[].strings,("Geometry",0,"OCCTargetUnit"),""),
-    options["Geometry.OCCScaling"])
+    options["Geometry.OCCScaling"],GeoExec._occ_import_repair(name->options["Geometry."*name]))
 
 function _model_import_stage_cad_file(path,options;model=nothing,seed=nothing,
                                       caller="API.open")

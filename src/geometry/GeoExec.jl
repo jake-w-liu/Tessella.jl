@@ -14075,8 +14075,9 @@ const _OCC_LENGTH_UNITS=Dict("MM"=>1.0,"CM"=>10.0,"M"=>1e3,"KM"=>1e6,"UM"=>1e-3,
 # Bind the shapes of a CAD file. The coordinates of STEP and IGES files are
 # converted to `unit` (`Geometry.OCCTargetUnit`, millimetres when it is empty);
 # a BREP file has no unit. All are multiplied by `scaling`
-# (`Geometry.OCCScaling`).
-function _import_shapes(m::GeoModel,path,unit,scaling;format="",caller,options...)
+# (`Geometry.OCCScaling`). `repair` tells what to do with small and unconnected
+# parts (`Geometry.OCCFixSmallEdges` and the like), or is `nothing`.
+function _import_shapes(m::GeoModel,path,unit,scaling,repair=nothing;format="",caller,options...)
     factor=Float64(scaling)
     if !(isempty(unit) || format=="brep" ||
             (isempty(format) && lowercase(splitext(path)[2])==".brep"))
@@ -14085,10 +14086,30 @@ function _import_shapes(m::GeoModel,path,unit,scaling;format="",caller,options..
         factor/=_OCC_LENGTH_UNITS[unit]
     end
     iszero(factor) && throw(ArgumentError("$caller: Geometry.OCCScaling must not be 0"))
-    present=Set(keys(m.occ_kernel.shapes))
-    result=Model._model_occ_import_shapes(m,path;format,caller,options...)
-    factor==1 || _scale_added_shapes!(m,present,factor,caller)
-    return result
+    if repair===nothing
+        present=Set(keys(m.occ_kernel.shapes))
+        result=Model._model_occ_import_shapes(m,path;format,caller,options...)
+        factor==1 || _scale_added_shapes!(m,present,factor,caller)
+        return result
+    end
+    file=GeoModel()
+    Model._model_occ_import_shapes(file,path;format,caller,highest_dim_only=false,
+        labels=m.meshing.rules.import_labels)
+    factor==1 || _scale_added_shapes!(file,Set{UInt64}(),factor,caller)
+    text=StepExport.repaired_shapes(file,repair)
+    return mktempdir() do dir
+        clean=joinpath(dir,"repaired.step");write(clean,text)
+        return Model._model_occ_import_repaired(m,clean,repair.solids;caller,labels=file.occ_kernel.labels,options...)
+    end
+end
+
+# `Geometry.OCCFixDegenerated` has nothing to do: imported curves without length are
+# made anew from the surfaces.
+function _occ_import_repair(option)
+    on(name)=!iszero(option(name))
+    small=on("OCCFixSmallEdges") || on("OCCFixSmallFaces")
+    small || on("OCCSewFaces") || on("OCCMakeSolids") || return nothing
+    return StepExport._Repair(option("Tolerance"),small,on("OCCSewFaces"),on("OCCMakeSolids"))
 end
 
 # Scale the shapes that are not in `present` about the origin. They keep their
@@ -14108,7 +14129,8 @@ function _scale_added_shapes!(m::GeoModel,present,factor,caller)
 end
 _geo_import_scale(context,file)=
     (_geo_option_string(context,"Geometry",0,"OCCTargetUnit",file),
-     _geo_option_number(context,"Geometry",0,"OCCScaling"))
+     _geo_option_number(context,"Geometry",0,"OCCScaling"),
+     _occ_import_repair(name->_geo_option_number(context,"Geometry",0,name)))
 
 # Bind the shapes of a CAD file that is opened or merged, those of its faces,
 # curves and points included that belong to no solid. `scale` holds the unit and
