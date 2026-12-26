@@ -36,6 +36,11 @@ const _OCC_GL_W=(0.1012285362903763,0.2223810344533745,
 @inline _occ3_sub(a,b)=(a[1]-b[1],a[2]-b[2],a[3]-b[3])
 @inline _occ3_scale(a,s)=(a[1]*s,a[2]*s,a[3]*s)
 
+# The point of a trace, and with its velocity. The traces of a record have types the
+# compiler does not know, the answers have one: the quadratures ask here.
+@inline _occ_trace_d0(pc,t)::NTuple{2,Float64}=_brep_pc_d0(pc,Float64(t))
+@inline _occ_trace_d1(pc,t)::NTuple{2,NTuple{2,Float64}}=_brep_pc_d1(pc,Float64(t))
+
 # Distinct interior breakpoints of a NURBS curve's knot range — the
 # natural smoothness panels for the measure quadrature.
 function _model_occ_curve_panels(curve,t0,t1)
@@ -52,13 +57,9 @@ end
 # kinks inside a panel and the adaptive rule never reaches its tolerance.
 function _model_occ_curve_panels(curve::_ModelOCCSectionCurve,t0,t1)
     cuts=Float64[k for k in curve.curve.knots if t0<k<t1]
-    pc=curve.pc
-    sign=1.0
-    while hasproperty(pc,:neg2d)
-        pc=pc.neg2d[1];sign=-sign
-    end
+    pc,sense=_occ_trace_sense(curve.pc)
     hasproperty(pc,:spl2d) &&
-        append!(cuts,Float64[sign*k for k in pc.spl2d[1] if t0<sign*k<t1])
+        append!(cuts,Float64[sense*k for k in pc.spl2d[1] if t0<sense*k<t1])
     sort!(cuts)
     out=Float64[]
     for k in cuts
@@ -66,6 +67,9 @@ function _model_occ_curve_panels(curve::_ModelOCCSectionCurve,t0,t1)
     end
     return out
 end
+
+# A trace without what turns its parameter, and the sign of that.
+_occ_trace_sense(pc,sense=1.0)=hasproperty(pc,:neg2d) ? _occ_trace_sense(pc.neg2d[1],-sense) : (pc,sense)
 
 # Nonzero knot spans inside [t0,t1] as (a,b) pairs — the surface analog
 # of `_model_occ_curve_panels`.
@@ -144,7 +148,7 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
         if haskey(pc,:neg2d)
             pc=pc.neg2d[1];t0,t1=-t0,-t1
         end
-        pt_a=_occ_pcurve_d0(pc,t0); pt_b=_occ_pcurve_d0(pc,t1)
+        pt_a=_occ_trace_d0(pc,t0); pt_b=_occ_trace_d0(pc,t1)
         first_pt===nothing && (origin=pt_a)
         pt_a=_occ2_sub(pt_a,origin);pt_b=_occ2_sub(pt_b,origin)
         first_pt===nothing && (first_pt=pt_a)
@@ -173,7 +177,7 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
                 a0=cuts[k]; h=(cuts[k+1]-a0)/2; mid=a0+h
                 for i in 1:4,s in (-1,1)
                     t=mid+s*h*_OCC_GL_T[i]; w=_OCC_GL_W[i]*h
-                    p,(du,dv)=_occ_pcurve_d1(pc,t)
+                    p,(du,dv)=_occ_trace_d1(pc,t)
                     u,v=_occ2_sub(p,origin)
                     area+=w*(u*dv-v*du)/2
                     Mx+=w*(u*u*dv-u*v*du)/3
@@ -184,32 +188,17 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
         end
         # Conic edge (circ2d/ellips2d). Region between chord and arc =
         # conic sector − chord triangle through the conic center.
-        o,x,ra,rb=haskey(pc,:circ2d) ?
-            (pc.circ2d[1],pc.circ2d[2],pc.circ2d[3],pc.circ2d[3]) :
-            (pc.ellips2d[1],pc.ellips2d[2],pc.ellips2d[3],pc.ellips2d[4])
-        o=_occ2_sub(o,origin)
         a=pt_a; b=pt_b
-        Δ=t1-t0
         cr=_occ2_cross(a,b)
         area+=cr/2
         Mx+=(a[1]+b[1])*cr/6
         My+=(a[2]+b[2])*cr/6
-        sec_area=ra*rb*Δ/2
-        tri_area=_occ2_cross(_occ2_sub(a,o),_occ2_sub(b,o))/2
-        seg=sec_area-tri_area
+        seg,segx,segy=_occ_conic_segment((haskey(pc,:circ2d) ?
+            (pc.circ2d[1],pc.circ2d[2],pc.circ2d[3],pc.circ2d[3]) : pc.ellips2d)...,origin,a,b,t0,t1)
         area+=seg
         if abs(seg)>0.0
-            θm=(t0+t1)/2
-            # Sector centroid distance 4·sin(Δθ/2)/(3·Δθ) along the
-            # mid-parameter direction, affine-scaled per semi-axis; the
-            # 2-D frame's derived YDirection is (−x.y, x.x).
-            du=abs(Δ)>1e-7 ? 4.0*sin(Δ/2)/(3*Δ) : 2.0/3
-            s,c=_gm_sincos(θm)
-            sec_c=(o[1]+du*(ra*c*x[1]-rb*s*x[2]),
-                   o[2]+du*(ra*c*x[2]+rb*s*x[1]))
-            tri_c=((o[1]+a[1]+b[1])/3,(o[2]+a[2]+b[2])/3)
-            Mx+=sec_area*sec_c[1]-tri_area*tri_c[1]
-            My+=sec_area*sec_c[2]-tri_area*tri_c[2]
+            Mx+=segx
+            My+=segy
         end
     end
     # Periodic surfaces: a wire wrapping the period closes only modulo
@@ -228,6 +217,25 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
         My+=(last_pt[2]+first_pt[2])*cr/6
     end
     return area,muladd(origin[1],area,Mx),muladd(origin[2],area,My)
+end
+
+# Area and first moments of the segment that the chord ab cuts from the conic with the
+# centre `o`, the direction `x` and the radii `ra` and `rb`, between two angles.
+function _occ_conic_segment(o,x,ra,rb,origin,a,b,t0,t1)::NTuple{3,Float64}
+    o=_occ2_sub(o,origin)
+    Δ=t1-t0
+    sec_area=ra*rb*Δ/2
+    tri_area=_occ2_cross(_occ2_sub(a,o),_occ2_sub(b,o))/2
+    θm=(t0+t1)/2
+    # Sector centroid distance 4·sin(Δθ/2)/(3·Δθ) along the
+    # mid-parameter direction, affine-scaled per semi-axis; the
+    # 2-D frame's derived YDirection is (−x.y, x.x).
+    du=abs(Δ)>1e-7 ? 4.0*sin(Δ/2)/(3*Δ) : 2.0/3
+    s,c=_gm_sincos(θm)
+    sec_c=(o[1]+du*(ra*c*x[1]-rb*s*x[2]),
+           o[2]+du*(ra*c*x[2]+rb*s*x[1]))
+    tri_c=((o[1]+a[1]+b[1])/3,(o[2]+a[2]+b[2])/3)
+    return sec_area-tri_area,sec_area*sec_c[1]-tri_area*tri_c[1],sec_area*sec_c[2]-tri_area*tri_c[2]
 end
 
 # uv→physical area factor |X×Y| and unit normal of a plane record. A
@@ -291,7 +299,7 @@ function _model_occ_plane_wire_moments(kernel,rec,uses;ref=(0.0,0.0))
             a=cuts[k];h=(cuts[k+1]-a)/2;mid=a+h
             for i in 1:4,s in (-1,1)
                 t=mid+s*h*_OCC_GL_T[i];w=_OCC_GL_W[i]*h
-                (u,v),(du,dv)=_occ_pcurve_d1(pc,t)
+                (u,v),(du,dv)=_occ_trace_d1(pc,t)
                 u-=ref[1]; v-=ref[2]
                 m[(0,0)]+=w*u*dv
                 m[(1,0)]+=w*(u*u/2)*dv
@@ -640,7 +648,7 @@ function _model_occ_cyl_face_div(kernel,fid;want_vmoment=false)
             # representative mod 2π — unwrap the wire so each edge
             # continues the previous one's u, or ∮u dv telescopes to
             # zero instead of the domain area
-            us,vs0=_occ_pcurve_d0(pc,t0)
+            us,vs0=_occ_trace_d0(pc,t0)
             shift=u_prev===nothing ? 0.0 :
                 _OCC_TWO_PI*round((u_prev-us)/_OCC_TWO_PI)
             uv_first===nothing && (uv_first=(us+shift,vs0))
@@ -651,13 +659,13 @@ function _model_occ_cyl_face_div(kernel,fid;want_vmoment=false)
                 a=cuts[k];h=(cuts[k+1]-a)/2;mid=a+h
                 for i in 1:4, s in (-1,1)
                     t=mid+s*h*_OCC_GL_T[i]; w=_OCC_GL_W[i]*h
-                    (u,v),(du,dv)=_occ_pcurve_d1(pc,t)
+                    (u,v),(du,dv)=_occ_trace_d1(pc,t)
                     u+=shift
                     j1+=w*u*dv; jc+=w*sin(u)*dv; js+=w*(-cos(u)*dv)
                     want_vmoment && (jv+=w*(-(v*v/2))*du)
                 end
             end
-            ue,ve=_occ_pcurve_d0(pc,t1)
+            ue,ve=_occ_trace_d0(pc,t1)
             uv_last=(ue+shift,ve)
             u_prev=ue+shift
         end
@@ -745,7 +753,7 @@ function _model_occ_cyl_face_integrals(kernel,fid)
             entry=rec.pcurves[etag]
             pc=rev && entry.rev!==nothing ? entry.rev : entry.fwd
             t0,t1=rev ? (eg.t1,eg.t0) : (eg.t0,eg.t1)
-            us,vs0=_occ_pcurve_d0(pc,t0)
+            us,vs0=_occ_trace_d0(pc,t0)
             shift=u_prev===nothing ? 0.0 :
                 _OCC_TWO_PI*round((u_prev-us)/_OCC_TWO_PI)
             uv_first===nothing && (uv_first=(us+shift,vs0))
@@ -754,7 +762,7 @@ function _model_occ_cyl_face_integrals(kernel,fid)
                 a=cuts[k];h=(cuts[k+1]-a)/2;mid=a+h
                 for i in 1:4, s in (-1,1)
                     t=mid+s*h*_OCC_GL_T[i];w=_OCC_GL_W[i]*h
-                    (u,v),(du,dv)=_occ_pcurve_d1(pc,t)
+                    (u,v),(du,dv)=_occ_trace_d1(pc,t)
                     u+=shift
                     su,cu=_gm_sincos(u)
                     v2=v*v
@@ -779,7 +787,7 @@ function _model_occ_cyl_face_integrals(kernel,fid)
                     local_acc[:Ivvs]+=w*(-v2*cu)*dv
                 end
             end
-            ue,ve=_occ_pcurve_d0(pc,t1)
+            ue,ve=_occ_trace_d0(pc,t1)
             uv_last=(ue+shift,ve)
             u_prev=ue+shift
         end
@@ -930,12 +938,11 @@ end
 function _model_occ_cone_face_integrals(kernel,fid;origin=(0.0,0.0,0.0))
     shape=kernel.shapes[fid]; rec=_occ_measure_record(shape.geometry.geometry)
     haskey(rec,:pcurves) || return nothing
-    k=(rec.r2-rec.r1)/rec.height
+    r1=Float64(rec.r1);k=Float64((rec.r2-rec.r1)/rec.height)
     cγ=1/sqrt(1+k*k)
-    Yc=_occ_frame_y(rec)
     C=_occ3_sub(rec.center,origin)
-    Cx=_dot3(C,rec.X);Cy=_dot3(C,Yc)
-    c0=rec.r1-k*_dot3(C,rec.axis)
+    Cx=Float64(_dot3(C,rec.X));Cy=Float64(_dot3(C,_occ_frame_y(rec)))
+    c0=r1-k*Float64(_dot3(C,rec.axis))
     area=0.0;vol=0.0
     for (wi,wire_id) in enumerate(shape.children)
         uses=kernel.shapes[wire_id].geometry.uses
@@ -952,10 +959,10 @@ function _model_occ_cone_face_integrals(kernel,fid;origin=(0.0,0.0,0.0))
                 lo=cuts[j];h=(cuts[j+1]-lo)/2;mid=lo+h
                 for i in 1:4, sgn in (-1,1)
                     t=mid+sgn*h*_OCC_GL_T[i]
-                    (u,v),(du,_)=_occ_pcurve_d1(pc,t)
+                    (u,v),(du,_)=_occ_trace_d1(pc,t)
                     w=_OCC_GL_W[i]*h*du
                     su,cu=_gm_sincos(u)
-                    W=v*(rec.r1+k*cγ*v/2)
+                    W=v*(r1+k*cγ*v/2)
                     turn+=w
                     a-=w*W
                     w3-=w*cγ*W*(Cx*cu+Cy*su+c0)
@@ -1009,6 +1016,37 @@ function _occ_sphere_conic_chart(rec,eg,t)
     return y/ρ,x/ρ,z/R,ρ/R,atan(z,ρ),(x*dy-y*dx)/ρ2,hypot(dx,dy)/ρ
 end
 
+function _occ_sphere_trace_chart(pc,t)
+    (u,v),(du,_)=_occ_trace_d1(pc,t)
+    su,cu=_gm_sincos(u);sv,cv=_gm_sincos(v)
+    return su,cu,sv,cv,v,du,abs(du)
+end
+
+# The boundary integrals of one panel, with ∮du, and the rounding of du in them.
+function _occ_sphere_panel(@nospecialize(chart),a,b)
+    out=ntuple(_->0.0,Val(11));noise=0.0;h=(b-a)/2;mid=a+h
+    for i in 1:4, sgn in (-1,1)
+        su,cu,sv,cv,v,du,across=chart(mid+sgn*h*_OCC_GL_T[i])::NTuple{7,Float64}
+        w=_OCC_GL_W[i]*h*du
+        q=v/2+sv*cv/2          # ∫cos²v dv
+        c3=sv-sv*sv*sv/3       # ∫cos³v dv
+        out=out.+w.*(-sv,-cu*q,-su*q,-sv*sv/2,-cu*cu*c3,-su*cu*c3,-su*su*c3,
+            cu*cv*cv*cv/3,su*cv*cv*cv/3,-sv*sv*sv/3,1.0)
+        noise+=16eps()*_OCC_GL_W[i]*abs(h)*across/cv
+    end
+    return out,noise
+end
+
+# u turns by up to π within the distance at which the edge passes a pole, however
+# short: halve until the sum stands still to within the rounding of du there.
+function _occ_sphere_adapt(@nospecialize(chart),a,b,whole)
+    m=(a+b)/2
+    (left,nl),(right,nr)=_occ_sphere_panel(chart,a,m),_occ_sphere_panel(chart,m,b)
+    both=left.+right
+    (m==a || m==b || maximum(abs,both.-whole)<=max(1e-13,nl+nr)) && return both
+    return _occ_sphere_adapt(chart,a,m,left).+_occ_sphere_adapt(chart,m,b,right)
+end
+
 function _model_occ_sphere_face_integrals(kernel,fid)
     shape=kernel.shapes[fid]; rec=_occ_measure_record(shape.geometry.geometry)
     haskey(rec,:pcurves) || return nothing
@@ -1031,48 +1069,11 @@ function _model_occ_sphere_face_integrals(kernel,fid)
                 get(eg,:occ,nothing) in (:circle,:ellipse)
             cuts=exact ? _occ_sphere_conic_panels(t0,t1) :
                 _model_occ_pcurve_measure_panels(pc,t0,t1,eg,(true,true))
-            function panel(a,b)
-                out=zeros(11);noise=0.0;h=(b-a)/2;mid=a+h
-                for i in 1:4, sgn in (-1,1)
-                    t=mid+sgn*h*_OCC_GL_T[i]
-                    if exact
-                        su,cu,sv,cv,v,du,across=_occ_sphere_conic_chart(rec,eg,t)
-                    else
-                        (u,v),(du,_)=_occ_pcurve_d1(pc,t)
-                        su,cu=_gm_sincos(u); sv,cv=_gm_sincos(v);across=abs(du)
-                    end
-                    w=_OCC_GL_W[i]*h*du
-                    q=v/2+sv*cv/2          # ∫cos²v dv
-                    c3=sv-sv*sv*sv/3       # ∫cos³v dv
-                    out[1]+=w*(-sv)
-                    out[2]+=w*(-cu*q)
-                    out[3]+=w*(-su*q)
-                    out[4]+=w*(-sv*sv/2)
-                    out[5]+=w*(-cu*cu*c3)
-                    out[6]+=w*(-su*cu*c3)
-                    out[7]+=w*(-su*su*c3)
-                    out[8]+=w*(cu*cv*cv*cv/3)
-                    out[9]+=w*(su*cv*cv*cv/3)
-                    out[10]+=w*(-sv*sv*sv/3)
-                    out[11]+=w
-                    noise+=16eps()*_OCC_GL_W[i]*abs(h)*across/cv
-                end
-                return out,noise
-            end
-            # u turns by up to π within the distance at which the edge
-            # passes a pole, however short: halve until the sum stands
-            # still to within the rounding of du there
-            function adapt(a,b,whole)
-                m=(a+b)/2
-                (left,nl),(right,nr)=panel(a,m),panel(m,b)
-                both=left.+right
-                (m==a || m==b || maximum(abs,both.-whole)<=max(1e-13,nl+nr)) &&
-                    return both
-                return adapt(a,m,left).+adapt(m,b,right)
-            end
+            # the chart data at a parameter: exact, or from the trace
+            chart=exact ? t->_occ_sphere_conic_chart(rec,eg,t) : t->_occ_sphere_trace_chart(pc,t)
             for k in 1:length(cuts)-1
                 a,b=cuts[k],cuts[k+1]
-                acc.+=adapt(a,b,panel(a,b)[1])
+                acc.+=_occ_sphere_adapt(chart,a,b,_occ_sphere_panel(chart,a,b)[1])
             end
         end
         turn=pop!(acc)
@@ -1379,9 +1380,9 @@ end
 
 function _green_span(rec,origin,a,b,v)
     nodes,weights=_occ_natural_gauss_rule(_OCC_GREEN_INNER)
-    total=_GREEN_ZERO;h=(b-a)/2;mid=(a+b)/2
+    total=_GREEN_ZERO;h=(b-a)/2;mid=(a+b)/2;scratch=_occ_surface_scratch(rec)
     for i in eachindex(nodes),side in (-1,1)
-        total=total.+(weights[i]*h).*_green_integrand(_occ_surface_d1(rec,mid+side*h*nodes[i],v)...,origin)
+        total=total.+(weights[i]*h).*_green_integrand(_occ_surface_d1(rec,mid+side*h*nodes[i],v,scratch)...,origin)
     end
     return total
 end
@@ -1529,6 +1530,15 @@ function _occ_green_knot_cuts(uv,cuts,ubreaks,vbreaks)
     return out
 end
 
+# The sum of a panel, halved until it stands still.
+function _green_adapt(@nospecialize(panel),a,b,whole::_GreenFields,tol,depth)
+    m=(a+b)/2
+    left=panel(a,m)::_GreenFields;right=panel(m,b)::_GreenFields
+    both=left.+right
+    (depth>=10 || abs(both[1]-whole[1])<=tol) && return both
+    return _green_adapt(panel,a,m,left,tol,depth+1).+_green_adapt(panel,m,b,right,tol,depth+1)
+end
+
 function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     shape=kernel.shapes[id]; rec=shape.geometry.geometry
     (hasproperty(rec,:patch) && hasproperty(rec,:pcurves)) || return nothing
@@ -1550,7 +1560,7 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     end
     points=_occ_natural_gauss_rule(8)
     scratch=_model_nurbs_scratch(rec.patch)
-    patch_d1(u,v)=_occ_quadrature_d1(rec,u,v,scratch)
+    patch_d1(u,v)=_occ_surface_d1(rec,u,v,scratch)
     boundary_uv(eg,pc,t)=_occ_green_boundary_uv(patch_d1,eg,pc,t)
     function panel(eg,pc,a,b)
         acc=_GREEN_ZERO
@@ -1561,14 +1571,6 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
             acc=acc.+(points[2][i]*h*dvt).*inner(u,v)
         end
         return acc
-    end
-    function adapt(eg,pc,a,b,whole,tol,depth)
-        m=(a+b)/2
-        left=panel(eg,pc,a,m); right=panel(eg,pc,m,b)
-        both=left.+right
-        (depth>=10 || abs(both[1]-whole[1])<=tol) && return both
-        return adapt(eg,pc,a,m,left,tol,depth+1).+
-            adapt(eg,pc,m,b,right,tol,depth+1)
     end
     # The straight uv segment from one use's end to the next use's start.
     # Each edge is taken back onto the patch from its own 3-D curve, and two
@@ -1628,7 +1630,7 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     # what the panels add up to without sign is the scale of their rounding
     tol=1e-14*sum(p->abs(p.whole[1]),panels;init=0.0)
     for p in panels
-        wires[p.index].+=adapt(p.eg,p.pc,p.a,p.b,p.whole,tol,0)
+        wires[p.index].+=_green_adapt((a,b)->panel(p.eg,p.pc,a,b),p.a,p.b,p.whole,tol,0)
     end
     outer=argmax(abs(wire[1]) for wire in wires)
     total=zeros(8)
@@ -2353,14 +2355,8 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=noth
     # of 1000 (0.4% for a ball of 1e-4), as the fit residual of its
     # section multiplied the offset.
     origin=something(about,(0.0,0.0,0.0))
-    local_frame=all(uses) do use
-        rec=_occ_measure_record(kernel.shapes[use[1]].geometry.geometry)
-        kind=get(rec,:occ,nothing)
-        (kind in (:cylinder,:plane) ||
-         (kind===:sphere && haskey(rec,:pcurves))) &&
-            !haskey(rec,:patch) && !haskey(rec,:plane_rec) &&
-            !hasproperty(rec,:natural_bounds)
-    end
+    local_frame=all(use->_occ_local_frame_record(
+        _occ_measure_record(kernel.shapes[use[1]].geometry.geometry)),uses)
     if local_frame && about===nothing
         cylinder=false
         for (fid,_) in uses
@@ -2386,100 +2382,79 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=noth
     end
     V=0.0; M=(0.0,0.0,0.0)
     for (fid,rev) in uses
-        rec=_occ_measure_record(kernel.shapes[fid].geometry.geometry)
-        σ=rev ? -1.0 : 1.0
-        if hasproperty(rec,:natural_bounds)
-            integrals=_occ_natural_surface_integrals(rec;origin)
-            V+=σ*integrals.volume
-            want_centroid && (M=_occ3_add(M,_occ3_scale(integrals.div_first,σ)))
-            continue
-        end
-        if haskey(rec,:plane_rec)
-            # Reclassified-from-plane tensor cap: the exact plane record
-            # keeps shoelace precision on conic wires.
-            prec=rec.plane_rec
-            nh=_occ_plane_metric(prec)[2]
-            n=(σ*nh[1],σ*nh[2],σ*nh[3])
-            A,c3,_=_model_occ_plane_stats(kernel,fid;face_rec=prec)
-            c3=_occ3_sub(c3,origin)
-            d=A*_dot3(n,c3)
-            V+=d/3
-            want_centroid && (M=_occ3_add(M,_occ3_scale(c3,d)))
-            continue
-        end
-        # a NURBS-converted plane keeps its plane record and wire: its patch
-        # is the square around the trim, which the area path never
-        # integrates either (a converted cylinder rebuilt with add_volume
-        # measured 6.855457 for 2π)
-        if haskey(rec,:patch) && get(rec,:occ,nothing)!==:plane
-            if haskey(rec,:pcurves) && get(rec,:trimmed,false)
-                Vp,Mp=_model_occ_trimmed_face_div(kernel,fid;origin)
-            else
-                Vp,Mp=_model_occ_patch_face_div(kernel,fid;want_centroid,origin)
-            end
-            V+=σ*Vp
-            want_centroid && (M=_occ3_add(M,_occ3_scale(Mp,σ)))
-            continue
-        end
-        occ=get(rec,:occ,nothing)
-        if occ===:sphere && haskey(rec,:pcurves)
-            J=_model_occ_sphere_face_integrals(kernel,fid)
-            if J!==nothing
-                # boundary integrals for the outward radial normal; a
-                # left-handed frame's natural normal is the inward one
-                h=_dot3(_occ_cross(rec.X,_occ_frame_y(rec)),rec.axis)>=0 ?
-                    1.0 : -1.0
-                Vp,Mp=_model_occ_sphere_face_div(rec,J;origin)
-                V+=σ*h*Vp
-                want_centroid && (M=_occ3_add(M,_occ3_scale(Mp,σ*h)))
-                continue
-            end
-        end
-        if occ===:cone && haskey(rec,:pcurves) && !want_centroid
-            exact=_model_occ_cone_face_integrals(kernel,fid;origin)
-            if exact!==nothing
-                h=_dot3(_occ_cross(rec.X,_occ_frame_y(rec)),rec.axis)>=0 ?
-                    1.0 : -1.0
-                V+=σ*h*exact[2]
-                continue
-            end
-        end
-        if haskey(rec,:pcurves) &&
-            occ!==:cylinder && occ!==:plane
-            Vp,Mp=_model_occ_trimmed_face_div(kernel,fid;origin)
-            V+=σ*Vp
-            want_centroid && (M=_occ3_add(M,_occ3_scale(Mp,σ)))
-            continue
-        end
-        if get(rec,:occ,nothing)===:cylinder
-            I1,Ic,Is,=_model_occ_cyl_face_div(kernel,fid)
-            h=_dot3(_occ_cross(rec.X,_occ_frame_y(rec)),rec.axis)>=0 ?
-                1.0 : -1.0
-            C=_occ3_sub(rec.center,origin)
-            Cx=_dot3(C,rec.X); Cy=_dot3(C,rec.Y)
-            J0=Cx*Ic+Cy*Is+rec.radius*I1
-            V+=σ*h*rec.radius*J0/3
-            if want_centroid
-                _,Mf,_=_model_occ_cyl_face_moment_terms(kernel,fid,origin)
-                M=_occ3_add(M,_occ3_scale(Mf,σ*h*rec.radius))
-            end
-            continue
-        end
-        nh=_occ_plane_metric(rec)[2]
-        n=(σ*nh[1],σ*nh[2],σ*nh[3])
-        # On a plane face r·n̂ is the constant face offset, so the centroid
-        # moment ∬_F r(r·n̂)dA = (n̂·c̄)·A·c̄ — no per-edge tensor pass, and
-        # conic-bounded plane faces stay supported.
-        A,c3,_=_model_occ_plane_stats(kernel,fid)
-        c3=_occ3_sub(c3,origin)
-        d=A*_dot3(n,c3)
-        V+=d/3
-        want_centroid && (M=_occ3_add(M,_occ3_scale(c3,d)))
+        flux,moment=_occ_use_flux(kernel,fid,
+            _occ_measure_record(kernel.shapes[fid].geometry.geometry),rev ? -1.0 : 1.0,origin,want_centroid)
+        V+=flux
+        want_centroid && (M=_occ3_add(M,moment))
     end
     # Upstream reports the signed divergence sum (inward-wound shells go
     # negative); a degenerate one leaves the empty-GProp centroid.
     abs(V)>_OCC_EPS_DIM || return V,(0.0,0.0,0.0)
     return V,want_centroid ? _occ3_add(origin,_occ3_scale(M,0.25/V)) : (0.0,0.0,0.0)
+end
+
+# Whether a face is integrated about a point of its own body.
+function _occ_local_frame_record(@nospecialize(rec))
+    kind=get(rec,:occ,nothing)
+    return (kind in (:cylinder,:plane) ||
+        (kind===:sphere && haskey(rec,:pcurves))) &&
+        !haskey(rec,:patch) && !haskey(rec,:plane_rec) &&
+        !hasproperty(rec,:natural_bounds)
+end
+
+# What one use of a face adds to the volume of its solid, ∬r·n̂dA/3, and to the first
+# moment, ∬r(r·n̂)dA, about `origin`; σ is -1 for a face used reversed.
+function _occ_use_flux(kernel,fid,@nospecialize(rec),σ,origin,want_centroid)::Tuple{Float64,NTuple{3,Float64}}
+    zero3=(0.0,0.0,0.0);occ=get(rec,:occ,nothing)
+    if hasproperty(rec,:natural_bounds)
+        integrals=_occ_natural_surface_integrals(rec;origin)
+        return σ*integrals.volume,want_centroid ? _occ3_scale(integrals.div_first,σ) : zero3
+    elseif haskey(rec,:plane_rec)
+        # Reclassified-from-plane tensor cap: the exact plane record
+        # keeps shoelace precision on conic wires.
+        return _occ_plane_flux(rec.plane_rec,_model_occ_plane_stats(kernel,fid;face_rec=rec.plane_rec),σ,origin)
+    elseif haskey(rec,:patch) && occ!==:plane
+        # a NURBS-converted plane keeps its plane record and wire: its patch
+        # is the square around the trim, which the area path never
+        # integrates either (a converted cylinder rebuilt with add_volume
+        # measured 6.855457 for 2π)
+        Vp,Mp=haskey(rec,:pcurves) && get(rec,:trimmed,false) ?
+            _model_occ_trimmed_face_div(kernel,fid;origin) :
+            _model_occ_patch_face_div(kernel,fid;want_centroid,origin)
+        return σ*Vp,want_centroid ? _occ3_scale(Mp,σ) : zero3
+    end
+    # boundary integrals are for the outward radial normal; a
+    # left-handed frame's natural normal is the inward one
+    h=!(occ in (:sphere,:cone,:cylinder)) ||
+        _dot3(_occ_cross(rec.X,_occ_frame_y(rec)),rec.axis)>=0 ? 1.0 : -1.0
+    if occ===:sphere && haskey(rec,:pcurves)
+        J=_model_occ_sphere_face_integrals(kernel,fid)
+        if J!==nothing
+            Vp,Mp=_model_occ_sphere_face_div(rec,J;origin)
+            return σ*h*Vp,want_centroid ? _occ3_scale(Mp,σ*h) : zero3
+        end
+    elseif occ===:cone && haskey(rec,:pcurves) && !want_centroid
+        exact=_model_occ_cone_face_integrals(kernel,fid;origin)
+        exact===nothing || return σ*h*exact[2],zero3
+    elseif occ===:cylinder
+        I1,Ic,Is,=_model_occ_cyl_face_div(kernel,fid)
+        C=_occ3_sub(rec.center,origin)
+        J0=_dot3(C,rec.X)*Ic+_dot3(C,rec.Y)*Is+rec.radius*I1
+        return σ*h*rec.radius*J0/3,want_centroid ?
+            _occ3_scale(_model_occ_cyl_face_moment_terms(kernel,fid,origin)[2],σ*h*rec.radius) : zero3
+    end
+    haskey(rec,:pcurves) && occ!==:plane ||
+        return _occ_plane_flux(rec,_model_occ_plane_stats(kernel,fid),σ,origin)
+    Vp,Mp=_model_occ_trimmed_face_div(kernel,fid;origin)
+    return σ*Vp,want_centroid ? _occ3_scale(Mp,σ) : zero3
+end
+
+# On a plane face r·n̂ is the constant face offset, so the centroid
+# moment ∬_F r(r·n̂)dA = (n̂·c̄)·A·c̄ — no per-edge tensor pass, and
+# conic-bounded plane faces stay supported.
+function _occ_plane_flux(@nospecialize(rec),(area,center,_),σ,origin)
+    c=_occ3_sub(center,origin);d=area*_dot3(_occ3_scale(_occ_plane_metric(rec)[2],σ),c)
+    return d/3,_occ3_scale(c,d)
 end
 
 # ---- public endpoints -------------------------------------------------

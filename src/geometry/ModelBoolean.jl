@@ -88,8 +88,8 @@ end
 
 # ── surface evaluation / inversion ──────────────────────────────────────────
 
-_brep_surface_eval(sg::NamedTuple,u::Float64,v::Float64) =
-    _occ_surface_point(sg,u,v)::NTuple{3,Float64}
+_brep_surface_eval(sg::NamedTuple,u::Float64,v::Float64,scratch...) =
+    _occ_surface_point(sg,u,v,scratch...)::NTuple{3,Float64}
 
 # Geometric unit normal at (u,v): the side of ∂u×∂v, turned by the record's
 # `reversed` flag, like `_occ_surface_normal`. The closed forms of the quadrics
@@ -1633,7 +1633,7 @@ function _brep_fit_conic_pc(sg,partner,curve)
     # split until its Hermite cubic lifts onto the conic within `tolfit`.
     # A uniform layout needs ten times the knots for the same accuracy, and
     # every consumer of the trace pays for each of them.
-    nodes=Vector{Any}(undef,0)
+    nodes=Tuple{Float64,NTuple{2,Float64},NTuple{2,Float64}}[]
     first_node=node(0.0,nothing)
     first_node===nothing && return nothing
     push!(nodes,first_node)
@@ -1935,14 +1935,8 @@ struct _BrepMsqGrid
     slopes::Matrix{NTuple{2,Float64}}
 end
 
-# The derivatives along the chart of `sg` of a distance with the gradient `grd`.
-function _brep_level_slope(sg,grd,u,v)
-    p,du,dv=_occ_surface_d1(sg,u,v);n=grd(p)
-    return _b3dot(du,n),_b3dot(dv,n)
-end
-function _brep_msq_slope!(grid::_BrepMsqGrid,sg,grd,i,j)
-    isnan(grid.slopes[i,j][1]) &&
-        (grid.slopes[i,j]=_brep_level_slope(sg,grd,grid.us[i],grid.vs[j]))
+function _brep_msq_slope!(grid::_BrepMsqGrid,slope,i,j)
+    isnan(grid.slopes[i,j][1]) && (grid.slopes[i,j]=slope(grid.us[i],grid.vs[j]))
     return grid.slopes[i,j]
 end
 
@@ -1986,8 +1980,9 @@ end
 # the contour's correction direction is ∇f with ∇f=⟨(S_u,S_v),∇dist⟩.
 # Returns (u,v,on_level).
 function _brep_level_refine(sg,fld,grd,u,v,ftol,ulo,uhi,vlo,vhi)
+    scratch=_occ_surface_scratch(sg)
     for _ in 1:50
-        p,du,dv=_occ_surface_d1(sg,u,v)
+        p,du,dv=_occ_surface_d1(sg,u,v,scratch)
         f=fld(p)
         abs(f)<=1e-4*ftol && break          # one step more costs little
         n=grd(p)
@@ -1999,17 +1994,17 @@ function _brep_level_refine(sg,fld,grd,u,v,ftol,ulo,uhi,vlo,vhi)
         u=clamp(u-du_step,ulo,uhi);v=clamp(v-dv_step,vlo,vhi)
         hypot(du_step,dv_step)<=1e-14*max(1.0,hypot(u,v)) && break
     end
-    p=_brep_surface_eval(sg,u,v)
+    p=_brep_surface_eval(sg,u,v,scratch)
     return (u,v,abs(fld(p))<=ftol)
 end
 
 # The signs of f at the grid nodes show neither a ring inside one cell nor two
 # branches that cross one grid edge. Both have an extremum of f between nodes
 # of one sign with the other sign at it. Add a grid line through every such
-# point until none is left.
-function _brep_msq_resolve(sg,fld2,grd,grid,ztol,field)
+# point until none is left. `slope(u,v)` gives the derivatives of f.
+function _brep_msq_resolve(fld2,slope,grid,ztol,field)
     while true
-        addu,addv=_brep_msq_extrema(sg,fld2,grd,grid,ztol)
+        addu,addv=_brep_msq_extrema(fld2,slope,grid,ztol)
         isempty(addu) && isempty(addv) && return grid
         grid=field(sort!(unique!(vcat(grid.us,addu))),sort!(unique!(vcat(grid.vs,addv))))
     end
@@ -2019,9 +2014,9 @@ end
 # of the derivative, one in a cell by corner gradients that no half plane
 # holds (exact for a quadratic f), and as f is a distance, only where it is
 # at most the way to the next node.
-function _brep_msq_extrema(sg,fld2,grd,grid,ztol)
+function _brep_msq_extrema(fld2,slope,grid,ztol)
     (;us,vs,places,F)=grid;nu,nv=length(us),length(vs)
-    at(i,j)=_brep_msq_slope!(grid,sg,grd,i,j)
+    at(i,j)=_brep_msq_slope!(grid,slope,i,j)
     near(a,b)=abs(F[a...])>ztol && abs(F[b...])>ztol &&
         signbit(F[a...])==signbit(F[b...]) &&
         abs(F[a...])+abs(F[b...])<=2*_b3dist(places[a...],places[b...])
@@ -2037,7 +2032,7 @@ function _brep_msq_extrema(sg,fld2,grd,grid,ztol)
             m=(lo+hi)/2
             lo<m<hi || break
             s*fld2(q(m)...)<-ztol && (push!(k==1 ? addu : addv,m);break)
-            s*_brep_level_slope(sg,grd,q(m)...)[k]<0 ? (lo=m) : (hi=m)
+            s*slope(q(m)...)[k]<0 ? (lo=m) : (hi=m)
         end
     end
     for j in 1:nv-1, i in 1:nu-1
@@ -2053,9 +2048,9 @@ function _brep_msq_extrema(sg,fld2,grd,grid,ztol)
         u,v=us[i]+hu/2,vs[j]+hv/2
         for _ in 1:20
             s*fld2(u,v)<-ztol && (push!(addu,u);push!(addv,v);break)
-            g=_brep_level_slope(sg,grd,u,v)
+            g=slope(u,v)
             du,dv=(u<us[i]+hu/2 ? hu : -hu)/1024,(v<vs[j]+hv/2 ? hv : -hv)/1024
-            a=(_brep_level_slope(sg,grd,u+du,v).-g)./du;c=(_brep_level_slope(sg,grd,u,v+dv).-g)./dv
+            a=(slope(u+du,v).-g)./du;c=(slope(u,v+dv).-g)./dv
             det=a[1]*c[2]-a[2]*c[1]
             s*a[1]>0 && det>0 || break
             u1=clamp(u-(c[2]*g[1]-c[1]*g[2])/det,us[i],us[i+1])
@@ -2070,10 +2065,9 @@ end
 # Two branches of a section cross where the surfaces touch: the distance and its
 # derivatives vanish there. A cell around such a point joins the wrong branches, so put a
 # grid line through every one of them. Returns the grid and the points.
-function _brep_msq_crossings(sg,fld2,grd,grid,ztol,field)
+function _brep_msq_crossings(fld2,slope,grid,ztol,field)
     (;us,vs,F)=grid
-    jet(u,v)=_brep_level_slope(sg,grd,u,v)
-    at(i,j)=_brep_msq_slope!(grid,sg,grd,i,j)
+    at(i,j)=_brep_msq_slope!(grid,slope,i,j)
     found=NTuple{2,Float64}[]
     small=1e-9*maximum(x->isnan(x) ? 0.0 : abs(x),F)/min(us[end]-us[1],vs[end]-vs[1])
     for j in 1:length(vs)-1, i in 1:length(us)-1
@@ -2084,8 +2078,8 @@ function _brep_msq_crossings(sg,fld2,grd,grid,ztol,field)
         hu,hv=us[i+1]-us[i],vs[j+1]-vs[j];u,v=us[i]+hu/2,vs[j]+hv/2
         saddle=false
         for _ in 1:30
-            g=jet(u,v);du,dv=hu/1024,hv/1024
-            a=(jet(u+du,v).-jet(u-du,v))./2du;c=(jet(u,v+dv).-jet(u,v-dv))./2dv
+            g=slope(u,v);du,dv=hu/1024,hv/1024
+            a=(slope(u+du,v).-slope(u-du,v))./2du;c=(slope(u,v+dv).-slope(u,v-dv))./2dv
             det=a[1]*c[2]-a[2]*c[1]
             saddle=det<-1e-6*(abs(a[1]*c[2])+abs(a[2]*c[1]))
             saddle || break
@@ -2369,9 +2363,9 @@ function _brep_nurbs_project_seed(sg,P,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi,uper,vp
         d=_b3dist(seeds_pt[i],P)
         d<bd && (bd=d;bi=i)
     end
-    u,v=seeds_uv[bi]
+    u,v=seeds_uv[bi];scratch=_occ_surface_scratch(sg)
     for _ in 1:60
-        p,du,dv=_occ_surface_d1(sg,u,v)
+        p,du,dv=_occ_surface_d1(sg,u,v,scratch)
         r=_b3(p,P)
         g1=_b3dot(r,du);g2=_b3dot(r,dv)
         a=_b3dot(du,du);b=_b3dot(du,dv);c=_b3dot(dv,dv)
@@ -2614,11 +2608,14 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller;smooth=(),within=nothing)
     whole(per,lo,hi)=per>0.0 && hi-lo>=per-1e-9*max(1.0,per) ? per : 0.0
     uper=whole(_brep_uperiod(ts),ulo,uhi);vper=whole(_brep_vperiod(ts),vlo,vhi)
     fld2=(u,v)->fld(_brep_surface_eval(ts,u,v))
+    # the derivatives of that distance along the chart
+    scratch=_occ_surface_scratch(ts)
+    slope(u,v)=((p,du,dv)=_occ_surface_d1(ts,u,v,scratch);n=grd(p);(_b3dot(du,n),_b3dot(dv,n)))
     # The distance to a patch takes a projection: only cells near it can hold the section,
     # and none beyond the box of the partner's face counts. The field is NaN at the other
     # nodes, where nothing is traced.
     function field(us,vs)
-        P=NTuple{3,Float64}[_brep_surface_eval(ts,u,v) for u in us, v in vs]
+        P=NTuple{3,Float64}[_brep_surface_eval(ts,u,v,scratch) for u in us, v in vs]
         near=_model_nurbs_surface(sgB) ? _brep_msq_near(P,[h[3:4] for h in _brep_patch_hulls(sgB.patch)]) :
             trues(size(P))
         within===nothing || (near.&=_brep_msq_near(P,[within]))
@@ -2646,8 +2643,8 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller;smooth=(),within=nothing)
     # a field that is zero at every node near the partner: the two are one surface
     # there, as where one patch continues another along a cylinder
     largest<=max(ztol,10*_BREP_TOL*max(1.0,maximum(abs,lo3),maximum(abs,hi3))) && return nothing
-    grid,crossings=_brep_msq_crossings(ts,fld2,grd,
-        _brep_msq_resolve(ts,fld2,grd,first_grid,ztol,field),ztol,field)
+    grid,crossings=_brep_msq_crossings(fld2,slope,
+        _brep_msq_resolve(fld2,slope,first_grid,ztol,field),ztol,field)
     # canonicalize unwrapped-chart seeds into the window before Newton —
     # a seed past the seam clamps to the domain boundary and loses the
     # level entirely (the field is periodic, the box clamp is not)
@@ -3527,6 +3524,8 @@ end
 # ("Point[N] is not coplanar with Surface[M]" when the plane face was
 # meshed). `nothing` when the sampler fails or the fit does not converge;
 # the caller then falls back to the tracer.
+const _BrepExactNode=Tuple{Float64,NTuple{2,Float64},NTuple{2,Float64},
+    NTuple{2,Float64},NTuple{2,Float64},NTuple{3,Float64}}
 function _brep_sec_exact_trace(pl,sg,plane_is_a,sample,a,b,closed)
     fld_sg,_=_brep_partner_field(sg)
     fld_pl,_=_brep_partner_field(pl)
@@ -3552,7 +3551,7 @@ function _brep_sec_exact_trace(pl,sg,plane_is_a,sample,a,b,closed)
         return (h00*p0[1]+h10*h*m0[1]+h01*p1[1]+h11*h*m1[1],
                 h00*p0[2]+h10*h*m0[2]+h01*p1[2]+h11*h*m1[2])
     end
-    nodes=Any[]
+    nodes=_BrepExactNode[]
     for i in 0:16
         nd=node(fma(b-a,i/16,a))
         nd===nothing && return nothing
@@ -7281,7 +7280,7 @@ function _brep_smooth_trace(close,d2,t0,t1,caller,what;breaks=())
             knots,poles=row,own
         else
             # one pole and five knots at the break
-            knots=[knots[1:end-1];row[7:end]];append!(poles,own[2:end])
+            pop!(knots);append!(knots,@view(row[7:end]));append!(poles,@view(own[2:end]))
         end
     end
     return (spl2d=(knots,5,poles),)

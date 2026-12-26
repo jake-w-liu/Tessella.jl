@@ -201,9 +201,10 @@ function _model_nurbs_patch_d1(patch::_ModelNURBSSurface,u::Float64,v::Float64,s
 end
 
 # The point alone, from the control net.
-function _model_nurbs_patch_point(patch::_ModelNURBSSurface,u::Float64,v::Float64)
+function _model_nurbs_patch_point(patch::_ModelNURBSSurface,u::Float64,v::Float64,
+                                  scratch=_model_nurbs_scratch(patch))
     u,v=_model_nurbs_closed_parameters(patch,u,v)
-    columns,buffer=_model_nurbs_scratch(patch)
+    columns,buffer=scratch
     h=_model_nurbs_homogeneous(patch,1,u,v,_model_nurbs_spans(patch,u,v),columns,buffer)
     _model_nurbs_weight_check(h,u,v)
     point=ntuple(axis->h[axis]/h[4],3)
@@ -259,11 +260,11 @@ function _model_nurbs_surface_d1(g,u,v,scratch=_model_nurbs_scratch(g.patch))
 end
 
 # The point of a NURBS record: one net instead of six.
-function _model_nurbs_surface_point(g,u,v)
+function _model_nurbs_surface_point(g,u,v,scratch=_model_nurbs_scratch(g.patch))
     _model_nurbs_reparametrized(g) ||
-        return _model_nurbs_patch_point(g.patch,Float64(u),Float64(v))
+        return _model_nurbs_patch_point(g.patch,Float64(u),Float64(v),scratch)
     su,_,_,sv,_,_=_model_nurbs_reparam(g,u,v)
-    return _model_nurbs_patch_point(g.patch,Float64(su),Float64(sv))
+    return _model_nurbs_patch_point(g.patch,Float64(su),Float64(sv),scratch)
 end
 
 # The knot domain: where the patch is defined, whatever part of it a face

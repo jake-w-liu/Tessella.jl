@@ -2086,6 +2086,14 @@ function _occ_surface_d1(g,u::Float64,v::Float64)
     return p,du,dv
 end
 
+# Many points of one surface: with the work space `_occ_surface_scratch(g)` the
+# evaluation of a spline patch allocates nothing.
+_occ_surface_scratch(g)=_model_nurbs_surface(g) ? _model_nurbs_scratch(g.patch) : nothing
+@inline _occ_surface_point(g,u,v,::Nothing)=_occ_surface_point(g,u,v)
+@inline _occ_surface_point(g,u,v,scratch)=_model_nurbs_surface_point(g,u,v,scratch)
+@inline _occ_surface_d1(g,u,v,::Nothing)=_occ_surface_d1(g,u,v)
+@inline _occ_surface_d1(g,u,v,scratch)=_model_nurbs_surface_d1(g,u,v,scratch)
+
 # `ElSLib::*D2` ports — returns (point, du, dv, duu, dvv, duv). `Som1` is the
 # shared `A1·X + A2·Y` term; `Vuu` is its negation.
 function _occ_surface_d2(g,u::Float64,v::Float64)
