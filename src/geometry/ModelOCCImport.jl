@@ -1093,6 +1093,14 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         # y=3v reported [0,1]^2 and projected (0.5,0.5,1) off the face.)
         (trimmed && nurbs) && (extra=merge(extra,(uvb=([umin,vmin],[umax,vmax]),)))
     end
+    if !sense
+        # OpenCASCADE runs a wire around the surface, not around the face: the wires
+        # turn over, and the two curves of a seam change places.
+        wire_uses=[[(eid,!rev) for (eid,rev) in Iterators.reverse(uses)] for uses in wire_uses]
+        for (etag,entry) in pcurves
+            entry.rev===nothing || (pcurves[etag]=merge(entry,(fwd=entry.rev,rev=entry.fwd)))
+        end
+    end
     geometry=merge(base_g,(pcurves=pcurves,),extra)
     # `_occ_degenerate_point` reads the edge's `face` record for its
     # connector pcurve — point it at this face's final geometry.
@@ -1153,10 +1161,9 @@ function _occ_import_face_bounds(entities,fe,caller)
     return bounds,surf,sense
 end
 
-# True when every bound is a POLY_LOOP or an EDGE_LOOP over straight
-# edges — the condition under which the vertex-ring path applies.
-function _occ_import_face_all_straight(entities,bounds,curvekinds,caller)
-    for bref in bounds
+# Whether a bound is a POLY_LOOP, which has points and no edges.
+function _occ_import_polygon_face(entities,bounds,caller)
+    return any(bounds) do bref
         be=BRep._deref_entity(entities,bref)
         (be!==nothing && be.kind in BRep._STEP_BREP_BOUND_KINDS) || throw(
             ArgumentError("$caller: face boundary is not a " *
@@ -1166,26 +1173,7 @@ function _occ_import_face_all_straight(entities,bounds,curvekinds,caller)
         loop=BRep._deref_entity(entities,be.args[2])
         loop===nothing && throw(ArgumentError(
             "$caller: $(be.kind) #$(be.id) references a missing loop"))
-        loop.kind=="POLY_LOOP" && continue
-        loop.kind=="EDGE_LOOP" || return false
-        i=BRep._skip_name(loop.args)
-        i>length(loop.args) && return false
-        refs=loop.args[i]
-        refs isa Vector || return false
-        for r in refs
-            oe=BRep._deref_entity(entities,r)
-            (oe!==nothing && oe.kind=="ORIENTED_EDGE") || return false
-            ecref=nothing
-            for a in oe.args
-                a isa Tuple && a[1]===:ref && (ecref=a)
-            end
-            ec=BRep._deref_entity(entities,ecref)
-            (ec!==nothing && ec.kind=="EDGE_CURVE" &&
-             length(ec.args)>=4) || return false
-            cv=BRep._deref_entity(entities,ec.args[4])
-            BRep._step_straight_edge(entities,cv,0,curvekinds) ||
-                return false
-        end
+        return loop.kind=="POLY_LOOP"
     end
     return true
 end
@@ -1272,9 +1260,9 @@ function _occ_import_whole_sphere_face!(m,entities,surf,vref,caller)
     return ftag
 end
 
-# One STEP face → (ftag, shell_rev). Straight-edged planar faces keep
-# the ring path (identical to earlier revisions); everything else walks
-# the structural conversion.
+# One STEP face → (ftag, shell_rev). A face of polygons gets lines between its
+# points. Any other face has the edges of the file, in their order and direction,
+# so that curves and points are numbered as in Gmsh.
 function _occ_import_step_face(m,d,st,kernel,entities,fe,curvekinds,caller)
     bounds,surf,sense=_occ_import_face_bounds(entities,fe,caller)
     if surf!==nothing && surf.kind=="SPHERICAL_SURFACE"
@@ -1283,7 +1271,7 @@ function _occ_import_step_face(m,d,st,kernel,entities,fe,curvekinds,caller)
             return _occ_import_whole_sphere_face!(m,entities,surf,vref,caller),!sense
     end
     if (surf===nothing || surf.kind=="PLANE") &&
-        _occ_import_face_all_straight(entities,bounds,curvekinds,caller)
+        _occ_import_polygon_face(entities,bounds,caller)
         rings,_,_,_=BRep._step_face_parts(entities,fe,curvekinds,caller)
         rings===nothing && throw(ArgumentError(
             "$caller: $(fe.kind) #$(fe.id) uses an unsupported loop kind"))

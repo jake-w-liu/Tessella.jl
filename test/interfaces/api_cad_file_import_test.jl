@@ -141,4 +141,19 @@ end
         end
     end
 end
+
+# Gmsh 4.15.2 numbers curves and points in the order of the file and runs the boundary
+# around the surface: turning the bound and the face over changes only the normal.
+@testset "a STEP face that is turned over" begin
+    g = Tessella.gmsh; g.initialize(); g.option.setNumber("General.Terminal", 0); occ, m = g.model.occ, g.model
+    path = tempname() * ".step"
+    occ.addRectangle(0, 0, 0, 2, 1); occ.synchronize(); g.write(path); text = read(path, String)
+    turned(bound, face) = replace(text, r"(FACE_BOUND\('',#\d+,)\.T\." => SubstitutionString("\\1.$bound."),
+        r"(ADVANCED_FACE\(.*,)\.T\.\)" => SubstitutionString("\\1.$face.)"))
+    for (bound, face, normal, tags) in (('T', 'T', 1, 1:4), ('F', 'F', -1, 1:4))
+        write(path, turned(bound, face)); g.clear(); occ.importShapes(path); occ.synchronize()
+        @test m.getBoundary([(2, 1)]) == [(1, t) for t in tags] && m.getNormal(1, [0.5, 0.5]) ≈ [0, 0, normal]
+        @test [m.getBoundary([(1, t)], false, false) for t in 1:4] == [[(0, t), (0, mod1(t + 1, 4))] for t in 1:4]
+    end
+    g.finalize(); rm(path)
 end
