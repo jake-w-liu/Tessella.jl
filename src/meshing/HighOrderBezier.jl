@@ -12,7 +12,7 @@
 
 # One conversion factor per tensor direction (a single one on simplices).
 struct _P2BezierTable
-    derivatives::NTuple{3,Matrix{Float64}}  # ∂N_node/∂(r,s,t) at each lattice point
+    derivatives::NTuple{3,Matrix{Float64}}  # ∂N/∂(r,s,t) by lattice point and node
     conversion::Vector{Matrix{Float64}}     # lattice values -> Bernstein coefficients
     gradient::Float64                       # largest Σ_node |∂N_node| of a point
     growth::Float64                         # product of the factors' row-sum norms
@@ -48,10 +48,10 @@ function _p2_bezier_table(kind,factors)
     gradients=[_p2opt_grads(kind,point...) for point in lattice]
     derivatives=ntuple(3) do axis
         Float64[axis<=length(g[node]) ? g[node][axis] : 0.0
-                for node in eachindex(first(gradients)),g in gradients]
+                for g in gradients,node in eachindex(first(gradients))]
     end
     return _P2BezierTable(derivatives,conversion,
-        maximum(d->maximum(point->sum(abs,point),eachcol(d)),derivatives),
+        maximum(d->maximum(point->sum(abs,point),eachrow(d)),derivatives),
         prod(matrix->maximum(row->sum(abs,row),eachrow(matrix)),conversion))
 end
 
@@ -72,40 +72,66 @@ _p2_range_table(::Val{9})=_P2_BEZIER_TRI_SIGNED
 _p2_range_table(::Val{10})=_P2_BEZIER_QUAD_SIGNED
 _p2_range_table(kind)=_p2_certificate_table(kind)
 
+# The sums, values and coefficients of one element. A task keeps them for the next one.
+struct _P2BezierScratch
+    sums::Matrix{Float64}
+    values::Vector{Float64}
+    converted::Vector{Float64}
+end
+const _P2_BEZIER_POINTS=maximum(table->size(table.derivatives[1],1),(_P2_BEZIER_TET,_P2_BEZIER_HEX,
+    _P2_BEZIER_PRISM,_P2_BEZIER_TRI_GRAM,_P2_BEZIER_QUAD_GRAM,_P2_BEZIER_TRI_SIGNED,_P2_BEZIER_QUAD_SIGNED))
+_p2_bezier_scratch()=get!(task_local_storage(),:tessella_p2_bezier) do
+    _P2BezierScratch(zeros(_P2_BEZIER_POINTS,9),zeros(_P2_BEZIER_POINTS),zeros(_P2_BEZIER_POINTS))
+end::_P2BezierScratch
+
 # Smallest and largest coefficient of `value(x_r,x_s,x_t)` over the element,
-# and the largest node offset.
+# and the largest node offset. The loops run over the lattice points inside those over
+# the nodes, so that they vectorize; each sum keeps the order of the nodes.
 function _p2_bezier_coefficients(value::F,table::_P2BezierTable,coords,conn,t) where {F}
     dr,ds,dt=table.derivatives
-    nodes,points=size(dr)
-    offsets=Matrix{Float64}(undef,3,nodes);extent=0.0
-    @inbounds for node in 1:nodes,axis in 1:3
-        offsets[axis,node]=coords[axis,conn[node,t]]-coords[axis,conn[1,t]]
-        extent=max(extent,abs(offsets[axis,node]))
-    end
-    coefficients=Vector{Float64}(undef,points)
-    @inbounds for point in 1:points
-        r1=r2=r3=s1=s2=s3=t1=t2=t3=0.0
+    points,nodes=size(dr)
+    scratch=_p2_bezier_scratch()
+    sums=scratch.sums;coefficients=scratch.values;converted=scratch.converted
+    extent=0.0
+    @inbounds begin
+        first_node=conn[1,t]
+        x0=coords[1,first_node];y0=coords[2,first_node];z0=coords[3,first_node]
+        for k in 1:9;@simd for point in 1:points;sums[point,k]=0.0;end;end
         for node in 1:nodes
-            x=offsets[1,node];y=offsets[2,node];z=offsets[3,node]
-            g=dr[node,point];r1+=g*x;r2+=g*y;r3+=g*z
-            g=ds[node,point];s1+=g*x;s2+=g*y;s3+=g*z
-            g=dt[node,point];t1+=g*x;t2+=g*y;t3+=g*z
-        end
-        coefficients[point]=value((r1,r2,r3),(s1,s2,s3),(t1,t2,t3))
-    end
-    converted=similar(coefficients);inner=1
-    for matrix in table.conversion
-        n=size(matrix,1)
-        @inbounds for outer in 0:points÷(n*inner)-1,low in 1:inner,row in 1:n
-            total=0.0
-            for column in 1:n
-                total+=matrix[row,column]*coefficients[low+inner*(column-1+n*outer)]
+            v=conn[node,t]
+            x=coords[1,v]-x0;y=coords[2,v]-y0;z=coords[3,v]-z0
+            extent=max(extent,abs(x),abs(y),abs(z))
+            for (k,derivative) in ((0,dr),(3,ds),(6,dt))
+                @simd ivdep for point in 1:points
+                    g=derivative[point,node]
+                    sums[point,k+1]+=g*x;sums[point,k+2]+=g*y;sums[point,k+3]+=g*z
+                end
             end
-            converted[low+inner*(row-1+n*outer)]=total
         end
-        coefficients,converted=converted,coefficients;inner*=n
+        @simd ivdep for point in 1:points
+            coefficients[point]=value((sums[point,1],sums[point,2],sums[point,3]),
+                (sums[point,4],sums[point,5],sums[point,6]),(sums[point,7],sums[point,8],sums[point,9]))
+        end
+        inner=1
+        for matrix in table.conversion
+            n=size(matrix,1)
+            for outer in 0:points÷(n*inner)-1,low in 1:inner
+                base=low+inner*n*outer
+                for row in 1:n;converted[base+inner*(row-1)]=0.0;end
+                for column in 1:n
+                    c=coefficients[base+inner*(column-1)]
+                    @simd ivdep for row in 1:n
+                        converted[base+inner*(row-1)]+=matrix[row,column]*c
+                    end
+                end
+            end
+            coefficients,converted=converted,coefficients;inner*=n
+        end
+        low=high=coefficients[1]
+        for point in 2:points
+            low=min(low,coefficients[point]);high=max(high,coefficients[point])
+        end
     end
-    low,high=extrema(coefficients)
     return low,high,extent
 end
 
@@ -176,7 +202,7 @@ end
 
 # x_r, x_s, x_t of the straight (primary) element at its barycentre.
 function _p2_straight_columns(fam,coords,conn,t)
-    gradients=_P2_STRAIGHT_GRADIENTS[fam.primary==4 && !fam.volume ? 0 : fam.primary]
+    gradients=_P2_STRAIGHT_GRADIENTS[fam.primary==4 && !fam.volume ? 1 : fam.primary+1]
     return ntuple(3) do axis
         x=y=z=0.0
         for (node,g) in enumerate(gradients)
@@ -185,11 +211,13 @@ function _p2_straight_columns(fam,coords,conn,t)
         (x,y,z)
     end
 end
-const _P2_STRAIGHT_GRADIENTS=Dict{Int,Vector{NTuple{3,Float64}}}(
+# One list for each number of corners plus one, that of the quadrangle first.
+const _P2_STRAIGHT_GRADIENTS=[get(()->NTuple{3,Float64}[],Dict{Int,Vector{NTuple{3,Float64}}}(
     0=>[(-.25,-.25,0.),(.25,-.25,0.),(.25,.25,0.),(-.25,.25,0.)],
     3=>[(-1.,-1.,0.),(1.,0.,0.),(0.,1.,0.)],
     4=>[(-1.,-1.,-1.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)],
     5=>[(-.25,-.25,-.25),(.25,-.25,-.25),(.25,.25,-.25),(-.25,.25,-.25),(0.,0.,1.)],
     6=>[(-.5,-.5,-1/6),(.5,0.,-1/6),(0.,.5,-1/6),(-.5,-.5,1/6),(.5,0.,1/6),(0.,.5,1/6)],
     8=>[(a/8,b/8,c/8) for (a,b,c) in ((-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),
-                                       (-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1))])
+                                       (-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1))]),primary)
+    for primary in 0:8]
