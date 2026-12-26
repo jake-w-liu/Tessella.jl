@@ -240,7 +240,7 @@ const _FORMAT_EXTENSIONS=Dict{String,String}(
     "pos"=>".pos","opt"=>".opt")
 
 # Mesh output extensions. Geometry writers have their own dispatch.
-const _MESH_OUTPUT_EXTENSIONS=(".msh",".msh2",".msh22",".msh4",".msh41")
+const _MESH_OUTPUT_EXTENSIONS=Tuple(keys(API._MSH_EXTENSION_VERSIONS))
 const _FOREIGN_OUTPUT_EXTENSIONS=(".stl",".unv",".mesh",".meshb",".su2",
     ".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",
     ".off",".obj",".ply2",".dat",".m",".wrl",".vrml",".key",".rad",
@@ -590,6 +590,10 @@ function _escape_geo_string(value::String,flag::String)
     return "\""*value*"\""
 end
 
+# A name with a slash belongs to an ONELAB parameter, as `Parameters/Height` in
+# `DefineConstant[ h = {1, Name "Parameters/Height"} ]`.
+_onelab_name(name,flag)=_escape_geo_string(String(chopprefix(name,"/")),flag)
+
 function _option_name(token::String)
     # `-setnumber`/`-setstring` distinguish `Family.Member` option names from
     # parser variables only on non-.geo inputs (on .geo inputs both are just
@@ -890,7 +894,8 @@ end
 
 Execute the bounded Gmsh-style command line. A single `.geo` input runs the
 `.geo` executor with optional `-1`, `-2` or `-3` meshing and `-o output`.
-`-format`/`-f`/`msh2|msh4` or `-vmsh` select MSH 2.2 or 4.1 (the default);
+`-format`/`-f` with `msh1`, `msh2`, `msh3`, `msh40` or `msh4`, or `-vmsh` with
+a number, select the MSH version (4.1 by default);
 `-format`/`f` also accepts every non-MSH name that maps to an implemented
 writer (`stl`, `unv`, `mesh`, `su2`, `bdf`/`nas`, `inp`, `neu`, `p3d`,
 `mail`, `ir3`, `diff`, `vtk`, `off`, `obj`, `ply2`, `dat`, `m`, `wrl`/`vrml`,
@@ -1022,13 +1027,13 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
     preludes=Union{String,Tuple{String,Float64},Tuple{String,String}}[]
     # File-list markers: `-open`/`-merge` are persistent modes for following
     # files; `-new` creates a fresh model before the next file, which then
-    # merges (a fresh model merge is an open). Bare positional files after
-    # the first still require an explicit marker.
+    # merges (a fresh model merge is an open). Without a marker the files after
+    # the first are merged.
     files=Tuple{String,Symbol}[]
     auxiliary_inputs=String[]
     log_path=nothing
-    marker=:none;markers_seen=false
-    dim=0;outfile=nothing;version=4.1;binary=false
+    marker=:none
+    dim=0;outfile=nothing;version=nothing;binary=false
     # `-format`/`-f` non-MSH selection: the canonical output extension the
     # serialized payload takes (upstream `Mesh.FileFormat`); `nothing` keeps
     # extension-driven output.
@@ -1146,8 +1151,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             i+=1;i<=length(tokens) || throw(ArgumentError(
                 "tessella: -vmsh needs a file version"))
             requested=tryparse(Float64,tokens[i])
-            requested!==nothing && requested in (2.2,4.1) || throw(ArgumentError(
-                "tessella: -vmsh supports MSH versions 2.2 and 4.1"))
+            requested!==nothing && 0<requested<5 || throw(ArgumentError(
+                "tessella: -vmsh needs an MSH version from 1 to 4.1"))
             version=requested
             format_seen=true
         elseif haskey(_NUMERIC_FLAGS,a)
@@ -1308,7 +1313,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             isempty(part_weights) && throw(ArgumentError(
                 "tessella: -part_weight needs at least one family/weight pair"))
         elseif a in ("-new","-open","-merge")
-            marker=Symbol(a[2:end]);markers_seen=true
+            marker=Symbol(a[2:end])
         elseif a=="-setnumber"
             i+=2;i<=length(tokens) || throw(ArgumentError(
                 "tessella: -setnumber needs a name and a value"))
@@ -1318,7 +1323,9 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             value=tryparse(Float64,tokens[i])
             value!==nothing && isfinite(value) || throw(ArgumentError(
                 "tessella: -setnumber needs a finite value"))
-            _option_name(name) ? push!(preludes,(name,value)) :
+            occursin('/',name) ? push!(preludes,
+                "SetNumber($(_onelab_name(name,a)), $(tokens[i]));") :
+                _option_name(name) ? push!(preludes,(name,value)) :
                 push!(preludes,"$name = $(tokens[i]);")
         elseif a=="-setstring"
             i+=2;i<=length(tokens) || throw(ArgumentError(
@@ -1329,7 +1336,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             startswith(tokens[i],'-') && throw(ArgumentError(
                 "tessella: -setstring needs a string value"))
             text=_escape_geo_string(tokens[i],a)
-            _option_name(name) ? push!(preludes,(name,tokens[i])) :
+            occursin('/',name) ? push!(preludes,"SetString($(_onelab_name(name,a)), $text);") :
+                _option_name(name) ? push!(preludes,(name,tokens[i])) :
                 push!(preludes,"$name = $text;")
         elseif a in ("-setlist","-setlistofnumbers")
             i+=2;i<=length(tokens) || throw(ArgumentError(
@@ -1398,9 +1406,6 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 a in _OBSOLETE_FLAGS && throw(ArgumentError(
                     "tessella: $a is not an upstream Gmsh 4.15.2 option"))
                 throw(ArgumentError("tessella: unsupported flag $a"))
-            end
-            if !isempty(files) && !markers_seen
-                throw(ArgumentError("tessella: multiple input files"))
             end
             file=_path_argument(a,"input")
             push!(files,(file,marker))
@@ -1546,8 +1551,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             format=effective_format,script_parts=typemax(Int32),
             topology=_cli_initial_flag("Mesh.PartitionTopologyFile",numeric_options,preludes))
         # The `.geo` numeric-option store is internal to the execution;
-        # `Mesh.SaveParametric`/`Mesh.SaveTopology` values assigned inside the
-        # script or by flags reach the writer through this recorder.
+        # what the script assigns to the options of the MSH writer reaches it
+        # through this recorder.
         save_options=Dict{String,Float64}()
         print_options=Dict("GeoLabels"=>1.0,"GeoOnlyPhysicals"=>0.0)
         print_recorder=_print_recorder(print_options)
@@ -1556,7 +1561,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             family=="Mesh" &&
                 member in ("SaveParametric","SaveTopology","ScalingFactor",
                            "PartitionTopologyFile","PartitionSplitMeshFiles",
-                           "PreserveNumberingMsh2","SaveAll") &&
+                           "PreserveNumberingMsh2","SaveAll","MshFileVersion",
+                           "Binary") &&
                 (save_options[member]=Float64(value))
             return nothing
         end
@@ -1579,6 +1585,15 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         save_all=!iszero(Float64(get(save_options,"SaveAll",
             get(numeric_options,"Mesh.SaveAll",0.0))))
         split=!iszero(get(save_options,"PartitionSplitMeshFiles",0.0))
+        # A script overrides the flags, and without `-format` the version in
+        # the extension of the output (`.msh3`) overrides both.
+        binary_output=!iszero(Float64(get(save_options,"Binary",
+            get(numeric_options,"Mesh.Binary",binary))))
+        file_version=output_format===nothing ?
+            get(API._MSH_EXTENSION_VERSIONS,out_extension,nothing) : nothing
+        file_version=Elements._msh_format(Float64(something(file_version,
+            get(save_options,"MshFileVersion",
+                get(numeric_options,"Mesh.MshFileVersion",something(version,4.1))))),binary_output)
         statreport!==nothing && _geo_stat_report(
             statreport[1],statreport[2],result,dim,first(inputs),
             Float64(time_ns()-exec_t0)/1.e9,
@@ -1609,21 +1624,16 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                     ArgumentError(
                         "tessella: unknown output file format " *
                         "'$effective_format'"))
-            # With no explicit `-format` (`FORMAT_AUTO` upstream) the `-o`
-            # name's version suffix selects the MSH dialect —
-            # `.msh2`/`.msh22` → 2.2, `.msh4`/`.msh41` → 4.1.
-            version=output_format===nothing && out_extension!==nothing ?
-                (out_extension in (".msh2",".msh22") ? 2.2 :
-                 out_extension in (".msh4",".msh41") ? 4.1 : version) : version
             result.mesh===nothing && throw(ErrorException("tessella: no mesh produced"))
-            saving=(;version,binary,save_all,split,preserve_numbering,protected_paths,partition_topology,
+            saving=(;version=file_version,binary=binary_output,save_all,split,preserve_numbering,
+                    protected_paths,partition_topology,
                     parametric=!iszero(save_parametric),topology=!iszero(save_topology))
             if dim==1
                 authority=result.model.meshing.mesh_authority
                 authority!==nothing && authority.mesh!==nothing || throw(ErrorException(
                     "tessella: one-dimensional generation omitted its classified mesh"))
                 _cli_write_generated(destination,_cli_physical_selection(
-                        _scaled_mesh_copy(authority.mesh,scaling),save_all;version),
+                        _scaled_mesh_copy(authority.mesh,scaling),save_all;version=file_version),
                     result.model;saving...)
                 failure===nothing || throw(failure)
                 return destination
@@ -1660,20 +1670,20 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 classified=_cli_classified_mesh(result)
                 if classified isa MixedMesh
                     mixed_out=_cli_physical_selection(
-                        _scaled_mesh_copy(classified,scaling),save_all;version)
+                        _scaled_mesh_copy(classified,scaling),save_all;version=file_version)
                     _cli_write_generated(destination,mixed_out,result.model;saving...)
                 else
-                    version==2.2 && (saving.parametric || saving.topology) &&
+                    file_version==2.2 && (saving.parametric || saving.topology) &&
                         throw(ArgumentError(
                             "tessella: -save_parametric/-save_topology " *
                             "requires a classified mesh (the run produced " *
                             "no entity metadata)"))
-                    binary ?
+                    binary_output ?
                         write_mixed_msh(destination,
                             simplex_to_mixed(_scaled_mesh_copy(result.mesh,scaling));
-                            version,binary,preserve_numbering) :
+                            version=file_version,binary=true,preserve_numbering) :
                         write_msh(destination,_scaled_mesh_copy(result.mesh,scaling);
-                                  version)
+                                  version=file_version)
                 end
             else
                 entity_name=dim==2 ? "surface" : "volume"
@@ -1701,7 +1711,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                     "tessella: selected $entity_name projection omits periodic " *
                     "relations $missing_relations"))
                 projected_out=_cli_physical_selection(
-                    _scaled_mesh_copy(projected,scaling),save_all;version)
+                    _scaled_mesh_copy(projected,scaling),save_all;version=file_version)
                 _cli_write_generated(destination,projected_out,result.model;saving...)
             end
             failure===nothing || throw(failure)
@@ -1763,7 +1773,7 @@ function _cli_physical_selection(mesh::MixedMesh,save_all::Bool;version=4.1)
     end
     # `$Periodic` node pairs must stay resolvable: keep every node then.
     isempty(mesh.periodic_links) || fill!(keep,true)
-    if version!=2.2
+    if version>=4
         for (row,owner) in enumerate(data.node_entities)
             physical(owner[1],owner[2]) && (keep[row]=true)
         end
@@ -2272,6 +2282,9 @@ function _session_main(files,preludes,numeric_options;
     # before the last return checks.
     input_errors=String[]
     try
+        # The flags come before the inputs: a script can override them.
+        version===nothing || API.option("Mesh.MshFileVersion",version)
+        binary && API.option("Mesh.Binary",1.0)
         for (name,value) in numeric_options
             API.option(name,value)
         end
@@ -2331,8 +2344,6 @@ function _session_main(files,preludes,numeric_options;
             API.mesh.field.set_number(tag,"ViewTag",source)
             API.mesh.field.set_as_background_mesh(tag)
         end
-        API.option("Mesh.MshFileVersion",version)
-        API.option("Mesh.Binary",binary ? 1.0 : 0.0)
         part_topo===nothing ||
             API.option("Mesh.PartitionCreateTopology",part_topo ? 1.0 : 0.0)
         part_ghosts===nothing ||

@@ -72,7 +72,10 @@ millimetres. Only XAO files have physical groups.
 
 `tessella file.geo -1|-2|-3` generates a mesh. Use `-o output.msh`,
 `-format msh2|msh4` and `-bin` to choose its destination and MSH encoding.
-If `-o` or `-format` occurs more than once, the last value wins. The CLI
+`-vmsh 2` and output names such as `part.msh3` select the version too.
+If `-o` or `-format` occurs more than once, the last value wins. A script that
+assigns `Mesh.MshFileVersion` or `Mesh.Binary` overrides these flags. Files
+after the first input are merged into it. The CLI
 rejects an output path that aliases its input. With no batch action, the
 CLI executes the script and returns its input path. To choose an output
 format, request generation or another action that writes a file. For
@@ -90,6 +93,11 @@ writes an MSH 4.1 mesh to `result.dat` and the partition groups to
 | `-clmin` | Minimum mesh size | Finite, nonnegative |
 | `-clmax` | Maximum mesh size | Finite, positive, at least the minimum |
 | `-order` | Generated element order | Integer 1–10; generated family support applies |
+
+`-setnumber name value` and `-setstring name value` set an option, a variable
+of the script or, if the name has a slash, an ONELAB parameter:
+`-setnumber Parameters/Height 2` sets the `h` of
+`DefineConstant[ h = {1, Name "Parameters/Height"} ];`.
 
 Command-line values are set before the input is read, as in Gmsh 4.15.2.
 A later script assignment, or an alias of it, overrides them. The MSH
