@@ -1907,11 +1907,16 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
             support_nodes[key]=cell.nodes[slot]
         end
     end
+    layers=Dict{Tuple{Int,Int32},Bool}()
     for cell in assembly.cells
         spec=msh_spec(cell.msh)
         cell.owner[1]>0 && spec.order==1 || continue
         only_visible && model_entity_visibility(m,cell.owner[1],Int(cell.owner[2]))==0 && continue
         entity_orders[cell.owner]==2 && continue
+        # The walls and top of a boundary layer have no parametrization.
+        straight=linear || get!(layers,cell.owner) do
+            Model._model_boundary_layer_entity(m,Int(cell.owner[1]),Int(cell.owner[2]))
+        end
         target=msh_type(spec.family,2)
         reference=Elements.lagrange_nodes(target)
         primary=copy(cell.nodes)
@@ -1934,9 +1939,9 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
                 parameter=nothing
                 legacy_surface_parameter=nothing
                 center=nothing
-                native_placed=linear && _dim01_native_interpolated_owner(m,owner)
+                native_placed=straight && _dim01_native_interpolated_owner(m,owner)
                 receipt_carriers=Int32[first(term) for term in key]
-                if !linear && owner[1]==1
+                if !straight && owner[1]==1
                     curve=Int(owner[2])
                     geometry=get!(curve_geometry,curve) do
                         Model._model_high_order_curve_geometry(m,curve,assembly.caller)
@@ -1956,7 +1961,7 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
                         point=Model._model_high_order_curve_point(geometry,u,assembly.caller)
                         native_placed=true
                     end
-                elseif !linear && owner[1]==2 && haskey(m.surfaces,Int(owner[2]))
+                elseif !straight && owner[1]==2 && haskey(m.surfaces,Int(owner[2]))
                     ruled=_dim01_native_ruled_support!(m,assembly,cell,primary,slot,owner)
                     if ruled!==nothing
                         point,parameter,receipt_carriers,native_placed=ruled
@@ -1992,7 +1997,7 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
                 node=_dim01_add_node!(assembly,_dim01_next_tag!(assembly,true),point,owner,parameter)
                 native_placed && _dim01_native_support_receipt!(
                     native_supports,assembly,node,receipt_carriers)
-                geometry_birth===nothing || _dim01_geometry_support!(geometry_birth,assembly,m,node,key;linear)
+                geometry_birth===nothing || _dim01_geometry_support!(geometry_birth,assembly,m,node,key;linear=straight)
                 if center!==nothing && geometry_birth!==nothing &&
                         haskey(geometry_birth.nodes,assembly.nodes[node].tag)
                     retained=geometry_birth.nodes[assembly.nodes[node].tag]

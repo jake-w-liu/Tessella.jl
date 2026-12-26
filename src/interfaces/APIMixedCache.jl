@@ -488,6 +488,8 @@ function _mixed_require_linear_cad(m,class,caller)
     end
     for (dim,entity) in sort!(collect(entities))
         tag=Int(entity)
+        # The cells of a boundary layer stay straight.
+        Model._model_boundary_layer_entity(m,dim,tag) && continue
         if dim==1 && haskey(m.curves,tag)
             kind=get(m.curve_types,tag,:line)
             Model._model_high_order_curve_geometry(m,tag,caller)!==nothing && continue

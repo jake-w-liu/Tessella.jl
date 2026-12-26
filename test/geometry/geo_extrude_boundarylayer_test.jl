@@ -1017,3 +1017,26 @@ end
         end
     end
 end
+
+# The walls and the top of a layer have no parametrization in Gmsh, so their cells of
+# higher order stay straight. They were bent to the faces the layer starts from, and
+# set_order(2) refused them.
+@testset "second order cells of boundary layers are straight" begin
+    api=Tessella.API
+    api.initialize()
+    try
+        api.option("General.Terminal",0)
+        path=joinpath(mktempdir(),"layers.geo")
+        write(path,"""SetFactory("OpenCASCADE"); Box(1)={0,0,0,1,1,1}; SetFactory("Built-in");
+            Extrude{Surface{1:6}; Layers{{1,1},{0.03,0.08}};}
+            Mesh.MeshSizeMax=0.3;
+            """)
+        api.open(path)
+        api.mesh.generate(3)
+        api.mesh.set_order(2)
+        cells=reduce(vcat,api.mesh.get_elements(3)[2])
+        @test minimum(api.mesh.get_element_qualities(cells,"minSJ"))≈1
+    finally
+        api.finalize()
+    end
+end

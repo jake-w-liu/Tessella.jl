@@ -31,7 +31,9 @@ function _dim01_curve_order!(assembly,m,entities,order;only_visible=false,linear
         target=msh_type(:lin,order)
         curve=Int(cell.owner[2])
         geometry=linear ? nothing : get!(geometries,curve) do
-            Model._model_high_order_curve_geometry(m,curve,assembly.caller)
+            # A Curve of a boundary layer is known by its nodes only.
+            Model._model_boundary_layer_entity(m,1,curve) ? nothing :
+                Model._model_high_order_curve_geometry(m,curve,assembly.caller)
         end
         source=copy(cell.nodes)
         coefficient=if geometry===nothing

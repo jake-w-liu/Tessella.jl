@@ -174,11 +174,13 @@ function _native_order_surface_value(m,tag::Int,parameter)
 end
 
 # New nodes are placed on the geometry of a surface. A discrete surface without
-# parametrization and a part of a surface have none, so their cells stay straight.
+# parametrization, a part of a surface and the walls and top of a boundary layer
+# have none, so their cells stay straight.
 function _native_order_on_surface(m,owner)
     owner[1]==2 || return false
     surface=(2,Int(owner[2]))
-    return !_dim01_fully_discrete(m,surface) && !_dim01_partition_entity(m,surface)
+    return !_dim01_fully_discrete(m,surface) && !_dim01_partition_entity(m,surface) &&
+        !Model._model_boundary_layer_entity(m,surface...)
 end
 
 function _native_order_edge_supports!(edges,coefficients,assembly,m,cell,order,linear)
