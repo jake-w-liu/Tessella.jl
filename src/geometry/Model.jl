@@ -11205,14 +11205,14 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             # below; here it would only repeat on an intermediate mesh. Nor is
             # the fill validated again when no recovery pass replaced it.
             audit=false,validated=mesh===filled && fill_validated[],
+            smoothing=max(0,m.meshing.native_smoothing),
+            max_iter_delaunay3d=m.meshing.native_max_iter_delaunay3d,
             model_face_sizes=receipt===nothing ? nothing :
                 _model_volume_model_face_sizes(m,t,mesh,receipt.node_tags,_mesh_input,
                     mode==2,caller))
         refined=m.meshing.algorithm_3d==4 ?
-            _refine_frontal3(mesh,background;settings...) :
-            _refine_gmsh_delaunay3(mesh,background;settings...,native_storage_order=receipt!==nothing,
-                smoothing=max(0,m.meshing.native_smoothing),
-                max_iter_delaunay3d=m.meshing.native_max_iter_delaunay3d)
+            _refine_frontal3(mesh,background;settings...,fill_large=true) :
+            _refine_gmsh_delaunay3(mesh,background;settings...,native_storage_order=receipt!==nothing)
         if receipt===nothing
             mesh=refined
         else

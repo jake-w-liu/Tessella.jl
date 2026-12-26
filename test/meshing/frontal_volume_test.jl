@@ -113,6 +113,28 @@ end
     box(.25;embedded=true)
 end
 
+# Fronts that meet close with cells of the scaffold. At this size one of them kept an
+# edge of seven times the size; such cells now get points as with Algorithm3D = 1.
+@testset "a closed front keeps the size" begin
+    h=.07
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.option("Mesh.MeshSizeMin",h);A.option("Mesh.MeshSizeMax",h)
+        A.option("Mesh.Algorithm3D",4)
+        A.model.occ.add_box(0,0,0,1,1,1);A.model.occ.synchronize()
+        A.mesh.generate(3)
+        tags,xyz,_=A.mesh.get_nodes()
+        at=Dict(t=>(xyz[3i-2],xyz[3i-1],xyz[3i]) for (i,t) in enumerate(tags))
+        tets=reshape(only(A.mesh.get_elements(3)[3]),4,:)
+        @test maximum(hypot((at[tets[i,t]].-at[tets[j,t]])...)
+                      for t in axes(tets,2) for i in 2:4 for j in 1:i-1)<2.5h
+        @test minimum(A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]),"gamma"))>.1
+    finally
+        A.finalize()
+    end
+end
+
 # Detached Surface and Volume production run on model copies. The faces
 # whose mesh the orientation pass reverses are recorded per model object and
 # decide the TetGen facets of each Volume fill. Frontal and metric generation

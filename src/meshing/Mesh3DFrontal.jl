@@ -163,7 +163,9 @@ function _refine_frontal3(mesh::Mesh,background_size::F;
         element_numbers=nothing,element_high_water=nothing,
         node_numbers=nothing,node_high_water=nothing,
         return_numbers::Bool=false,audit::Bool=true,validated::Bool=false,
-        model_face_sizes=nothing,max_nodes::Int=PIPELINE_DEFAULT_MAX_NODES,
+        model_face_sizes=nothing,fill_large::Bool=false,
+        smoothing::Int=1,max_iter_delaunay3d::Int=0,
+        max_nodes::Int=PIPELINE_DEFAULT_MAX_NODES,
         max_tets::Int=PIPELINE_DEFAULT_MAX_TETS) where F
     caller="3-D frontal insertion"
     max_nodes=_refine_limit3(max_nodes,"max_nodes";minimum=1)
@@ -176,7 +178,7 @@ function _refine_frontal3(mesh::Mesh,background_size::F;
         diagnostic.ok || throw(ArgumentError("$caller: invalid input — "*join(diagnostic.messages,"; ")))
     end
     T,tags,exterior=_gmsh3_triangulation(mesh)
-    sizes,_=_gmsh3_initial_sizes(T,mesh,exterior,minimize_boundary,embedded_sizes;
+    sizes,targets=_gmsh3_initial_sizes(T,mesh,exterior,minimize_boundary,embedded_sizes;
         sheet_faces=protected_faces,model_face_sizes)
     numbers=_gmsh3_birth_numbers(element_numbers,nt,caller,"element")
     number=_gmsh3_birth_maximum(element_high_water,numbers,caller,"element")
@@ -204,7 +206,7 @@ function _refine_frontal3(mesh::Mesh,background_size::F;
                 region=tags[t]
                 vertex=Base.checked_add(vertex,UInt64(1))
                 push!(vertices,vertex)
-                push!(sizes,propagated)
+                push!(sizes,propagated);push!(targets,h)
                 push!(T.x,point[1]);push!(T.y,point[2]);push!(T.z,point[3])
                 push!(T.vtet,Int32(0));T.nreal+=1
                 t=_front3_replace!(front,T,newtets,cursor)
@@ -237,6 +239,16 @@ function _refine_frontal3(mesh::Mesh,background_size::F;
         seg_tag=copy(mesh.seg_tag),tri_tag=copy(mesh.tri_tag),
         tet_tag=isempty(mesh.tet_tag) ? Int32[] : tags[T.alive])
     _single_tet_faces(output.tets)==exterior || error("$caller: exterior boundary changed")
-    audit && !validate(output;touching=true).ok && error("$caller: invalid replacement mesh")
-    return return_numbers ? _GmshDelaunay3Product(output,numbers[T.alive],number,vertices,vertex) : output
+    if !fill_large
+        audit && !validate(output;touching=true).ok && error("$caller: invalid replacement mesh")
+        return return_numbers ? _GmshDelaunay3Product(output,numbers[T.alive],number,vertices,vertex) : output
+    end
+    # Where fronts meet they close with cells of the scaffold, which can be much larger
+    # than the size asks. Those get points at their circumcenters, as with Algorithm3D=1.
+    return _refine_gmsh_delaunay3(output,background_size;extend_boundary,minimize_boundary,
+        embedded_sizes,protected_faces,protected_edges,vertex_sizes=(sizes,targets),
+        element_numbers=numbers[T.alive],element_high_water=number,
+        node_numbers=vertices,node_high_water=vertex,
+        return_numbers,native_storage_order=return_numbers,audit,validated=true,
+        smoothing,max_iter_delaunay3d,max_nodes,max_tets)
 end
