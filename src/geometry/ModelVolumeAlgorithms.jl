@@ -70,54 +70,49 @@ function _model_native_optimize_volume(mesh,options,births,input,faces,edges,cal
     for edge in edges,node in edge
         movement[node]=false
     end
+    numbers()=receipt===nothing ? collect(UInt64,1:ntets(mesh)) : receipt.element_tags
+    high_water(tags)=receipt===nothing ? maximum(tags;init=UInt64(0)) : receipt.element_high_water
+    # The mesh of an optimizer. Its nodes `rows` keep the role and number of those rows;
+    # the others (0) are new: movable, with new numbers.
+    function adopt!(product,rows=nothing)
+        mesh=product.mesh
+        rows===nothing || (movement=BitVector(r==0 || movement[r] for r in rows))
+        receipt===nothing && return nothing
+        receipt.cell_source=mesh
+        receipt.element_tags=product.element_numbers
+        receipt.element_high_water=product.element_high_water
+        rows===nothing && return nothing
+        old=receipt.node_tags
+        all(r->r<=length(old),rows) || return nothing
+        receipt.node_tags=UInt64[r==0 ? (receipt.node_high_water+=UInt64(1)) : old[r] for r in rows]
+        return nothing
+    end
+    function swap!()
+        tags=numbers()
+        adopt!(_gmsh_optimize_tetrahedra(mesh;movable=movement,
+            element_numbers=tags,element_high_water=high_water(tags),
+            threshold=options.optimize_threshold,embedded_faces=faces,
+            embedded_edges=edges,relocate=!hybrid))
+    end
     for pass in 0:max(gmsh_passes,netgen_passes)-1
-        if pass<gmsh_passes
-            numbers=receipt===nothing ? collect(UInt64,1:ntets(mesh)) : receipt.element_tags
-            high_water=receipt===nothing ? maximum(numbers;init=UInt64(0)) : receipt.element_high_water
-            product=_gmsh_optimize_tetrahedra(mesh;movable=movement,
-                element_numbers=numbers,element_high_water=high_water,
-                threshold=options.optimize_threshold,embedded_faces=faces,
-                embedded_edges=edges,relocate=!hybrid)
-            mesh=product.mesh
-            if receipt!==nothing
-                receipt.cell_source=mesh
-                receipt.element_tags=product.element_numbers
-                receipt.element_high_water=product.element_high_water
-            end
-        end
+        pass<gmsh_passes && swap!()
         if pass<netgen_passes && ntets(mesh)>0
-            numbers=receipt===nothing ? collect(UInt64,1:ntets(mesh)) : receipt.element_tags
-            high_water=receipt===nothing ? maximum(numbers;init=UInt64(0)) : receipt.element_high_water
+            tags=numbers()
             product=_netgen_optimize_tetrahedra(mesh;movable=movement,
-                element_numbers=numbers,element_high_water=high_water,
+                element_numbers=tags,element_high_water=high_water(tags),
                 embedded_faces=faces,embedded_edges=edges)
-            # NETGEN replaces the Region's vertices: the rows that stay keep
-            # their role and number, new rows are movable and take new numbers.
-            rows=product.rows
-            moved=falses(length(rows))
-            for i in eachindex(rows)
-                moved[i]=rows[i]==0 || movement[rows[i]]
-            end
-            movement=moved
-            mesh=product.mesh
-            if receipt!==nothing
-                receipt.cell_source=mesh
-                receipt.element_tags=product.element_numbers
-                receipt.element_high_water=product.element_high_water
-                old=receipt.node_tags
-                if all(r->r<=length(old),rows)
-                    tags=Vector{UInt64}(undef,length(rows))
-                    for i in eachindex(rows)
-                        if rows[i]==0
-                            receipt.node_high_water+=UInt64(1)
-                            tags[i]=receipt.node_high_water
-                        else
-                            tags[i]=old[rows[i]]
-                        end
-                    end
-                    receipt.node_tags=tags
-                end
-            end
+            adopt!(product,product.rows)
+        end
+    end
+    # Gmsh leaves flat cells between two sides of a plate. They are replaced around new nodes.
+    if gmsh_passes>0 && !hybrid && ntets(mesh)>0
+        tags=numbers()
+        product=_replace_flat_tetrahedra(mesh;movable=movement,
+            element_numbers=tags,element_high_water=high_water(tags),
+            embedded_faces=faces,embedded_edges=edges)
+        if length(product.rows)>nnodes(mesh)
+            adopt!(product,product.rows)
+            swap!()
         end
     end
     return mesh

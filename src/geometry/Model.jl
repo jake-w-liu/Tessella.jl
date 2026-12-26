@@ -49,7 +49,7 @@ using ..SizeField: parse_matheval, eval_matheval, matheval_field_tags, _MEProgra
 using ..Geometry: box_surface, cylinder_surface, sphere_surface, cone_surface
 using ..Mesh3D: tetrahedralize, mesh_boolean, _recover_constrained_exact,
                 refine_to_size, _refine_gmsh_delaunay3, _refine_frontal3, _gmsh_optimize_tetrahedra,
-                _netgen_optimize_tetrahedra, _netgen_optimize_region, _refine_metric3,
+                _replace_flat_tetrahedra, _netgen_optimize_tetrahedra, _netgen_optimize_region, _refine_metric3,
                 _gopt_gamma, _gopt_area, _gmsh3_native_center
 using ..Mesh3D:
                 _tet_edge_set, _volume_edge_set, _volume_cell_boundary_faces,

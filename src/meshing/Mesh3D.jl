@@ -4625,6 +4625,7 @@ end
 include("Mesh3DGmshInsertion.jl")
 include("Mesh3DFrontal.jl")
 include("Mesh3DGmshOptimize.jl")
+include("Mesh3DFlatCells.jl")
 include("Mesh3DNetgenOptimize.jl")
 include("Mesh3DMetricBox.jl")
 include("AdaptMesh.jl")
