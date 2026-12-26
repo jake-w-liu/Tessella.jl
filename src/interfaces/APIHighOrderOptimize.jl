@@ -280,12 +280,13 @@ function _high_order_elastic_mixed!(mesh, class, model; itermax, passes)
     whole = [[model === nothing || t > length(owners) || get!(discrete,owners[t]) do
                   _dim01_fully_discrete(model,(2,Int(owners[t])))
               end for t in axes(cells,2)] for (_,_,_,cells,owners) in catalog]
-    return HighOrder.elastic_p2!(mesh.coords,[(msh,cells) for (msh,_,_,cells,_) in catalog];
+    # one lookup of each ruled face for all its closest points
+    return Model._with_ruled_cache(()->HighOrder.elastic_p2!(mesh.coords,[(msh,cells) for (msh,_,_,cells,_) in catalog];
         poisson=_high_order_optimize_num_option("Mesh.HighOrderPoissonRatio",0.33),
         ownership=ownership,project=project,itermax=itermax,passes=passes,
         surface_threshold=_high_order_optimize_num_option("Mesh.HighOrderThresholdMin",0.1),
         surface_layers=_high_order_optimize_int_option("Mesh.HighOrderNumLayers",6),
-        surface_always=whole)
+        surface_always=whole))
 end
 
 # Relocate interior high-order nodes of an unpublished MixedMesh in place —

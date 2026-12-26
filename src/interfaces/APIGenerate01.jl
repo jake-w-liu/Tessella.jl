@@ -2721,7 +2721,8 @@ function _generate_dim01_plan(source_model,cached,cached_class,dimension::Int,
         _dim01_higher_order!(assembly,m,entities,element_order;
             only_visible=options.mesh_only_visible,linear,incomplete)
     elseif p2_pass
-        _dim01_quadratic!(assembly,m,entities;only_visible=options.mesh_only_visible,linear,geometry_birth)
+        Model._with_ruled_cache(()->_dim01_quadratic!(assembly,m,entities;
+            only_visible=options.mesh_only_visible,linear,geometry_birth))
     end
     plan=_dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pass;
                          save_all=save_all,node_limit=Int(max_nodes),cell_limit=Int(max_cells),
@@ -2776,7 +2777,8 @@ function _set_order_dim01_plan(source_model,cached,cached_class,order::Int,calle
         if order>2 || (order==2 && (incomplete || any(cell->msh_spec(cell.msh).order>2,assembly.cells)))
             _dim01_higher_order!(assembly,m,entities,order;only_visible,linear,incomplete)
         elseif order==2
-            _dim01_quadratic!(assembly,m,entities;only_visible,linear,geometry_birth)
+            Model._with_ruled_cache(()->_dim01_quadratic!(assembly,m,entities;
+                only_visible,linear,geometry_birth))
         end
     end
     Model._model_frame_scope() do

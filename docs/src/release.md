@@ -39,7 +39,13 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   `Mesh.MeshSizeFromCurvatureIsotropic` take effect.
 - Extruded and revolved OpenCASCADE faces report the parameters, boxes and
   types of OpenCASCADE. Skew lines and tilted circles can be revolved.
-- Boolean operations return tags and image maps in Gmsh's order.
+- Boolean operations return tags and image maps in Gmsh's order. They take
+  bodies whose faces are B-splines, as many STEP files have them, and bodies
+  converted to NURBS.
+- `model.occ.fillet` and `model.occ.chamfer` also take concave edges, circular
+  rims, arcs, and edges that go on smoothly in one another.
+- Built-in curves, surfaces and volumes can use the entities of a mesh that was
+  read or made discrete.
 - The pyramids on recombined curved faces are never inverted. A quadrangle with a
   corner that stands off its plane, which has no valid pyramid, becomes two triangles.
 - Ruled faces can be recombined to quadrangles only, and so can the

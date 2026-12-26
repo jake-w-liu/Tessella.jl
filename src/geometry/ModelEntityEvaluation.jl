@@ -1023,6 +1023,10 @@ function _ruled_cached(builder,kind::Symbol,tag::Int)
     return get!(builder,cache::Dict{Tuple{Symbol,Int},Any},(kind,tag))
 end
 
+# `f()` with one such scope; the model must stay as it is.
+_with_ruled_cache(f)=haskey(task_local_storage(),:_ruled_eval_cache) ? f() :
+    task_local_storage(f,:_ruled_eval_cache,Dict{Tuple{Symbol,Int},Any}())
+
 # `_ruled_surface_point` with the surface resolved once, for any number of
 # evaluations on an unchanged model: the same values.
 #

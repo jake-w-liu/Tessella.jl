@@ -211,6 +211,6 @@ function _geometry_closest(m::GeoModel,tag::Int,g::_ModelGeometry,coordinate,cal
     low,high=_geometry_parameter_bounds(m,tag,caller);size=high.-low
     unit=(s,t)->g(low[1]+s*size[1],low[2]+t*size[2])
     guess=initial===nothing ? nothing : ((initial[1]-low[1])/size[1],(initial[2]-low[2])/size[2])
-    point,(s,t),status=_model_closest_ruled_with(unit,coordinate,caller,guess)
+    point,(s,t),status=_model_closest_ruled_with(_ruled_closest_trials(unit)...,coordinate,caller,guess)
     return point,(low[1]+s*size[1],low[2]+t*size[2]),status
 end

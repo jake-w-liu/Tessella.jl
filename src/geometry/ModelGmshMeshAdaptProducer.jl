@@ -58,11 +58,15 @@ struct _GmshRuledProjection
     model::GeoModel
     tag::Int
     caller::String
+    cache::Dict{Tuple{Symbol,Int},Any}
 end
+_GmshRuledProjection(m,tag,caller)=_GmshRuledProjection(m,tag,caller,Dict{Tuple{Symbol,Int},Any}())
 function (projection::_GmshRuledProjection)(x,guess)
     all(isfinite,x) || return (NaN,NaN,x...)
-    xyz,uv,_=_model_closest_ruled_native(projection.model,projection.tag,x,
-        projection.caller;initial=guess)
+    xyz,uv,_=task_local_storage(:_ruled_eval_cache,projection.cache) do
+        _model_closest_ruled_native(projection.model,projection.tag,x,
+            projection.caller;initial=guess)
+    end
     return (uv...,xyz...)
 end
 

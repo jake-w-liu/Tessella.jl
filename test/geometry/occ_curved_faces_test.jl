@@ -83,11 +83,13 @@ end
         end
         # Automatic is MeshAdapt on a curved face, whatever the size field.
         @test nodes[1]==nodes[2]
-        # The initial mesh has the nodes of the boundary alone.
+        # The initial mesh has the nodes of the boundary alone; that of the cone is not
+        # valid, and MeshAdapt takes over, as in Gmsh.
         M.set_algorithm!(m,2,t,3)
         if kind!==:sphere
             mesh=M.mesh_model_surface(m,t)
-            @test validate(mesh).ok && size(mesh.coords,2)<minimum(nodes)
+            @test validate(mesh).ok &&
+                (kind===:cone ? size(mesh.coords,2)==nodes[1] : size(mesh.coords,2)<minimum(nodes))
         end
         for algorithm in (9,11)
             M.set_algorithm!(m,2,t,algorithm)

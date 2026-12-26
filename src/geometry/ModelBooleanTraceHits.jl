@@ -26,25 +26,38 @@ function _brep_trace_cell(pc,a,b)
     return _BrepTraceCell(a,b,p,q,lo.-bulge/2,hi.+bulge/2,min(1.5turn,Float64(π)))
 end
 
+# The pieces of a trace, the box around them, and groups of them with theirs.
+const _BrepTraceBox=NTuple{2,NTuple{2,Float64}}
+struct _BrepTraceCells
+    cells::Vector{_BrepTraceCell}
+    box::_BrepTraceBox
+    groups::Vector{Tuple{UnitRange{Int},_BrepTraceBox}}
+end
+function _BrepTraceCells(cells)
+    box(cs)=(reduce((x,y)->min.(x,y),(c.lo for c in cs)),reduce((x,y)->max.(x,y),(c.hi for c in cs)))
+    groups=[(r=k:min(k+15,length(cells));(r,box(view(cells,r)))) for k in 1:16:length(cells)]
+    return _BrepTraceCells(cells,box(cells),groups)
+end
+
 # The pieces of a trace between its nodes `ts`. Those of a spline are its nearly straight
 # pieces, kept while the operation runs: the same trace meets many others.
-function _brep_trace_cells(pc,ts)
+function _brep_trace_cells(pc,ts)::_BrepTraceCells
     lo,hi=ts[1],ts[end];layouts=_BREP_SPL_SPAN_LAYOUTS[]
     if hasproperty(pc,:spl2d)
         knots,deg,cps=pc.spl2d
         spans=deg isa Integer && 0<=deg<=7 && length(cps)>deg ? _brep_spl_span_layout(knots,Int(deg),cps,lo,hi) : nothing
         if spans!==nothing
-            made()=_BrepTraceCell[_brep_trace_cell(pc,q.a,q.b) for q in spans.pieces if q.a<q.b]
+            made()=_BrepTraceCells(_BrepTraceCell[_brep_trace_cell(pc,q.a,q.b) for q in spans.pieces if q.a<q.b])
             layouts===nothing && return made()
             return lock(layouts.lock) do
-                kept=get!(()->Tuple{Vector{Float64},Float64,Float64,Vector{_BrepTraceCell}}[],layouts.feet,cps)
+                kept=get!(()->Tuple{Vector{Float64},Float64,Float64,_BrepTraceCells}[],layouts.feet,cps)
                 k=findfirst(x->x[1]===knots && x[2]==lo && x[3]==hi,kept)
                 k===nothing || return kept[k][4]
                 push!(kept,(knots,lo,hi,made()));kept[end][4]
             end
         end
     end
-    return _BrepTraceCell[_brep_trace_cell(pc,ts[k],ts[k+1]) for k in 1:length(ts)-1]
+    return _BrepTraceCells(_BrepTraceCell[_brep_trace_cell(pc,ts[k],ts[k+1]) for k in 1:length(ts)-1])
 end
 
 _brep_cells_apart(c,d,shift,near)=c.lo[1]+shift[1]>d.hi[1]+near || c.hi[1]+shift[1]<d.lo[1]-near ||
@@ -140,20 +153,19 @@ function _brep_pc_curve_hits(sec,edge,ts,tol;pu=0.0,pv=0.0)
     slo=max(slo,-reach);shi=min(shi,reach)
     ts=unique(Float64.(ts));ss=unique(_brep_pc_grid(sec,slo,shi))
     length(ts)>1 && length(ss)>1 || return Float64[]
-    C=_brep_trace_cells(sec,ss);D=_brep_trace_cells(edge,ts)
-    box(cs)=(reduce((x,y)->min.(x,y),(c.lo for c in cs)),reduce((x,y)->max.(x,y),(c.hi for c in cs)))
-    (clo,chi),(dlo,dhi)=box(C),box(D)
+    first_,second=_brep_trace_cells(sec,ss),_brep_trace_cells(edge,ts)
+    C,D=first_.cells,second.cells;(clo,chi),(dlo,dhi)=first_.box,second.box
     near=10tol*max(1.0,maximum(abs,dlo),maximum(abs,dhi))
     lifts(k,period)=period>0 ? (ceil(Int,(dlo[k]-near-chi[k])/period):floor(Int,(dhi[k]+near-clo[k])/period)) : (0:0)
     breaks(pc,lo,hi)=hasproperty(pc,:spl2d) ? Set{Float64}([lo;hi;pc.spl2d[1]]) : Set{Float64}((lo,hi))
     sbreaks=breaks(sec,slo,shi);tbreaks=breaks(edge,ts[1],ts[end])
-    # pieces in groups: most pairs of them are far apart
-    groups(cs)=[(r=k:min(k+15,length(cs));(r,box(view(cs,r)))) for k in 1:16:length(cs)]
-    Cg=groups(C);Dg=groups(D);hits=Float64[]
+    hits=Float64[]
     for ku in lifts(1,pu), kv in lifts(2,pv)
         shift=(ku*pu,kv*pv);pairs=NTuple{2,Int}[]
-        for (rc,(alo,ahi)) in Cg, (rd,(blo,bhi)) in Dg
-            any(alo.+shift.>bhi.+near) || any(ahi.+shift.<blo.-near) && continue
+        (any(clo.+shift.>dhi.+near) || any(chi.+shift.<dlo.-near)) && continue
+        # most groups of pieces are far apart
+        for (rc,(alo,ahi)) in first_.groups, (rd,(blo,bhi)) in second.groups
+            (any(alo.+shift.>bhi.+near) || any(ahi.+shift.<blo.-near)) && continue
             for i in rc, j in rd
                 _brep_cells_apart(C[i],D[j],shift,near) || push!(pairs,(i,j))
             end

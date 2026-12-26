@@ -258,21 +258,35 @@ function _ruled_surface_d1_of(evaluate::F,u::Float64,v::Float64,dir::Int) where 
 end
 
 function _model_closest_ruled_native(m,tag,coordinate,caller;initial=nothing)
-    _model_high_order_ruled_surface(m,tag,caller) || throw(ArgumentError(
+    _ruled_cached(()->_model_high_order_ruled_surface(m,tag,caller),:closable,tag) || throw(ArgumentError(
         "$caller: Surface[$tag] lacks a supported built-in geometry provider"))
     geometry=_surface_on_geometry(m,tag)
     geometry===nothing || return _geometry_closest(m,tag,geometry,coordinate,caller,initial)
     # The surface resolved once (`_ruled_surface_evaluator`, the same values
     # as `_ruled_surface_point`): the scan and the minimization ask ~400
     # points, each of which otherwise re-resolves the sweep and the arcs.
-    return _model_closest_ruled_with(_ruled_surface_evaluator(m,tag,caller),
-        coordinate,caller,initial)
+    evaluate,trials=_ruled_cached(()->_ruled_closest_trials(_ruled_surface_evaluator(m,tag,caller)),
+        :closest,tag)
+    return _model_closest_ruled_with(evaluate,trials,coordinate,caller,initial)
+end
+
+# The points of a surface from which the closest one is searched.
+function _ruled_closest_trials(evaluate::F) where {F}
+    trials=Tuple{NTuple{2,Float64},NTuple{3,Float64}}[]
+    u=0.0
+    while u<=1.0+1.0e-5
+        v=0.0
+        while v<=1.0+1.0e-5
+            push!(trials,((u,v),NTuple{3,Float64}(evaluate(u,v))));v+=0.1
+        end
+        u+=0.1
+    end
+    return evaluate,trials
 end
 
 # Past the lookups, specialized on the surface's point function.
-function _model_closest_ruled_with(evaluate::F,coordinate,caller,initial) where {F}
-    function distance(u,v)
-        p=evaluate(u,v)
+function _model_closest_ruled_with(evaluate::F,trials,coordinate,caller,initial) where {F}
+    function distance(p)
         dx=coordinate[1]-p[1];dy=coordinate[2]-p[2];dz=coordinate[3]-p[3]
         return sqrt(dx*dx+dy*dy+dz*dz)
     end
@@ -283,18 +297,10 @@ function _model_closest_ruled_with(evaluate::F,coordinate,caller,initial) where 
             "$caller: initial Surface parameters must contain two finite values"))
         guess=(Float64(initial[1]),Float64(initial[2]))
     end
-    best=distance(guess...)
-    u=0.0
-    while u<=1.0+1.0e-5
-        v=0.0
-        while v<=1.0+1.0e-5
-            candidate=distance(u,v)
-            if candidate<best
-                best=candidate;guess=(u,v)
-            end
-            v+=0.1
-        end
-        u+=0.1
+    best=distance(evaluate(guess...))
+    for (uv,p) in trials
+        candidate=distance(p)
+        candidate<best && (best=candidate;guess=uv)
     end
     function callback(uv)
         p=evaluate(uv...)

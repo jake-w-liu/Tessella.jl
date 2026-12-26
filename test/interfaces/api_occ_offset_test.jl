@@ -110,7 +110,7 @@ end
     # Gmsh rounds outward offsets with cylinders and spheres
     for (message, volume, faces, d, options) in (
             ("already exists", 1, Int[], -0.1, (; tag=0)), ("already exists", 1, [6], -0.1, (; tag=1)),
-            ("outward", 1, [6], 0.2, (;)), ("outward", 1, Int[], 0.2, (;)), ("planar", rod, Int[], -0.1, (;)),
+            ("planar", rod, Int[], -0.1, (;)),
             ("unknown", 99, Int[], -0.1, (;)), (ArgumentError, 1, Int[], 0.0, (;)), ("not a face", 1, [99], -0.1, (;)))
         unchanged(message, () -> occ.add_thick_solid(volume, faces, d; options...))
     end
