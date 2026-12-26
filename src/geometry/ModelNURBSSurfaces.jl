@@ -39,17 +39,13 @@ function _ModelNURBSSurface(family,surface::NURBS.NURBSSurface)
     return _ModelNURBSSurface(family,surface,(net,du,dv,duu,dvv,duv))
 end
 
-# De Boor's algorithm on homogeneous points. The caller supplies the active
-# span so all rows of a tensor patch share one knot search per direction.
-function _model_nurbs_deboor_h!(buffer::Vector{NTuple{4,Float64}},points,degree::Int,
-                                knots::AbstractVector{Float64},u::Float64,
-                                span::Int=NURBS._span(degree,knots,u))
-    @inbounds for j in 0:degree
-        buffer[j+1]=points[span-degree+j+1]
-    end
+# De Boor's algorithm on the homogeneous points in `buffer`, those of the span
+# whose first knot is `knots[first+degree+1]`.
+@inline function _model_nurbs_deboor_h!(buffer::Vector{NTuple{4,Float64}},degree::Int,
+                                        knots::Vector{Float64},first::Int,u::Float64)
     @inbounds for level in 1:degree,j in degree:-1:level
-        lower=knots[span-degree+j+1]
-        upper=knots[span+j-level+2]
+        lower=knots[first+j+1]
+        upper=knots[first+degree+j-level+2]
         factor=(u-lower)/(upper-lower)
         left=buffer[j];right=buffer[j+1]
         buffer[j+1]=((1.0-factor)*left[1]+factor*right[1],
@@ -60,11 +56,6 @@ function _model_nurbs_deboor_h!(buffer::Vector{NTuple{4,Float64}},points,degree:
     return @inbounds buffer[degree+1]
 end
 
-function _model_nurbs_deboor_h(points,degree,knots,u)
-    return _model_nurbs_deboor_h!(NURBS._nurbs_work(degree+1),
-        points,Int(degree),knots,Float64(u))
-end
-
 # Only degree_u+1 rows contribute, regardless of the number of knot spans.
 function _model_nurbs_scratch(patch::_ModelNURBSSurface)
     surface=patch.surface
@@ -72,31 +63,31 @@ function _model_nurbs_scratch(patch::_ModelNURBSSurface)
             Vector{NTuple{4,Float64}}(undef,max(surface.degree_u,surface.degree_v)+1))
 end
 
+# The knot spans of a point. A net of derivatives has the knots of the patch less the
+# ends, and its rows of that point begin where those of the patch do.
+_model_nurbs_spans(patch::_ModelNURBSSurface,u::Float64,v::Float64)=(s=patch.surface;
+    (NURBS._span(s.degree_u,s.knots_u,u)-s.degree_u,NURBS._span(s.degree_v,s.knots_v,v)-s.degree_v))
+
 function _model_nurbs_homogeneous(patch::_ModelNURBSSurface,slot::Int,u::Float64,
-        v::Float64,columns::Vector{NTuple{4,Float64}},
+        v::Float64,(iu,iv)::NTuple{2,Int},columns::Vector{NTuple{4,Float64}},
         buffer::Vector{NTuple{4,Float64}})
     net=patch.nets[slot]
     net===nothing && return (0.0,0.0,0.0,0.0)
     ou,ov=slot==1 ? (0,0) : slot==2 ? (1,0) : slot==3 ? (0,1) :
           slot==4 ? (2,0) : slot==5 ? (0,2) : (1,1)
     surface=patch.surface
-    U=@view surface.knots_u[1+ou:end-ou]
-    V=@view surface.knots_v[1+ov:end-ov]
     pu,pv=surface.degree_u-ou,surface.degree_v-ov
-    su=NURBS._span(pu,U,u)
-    sv=NURBS._span(pv,V,v)
     for i in 1:pu+1
-        columns[i]=_model_nurbs_deboor_h!(buffer,@view(net[su-pu+i,:]),pv,V,v,sv)
+        @inbounds for j in 1:pv+1;buffer[j]=net[iu+i,iv+j];end
+        columns[i]=_model_nurbs_deboor_h!(buffer,pv,surface.knots_v,iv+ov,v)
     end
-    # Shift the knots with the active rows. This also handles evaluation
-    # just outside a clamped end and the final span of a periodic patch.
-    return _model_nurbs_deboor_h!(buffer,columns,pu,@view(U[su-pu+1:su+pu+2]),u,pu)
+    return _model_nurbs_deboor_h!(columns,pu,surface.knots_u,iu+ou,u)
 end
 
 function _model_nurbs_homogeneous(patch,slot,u,v)
     columns,buffer=_model_nurbs_scratch(patch)
     return _model_nurbs_homogeneous(patch,Int(slot),Float64(u),Float64(v),
-        columns,buffer)
+        _model_nurbs_spans(patch,Float64(u),Float64(v)),columns,buffer)
 end
 
 @inline function _model_nurbs_weight_check(h,u,v)
@@ -171,13 +162,13 @@ end
 # and a caller that wanted the point alone still paid for all six nets.
 function _model_nurbs_patch_d2(patch::_ModelNURBSSurface,u::Float64,v::Float64)
     u,v=_model_nurbs_closed_parameters(patch,u,v)
-    columns,buffer=_model_nurbs_scratch(patch)
-    h=_model_nurbs_homogeneous(patch,1,u,v,columns,buffer)
-    hu=_model_nurbs_homogeneous(patch,2,u,v,columns,buffer)
-    hv=_model_nurbs_homogeneous(patch,3,u,v,columns,buffer)
-    huu=_model_nurbs_homogeneous(patch,4,u,v,columns,buffer)
-    hvv=_model_nurbs_homogeneous(patch,5,u,v,columns,buffer)
-    huv=_model_nurbs_homogeneous(patch,6,u,v,columns,buffer)
+    columns,buffer=_model_nurbs_scratch(patch);spans=_model_nurbs_spans(patch,u,v)
+    h=_model_nurbs_homogeneous(patch,1,u,v,spans,columns,buffer)
+    hu=_model_nurbs_homogeneous(patch,2,u,v,spans,columns,buffer)
+    hv=_model_nurbs_homogeneous(patch,3,u,v,spans,columns,buffer)
+    huu=_model_nurbs_homogeneous(patch,4,u,v,spans,columns,buffer)
+    hvv=_model_nurbs_homogeneous(patch,5,u,v,spans,columns,buffer)
+    huv=_model_nurbs_homogeneous(patch,6,u,v,spans,columns,buffer)
     _model_nurbs_weight_check(h,u,v)
     point=ntuple(axis->h[axis]/h[4],3)
     du=ntuple(axis->(hu[axis]-hu[4]*point[axis])/h[4],3)
@@ -196,10 +187,10 @@ _model_nurbs_patch_d2(patch::_ModelNURBSSurface,u,v)=
 # The first three results of `_model_nurbs_patch_d2`, from three nets.
 function _model_nurbs_patch_d1(patch::_ModelNURBSSurface,u::Float64,v::Float64,scratch)
     u,v=_model_nurbs_closed_parameters(patch,u,v)
-    columns,buffer=scratch
-    h=_model_nurbs_homogeneous(patch,1,u,v,columns,buffer)
-    hu=_model_nurbs_homogeneous(patch,2,u,v,columns,buffer)
-    hv=_model_nurbs_homogeneous(patch,3,u,v,columns,buffer)
+    columns,buffer=scratch;spans=_model_nurbs_spans(patch,u,v)
+    h=_model_nurbs_homogeneous(patch,1,u,v,spans,columns,buffer)
+    hu=_model_nurbs_homogeneous(patch,2,u,v,spans,columns,buffer)
+    hv=_model_nurbs_homogeneous(patch,3,u,v,spans,columns,buffer)
     _model_nurbs_weight_check(h,u,v)
     point=ntuple(axis->h[axis]/h[4],3)
     du=ntuple(axis->(hu[axis]-hu[4]*point[axis])/h[4],3)
@@ -213,7 +204,7 @@ end
 function _model_nurbs_patch_point(patch::_ModelNURBSSurface,u::Float64,v::Float64)
     u,v=_model_nurbs_closed_parameters(patch,u,v)
     columns,buffer=_model_nurbs_scratch(patch)
-    h=_model_nurbs_homogeneous(patch,1,u,v,columns,buffer)
+    h=_model_nurbs_homogeneous(patch,1,u,v,_model_nurbs_spans(patch,u,v),columns,buffer)
     _model_nurbs_weight_check(h,u,v)
     point=ntuple(axis->h[axis]/h[4],3)
     all(isfinite,point) || throw(ArgumentError(

@@ -226,14 +226,18 @@ end
                                           [1 + i * j / 32 for i in 1:8, j in 1:4])
     patch = M._ModelNURBSSurface(:bspline, surface)
     scratch = M._model_nurbs_scratch(patch)
+    function deboor(points, p, knots, x)
+        start = Tessella.NURBS._span(p, knots, x) - p
+        M._model_nurbs_deboor_h!(points[start+1:start+p+1], p, knots, start, x)
+    end
     for (u, v) in ((0.0, 0.0), (0.25, 0.2), (prevfloat(0.5), 0.4), (0.5, 0.4), (nextfloat(0.5), 0.7), (0.92, 0.83), (1.0, 1.0))
         d2 = M._model_nurbs_patch_d2(patch, u, v)
         @test all(isapprox.(d2[1], Tessella.NURBS.nurbs_eval(surface, u, v); atol=1e-14))
         @test M._occ_quadrature_d1((; patch), u, v, scratch) === d2[1:3]
         # the active knot span gives what all the rows would
         for (slot, (a, b)) in enumerate(((0, 0), (1, 0), (0, 1), (2, 0), (0, 2), (1, 1)))
-            rows = [M._model_nurbs_deboor_h(row, 2 - b, V[1+b:end-b], v) for row in eachrow(patch.nets[slot])]
-            @test M._model_nurbs_homogeneous(patch, slot, u, v) === M._model_nurbs_deboor_h(rows, 3 - a, U[1+a:end-a], u)
+            rows = [deboor(row, 2 - b, V[1+b:end-b], v) for row in eachrow(patch.nets[slot])]
+            @test M._model_nurbs_homogeneous(patch, slot, u, v) === deboor(rows, 3 - a, U[1+a:end-a], u)
         end
     end
     @test (@allocated M._occ_quadrature_d1((; patch), 0.63, 0.47, scratch)) <= 128

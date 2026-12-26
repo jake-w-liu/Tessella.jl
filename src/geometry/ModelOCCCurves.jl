@@ -35,18 +35,23 @@ function _ModelOCCNURBSCurve(family,curve::NURBS.NURBSCurve)
     return _ModelOCCNURBSCurve(family,curve,(net,first,second))
 end
 
-function _model_occ_curve_homogeneous(geometry,order,parameter)
+# The point, or a derivative of `order`, before the division by the weight. The knots of
+# a derivative are those of the curve less the ends, so its span starts at the same pole.
+_model_occ_curve_span(geometry,u::Float64)=(c=geometry.curve;NURBS._span(c.degree,c.knots,u)-c.degree)
+function _model_occ_curve_homogeneous(geometry,order::Int,u::Float64,start::Int=_model_occ_curve_span(geometry,u),
+                                      buffer=NURBS._nurbs_work(geometry.curve.degree+1))
     net=geometry.nets[order+1]
     net===nothing && return (0.0,0.0,0.0,0.0)
-    # A copy here made each point of a long spline cost its whole knot vector.
-    knots=@view geometry.curve.knots[1+order:end-order]
-    return _model_nurbs_deboor_h(net,geometry.curve.degree-order,knots,parameter)
+    degree=geometry.curve.degree-order
+    copyto!(buffer,1,net,start+1,degree+1)
+    return _model_nurbs_deboor_h!(buffer,degree,geometry.curve.knots,start+order,u)
 end
 
 function _model_occ_curve_d2(geometry::_ModelOCCNURBSCurve,parameter)
-    value=_model_occ_curve_homogeneous(geometry,0,parameter)
-    first=_model_occ_curve_homogeneous(geometry,1,parameter)
-    second=_model_occ_curve_homogeneous(geometry,2,parameter)
+    u=Float64(parameter);start=_model_occ_curve_span(geometry,u);buffer=NURBS._nurbs_work(geometry.curve.degree+1)
+    value=_model_occ_curve_homogeneous(geometry,0,u,start,buffer)
+    first=_model_occ_curve_homogeneous(geometry,1,u,start,buffer)
+    second=_model_occ_curve_homogeneous(geometry,2,u,start,buffer)
     isfinite(value[4]) && value[4]!=0.0 || throw(ArgumentError(
         "OCC Curve: homogeneous weight must be finite and nonzero"))
     point=ntuple(axis->value[axis]/value[4],3)
@@ -75,7 +80,7 @@ _model_occ_curve_bbox(geometry)=_model_occ_controls_box(geometry.curve.controls)
 function _model_occ_curve_bbox(geometry::_ModelOCCNURBSCurve)
     curve=geometry.curve;knots=curve.knots;degree=curve.degree
     function point(parameter)
-        value=_model_occ_curve_homogeneous(geometry,0,parameter)
+        value=_model_occ_curve_homogeneous(geometry,0,Float64(parameter))
         return (value[1]/value[4],value[2]/value[4],value[3]/value[4])
     end
     start=point(knots[degree+1])
