@@ -87,4 +87,25 @@ end
     end
 end
 
+# 200 rings of 12 nodes, of which one ring is fixed, with uneven weights. The iteration
+# that solved for the parameters of patches with more than 2000 nodes did not converge
+# here. So the vessel of Gmsh's example aneurysm.py was not divided into patches.
+@testset "the parameters of a long tube with uneven triangles" begin
+    around, along = 12, 200; n = around * along; id(i, j) = (j - 1) * around + mod1(i, around)
+    rows = Int[]; columns = Int[]; weights = Float64[]; right = zeros(n)
+    for i in 1:around
+        push!(rows, i); push!(columns, i); push!(weights, 1.0); right[i] = sinpi(2i / around)
+    end
+    for j in 2:along, i in 1:around, (di, dj) in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        1 <= j + dj <= along || continue
+        weight = exp(sin(1.7id(i, j) + 2.9di + 4.1dj))
+        append!(rows, (id(i, j), id(i, j))); append!(columns, (id(i + di, j + dj), id(i, j))); append!(weights, (-weight, weight))
+    end
+    u, v = Tessella.Model._discrete_face_linear_solve(n, rows, columns, weights, right, 2right)
+    residual = -right
+    foreach(k -> residual[rows[k]] += weights[k] * u[columns[k]], eachindex(rows))
+    @test maximum(abs, residual) < 1e-12 && v ≈ 2u
+    @test maximum(abs, u) <= 1          # each node lies between its neighbours
+end
+
 end # module

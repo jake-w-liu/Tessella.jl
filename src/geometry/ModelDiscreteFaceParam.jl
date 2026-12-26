@@ -303,104 +303,98 @@ end
 
 # Upstream solves with PETSc's direct LU (`-ksp_type preonly -pc_type lu`).
 # Dense LU reproduces that solution to rounding for the patch sizes STL
-# classification produces; large patches use restarted GMRES with a Jacobi
-# preconditioner, iterated to a tolerance well below the mesher's.
+# classification produces; large patches use a sparse elimination.
 function _discrete_face_linear_solve(n,rows,columns,values,rhs_u,rhs_v)
-    if n<=2000
-        A=zeros(n,n)
-        for k in eachindex(values)
-            A[rows[k],columns[k]]+=values[k]
-        end
-        factor=LinearAlgebra.lu(A;check=false)
-        LinearAlgebra.issuccess(factor) || return nothing
-        return factor\rhs_u,factor\rhs_v
+    n<=2000 || return _discrete_face_sparse_solve(n,rows,columns,values,rhs_u,rhs_v)
+    A=zeros(n,n)
+    for k in eachindex(values)
+        A[rows[k],columns[k]]+=values[k]
     end
-    # CSR assembly with duplicate summation.
-    perm=sortperm(collect(zip(rows,columns)))
-    rowptr=zeros(Int,n+1);cols=Int[];vals=Float64[]
-    last=(0,0)
-    for k in perm
-        key=(rows[k],columns[k])
-        if key==last
-            vals[end]+=values[k]
-        else
-            push!(cols,key[2]);push!(vals,values[k]);rowptr[key[1]+1]+=1
-            last=key
-        end
-    end
-    rowptr[1]=1
-    for i in 1:n
-        rowptr[i+1]+=rowptr[i]
-    end
-    diagonal=ones(n)
-    for i in 1:n,k in rowptr[i]:rowptr[i+1]-1
-        cols[k]==i && vals[k]!=0 && (diagonal[i]=vals[k])
-    end
-    multiply!(out,x)=begin
-        for i in 1:n
-            s=0.0
-            for k in rowptr[i]:rowptr[i+1]-1
-                s+=vals[k]*x[cols[k]]
-            end
-            out[i]=s
-        end
-        out
-    end
-    results=Vector{Float64}[]
-    for b in (rhs_u,rhs_v)
-        x=_discrete_face_gmres(multiply!,diagonal,b,n)
-        x===nothing && return nothing
-        push!(results,x)
-    end
-    return results[1],results[2]
+    factor=LinearAlgebra.lu(A;check=false)
+    LinearAlgebra.issuccess(factor) || return nothing
+    return factor\rhs_u,factor\rhs_v
 end
 
-function _discrete_face_gmres(multiply!,diagonal,b,n;restart=60,maxiter=4000,tol=1e-14)
-    x=zeros(n);r=similar(x);w=similar(x)
-    bnorm=LinearAlgebra.norm(b);bnorm==0 && return x
-    V=zeros(n,restart+1);H=zeros(restart+1,restart);cs=zeros(restart);sn=zeros(restart)
-    g=zeros(restart+1)
-    iterations=0
-    while iterations<maxiter
-        multiply!(r,x);r.=(b.-r)./diagonal
-        beta=LinearAlgebra.norm(r)
-        beta<=tol*LinearAlgebra.norm(b./diagonal) && return x
-        V[:,1].=r./beta;fill!(g,0.0);g[1]=beta
-        k_used=0
-        for k in 1:restart
-            iterations+=1
-            multiply!(w,view(V,:,k));w./=diagonal
-            for j in 1:k
-                H[j,k]=LinearAlgebra.dot(view(V,:,j),w);w.-=H[j,k].*view(V,:,j)
-            end
-            H[k+1,k]=LinearAlgebra.norm(w)
-            H[k+1,k]>0 && (V[:,k+1].=w./H[k+1,k])
-            for j in 1:k-1
-                t=cs[j]*H[j,k]+sn[j]*H[j+1,k]
-                H[j+1,k]=-sn[j]*H[j,k]+cs[j]*H[j+1,k];H[j,k]=t
-            end
-            d=hypot(H[k,k],H[k+1,k])
-            cs[k]=H[k,k]/d;sn[k]=H[k+1,k]/d
-            H[k,k]=d;H[k+1,k]=0.0
-            g[k+1]=-sn[k]*g[k];g[k]=cs[k]*g[k]
-            k_used=k
-            abs(g[k+1])<=tol*LinearAlgebra.norm(b./diagonal) && break
-        end
-        y=zeros(k_used)
-        for i in k_used:-1:1
-            s=g[i]
-            for j in i+1:k_used
-                s-=H[i,j]*y[j]
-            end
-            y[i]=s/H[i,i]
-        end
-        for j in 1:k_used
-            x.+=y[j].*view(V,:,j)
+# Gaussian elimination of the rows with the fewest entries first, which keeps the
+# matrix of a surface mesh sparse. No pivoting is needed: a row has a positive
+# diagonal and negative weights that add up to it, or it is that of a node on the
+# boundary, with a diagonal alone. (Restarted GMRES did not converge on patches of
+# some thousand nodes, and their Surfaces were refused.)
+function _discrete_face_sparse_solve(n,rows,columns,values,rhs_u,rhs_v)
+    u=Vector{Float64}(rhs_u);v=Vector{Float64}(rhs_v);diagonal=zeros(n)
+    index=[Int32[] for _ in 1:n];entry=[Float64[] for _ in 1:n]
+    for k in sortperm([(rows[k]-1)*n+columns[k] for k in eachindex(rows)])
+        row,column,value=rows[k],columns[k],values[k]
+        if row==column
+            diagonal[row]+=value
+        elseif !isempty(index[row]) && last(index[row])==column
+            entry[row][end]+=value
+        else
+            push!(index[row],column);push!(entry[row],value)
         end
     end
-    multiply!(r,x)
-    LinearAlgebra.norm(b.-r)<=1e-10*bnorm || return nothing
-    return x
+    known=isempty.(index)
+    for row in 1:n
+        known[row] && (u[row]/=diagonal[row];v[row]/=diagonal[row])
+    end
+    for row in 1:n
+        kept=0
+        for (k,column) in enumerate(index[row])
+            if known[column]
+                u[row]-=entry[row][k]*u[column];v[row]-=entry[row][k]*v[column]
+            else
+                kept+=1;index[row][kept]=column;entry[row][kept]=entry[row][k]
+            end
+        end
+        resize!(index[row],kept);resize!(entry[row],kept)
+    end
+    # Entry (i,j) needs room for (j,i).
+    for row in 1:n,column in copy(index[row])
+        place=searchsortedfirst(index[column],row)
+        place<=length(index[column]) && index[column][place]==row && continue
+        insert!(index[column],place,row);insert!(entry[column],place,0.0)
+    end
+    waiting=Vector{Int}[]                       # rows by their number of entries
+    enqueue(row)=(count=length(index[row])+1;
+        while length(waiting)<count;push!(waiting,Int[]);end;push!(waiting[count],row))
+    foreach(row->known[row] || enqueue(row),1:n)
+    done=copy(known);sequence=Int[];new_index=Int32[];new_entry=Float64[];least=1
+    while least<=length(waiting)
+        isempty(waiting[least]) && (least+=1;continue)
+        pivot=pop!(waiting[least])
+        (done[pivot] || length(index[pivot])+1!=least) && continue
+        d=diagonal[pivot];isfinite(d) && d!=0 || return nothing
+        done[pivot]=true;push!(sequence,pivot)
+        across,weights=index[pivot],entry[pivot]
+        for row in across
+            own,held=index[row],entry[row]
+            factor=held[searchsortedfirst(own,pivot)]/d
+            u[row]-=factor*u[pivot];v[row]-=factor*v[pivot]
+            empty!(new_index);empty!(new_entry);a=b=1
+            while a<=length(own) || b<=length(across)
+                left=a<=length(own) ? own[a] : typemax(Int32)
+                right=b<=length(across) ? across[b] : typemax(Int32)
+                if left<right
+                    left==pivot || (push!(new_index,left);push!(new_entry,held[a]));a+=1
+                elseif right<left
+                    right==row ? (diagonal[row]-=factor*weights[b]) :
+                        (push!(new_index,right);push!(new_entry,-factor*weights[b]))
+                    b+=1
+                else
+                    push!(new_index,left);push!(new_entry,held[a]-factor*weights[b]);a+=1;b+=1
+                end
+            end
+            index[row],new_index=new_index,own;entry[row],new_entry=new_entry,held
+            enqueue(row);least=min(least,length(index[row])+1)
+        end
+    end
+    for pivot in Iterators.reverse(sequence)
+        for (column,weight) in zip(index[pivot],entry[pivot])
+            u[pivot]-=weight*u[column];v[pivot]-=weight*v[column]
+        end
+        u[pivot]/=diagonal[pivot];v[pivot]/=diagonal[pivot]
+    end
+    return all(isfinite,u) && all(isfinite,v) ? (u,v) : nothing
 end
 
 # ---- _createGeometryFromSTL ------------------------------------------------
