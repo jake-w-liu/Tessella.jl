@@ -1187,7 +1187,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     context.scan_options=Dict{String,Float64}()
     executed=Ref(0)
     transfinite_tri=_geo_run_statements!(model,statements,stmt_locs,context,
-        allocator_state,executed)
+        allocator_state,executed;prelude=_geo_take_prelude(path))
     # A malformed end of file reports once every complete statement ran,
     # where Gmsh's lexer and parser meet it: `End of file in string` /
     # `End of file in commented region` (`Msg::Error`), then `syntax error
@@ -1298,11 +1298,24 @@ end
 _geo_with_messages(run,context::_GeoNumericContext)=
     _with_messages(run,message->_geo_msg_warn!(context,message))
 
+# The statements that the command line puts before a script. They run as a file of
+# their own in the folder of the script, which keeps its line numbers.
+const _GEO_PRELUDE=Base.ScopedValues.ScopedValue{Union{Nothing,Vector{String}}}(nothing)
+
+function _geo_take_prelude(path)
+    lines=_GEO_PRELUDE[]
+    (lines===nothing || isempty(lines)) && return nothing
+    statements,locations=_geo_exec_statements(IOBuffer(join(lines,'\n')))
+    # They belong to this script, not to one that it opens.
+    empty!(lines)
+    return statements,locations,joinpath(dirname(path),"command line")
+end
+
 # All statements of a file or a string, from the first to the last. The built-in
 # kernel starts with its own declarations in the model and ends with those that
 # the statements left there. Reading a script synchronizes, which takes away what the
 # API set on the mesh of built-in entities.
-_geo_run_statements!(model,statements,locations,context,allocator_state,executed=Ref(0))=
+_geo_run_statements!(model,statements,locations,context,allocator_state,executed=Ref(0);prelude=nothing)=
     _geo_with_messages(context) do
         if Model._native_geo_kernel_pending(model)
             Model._native_geo_kernel_synchronize!(model;context_lc=context.native_context_lc,
@@ -1310,6 +1323,8 @@ _geo_run_statements!(model,statements,locations,context,allocator_state,executed
         else
             foreach(entity->Model._geo_reset_attributes!(model,entity...),Model._geo_attributed(model))
         end
+        prelude===nothing || Base.inferencebarrier(_geo_run_included!)(
+            model,prelude...,context,allocator_state)
         result=Base.inferencebarrier(_exec_geo_statements!)(model,statements,locations,
             firstindex(statements),lastindex(statements),context,allocator_state,executed)
         _geo_mark_unbound_occ!(model,allocator_state)
@@ -14232,6 +14247,10 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         return nothing
     end
     statements,stmt_locs=_geo_exec_statements(file)
+    return _geo_run_included!(m,statements,stmt_locs,file,context,allocator_state)
+end
+
+function _geo_run_included!(m::GeoModel,statements,stmt_locs,file,context,allocator_state)
     parent_file=context.file_name
     parent_base=context.file_error_base
     parent_stop=context.stop
