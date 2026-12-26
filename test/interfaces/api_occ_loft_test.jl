@@ -239,6 +239,25 @@ end
     @test lofts(maxDegree=3) ≈ 7.5508327605934 rtol = 1e-11
 end
 
+# Gmsh 4.15.2 closes a loft only between two flat ends. With a bent one the walls alone make
+# the solid. They can be meshed, the open volume stays empty.
+@testset "a loft with a bent end" begin
+    fresh()
+    bottom = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+    top = [(0.1, 0.1, 1), (0.8, 0, 1), (1, 0.9, 1), (0, 0.7, 1.2)]
+    @test occ.add_thru_sections([loop(bottom), loop(top)]) == [(3, 1)]
+    @test counts() == [8, 12, 4, 1]
+    @test [mass(2, t) for t in 1:4] ≈ [0.983386749, 1.015941356, 1.190202471, 0.969444715] rtol = 1e-7
+    A.option("Mesh.MeshSizeMax", 0.2); A.option("Mesh.MeshSizeMin", 0.2); A.mesh.generate(3)
+    @test length(only(A.mesh.get_elements(2)[2])) == 273
+    @test isempty(A.mesh.get_elements(3)[2])
+    # so does any volume whose faces do not close: a box without its top
+    fresh(); occ.add_box(0, 0, 0, 1, 1, 1); occ.synchronize()
+    occ.add_volume([occ.add_surface_loop(1:5)]); occ.remove([(3, 1)]); occ.synchronize()
+    A.option("Mesh.MeshSizeMax", 0.5); A.mesh.generate(3)
+    @test isempty(A.mesh.get_elements(3)[2]) && !isempty(A.mesh.get_elements(2, 1)[2])
+end
+
 @testset "tags and errors of lofts" begin
     fresh()                                                # tag 0 is unset here
     @test occ.add_thru_sections([square(1, 0), square(0.5, 1)]; tag=0) == [(3, 1)]

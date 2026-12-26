@@ -637,12 +637,16 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
             merge(record,(pcurves=_brep_pc_slots(traces),reversed=turned)),wire,turned)
     end
     loose=UInt64[];stored=Dict{UInt64,Vector{UInt64}}()
-    if make_solid && !ring
+    # the wire as BRepBuilderAPI_MakeFace takes it: new edges run backwards at the first end
+    end_uses(n,j)=ruled ? Tuple{UInt64,Bool}[(e.id,e.reversed) for e in edges[j]] :
+        Tuple{UInt64,Bool}[(outer[(j,n==1 ? mod1(2-k,ne) : k)],n==1) for k in 1:ne]
+    # OpenCASCADE closes a loft between two flat ends. If one of them is not flat, the walls
+    # alone make the solid, and it stays open.
+    if make_solid && !ring && all(((n,j),)->_model_occ_wire_plane_geometry(shape_of,tag_of,[end_uses(n,j)],caller)!==nothing,
+            enumerate((1,nsec)))
         for (n,j) in enumerate((1,nsec))
-            # the wire as BRepBuilderAPI_MakeFace takes it: new edges run backwards at
-            # the first end, and a wire clockwise about the plane's normal is turned
-            uses=ruled ? Tuple{UInt64,Bool}[(e.id,e.reversed) for e in edges[j]] :
-                Tuple{UInt64,Bool}[(outer[(j,n==1 ? mod1(2-k,ne) : k)],n==1) for k in 1:ne]
+            # a wire clockwise about the plane's normal is turned
+            uses=end_uses(n,j)
             origin,X,normal=_loft_end_frame([shape_of(id).geometry.geometry for (id,_) in uses])
             inside=(_dot3(normal,areas[n])>0)⊻(ruled && n==1)
             wire=if inside
@@ -662,7 +666,6 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;make_solid=true,mak
                 end
             end
             plane=_model_occ_wire_plane_geometry(shape_of,tag_of,[uses],caller;orient=normal)
-            plane===nothing && throw(ArgumentError("$caller: a solid needs flat ends: the $(n==1 ? "first" : "last") section is not flat"))
             plane=_occ_plane_reframe(plane,shape_of,tag_of,[uses],origin,X,_occ_cross(plane.axis,X))
             inward=(_dot3(plane.axis,areas[n])<0)⊻turned
             face!(:plane,merge(plane,(reversed=inward,)),wire,inward)

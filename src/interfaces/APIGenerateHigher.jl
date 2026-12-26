@@ -4102,12 +4102,14 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
     meshed=_higher_volume_mesh_tags(m,entities,options,have)
     # Without cells on any of its Surfaces a Region stays empty: they were
     # skipped, are hidden, or gave their cells to a partition. So does a Region
-    # with a hole in its boundary, which `clear` and `remove_elements` can leave in a
-    # Surface that was meshed before; the rims of closed boundaries cancel.
+    # with a hole in its boundary: its Surfaces do not close, as those of a loft with
+    # a bent end, or `clear` and `remove_elements` left the hole in a Surface that
+    # was meshed before. The rims of closed boundaries cancel.
     made=Set((2,Int32(part[1])) for part in surface_parts)
     faces_of=Dict(tag=>[(2,Int32(abs(face))) for (_,face) in
         model_boundary(m,[(3,tag)],false,false,false)] for tag in meshed)
-    changed=Set(tag for tag in meshed if Model._extrude_gate(m,3,tag)===nothing && !all(in(made),faces_of[tag]))
+    changed=Set(tag for tag in meshed if Model._extrude_gate(m,3,tag)===nothing && (!all(in(made),faces_of[tag]) ||
+        !isempty(model_boundary(m,[(2,Int(face)) for (_,face) in faces_of[tag]],true,false,false))))
     rims=_higher_rims(assembly,Set(face for tag in changed for face in faces_of[tag]))
     filter!(meshed) do tag
         faces=faces_of[tag]
