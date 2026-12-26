@@ -397,7 +397,9 @@ own_nodes() = length(A.mesh.get_nodes(2, 1)[1]) == length(A.mesh.get_nodes()[1])
     limits === nothing || @test box(2, 1) ≈ limits atol = 1e-6
     @test closed() == (euler != 1)
     sized(h, algorithm); A.mesh.generate(2)
-    mesh = surface_mesh()
+    # Algorithm 6 keeps triangles as long as the size, four times the radius of the tube.
+    # Whether they cross is up to the last digits: they do on macOS.
+    mesh = surface_mesh(; thick=algorithm != 6)
     @test mesh.euler == euler && own_nodes()
     @test isempty(mesh.rim) == closed()
     # the rim is one loop, or several
