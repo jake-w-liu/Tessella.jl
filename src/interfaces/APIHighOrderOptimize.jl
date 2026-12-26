@@ -93,6 +93,9 @@ function _high_order_optimize_sliders(mesh::MixedMesh, class, model, caller)
         stored = parameters[v]
         stored === nothing && continue
         owner = entities[v]
+        # A Curve or Surface of a boundary layer has no geometry to slide on.
+        owner[1] in (1, 2) && Model._model_boundary_layer_entity(
+            model, Int(owner[1]), Int(owner[2])) && continue
         if owner[1] == 1
             stored isa AbstractVector{Float64} || continue
             length(stored) == 1 || continue
