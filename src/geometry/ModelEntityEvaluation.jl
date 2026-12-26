@@ -390,8 +390,11 @@ function _model_lc_built(m::GeoModel)
             (range[3]+2.0*pad[3])*(range[3]+2.0*pad[3]))))
 end
 
+# `append!` of a tuple looks for its place in all of `output` when Julia runs with -O1
+# or less: 200,000 points took 40 s.
 function _model_append_point!(output::Vector{Float64},point)
-    append!(output,point)
+    x,y,z=point
+    push!(output,x);push!(output,y);push!(output,z)
     return output
 end
 
