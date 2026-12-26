@@ -68,7 +68,7 @@ STEP, IGES and BREP use the native importer behind
 `API.model.occ.import_shapes` and synchronize the imported entities. XAO
 binds entity names and physical groups to embedded or separately stored
 BREP topology. To obtain a mesh directly from supported STEP or IGES
-solids, see [independent solid mesh imports](cad_mesh_imports.md).
+solids, see [STEP and IGES solids as a mesh](cad_mesh_imports.md).
 
 For STEP solids and sheets, `API.model.occ.import_shapes`, `API.open` and
 `API.merge` convert declared SI and conversion-based lengths to millimetres.
@@ -76,6 +76,11 @@ The importer scales geometry before joining coincident vertices and uses
 each assembly frame's own length unit for its origin. Cone semi-angles use
 the declared plane-angle unit. A shape without a declared length context
 keeps its file coordinates.
+
+A STEP assembly gives a volume for each use of a part, at its place, also through
+nested assemblies and mapped items. Unlike Gmsh, Tessella applies the scale of a mapped
+item, which can also mirror the part. Faces swept by an ellipse or a spline are read as exact spline
+surfaces.
 
 The names and colors of the parts of a STEP file go to its volumes, surfaces and
 curves. As in Gmsh, `synchronize` finds the entity by its bounding box, so a part

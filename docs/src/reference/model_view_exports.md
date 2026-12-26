@@ -21,11 +21,12 @@ The values of step 3 are in the array `step_3`. A node or element without a valu
 has NaN there and 0 in the array `present_3`. The arrays `STEP` and `TIME`
 list the steps and their times.
 
-The grid can have complete elements of every order: lines and triangles,
-quadrangles and tetrahedra up to order 10, hexahedra and prisms up to order 9,
-and pyramids of order 1. Of the elements without face or volume nodes,
-those of order 2 are written: quadrangles with 8, hexahedra with 20, prisms with 15
-and pyramids with 13 nodes. A pyramid with 14 nodes has no VTK cell and is refused.
+The grid can have complete elements of every order: up to 10 for lines, triangles,
+quadrangles and tetrahedra, and up to 9 for hexahedra, prisms and pyramids. VTK does not
+say in which order a pyramid of a higher order (cell type 74) has its nodes. Tessella
+writes corners, edges, faces and the inside, as for the other cells. Of the elements
+without face or volume nodes, those of order 2 are written: quadrangles with 8,
+hexahedra with 20, prisms with 15 and pyramids with 13 nodes.
 
 A view with data on several meshes gives one file for each: `result_0.vtk`, `result_1.vtk`
 and so on.

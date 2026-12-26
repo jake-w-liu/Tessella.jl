@@ -79,8 +79,9 @@ A.mesh.partition(2, element_tags, partition_numbers; strict_brep=true)
 ```
 
 Then the surface of the model is the interface and belongs to both parts. This
-method first compares the boundary of every entity with its elements. It throws
-an error and leaves the mesh as it was if an entity lacks a boundary element or
-if the sign of a curve or surface does not fit the elements beside it. It takes
-all complete elements, but no second-order elements without face nodes
-(`Mesh.SecondOrderIncomplete`).
+method compares the boundary of every entity with its elements first. If an element is
+missing there, or if the sign of a curve or surface does not fit, it throws an error and
+leaves the mesh as it was. It works on a mesh that was generated in the session. Meshes of
+OpenCASCADE models that were read from a file are refused, because the signs in the file
+follow the surfaces and not the elements. Second-order elements without face
+nodes (`Mesh.SecondOrderIncomplete`) are refused, too.

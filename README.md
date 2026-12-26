@@ -60,9 +60,8 @@ end
 The model, mesh, option, field, view, and plugin APIs follow Gmsh conventions
 with Julia-style names. Native capabilities include 2-D/3-D meshing,
 structured grids, recombination, high-order elements, size fields, periodic
-and embedded constraints, partitions, and STEP/IGES import. For closed
-solids with planar faces and straight edges, use [STEP export](docs/src/reference/model_export.md)
-to share the geometry before meshing. Unsupported
+and embedded constraints, partitions, and STEP/IGES import. The geometry can be
+[saved as STEP, BREP or XAO](docs/src/reference/model_export.md) without a mesh. Unsupported
 contexts return explicit errors. See the [feature reference](docs/src/reference/index.md)
 for API examples and supported domains.
 

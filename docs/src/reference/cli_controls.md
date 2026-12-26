@@ -239,22 +239,17 @@ wire[] = BooleanUnion{ Volume{1}; Delete; }{ Volume{2,3,4,5}; Delete; };
 Physical Volume("wire",1) = {wire[]};
 ```
 
-Tessella constructs the exposed spherical patch at each bend and shares
-the inner elliptical edge between the two cylindrical faces. The same
-construction works with `model.occ.fuse` and with bends in different planes.
-The centreline must be an open chain. Each turn through angle `a` uses
-`radius * tan(a/2)` of each incident segment, so the two turns at a
-segment's ends must fit within its length. The construction also checks
-separation from remote parts of the path. Branches, closed paths,
-reversals and self-contact fall outside this construction and can fail
-in the general Boolean kernel. The 62-operand Boolean limit allows up to
-30 straight segments with all 31 spheres in a single sweep.
+Tessella keeps the part of each sphere that is visible at the outside of a bend, and
+the two cylinders share the elliptical edge at its inside. The same works with
+`model.occ.fuse`, in space, and for closed and branched wires. A turn through the
+angle `a` needs `radius * tan(a/2)` of each segment beside it. Make the
+segments long enough for the turns at both of their ends.
 
 ## Splitting solids and sheets in GEO
 
-For an axis-aligned assembly, `BooleanFragments` can split a line at a
-material interface while keeping both sides conforming. For example, the
-following unit cube has a shared midplane and a line through its centre.
+`BooleanFragments` cuts solids, sheets, lines and points at each other. The pieces
+share the faces, edges and points where they meet, so their meshes fit together. For
+example, the following unit cube has a midplane and a line through its centre.
 
 ```geo
 SetFactory("OpenCASCADE");
@@ -275,22 +270,10 @@ Physical Curve("probe",13) = {probe[]};
 Mesh 3;
 ```
 
-Use the standalone statement with all solids in the first operand. Supply
-points or axis-aligned lines in the second operand, optionally with
-axis-aligned sheets. Set `Delete` on each nonempty operand. A single list
-of volumes, curves and points followed by an empty `{}` tool block uses
-the CAD kernel. Apply groups, mesh controls
-and periodicity afterwards. Tessella
-constructs new elementary entities and may divide a planar face into several
-rectangles. Select by position and use physical groups when passing the mesh
-to a solver. A selected group can contain more than one elementary face.
-
-This path requires closed orthogonal shells in an unmeshed model. It limits
-the partition to 256 intervals per axis, 100,000 coordinate cells and 512
-tool curves, with an additional work limit based on the number of entities.
-For a diagonal feed or a captured result, the same preflight checks run
-before the CAD kernel splits the geometry. This example embeds a diagonal
-line and imprints its two endpoints on opposite faces.
+`Delete` after an operand removes the originals. Without it they stay beside the
+pieces. The pieces get new tags where an original is cut, so select them by position, as
+above, and give them physical groups. A line inside a solid is embedded in it, and
+the ends of a line on a face are embedded in that face:
 
 ```geo
 SetFactory("OpenCASCADE");
@@ -301,27 +284,14 @@ Line(55) = {50,51};
 parts() = BooleanFragments{Volume{1}; Delete;}{Curve{55}; Point{50,51}; Delete;};
 ```
 
-The list contains one tag per distinct dimension and entity, in traversal
-order. A tag can occur in different dimensions. Gmsh can also repeat visits
-to the same entity. Use the session API when the dimension or the origin of
-each piece matters.
+The list `parts()` has the tags of the volumes, then those of the surfaces, curves and
+points, without their dimensions. As in Gmsh, an entity is listed each time that
+the result reaches it, here the point 50 five times. In Julia,
+`API.model.occ.fragment` returns pairs of dimension and tag instead, and for each
+operand the pieces that it became.
 
-`API.model.occ.fragment` accepts point and curve operands alongside faces
-and solids. The second return value maps each input, objects first and
-tools second, to its surviving entities. A crossing can split a curve into
-several pieces. A line between boundary points can split a planar face.
-When a volume contains an embedded line, query the line boundary for its
-endpoints. Fresh entity numbering and wire start positions may differ
-from Gmsh.
-
-GEO also accepts points and curves on either side of a fragment. For
-example, two crossing lines produce four edges sharing a single vertex.
-Mixed operations with points or curves require automatic result numbering
-and removal of both operand sets. Overlapping curves, closed cuts inside
-a face and cuts through a nonplanar face are unsupported. A rejected
-operation preserves the original geometry. In GEO, the diagnostic gives
-the reason before
-`Could not apply boolean operator`.
+An operation that fails leaves the geometry as it was. Its message gives the reason
+before `Could not apply boolean operator`.
 
 ## Protecting input files
 

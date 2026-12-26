@@ -61,9 +61,9 @@ finally
 end
 ```
 
-Embedded points and curves use the same nonperiodic charts and triangular
-algorithms as modes 2 and 3. They also work with modes 0 and 1 or without
-recombination. Place embedded geometry on the face and inside its trims.
+Embedded points and curves work with all the algorithms above, with modes 0 and 1 or
+without recombination also on closed faces such as a whole cylinder. Place
+embedded geometry on the face and inside its trims.
 The mesher checks the supplied vertices and samples each embedded curve
 segment at its parameter midpoint. These samples cannot certify an arbitrary
 curve between the checked positions.

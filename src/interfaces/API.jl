@@ -1948,8 +1948,7 @@ retains signed Curve and Surface tags, and `recursive` returns the Point closure
 As in Gmsh 4.15.2, Point tags are never signed: a Curve lists its begin Point
 and then its end Point (swapped for a negative Curve tag, and both listed for a
 closed Curve), and a recursive query on a Surface or Volume lists its Points in
-tag order. Primitive and Boolean Volume boundaries are unavailable because their
-Surface Loop topology is implicit.
+tag order.
 """
 get_boundary(dim_tags,combined=true,oriented=false,recursive=false)=
     _get_boundary(dim_tags,combined,oriented,recursive)
