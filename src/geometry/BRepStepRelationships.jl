@@ -631,6 +631,7 @@ function _step_relationship_import(entities,fill_solids)
         throw(ArgumentError("import_step: assembly has unselected mapped items"))
     visited_maps==Set(entity.id for entity in selected("REPRESENTATION_MAP")) ||
         throw(ArgumentError("import_step: assembly has unselected representation maps"))
+    isempty(records) && throw(ArgumentError("import_step: the assembly has no solid"))
     length(records)>1 && return _brep_assembly(records,fill_solids,"import_step")
     surface=only(records).surface
     validate(surface).ok || throw(ArgumentError("import_step: invalid product-usage solid"))
