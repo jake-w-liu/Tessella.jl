@@ -174,7 +174,7 @@ function _write_model_msh(path,mesh::MixedMesh,model,group_lists;version,split::
     settings=model.meshing
     count=labels!==nothing ? labels.count :
         mesh.partition_data===nothing ? 0 : Int(mesh.partition_data.num_partitions)
-    if version==2.2
+    if version<3
         mesh.partition_data===nothing || @warn "MSH 2.2 has no partition entities: the file names " *
             "the partitions of each element and leaves out the elements between partitions"
         partitions=labels===nothing ? nothing : Elements._Msh2Partitions(

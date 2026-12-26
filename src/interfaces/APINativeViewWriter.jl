@@ -985,8 +985,10 @@ function _view_write(tag,filename,append=false)
             "$caller: exporting a view containing both list and model data is not implemented"))
         model_msh=extension==".msh"
         version=get(OPTIONS,"Mesh.MshFileVersion",4.1)
-        !model_msh || version in (2.2,4.1) || throw(ArgumentError("$caller: unsupported MSH version"))
         binary=!iszero(get(OPTIONS,"PostProcessing.Binary",0.0))
+        model_msh && (version=Elements._msh_format(Float64(version),binary))
+        !model_msh || version in (2.2,4.1) || throw(ArgumentError(
+            "$caller: views are saved in MSH 2.2 and 4.1 files only"))
         save_mesh=!iszero(get(OPTIONS,"PostProcessing.SaveMesh",1.0))
         scheme=!iszero(get(OPTIONS,"PostProcessing.SaveInterpolationMatrices",1.0))
         for kind in ("NodeData","ElementData")

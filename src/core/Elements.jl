@@ -3807,13 +3807,10 @@ function read_mixed_msh(path::AbstractString;
         "read_mixed_msh: file exceeds max_file_bytes=$(limits.max_file_bytes)"))
     open(path,"r") do io
         try
-            if _msh40_ascii_header(io)
-                # MSH 4.0 ASCII differs from 4.1 only in record layout; it is
-                # rewritten as 4.1 text and read by the one validating parser.
-                text=_msh40_to_41(io)
-                return _read_mixed_stream(IOBuffer(text),limits,tessella_extensions,
-                                          _source_identities,_factory_context;switch_tags)
-            end
+            old_version=_msh_old_version(io)
+            old_version===nothing || return _read_mixed_stream(IOBuffer(_msh_old_text(io,old_version)),
+                limits,tessella_extensions,_source_identities,_factory_context;
+                switch_tags,ignore_periodicity_msh2)
             return _read_mixed_stream(io,limits,tessella_extensions,_source_identities,_factory_context;
                                       switch_tags,ignore_periodicity_msh2)
         catch err
@@ -3821,132 +3818,6 @@ function read_mixed_msh(path::AbstractString;
             err isa EOFError && throw(ArgumentError("read_mixed_msh: truncated MSH file"))
             rethrow()
         end
-    end
-end
-
-# True when the stream starts with an ASCII `$MeshFormat` of version 4.0; the
-# stream position is restored either way.
-function _msh40_ascii_header(io)
-    mark=position(io)
-    try
-        first=strip(readline(io))
-        first=="\$MeshFormat" || return false
-        fields=split(strip(readline(io)))
-        return length(fields)==3 && fields[2]=="0" && tryparse(Float64,fields[1])==4.0
-    catch err
-        err isa InterruptException && rethrow()
-        return false
-    finally
-        seek(io,mark)
-    end
-end
-
-function _msh40_to_41(io)
-    try
-        lines=String[strip(line) for line in eachline(io)]
-        out=IOBuffer()
-        i=1
-        n=length(lines)
-        take_line()=(i<=n || throw(ArgumentError(
-            "read_mixed_msh: truncated MSH 4.0 file")); line=lines[i]; i+=1; line)
-        while i<=n
-            header=take_line()
-            if header=="\$MeshFormat"
-                take_line()
-                println(out,"\$MeshFormat
-4.1 0 8")
-            elseif header=="\$Entities"
-                println(out,header)
-                counts=parse.(Int,split(take_line()))
-                length(counts)==4 || throw(ArgumentError(
-                    "read_mixed_msh: malformed MSH 4.0 Entities header"))
-                println(out,join(counts,' '))
-                for dim in 0:3,_ in 1:counts[dim+1]
-                    fields=split(take_line())
-                    # 4.0 lists a six-value box for Points too.
-                    dim==0 && length(fields)>=7 && deleteat!(fields,5:7)
-                    println(out,join(fields,' '))
-                end
-            elseif header=="\$Nodes"
-                counts=parse.(Int,split(take_line()))
-                length(counts)==2 || throw(ArgumentError(
-                    "read_mixed_msh: malformed MSH 4.0 Nodes header"))
-                body=IOBuffer();low=typemax(UInt64);high=zero(UInt64)
-                for _ in 1:counts[1]
-                    block=split(take_line())
-                    length(block)==4 || throw(ArgumentError(
-                        "read_mixed_msh: malformed MSH 4.0 node-block header"))
-                    declared=parse(Int,block[4])
-                    declared>=0 || throw(ArgumentError(
-                        "read_mixed_msh: negative MSH 4.0 node-block count"))
-                    nodes=Vector{SubString{String}}[]
-                    sizehint!(nodes,min(declared,4096))
-                    for _ in 1:declared
-                        push!(nodes,split(take_line()))
-                    end
-                    println(body,block[2]," ",block[1]," ",block[3]," ",block[4])
-                    for node in nodes
-                        tag=parse(UInt64,node[1])
-                        low=min(low,tag);high=max(high,tag)
-                        println(body,node[1])
-                    end
-                    for node in nodes
-                        println(body,join(node[2:end],' '))
-                    end
-                end
-                counts[2]==0 && (low=zero(UInt64))
-                println(out,"\$Nodes
-",counts[1]," ",counts[2]," ",low," ",high)
-                write(out,take!(body))
-            elseif header=="\$Elements"
-                counts=parse.(Int,split(take_line()))
-                length(counts)==2 || throw(ArgumentError(
-                    "read_mixed_msh: malformed MSH 4.0 Elements header"))
-                body=IOBuffer();low=typemax(UInt64);high=zero(UInt64)
-                for _ in 1:counts[1]
-                    block=split(take_line())
-                    length(block)==4 || throw(ArgumentError(
-                        "read_mixed_msh: malformed MSH 4.0 element-block header"))
-                    println(body,block[2]," ",block[1]," ",block[3]," ",block[4])
-                    for _ in 1:parse(Int,block[4])
-                        element=take_line()
-                        tag=parse(UInt64,first(split(element)))
-                        low=min(low,tag);high=max(high,tag)
-                        println(body,element)
-                    end
-                end
-                counts[2]==0 && (low=zero(UInt64))
-                println(out,"\$Elements
-",counts[1]," ",counts[2]," ",low," ",high)
-                write(out,take!(body))
-            elseif header=="\$Periodic"
-                println(out,header)
-                links=parse(Int,take_line())
-                println(out,links)
-                for _ in 1:links
-                    println(out,take_line())
-                    next=take_line()
-                    if startswith(next,"Affine")
-                        values=split(next)[2:end]
-                        println(out,length(values)," ",join(values,' '))
-                        next=take_line()
-                    else
-                        println(out,0)
-                    end
-                    println(out,next)
-                    for _ in 1:parse(Int,next)
-                        println(out,take_line())
-                    end
-                end
-            else
-                println(out,header)
-            end
-        end
-        return String(take!(out))
-    catch err
-        err isa InterruptException && rethrow()
-        err isa ArgumentError && rethrow()
-        throw(ArgumentError("read_mixed_msh: malformed MSH 4.0 file"))
     end
 end
 
@@ -4557,8 +4428,40 @@ function _section_count(io,context::AbstractString,maximum::Int)
 end
 
 function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Bool,
-                            source_identities=nothing,factory_context=nothing;
-                            switch_tags::Bool=false,ignore_periodicity_msh2::Bool=false)
+                            source_identities=nothing,factory_context=nothing;options...)
+    part(begun)=_read_mixed_part(io,limits,tessella_extensions,source_identities,factory_context;begun,options...)
+    acc,version,seen_nodes,seen_elements,more=part(false)
+    # Views that were appended to a file can each bring the mesh with them.
+    while more
+        next,_,mesh_again,_,more=part(true)
+        !mesh_again || _same_content(acc,next) || throw(ArgumentError(
+            "read_mixed_msh: the file holds more than one mesh"))
+        append!(acc.preserved,next.preserved)
+    end
+    (seen_nodes||version==4.1) || throw(ArgumentError(
+        "read_mixed_msh: missing \$Nodes section"))
+    return _finish_mixed_read(acc,version==4.1,source_identities;
+        element_lookup_primed=version==4.1 && seen_elements,
+        node_lookup_primed=version==4.1 && seen_nodes)
+end
+
+# Whether two parts of a file hold the same mesh.
+_same_content(a,b)=isequal(a,b)
+_same_content(a::T,b::T) where T<:Union{_MixedReadBucket,MixedEntity,MixedPeriodicLink}=
+    all(field->_same_content(getfield(a,field),getfield(b,field)),fieldnames(T))
+_same_content(a::T,b::T) where T<:Union{Dict{<:Any,_MixedReadBucket},Dict{<:Any,MixedEntity}}=
+    keys(a)==keys(b) && all(key->_same_content(a[key],b[key]),keys(a))
+_same_content(a::T,b::T) where T<:Vector{MixedPeriodicLink}=
+    length(a)==length(b) && all(splat(_same_content),zip(a,b))
+_same_content(a::T,b::T) where T<:_MixedReadAccum=all(field->_same_content(getfield(a,field),getfield(b,field)),
+    (:x,:y,:z,:node_map,:buckets,:physical_names,:entity_physical,:entities,:external_node_tags,:node_entities,
+     :node_parametric,:periodic_links,:num_partitions,:partitioned_entities,:ghost_entities,:ghost_elements))
+
+# Read up to the end of the file or to another `\$MeshFormat`, which begins the part
+# that is read with `begun`.
+function _read_mixed_part(io,limits::_MixedReadLimits,tessella_extensions::Bool,
+                          source_identities,factory_context;begun::Bool,
+                          switch_tags::Bool=false,ignore_periodicity_msh2::Bool=false)
     # Per-cell source events only feed the native-factory certificate.
     acc=_MixedReadAccum(factory_context!==nothing,factory_context)
     version=0.0
@@ -4566,10 +4469,12 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
     seen_format=false; seen_names=false; seen_entities=false
     seen_nodes=false; seen_elements=false
     phase=Int32(0)  # canonical-section anchor for preserved sections
-    while !eof(io)
-        header=strip(readline(io)); isempty(header) && continue
+    more=false
+    while begun || !eof(io)
+        header=begun ? "\$MeshFormat" : strip(readline(io)); isempty(header) && continue
+        begun=false
         if header=="\$MeshFormat"
-            seen_format && throw(ArgumentError("read_mixed_msh: duplicate \$MeshFormat section"))
+            seen_format && (more=true;break)
             (seen_names||seen_entities||seen_nodes||seen_elements) && throw(ArgumentError(
                 "read_mixed_msh: \$MeshFormat must be the first MSH section"))
             seen_format=true
@@ -4588,7 +4493,7 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
             else
                 throw(ArgumentError(
                     "read_mixed_msh: unsupported MSH version $version " *
-                    "(supported: 2.0-2.2 and 4.1)"))
+                    "(supported: 1 to 4.1)"))
             end
             file_type=_msh_int(fields[2],"MeshFormat file type")
             file_type in (0,1) || throw(ArgumentError(
@@ -4748,11 +4653,7 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
         end
     end
     seen_format || throw(ArgumentError("read_mixed_msh: missing \$MeshFormat section"))
-    (seen_nodes||version==4.1) || throw(ArgumentError(
-        "read_mixed_msh: missing \$Nodes section"))
-    return _finish_mixed_read(acc,version==4.1,source_identities;
-        element_lookup_primed=version==4.1 && seen_elements,
-        node_lookup_primed=version==4.1 && seen_nodes)
+    return acc,version,seen_nodes,seen_elements,more
 end
 
 function _unescape_mixed_name(encoded::AbstractString)
@@ -7984,8 +7885,13 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
         err isa InterruptException && rethrow()
         throw(ArgumentError("write_mixed_msh: version must be representable as Float64"))
     end
-    value in (2.2,4.1) || throw(ArgumentError(
-        "write_mixed_msh: version must be 2.2 or 4.1"))
+    value=_msh_format(value,binary===true)
+    if !(value in (2.2,4.1))
+        return _through_newer_msh(path,value,binary) do base,file
+            _write_mixed_msh(file,m,group_lists;version=base,gmsh_compatible,size_t_bytes,preserve_numbering,
+                parametric=parametric && base==4.1,ungrouped,parts,partitions,first_tags)
+        end
+    end
     gmsh_compatible isa Bool || throw(ArgumentError(
         "write_mixed_msh: gmsh_compatible must be Bool"))
     binary isa Bool || throw(ArgumentError(
@@ -9945,5 +9851,8 @@ function _native_mixed_mesh_tags(mesh::MixedMesh)
         native,mesh.elementary_entities,mesh.periodic_links,mesh.ancillary_sections,
         mesh.data_sections,mesh.partition_data)
 end
+
+
+include("ElementsOldFormats.jl")
 
 end # module

@@ -896,7 +896,8 @@ end
     write_msh(path, mesh; version=2.2, physical_names=Dict(),
               gmsh_compatible=true)
 
-Write `mesh` to a gmsh ASCII `.msh` file. `version` is `2.2` or `4.1`.
+Write `mesh` to a gmsh ASCII `.msh` file. `version` is `2.2`, `4.1`, or `1`, `3` or `4.0` for older
+programs.
 `physical_names` maps `(dim, tag) => name`. Per-cell physical tags come from the
 mesh's `*_tag` vectors; cells are grouped into entity blocks by `(dim, tag)`.
 Gmsh 4.15.2 treats backslashes and tabs literally but cannot preserve quoted or
@@ -924,8 +925,10 @@ function write_msh(path, mesh; version=2.2,
         err isa InterruptException && rethrow()
         throw(ArgumentError("write_msh: version must be representable as Float64"))
     end
-    ver in (2.2,4.1) ||
-        throw(ArgumentError("write_msh: version must be 2.2 or 4.1 (got $version)"))
+    ver=Elements._msh_format(ver,false)
+    ver in (2.2,4.1) || return Elements._through_newer_msh(path,ver,false) do base,file
+        write_msh(file,mesh;version=base,physical_names,point_elements,gmsh_compatible)
+    end
     gmsh_compatible isa Bool || throw(ArgumentError(
         "write_msh: gmsh_compatible must be Bool"))
     points=_checked_point_elements(point_elements,mesh)
@@ -1237,8 +1240,6 @@ function write_msh(path, m::MixedMesh; version=4.1, binary=false,
         err isa InterruptException && rethrow()
         throw(ArgumentError("write_msh: version must be representable as Float64"))
     end
-    ver in (2.2,4.1) ||
-        throw(ArgumentError("write_msh: version must be 2.2 or 4.1 (got $version)"))
     binary isa Bool || throw(ArgumentError("write_msh: binary must be Bool"))
     gmsh_compatible isa Bool || throw(ArgumentError(
         "write_msh: gmsh_compatible must be Bool"))
