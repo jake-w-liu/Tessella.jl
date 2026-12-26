@@ -1121,14 +1121,14 @@ function _occ_edge_reparam_on_face(m::GeoModel, face_g, edge_tag::Int,
                                    epar::Float64, which::Int,
                                    lc::Float64, caller::AbstractString)
     if _model_nurbs_surface(face_g)
+        pc=hasproperty(face_g,:pcurves) ?
+            _occ_edge_pcurve_on_face(face_g,edge_tag,which) : nothing
+        pc===nothing || return _occ_pcurve_d0(pc,epar)
         edge=get(m.curve_geometry,edge_tag,nothing)
         if edge!==nothing && hasproperty(edge,:occ) && edge.occ===:surface_iso &&
                 edge.face.patch===face_g.patch
             return _model_surface_iso_uv(edge,epar)
         end
-        pc=hasproperty(face_g,:pcurves) ?
-            _occ_edge_pcurve_on_face(face_g,edge_tag,which) : nothing
-        pc===nothing || return _occ_pcurve_d0(pc,epar)
         project=_model_nurbs_surface_project(face_g,
             _model_curve_point(m,edge_tag,epar,caller))
         return project[1],project[2]

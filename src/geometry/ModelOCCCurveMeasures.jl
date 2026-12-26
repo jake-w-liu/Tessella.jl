@@ -104,11 +104,16 @@ function _model_occ_curve_stats(rec;want_second=false)
     bounds=Float64[rec.t0]
     rec.occ===:copied_curve && append!(bounds,
         _model_occ_curve_panels(rec.curve,rec.t0,rec.t1))
+    # A side of a patch is smooth between the knots of the patch.
+    side=rec.occ===:surface_iso && !_model_nurbs_reparametrized(rec.face) ? rec.face.patch.surface : nothing
+    side===nothing || append!(bounds,unique(filter(knot->rec.t0<knot<rec.t1,
+        rec.axis==1 ? side.knots_u : side.knots_v)))
     push!(bounds,rec.t1)
     panels=Tuple{Float64,Float64}[(bounds[index],bounds[index+1])
         for index in 1:length(bounds)-1]
     origin=visit(rec.t0/2+rec.t1/2)[1]
-    degree=rec.occ===:copied_curve ? rec.curve.curve.degree : 2
+    degree=rec.occ===:copied_curve ? rec.curve.curve.degree :
+        side===nothing ? 2 : rec.axis==1 ? side.degree_u : side.degree_v
     order=16
     while order<cld(5degree,2);order*=2;end
     order<=64 || throw(ArgumentError("OCC curve: quadrature degree exceeds capacity"))

@@ -105,8 +105,8 @@ end
     return nothing
 end
 
-# A patch that closes on itself in one direction (clamped there, first and
-# last control rows equal, weights included) is periodic in it: a parameter
+# A patch that closes on itself in one direction (its last control rows repeat
+# its first ones, weights included) is periodic in it: a parameter
 # one period outside the knot domain names the surface point one period back.
 # Evaluating it as given instead extends the last span's polynomial, which
 # for a converted torus stays on the torus but at another point and with
@@ -133,22 +133,29 @@ end
 function _model_nurbs_closed(s,axis::Int)
     knots=axis==1 ? s.knots_u : s.knots_v
     degree=axis==1 ? s.degree_u : s.degree_v
-    for k in 1:degree
-        knots[k+1]==knots[1] && knots[end-k]==knots[end] || return false
-    end
     controls=s.controls;weights=s.weights
-    last=size(controls,axis)
-    last>1 || return false
+    # As many rows repeat as the seam knot leaves continuous: one for a clamped patch.
+    lo=knots[degree+1];hi=knots[end-degree]
+    seam=count(==(lo),knots)
+    rows=max(1,degree+1-seam)
+    seam==count(==(hi),knots) || return false
+    shift=size(controls,axis)-rows
+    shift>0 || return false
+    if seam<=degree
+        for k in 1:degree+1+rows
+            abs(knots[k+shift]-knots[k]-(hi-lo))<=1e-12*max(abs(lo),abs(hi)) || return false
+        end
+    end
     scale=0.0
     for point in controls
         scale=max(scale,abs(point[1]),abs(point[2]),abs(point[3]))
     end
     tolerance=1e-12*max(scale,floatmin(Float64))
-    for other in axes(controls,3-axis)
-        a=axis==1 ? controls[1,other] : controls[other,1]
-        b=axis==1 ? controls[last,other] : controls[other,last]
-        wa=axis==1 ? weights[1,other] : weights[other,1]
-        wb=axis==1 ? weights[last,other] : weights[other,last]
+    for other in axes(controls,3-axis),row in 1:rows
+        a=axis==1 ? controls[row,other] : controls[other,row]
+        b=axis==1 ? controls[row+shift,other] : controls[other,row+shift]
+        wa=axis==1 ? weights[row,other] : weights[other,row]
+        wb=axis==1 ? weights[row+shift,other] : weights[other,row+shift]
         abs(a[1]-b[1])<=tolerance && abs(a[2]-b[2])<=tolerance &&
             abs(a[3]-b[3])<=tolerance && abs(wa-wb)<=1e-12*max(abs(wa),abs(wb)) ||
             return false
@@ -395,6 +402,17 @@ function _model_nurbs_knots(count,degree,knots,multiplicities,caller,axis)
     return expanded
 end
 
+# The knots of a closed direction, one period and its continuation. Without values they
+# are Gmsh's: the integers, with the multiplicity `degree-1` at the seam.
+function _model_closed_knots(count,degree,knots,multiplicities,caller,axis)
+    if isempty(knots)
+        seam=max(1,degree-1)
+        knots=0.0:count-seam
+        multiplicities=[seam;ones(Int,length(knots)-2);seam]
+    end
+    return _model_occ_periodic_knots(count,degree,knots,multiplicities,"$caller: $axis")
+end
+
 function _model_tensor_surface!(m,points,num_points_u,family,tag,degree_u,degree_v,
                                 weights,knots_u,knots_v,multiplicities_u,
                                 multiplicities_v,wire_tags,wire_3d,caller)
@@ -412,9 +430,9 @@ function _model_tensor_surface!(m,points,num_points_u,family,tag,degree_u,degree
         "$caller: trimmed tensor-product Surface wires are not implemented"))
     _flag(wire_3d,caller,"wire3D")
     grid=reshape(tags,nu,nv)
-    family===:bspline && (all(grid[1,j]==grid[end,j] for j in 1:nv) ||
-     all(grid[i,1]==grid[i,end] for i in 1:nu)) && throw(ArgumentError(
-        "$caller: periodic same-Point-tag tensor-product Surfaces are not implemented"))
+    # A direction whose last Points are its first ones is closed.
+    closed_u=family===:bspline && all(j->grid[1,j]==grid[end,j],1:nv)
+    closed_v=family===:bspline && all(i->grid[i,1]==grid[i,end],1:nu)
     for degree in (degree_u,degree_v)
         degree isa Integer && !(degree isa Bool) || throw(ArgumentError(
             "$caller: Surface degrees must be integers"))
@@ -424,14 +442,21 @@ function _model_tensor_surface!(m,points,num_points_u,family,tag,degree_u,degree
     pu<=25 && pv<=25 || throw(ArgumentError(
         "$caller: Surface degree exceeds the native maximum of 25"))
     U=family===:bezier ? vcat(zeros(pu+1),ones(pu+1)) :
-        _model_nurbs_knots(nu,pu,knots_u,multiplicities_u,caller,"U")
+        (closed_u ? _model_closed_knots : _model_nurbs_knots)(
+            nu,pu,knots_u,multiplicities_u,caller,"U")
     V=family===:bezier ? vcat(zeros(pv+1),ones(pv+1)) :
-        _model_nurbs_knots(nv,pv,knots_v,multiplicities_v,caller,"V")
+        (closed_v ? _model_closed_knots : _model_nurbs_knots)(
+            nv,pv,knots_v,multiplicities_v,caller,"V")
     W=isempty(weights) ? ones(nu,nv) : begin
         length(weights)==length(tags) || throw(ArgumentError("$caller: wrong weight count"))
         reshape(Float64[_finite_scalar(w,caller,"weight") for w in weights],nu,nv)
     end
     controls=map(point->m.points[point],grid)
+    if closed_u || closed_v
+        rows=closed_u ? mod1.(1:length(U)-pu-1,nu-1) : 1:nu
+        columns=closed_v ? mod1.(1:length(V)-pv-1,nv-1) : 1:nv
+        controls,W=controls[rows,columns],W[rows,columns]
+    end
     surface=NURBS.NURBSSurface(pu,pv,U,V,controls,W)
     patch=_ModelNURBSSurface(family,surface)
     requested=_tag(tag,caller,2)
@@ -439,18 +464,22 @@ function _model_tensor_surface!(m,points,num_points_u,family,tag,degree_u,degree
         throw(ArgumentError("$caller: Surface[$requested] already exists"))
     staged=_model_mesh_transaction_copy(m)
     lo=(U[pu+1],V[pv+1]);hi=(U[end-pu],V[end-pv])
-    point_tags=Int[]
-    for uv in (lo,(lo[1],hi[2]),(hi[1],lo[2]),hi)
+    # A closed direction has the same Curve and Points at both ends.
+    corners=(1,closed_v ? 1 : 2,closed_u ? 1 : 3,closed_u ? (closed_v ? 1 : 2) : closed_v ? 3 : 4)
+    sides=(1,2,closed_u ? 1 : 3,closed_v ? 2 : 4)
+    point_tags=zeros(Int,4)
+    for (corner,uv) in enumerate((lo,(lo[1],hi[2]),(hi[1],lo[2]),hi))
+        corners[corner]==corner || (point_tags[corner]=point_tags[corners[corner]];continue)
         # The BRep vertices lie on the active-domain corners. Non-clamped
         # knot vectors do not interpolate the corner control poles.
         point=first(_model_nurbs_surface_d2((patch=patch,),uv...))
         boundary_point=add_point!(staged,point...;mesh_size=1.0)
         staged.point_size[boundary_point]=0.0
-        push!(point_tags,boundary_point)
+        point_tags[corner]=boundary_point
     end
-    vertex_uv=Dict(point_tags[1]=>lo,point_tags[2]=>(lo[1],hi[2]),
-                   point_tags[3]=>(hi[1],lo[2]),point_tags[4]=>hi)
-    curve_tags=Int[]
+    vertex_uv=Dict(point_tags[4]=>hi,point_tags[3]=>(hi[1],lo[2]),
+                   point_tags[2]=>(lo[1],hi[2]),point_tags[1]=>lo)
+    curve_tags=Int[];side_tags=zeros(Int,4)
     # Each boundary edge is an iso-parameter line of the patch, so its pcurve
     # is that line of the (u,v) square. With the pcurves on the record the
     # face is meshed in its own parameter domain like every other curved OCC
@@ -461,7 +490,8 @@ function _model_tensor_surface!(m,points,num_points_u,family,tag,degree_u,degree
               patch=patch,vertex_uv=vertex_uv,reversed=false)
     endpoints=((1,2),(1,3),(3,4),(2,4))
     for side in 1:4
-        curve=_alloc_tag!(staged,1,0,caller)
+        sides[side]==side || (side_tags[side]=side_tags[sides[side]];continue)
+        curve=side_tags[side]=_alloc_tag!(staged,1,0,caller)
         a,b=endpoints[side]
         staged.curves[curve]=(point_tags[a],point_tags[b])
         staged.curve_types[curve]=family===:bezier ? :tensor_bezier : :tensor_bspline
@@ -469,12 +499,15 @@ function _model_tensor_surface!(m,points,num_points_u,family,tag,degree_u,degree
         fixed=side in (1,2) ? lo[3-axis] : hi[3-axis]
         staged.curve_geometry[curve]=(occ=:surface_iso,face=geometry,axis=axis,
                                       fixed=fixed,t0=lo[axis],t1=hi[axis])
-        pcurves[curve]=(fwd=(lin2d=axis==1 ? ((0.0,Float64(fixed)),(1.0,0.0)) :
-                                             ((Float64(fixed),0.0),(0.0,1.0)),),
-                        rev=nothing)
+        line(value)=(lin2d=axis==1 ? ((0.0,Float64(value)),(1.0,0.0)) :
+                                     ((Float64(value),0.0),(0.0,1.0)),)
+        # The face runs a seam forward at the end of u and at the start of v.
+        seam=axis==1 ? closed_v : closed_u
+        pcurves[curve]=!seam ? (fwd=line(fixed),rev=nothing) :
+            axis==1 ? (fwd=line(lo[2]),rev=line(hi[2])) : (fwd=line(hi[1]),rev=line(lo[1]))
         push!(curve_tags,curve)
     end
-    loop=add_curve_loop!(staged,[-curve_tags[1],curve_tags[2],curve_tags[3],-curve_tags[4]])
+    loop=add_curve_loop!(staged,[-side_tags[1],side_tags[2],side_tags[3],-side_tags[4]])
     surface_tag=_alloc_tag!(staged,2,requested,caller)
     staged.surfaces[surface_tag]=[loop]
     staged.surface_types[surface_tag]=family===:bezier ? :tensor_bezier : :tensor_bspline
@@ -493,7 +526,10 @@ function add_bezier_surface!(m::GeoModel,points,num_points_u;tag::Integer=0,
         Float64[],Float64[],Float64[],Int[],Int[],wire_tags,wire_3d,"add_bezier_surface!")
 end
 
-"""Add an untrimmed nonperiodic rational BSpline Surface from a U-fast Point grid."""
+"""
+Add an untrimmed rational BSpline Surface from a U-fast Point grid. A direction whose
+last Points are its first ones is closed.
+"""
 function add_bspline_surface!(m::GeoModel,points,num_points_u;tag::Integer=0,
                               degree_u=3,degree_v=3,weights=Float64[],
                               knots_u=Float64[],knots_v=Float64[],

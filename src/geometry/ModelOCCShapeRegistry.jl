@@ -135,11 +135,11 @@ function _model_occ_tensor_surface!(m::GeoModel,points,num_points_u,family;
     end
     # Preserve the constructor's explicit corner birth order, not coordinate
     # sorting or equality. The two equal-valued corner poles remain distinct.
-    length(boundary_tags)==4 || throw(ArgumentError(
-        "$caller: tensor Surface must produce four separate boundary vertices"))
+    corners=length(boundary_tags);edges=length(curve_tags)
     wire_tag=_model_occ_next_tag(kernel,-1,-1,caller)
-    ids=_model_occ_reserve_shapes(kernel,10,caller)
-    point_ids=Dict(boundary_tags[i]=>ids[i] for i in 1:4)
+    ids=_model_occ_reserve_shapes(kernel,corners+edges+2,caller)
+    wire_id,face_id=ids[end-1],ids[end]
+    point_ids=Dict(boundary_tags[i]=>ids[i] for i in 1:corners)
     pending=Tuple{Int,Int,UInt64,_ModelOCCShape}[]
     for (i,t) in enumerate(boundary_tags)
         push!(pending,(0,t,ids[i],_ModelOCCShape(0,
@@ -147,15 +147,15 @@ function _model_occ_tensor_surface!(m::GeoModel,points,num_points_u,family;
     end
     for (i,t) in enumerate(curve_tags)
         a,b=scratch.curves[t]
-        push!(pending,(1,t,ids[4+i],_ModelOCCShape(1,
+        push!(pending,(1,t,ids[corners+i],_ModelOCCShape(1,
             (kind=scratch.curve_types[t],geometry=scratch.curve_geometry[t]),
             UInt64[point_ids[a],point_ids[b]])))
     end
     signed=scratch.loops[only(scratch.surfaces[surface])]
-    uses=Tuple{UInt64,Bool}[(ids[4+findfirst(==(abs(t)),curve_tags)],t<0) for t in signed]
+    uses=Tuple{UInt64,Bool}[(ids[corners+findfirst(==(abs(t)),curve_tags)],t<0) for t in signed]
     wire=_ModelOCCShape(-1,(uses=uses,),UInt64[first(use) for use in uses])
-    face=_ModelOCCShape(2,(kind=scratch.surface_types[surface],geometry=geometry),UInt64[ids[9]])
-    push!(pending,(-1,wire_tag,ids[9],wire),(2,allocated,ids[10],face))
+    face=_ModelOCCShape(2,(kind=scratch.surface_types[surface],geometry=geometry),UInt64[wire_id])
+    push!(pending,(-1,wire_tag,wire_id,wire),(2,allocated,face_id,face))
     # Every validator and birth allocation precedes this publication loop.
     for (dimension,t,id,shape) in pending
         _model_occ_bind_shape!(kernel,dimension,t,id,shape)
