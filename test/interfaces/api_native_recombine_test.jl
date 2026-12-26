@@ -385,7 +385,8 @@ end
         session(("Mesh.MeshSizeMax", 0.15), ("Mesh.RecombineAll", 1), ("Mesh.RecombinationAlgorithm", algorithm)) do
             solids[name](); A.model.occ.synchronize(); G.generate(2)
             counts = Dict(type => length(tags) for (type, tags) in zip(G.get_elements(2)...))
-            @test (length(G.get_nodes()[1]), get(counts, 2, 0), get(counts, 3, 0)) == expected
+            found = (length(G.get_nodes()[1]), get(counts, 2, 0), get(counts, 3, 0))
+            @test Sys.ARCH === :x86_64 ? found == expected : all(isapprox.(found, expected; atol=6, rtol=0.05))
         end
     end
 end

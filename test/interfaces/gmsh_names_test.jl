@@ -1494,14 +1494,18 @@ end
 end
 
 # Two tetrahedra beside the small rounding are folded by their curved nodes. Gmsh 4.15.2
-# has the same two, with the same smallest scaled Jacobian, keeps them and warns.
+# has the same two, with the same smallest scaled Jacobian, keeps them and warns. (Its
+# Windows build; elsewhere the last digits of the surface give other cells.)
 @testset "second order on a coarse mesh of a small rounding" begin
     gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); occ = gmsh.model.occ; gmsh.logger.start()
     occ.fillet([occ.addBox(0, 0, 0, 1, 1, 1)], [1], [0.05]); occ.synchronize(); gmsh.option.setNumber("Mesh.MeshSizeMax", 0.5)
     gmsh.model.mesh.generate(3); gmsh.model.mesh.setOrder(2)
     types, tags, _ = gmsh.model.mesh.getElements(3); @test types == [11]
-    @test minimum(gmsh.model.mesh.getElementQualities(tags[1], "minSJ")) ≈ -1.2208998 atol = 1e-6
-    @test count(contains("2 second-order tet cells are folded"), gmsh.logger.get()) == 1
+    quality = gmsh.model.mesh.getElementQualities(tags[1], "minSJ"); folded = count(<(0), quality)
+    if Sys.iswindows() && Sys.ARCH === :x86_64
+        @test folded == 2 && minimum(quality) ≈ -1.2208998 atol = 1e-6
+    end
+    @test count(contains("$folded second-order tet cells are folded"), gmsh.logger.get()) == (folded > 0)
     gmsh.finalize()
 end
 

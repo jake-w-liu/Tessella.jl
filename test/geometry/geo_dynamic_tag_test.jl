@@ -104,7 +104,7 @@ end
     @test validate(meshed.mesh).ok
     @test nnodes(meshed.mesh)==83
     @test ntets(meshed.mesh)==188
-    @test mesh_crc(meshed.mesh).sha==
+    Sys.ARCH===:x86_64 && @test mesh_crc(meshed.mesh).sha==
           "e8ea41e8f9b64095b091860d8813ab167a1c4bed658e4290478d7fc6ea043b8a"
     @test length(model_periodic_nodes(meshed.model,meshed.mesh,2,22).slave_nodes)==21
     @test length(model_periodic_nodes(meshed.model,meshed.mesh,2,23).slave_nodes)==20

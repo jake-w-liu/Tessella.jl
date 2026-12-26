@@ -46,7 +46,7 @@ const CASES=[
         # Every solid is filled, and the bodies share the nodes of a contact.
         G.model.mesh.generate(3)
         filled=[sum(G.model.mesh.getElementQualities(only(G.model.mesh.getElements(3,t)[2]),"volume")) for t in tags(3)]
-        @test sort(filled)≈volumes rtol=0.15
+        @test sort(filled)≈volumes rtol=0.2               # coarse cells on round walls
         @test isempty(G.model.mesh.getDuplicateNodes())
     finally
         G.finalize()

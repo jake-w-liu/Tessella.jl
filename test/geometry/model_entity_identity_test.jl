@@ -241,8 +241,9 @@ end
         A.model.occ.add_cylinder(0,0,0,0,0,2,1);A.model.occ.synchronize()
         A.model.set_tag(dim,tag,100)
         A.mesh.generate(2)
-        @test length(A.mesh.get_nodes()[1])==223
-        @test sum(length,A.mesh.get_elements(2)[2])==442
+        exact=Sys.ARCH===:x86_64
+        @test length(A.mesh.get_nodes()[1])≈223 atol=exact ? 0 : 8
+        @test sum(length,A.mesh.get_elements(2)[2])≈442 atol=exact ? 0 : 16
         A.finalize()
     end
 end

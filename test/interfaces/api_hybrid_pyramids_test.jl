@@ -287,7 +287,9 @@ end
         end
         A.mesh.generate(3)
         quality(kind) = A.mesh.get_element_qualities(A.mesh.get_elements_by_type(kind)[1], "minSICN")
-        @test length(quality(3)) > 450 && length(A.mesh.get_elements_by_type(2)[1]) < 30
+        # the count of leftover triangles hangs on the last digits
+        few = Sys.ARCH === :x86_64 ? 30 : 60
+        @test length(quality(3)) > 480 - few && length(A.mesh.get_elements_by_type(2)[1]) < few
         @test all(>(0), quality(3))
         @test length(quality(7)) == length(quality(3)) && all(>(0), quality(7)) && all(>(0), quality(4))
     end

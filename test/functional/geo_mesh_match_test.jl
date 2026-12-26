@@ -133,7 +133,8 @@ end
             G.option.setNumber("General.Terminal",0)
             G.open(joinpath(dir,"a.geo"));G.option.restoreDefaults();G.option.setNumber("General.Terminal",0)
             G.open(joinpath(dir,"b.geo"));@test counts()==file
-            G.model.mesh.generate(dim);@test counts()==made
+            G.model.mesh.generate(dim)
+            @test Sys.ARCH===:x86_64 ? counts()==made : all(isapprox.(counts(),made;atol=3,rtol=0.05))
         finally
             G.finalize()
         end

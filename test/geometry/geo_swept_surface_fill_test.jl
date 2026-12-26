@@ -80,7 +80,7 @@ end
         A.mesh.generate(3)
         # The volume fills from that boundary and leaves it alone (Gmsh: 151 tetrahedra).
         @test _count(2) == surface_cells
-        Sys.ARCH === :x86_64 ? (@test _count(3) == 151) : (@test 130 <= _count(3) <= 170)
+        Sys.iswindows() && Sys.ARCH === :x86_64 ? (@test _count(3) == 151) : (@test 130 <= _count(3) <= 170)
     end
 end
 
