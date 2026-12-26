@@ -226,7 +226,8 @@ function _model_occ_synchronize!(m::GeoModel)
     # model does not have yet, and only that is put in order.
     points,curves,surfaces,shells,solids=ntuple(_->Tuple{Int,UInt64}[],5)
     gone=Set{Int}(t for (d,t) in removed if d==0)
-    moved=Set{Int}()                    # points of the model that have a new place
+    # Include public edits even for built-in boxes with no OCC bindings.
+    moved=kernel.moved_points
     for ((dimension,tag),id) in kernel.bindings
         if dimension==0
             if haskey(m.points,tag)
@@ -402,6 +403,7 @@ function _model_occ_synchronize!(m::GeoModel)
         new=_volume_box_extents(m,owned,m.box_extents[tag])
         new===nothing ? delete!(m.box_extents,tag) : (m.box_extents[tag]=new)
     end
+    empty!(moved)
     kernel.changed=false
     return imported || !isempty(removed)
 end
@@ -421,7 +423,7 @@ _model_occ_kernel_copy(kernel)=_ModelNativeOCCKernel(copy(kernel.bindings),
     copy(kernel.shape_tags),copy(kernel.shapes),
     map(e->_ModelOCCEntityMap(copy(e.heads),copy(e.links)),kernel.entity_maps),
     copy(kernel.maxima),kernel.next_shape,copy(kernel.removed),
-    kernel.changed,copy(kernel.shell_loops),copy(kernel.mirrored_points),
+    kernel.changed,copy(kernel.shell_loops),copy(kernel.mirrored_points),copy(kernel.moved_points),
     copy(kernel.former_tags),copy(kernel.explorer),copy(kernel.face_loops),copy(kernel.unbound),
     copy(kernel.sizes),kernel.fast_unbind,kernel.parts_left)
 

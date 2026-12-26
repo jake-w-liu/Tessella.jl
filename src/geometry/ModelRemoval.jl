@@ -229,6 +229,7 @@ function _model_remove_records!(
         _discrete_mesh_records_model(m) if owner in removed for uid in record.node_tags)
 
     _model_forget!(removed_tags[1],m.points,m.point_size,m.point_w)
+    setdiff!(m.occ_kernel.moved_points,removed_tags[1])
     _model_forget!(removed_tags[2],m.curves,m.curve_control_points,m.curve_types,
         m.curve_geometry,m.curve_params)
     _model_forget!(removed_tags[3],m.surfaces,m.surface_types,m.surface_geometry)

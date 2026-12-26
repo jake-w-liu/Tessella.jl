@@ -126,6 +126,9 @@ mutable struct _ModelNativeOCCKernel
     # move (kernel record untouched — the public value wins), mirroring
     # upstream where both names land on the same vertex object.
     mirrored_points::Dict{Int,NTuple{3,Float64}}
+    # Public Point edits since the last box reconciliation. A face move
+    # can take several edits before all eight corners form a box again.
+    moved_points::Set{Int}
     # A detached shell may keep the geometry of a removed edge or vertex.
     # Its face's UV tables still use the old tags until the shell is rebound.
     former_tags::Dict{UInt64,Int}
@@ -156,7 +159,7 @@ _ModelNativeOCCKernel()=_ModelNativeOCCKernel(
     Dict{Tuple{Int,Int},UInt64}(),Dict{UInt64,Tuple{Int,Int}}(),
     _ModelOCCShapeTable(),ntuple(_->_ModelOCCEntityMap(),6),zeros(Int,6),UInt64(1),
     Set{Tuple{Int,Int}}(),false,Dict{UInt64,Int}(),
-    Dict{Int,NTuple{3,Float64}}(),Dict{UInt64,Int}(),Dict{UInt64,Vector{UInt64}}(),
+    Dict{Int,NTuple{3,Float64}}(),Set{Int}(),Dict{UInt64,Int}(),Dict{UInt64,Vector{UInt64}}(),
     Set{Int}(),Set{Tuple{Int,Int}}(),_PointIndex{Tuple{UInt64,Float64}}(1e-6),1,false)
 
 Base.:(==)(a::_ModelNativeOCCKernel,b::_ModelNativeOCCKernel)=

@@ -470,6 +470,8 @@ function _model_occ_rebind_owned_vertex!(m::GeoModel,kernel,id,from,to,caller)
         kernel.mirrored_points[to]=point
     end
     if haskey(m.points,from)
+        moved=kernel.moved_points
+        from in moved && push!(delete!(moved,from),to)
         m.points[to]=m.points[from]
         haskey(m.point_size,from) && (m.point_size[to]=m.point_size[from])
         m.next_tag[1]=max(m.next_tag[1],to)

@@ -3,6 +3,37 @@ using Tessella
 
 const _ENTITY_STATE_API=Tessella.API
 
+@testset "OCC synchronization reconciles public edits to built-in box corners" begin
+    A=_ENTITY_STATE_API
+    A.initialize()
+    try
+        v=A.model.add_box(0,0,0,1,1,1)
+        other=A.model.add_box(4,0,0,1,1,1)
+        for t in 5:8
+            _,y,z=A.model.get_value(0,t,Float64[])
+            A.model.set_coordinates(t,2,y,z)
+        end
+        A.model.occ.synchronize()
+        @test A.model.is_inside(3,v,[1.5,0.5,0.5])==1
+        @test A.model.is_inside(3,v,[2.5,0.5,0.5])==0
+        @test A._with_model(m->m.box_extents[v])==(0.,0.,0.,2.,1.,1.)
+        @test A._with_model(m->m.box_extents[other])==(4.,0.,0.,1.,1.,1.)
+        A.model.occ.synchronize()
+        @test A.model.is_inside(3,v,[1.5,0.5,0.5])==1
+
+        # A single edited corner genuinely breaks the box. Renaming that
+        # point before synchronization must not hide the edit.
+        _,y,z=A.model.get_value(0,5,Float64[])
+        A.model.set_coordinates(5,2.5,y,z)
+        A.model.set_tag(0,5,17)
+        A.model.occ.synchronize()
+        @test A._with_model(m->!haskey(m.box_extents,v))
+        @test A.model.is_inside(3,other,[4.5,0.5,0.5])==1
+    finally
+        A.finalize()
+    end
+end
+
 @testset "synchronized API entity state" begin
     _ENTITY_STATE_API.finalize()
     try
