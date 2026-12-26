@@ -63,7 +63,8 @@ API and in a GEO file.
 
 A negative value needs plane quadrangles whose face is oriented into the volume.
 The faces of OpenCASCADE solids point out of them, so the tips would lie
-outside, and the call is refused.
+outside, and the call is refused. Generate the surfaces with
+`A.mesh.generate(2)` first, then the volume.
 
 ## Periodic faces
 

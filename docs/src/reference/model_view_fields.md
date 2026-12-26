@@ -36,5 +36,5 @@ size. A scalar is a size, a vector gives its length as the size, and nine
 components are a metric tensor for [anisotropic meshes](metric_model_surfaces.md).
 Between the nodes of high-order elements the field follows their shape functions.
 
-The field keeps a copy of the data. If you change the view, make a new field. An
-element with values on only some of its nodes is left out.
+The field reads the view when the mesh is generated, so later changes of the view
+count. An element with values on only some of its nodes is left out.

@@ -34,11 +34,11 @@ contains the point, the values are empty and `distance` leads to the nearest nod
 | `dim` | Only elements of this dimension |
 | `xElemCoord`, `yElemCoord`, `zElemCoord` | Only the element with these node coordinates |
 
-A distance of -1 means that a point lies in an element, but none of the kind that you asked for.
+With `numComp`, the distance is -1 if there are no values.
 
 For model data with several steps, the element is searched in the mesh of the
-first step. Where a later step has no value for a node or element, the value of
-the step before is used.
+first step. Where a later step has values, but none for a node or element, that one keeps
+its value of the step before. A step without any values gives 0.
 
 `API.view.probe(model_name, view, x, y, z)` returns the components of step 0 of
 that model alone and throws an error if no element contains the point. The Probe
