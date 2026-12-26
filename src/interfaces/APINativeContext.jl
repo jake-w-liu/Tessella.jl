@@ -325,10 +325,11 @@ function _native_geo_set_size(dim_tags,size)
     caller="API.model.geo.mesh.set_size"
     entities=_native_geo_dim_tags(dim_tags,caller)
     value=Model._mesh_attr_finite(size,caller,"size")
+    all(entity->entity[1]==0,entities) || throw(ArgumentError(
+        "$caller: only Points of the built-in kernel take a mesh size"))
     lock(STATE_LOCK) do
         kernel=_model_locked().meshing.native_geo_kernel
-        for (dim,tag) in entities
-            dim==0 || continue
+        for (_,tag) in entities
             _native_geo_absent_locked(_model_locked(),0,tag) && continue
             record=get(kernel.points,tag,nothing)
             record===nothing && throw(ArgumentError(

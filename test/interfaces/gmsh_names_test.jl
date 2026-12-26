@@ -1513,6 +1513,8 @@ end
     @test_throws "positive integers" m.geo.extrudeBoundaryLayer([(2, 1)], [1.5], [0.1], true)
     m.add("cell"); m.addDiscreteEntity(3, 1); m.mesh.addNodes(3, 1, 1:4, [0.0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])
     m.mesh.addElementsByType(1, 4, [1], 1:4); @test m.mesh.createGeometry([(3, 1)]) === nothing
+    @test_throws "no discrete Volume" m.mesh.createGeometry([(3, 9)])
+    @test_throws "only Points" m.geo.mesh.setSize([(2, 1)], 0.5)
     gmsh.logger.start(); view = gmsh.view.add("v"); gmsh.view.addListData(view, "SP", 1, [0.0, 0, 0, 1])
     @test gmsh.view.getListData(view, true) == gmsh.view.getListData(view)
     @test count(contains("not refined adaptively"), gmsh.logger.get()) == 1; gmsh.logger.stop()
