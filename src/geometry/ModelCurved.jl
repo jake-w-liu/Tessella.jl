@@ -2027,23 +2027,32 @@ function _occ_surface_point(g, u::Float64, v::Float64)
                 _occ_fma(u,X[2],v*Y[2])+C[2],
                 _occ_fma(u,X[3],v*Y[3])+C[3])
     end
-    s,c=_gm87_sincos(u)
+    return _occ_round_point(g,v,_gm87_sincos(u),_occ_profile_sincos(g,v))
+end
+
+# The sine and cosine that the point at `v` of a meridian takes.
+function _occ_profile_sincos(g,v)
+    # OCCT stores the half-angle atan((R2−R1)/H) (BRepPrim_Cone::
+    # SetParameters) and ConeValue calls sin/cos on it per eval; the
+    # slant-ratio forms differ by ~1ulp from the libm trig values.
+    g.occ===:cone && return _gm87_sincos(_gm_atan((g.r2-g.r1)/g.height))
+    return g.occ===:cylinder ? (0.0,1.0) : _gm87_sincos(v)
+end
+
+# The point of a cylinder, sphere, cone or torus from the sine and cosine of u and those
+# of `_occ_profile_sincos`.
+function _occ_round_point(g,v::Float64,(s,c),(sv,cv))
+    Y=_occ_frame_y(g)
+    C,X,Z=g.center,g.X,g.axis
     if g.occ===:cylinder
         A1,A2,A3=g.radius*c,g.radius*s,v
     elseif g.occ===:sphere
-        sv,cv=_gm87_sincos(v)
         R,A3=g.radius*cv,g.radius*sv
         A1,A2=R*c,R*s
     elseif g.occ===:cone
-        # OCCT stores the half-angle atan((R2−R1)/H) (BRepPrim_Cone::
-        # SetParameters) and ConeValue calls sin/cos on it per eval; the
-        # slant-ratio forms differ by ~1ulp from the libm trig values.
-        sa=_gm_atan((g.r2-g.r1)/g.height)
-        ssa,csa=_gm87_sincos(sa)
-        R,A3=_occ_fma(v,ssa,g.r1),v*csa
+        R,A3=_occ_fma(v,sv,g.r1),v*cv
         A1,A2=R*c,R*s
     elseif g.occ===:torus
-        sv,cv=_gm87_sincos(v)
         R,A3=_occ_fma(g.r2,cv,g.r1),g.r2*sv
         A1,A2=R*c,R*s
         clamp_eps=10.0*(g.r2+g.r1)*eps()
@@ -2057,6 +2066,17 @@ function _occ_surface_point(g, u::Float64, v::Float64)
     return (_occ_fma(A3,Z[1],_occ_fma(A1,X[1],A2*Y[1]))+C[1],
             _occ_fma(A3,Z[2],_occ_fma(A1,X[2],A2*Y[2]))+C[2],
             _occ_fma(A3,Z[3],_occ_fma(A1,X[3],A2*Y[3]))+C[3])
+end
+
+# The points of a grid over the chart: those of `_occ_surface_point`, with the sines and
+# cosines of each line worked out once.
+function _occ_surface_points(g,us,vs)
+    if g.occ in (:cylinder,:sphere,:cone,:torus)
+        across=map(_gm87_sincos,us);up=[_occ_profile_sincos(g,v) for v in vs]
+        return NTuple{3,Float64}[_occ_round_point(g,vs[j],across[i],up[j]) for i in eachindex(us), j in eachindex(vs)]
+    end
+    scratch=_occ_surface_scratch(g)
+    return NTuple{3,Float64}[_occ_surface_point(g,u,v,scratch) for u in us, v in vs]
 end
 
 # OCC-reported parametrization bounds per surface kind.

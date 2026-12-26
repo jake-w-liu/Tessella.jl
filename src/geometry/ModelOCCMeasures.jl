@@ -2287,6 +2287,41 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true,about=nothing,flu
     return _model_occ_shell_uses_measure(kernel,uses;want_centroid,about,fluxes)
 end
 
+# The point about which the boundary `uses` of a solid is integrated.
+# Divergence theorem over outward-oriented faces:
+#   V = (1/3)Σ ∬_F r·n̂ dA,  ∭r dV = (1/4)Σ ∬_F r(r·n̂) dA.
+# Plane faces integrate exactly through `_model_occ_plane_stats`;
+# cylinder patches reduce to wire-boundary line integrals; NURBS
+# patches over the full knot domain integrate `r·(∂u×∂v)` per span.
+# Faces whose wire bounds only a sub-region — STEP-imported trimmed
+# patches and quadrics carrying pcurves — integrate the same
+# integrand over a CDT of the sampled uv boundary.
+# For planar/cylindrical shells, use a common local origin in
+# every flux and moment. Subtracting large opposing fluxes lost
+# the volume and centroid of translated millimetre-scale parts.
+# Trimmed sphere pieces as well: about the global origin a ball of
+# 0.1 through a cylinder wall lost 2.4e-6 of its volume at an offset
+# of 1000 (0.4% for a ball of 1e-4), as the fit residual of its
+# section multiplied the offset.
+function _occ_flux_origin(kernel,uses)
+    record(use)=_occ_measure_record(kernel.shapes[use[1]].geometry.geometry)
+    if all(_occ_local_frame_record∘record,uses)
+        for use in uses
+            rec=record(use)
+            (rec.occ===:cylinder || rec.occ===:sphere) && return rec.center
+        end
+        # An all-plane shell takes its first face centroid. The global
+        # origin cancelled 1e9-sized fluxes and moved a box centre 30 units.
+        return _model_occ_plane_stats(kernel,first(first(uses)))[2]
+    end
+    # Every other boundary (cone and torus pieces, spline patches, reclassified
+    # planes) is integrated about one of its own vertices: about the global origin
+    # the divergence sums cancel fluxes of size |offset|, and a torus piece at offset
+    # 1e6 measured 38.6 instead of 4.14. The faces of an imported part leave small
+    # gaps, whose flux grows with the distance from the origin too.
+    return something(_model_occ_solid_anchor(kernel,uses),(0.0,0.0,0.0))
+end
+
 # Signed volume and centroid of the closed boundary `uses` (face id, used
 # reversed): the face uses of a solid's shells, or of one shell alone
 # (`ShapeFix_Solid` in `add_volume` orients a shell by its sign).
@@ -2341,47 +2376,7 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=noth
            haskey(_occ_measure_record(kernel.shapes[u[1]].geometry.geometry),:patch) ||
            haskey(_occ_measure_record(kernel.shapes[u[1]].geometry.geometry),:pcurves),uses) ||
         throw(ErrorException("OCC.get_mass: unsupported solid boundary"))
-    # Divergence theorem over outward-oriented faces:
-    #   V = (1/3)Σ ∬_F r·n̂ dA,  ∭r dV = (1/4)Σ ∬_F r(r·n̂) dA.
-    # Plane faces integrate exactly through `_model_occ_plane_stats`;
-    # cylinder patches reduce to wire-boundary line integrals; NURBS
-    # patches over the full knot domain integrate `r·(∂u×∂v)` per span.
-    # Faces whose wire bounds only a sub-region — STEP-imported trimmed
-    # patches and quadrics carrying pcurves — integrate the same
-    # integrand over a CDT of the sampled uv boundary.
-    # For planar/cylindrical shells, use a common local origin in
-    # every flux and moment. Subtracting large opposing fluxes lost
-    # the volume and centroid of translated millimetre-scale parts.
-    # Trimmed sphere pieces as well: about the global origin a ball of
-    # 0.1 through a cylinder wall lost 2.4e-6 of its volume at an offset
-    # of 1000 (0.4% for a ball of 1e-4), as the fit residual of its
-    # section multiplied the offset.
-    origin=something(about,(0.0,0.0,0.0))
-    local_frame=all(use->_occ_local_frame_record(
-        _occ_measure_record(kernel.shapes[use[1]].geometry.geometry)),uses)
-    if local_frame && about===nothing
-        cylinder=false
-        for (fid,_) in uses
-            rec=_occ_measure_record(kernel.shapes[fid].geometry.geometry)
-            if rec.occ===:cylinder || rec.occ===:sphere
-                origin=rec.center;cylinder=true
-                break
-            end
-        end
-        # An all-plane shell takes its first face centroid. The global
-        # origin cancelled 1e9-sized fluxes and moved a box centre 30 units.
-        cylinder || isempty(uses) ||
-            (origin=_model_occ_plane_stats(kernel,first(first(uses)))[2])
-    end
-    # Every other boundary (cone and torus pieces, spline patches, reclassified
-    # planes) is integrated about one of its own vertices: about the global origin
-    # the divergence sums cancel fluxes of size |offset|, and a torus piece at offset
-    # 1e6 measured 38.6 instead of 4.14. The faces of an imported part leave small
-    # gaps, whose flux grows with the distance from the origin too.
-    if !local_frame && about===nothing
-        anchor=_model_occ_solid_anchor(kernel,uses)
-        anchor===nothing || (origin=anchor)
-    end
+    origin=about===nothing ? _occ_flux_origin(kernel,uses) : about
     V=0.0; M=(0.0,0.0,0.0)
     use_flux(fid,σ)=_occ_use_flux(kernel,fid,
         _occ_measure_record(kernel.shapes[fid].geometry.geometry),σ,origin,want_centroid)

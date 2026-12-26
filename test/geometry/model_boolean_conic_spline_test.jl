@@ -307,9 +307,14 @@ end
         end
         @test tsg!==nothing
         @test length(sgs)==4
+        # the tracer asks for the distance and its gradient at some ten thousand points
+        bytes(f,P)=(f(P);@allocated f(P))
         for kind in (:sphere,:cylinder,:cone,:torus)
             sgB=sgs[kind]
-            fld,_=M._brep_partner_field(sgB)
+            fld,grd=M._brep_partner_field(sgB)
+            @test bytes(fld,(0.4,-0.3,0.2))==0==bytes(grd,(0.4,-0.3,0.2))
+            step=1e-6 .*grd((0.4,-0.3,0.2))
+            @test fld((0.4,-0.3,0.2).+step)-fld((0.4,-0.3,0.2).-step)≈2e-6 rtol=1e-6
             secs=M._brep_face_sections((sg=tsg,),(sg=sgB,),"test")
             @test !isempty(secs)
             for s in secs
@@ -480,4 +485,17 @@ end
             A.finalize()
         end
     end
+end
+
+# The level of a fitted section is a projection onto a patch for each point, slowest far
+# away from it, so an edge that no crossing can lie on asks for none.
+@testset "a section asks for its level only next to an edge" begin
+    asked=Ref(0)
+    trace=M._hermite_bspline_2d([0.0,1.0],[(0.0,0.0),(1.0,0.0)],[(1.0,0.0),(1.0,0.0)])
+    section=(spl2d=trace,lvl2d=M._BrepLevel(uv->(asked[]+=1;uv[2])))
+    hits(u;turn=0.0)=(asked[]=0;sort(M._brep_pc_intersect(section,(circ2d=((u,0.0),(1.0,0.0),0.2),),
+        0.0,2π,1e-9;pu=turn)))
+    @test hits(0.5)≈[0.3,0.7] && asked[]>0
+    @test isempty(hits(30.0)) && asked[]==0
+    @test hits(0.5+2π;turn=2π)≈[0.3,0.7] && asked[]>0        # one turn of the chart further
 end

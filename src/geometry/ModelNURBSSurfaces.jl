@@ -56,6 +56,30 @@ end
     return @inbounds buffer[degree+1]
 end
 
+# The same on the points themselves, `row` those left before `level`. Up to the third
+# degree this takes half the time: nothing goes through memory.
+@inline _model_nurbs_deboor(row::NTuple{1,NTuple{4,Float64}},degree::Int,level::Int,
+                            knots::Vector{Float64},first::Int,u::Float64)=row[1]
+@inline function _model_nurbs_deboor(row::NTuple{N,NTuple{4,Float64}},degree::Int,level::Int,
+                                     knots::Vector{Float64},first::Int,u::Float64) where {N}
+    next=ntuple(Val(N-1)) do k
+        j=k+level-1;a=row[k];b=row[k+1]
+        lower=@inbounds knots[first+j+1];upper=@inbounds knots[first+degree+j-level+2]
+        factor=(u-lower)/(upper-lower)
+        ((1.0-factor)*a[1]+factor*b[1],(1.0-factor)*a[2]+factor*b[2],
+         (1.0-factor)*a[3]+factor*b[3],(1.0-factor)*a[4]+factor*b[4])
+    end
+    return _model_nurbs_deboor(next,degree,level+1,knots,first,u)
+end
+# The points come from `at(1)` to `at(degree+1)`.
+@inline function _model_nurbs_deboor(at::F,degree::Int,knots,first::Int,u::Float64,buffer) where {F}
+    degree==1 && return _model_nurbs_deboor((at(1),at(2)),1,1,knots,first,u)
+    degree==2 && return _model_nurbs_deboor((at(1),at(2),at(3)),2,1,knots,first,u)
+    degree==3 && return _model_nurbs_deboor((at(1),at(2),at(3),at(4)),3,1,knots,first,u)
+    @inbounds for j in 1:degree+1;buffer[j]=at(j);end
+    return _model_nurbs_deboor_h!(buffer,degree,knots,first,u)
+end
+
 # Only degree_u+1 rows contribute, regardless of the number of knot spans: their values,
 # and the controls of one of them. A task keeps the two lists, so that an evaluation
 # allocates nothing; loops over many points ask for them once.
@@ -81,11 +105,10 @@ function _model_nurbs_homogeneous(patch::_ModelNURBSSurface,slot::Int,u::Float64
           slot==4 ? (2,0) : slot==5 ? (0,2) : (1,1)
     surface=patch.surface
     pu,pv=surface.degree_u-ou,surface.degree_v-ov
-    for i in 1:pu+1
-        @inbounds for j in 1:pv+1;buffer[j]=net[iu+i,iv+j];end
-        columns[i]=_model_nurbs_deboor_h!(buffer,pv,surface.knots_v,iv+ov,v)
+    @inbounds for i in 1:pu+1
+        columns[i]=_model_nurbs_deboor(j->@inbounds(net[iu+i,iv+j]),pv,surface.knots_v,iv+ov,v,buffer)
     end
-    return _model_nurbs_deboor_h!(columns,pu,surface.knots_u,iu+ou,u)
+    return _model_nurbs_deboor(i->@inbounds(columns[i]),pu,surface.knots_u,iu+ou,u,buffer)
 end
 
 function _model_nurbs_homogeneous(patch,slot,u,v)

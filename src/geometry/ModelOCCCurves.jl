@@ -43,8 +43,7 @@ function _model_occ_curve_homogeneous(geometry,order::Int,u::Float64,start::Int=
     net=geometry.nets[order+1]
     net===nothing && return (0.0,0.0,0.0,0.0)
     degree=geometry.curve.degree-order
-    copyto!(buffer,1,net,start+1,degree+1)
-    return _model_nurbs_deboor_h!(buffer,degree,geometry.curve.knots,start+order,u)
+    return _model_nurbs_deboor(j->@inbounds(net[start+j]),degree,geometry.curve.knots,start+order,u,buffer)
 end
 
 function _model_occ_curve_d2(geometry::_ModelOCCNURBSCurve,parameter)

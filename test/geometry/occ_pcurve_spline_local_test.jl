@@ -43,7 +43,10 @@ end
             rand(rng) < 0.2 && (interior[k] = interior[k-1])      # repeated knots
         end
         scale = 10.0^rand(rng, -3:3)
-        knots = vcat(fill(0.0, p + 1), interior, fill(1.0, p + 1)) .* scale .+ rand(rng, (-5.0, 0.0, 100.0))
+        # one in four with end knots that differ, as an imported trace can have
+        ends = rand(rng, 1:4) == 1 ? (sort!(-rand(rng, p + 1)), 1 .+ sort!(rand(rng, p + 1))) :
+            (fill(0.0, p + 1), fill(1.0, p + 1))
+        knots = vcat(ends[1], interior, ends[2]) .* scale .+ rand(rng, (-5.0, 0.0, 100.0))
         cps = [(3randn(rng), 3randn(rng)) for _ in 1:n]
         pc = (spl2d=(knots, p, cps),)
         span = knots[end] - knots[1]
