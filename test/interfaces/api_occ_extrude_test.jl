@@ -185,6 +185,15 @@ end
     @test wall ⊆ faces(only(A.mesh.get_elements(3, 1)[3]), ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4)))
 end
 
+# Gmsh 4.15.2 leaves holes in these wedges: relative volume errors up to 1e-3
+@testset "layers of tetrahedra around an axis, $layers of size $size" for (layers, size) in ((1, 0.4), (3, 0.4), (5, 0.2))
+    fresh()
+    occ.add_rectangle(1, 0, 0, 1, 1); occ.revolve([(2, 1)], 2, 0, 0, 0, 1, 0, 1.0; numElements=[layers]); occ.synchronize()
+    A.option("Mesh.MeshSizeMax", size); A.mesh.generate(3)
+    tags = only(A.mesh.get_elements(3, 1)[2])
+    @test sum(A.mesh.get_element_qualities(tags, "volume")) ≈ layers * sin(1 / layers) / 2
+end
+
 @testset "rejected extrusions change nothing" begin
     fresh()
     f = occ.add_rectangle(0, 0, 0, 2, 1); v = occ.add_box(10, 0, 0, 1, 1, 1)

@@ -2329,19 +2329,22 @@ end
 function _extrude_phase1!(records,edges,ntry::Int)
     for v in records
         p1,p2,p3,p4,p5,p6=v
+        # A face beside a node on the axis is a triangle without a diagonal. (Gmsh
+        # 4.15.2 takes its sides for diagonals, and its wedges have holes.)
+        one,two,three=p1==p4,p2==p5,p3==p6
         if ntry==1
-            _extrude_ein(edges,p1,p5) ||
+            one || two || _extrude_ein(edges,p1,p5) ||
                 push!(edges,_extrude_ekey(p2,p4))
-            _extrude_ein(edges,p5,p3) ||
+            two || three || _extrude_ein(edges,p5,p3) ||
                 push!(edges,_extrude_ekey(p2,p6))
-            _extrude_ein(edges,p4,p3) ||
+            one || three || _extrude_ein(edges,p4,p3) ||
                 push!(edges,_extrude_ekey(p1,p6))
         else
-            push!(edges,isless(p2,p1) ? _extrude_ekey(p2,p4) :
+            one || two || push!(edges,isless(p2,p1) ? _extrude_ekey(p2,p4) :
                                         _extrude_ekey(p1,p5))
-            push!(edges,isless(p2,p3) ? _extrude_ekey(p2,p6) :
+            two || three || push!(edges,isless(p2,p3) ? _extrude_ekey(p2,p6) :
                                         _extrude_ekey(p5,p3))
-            push!(edges,isless(p1,p3) ? _extrude_ekey(p1,p6) :
+            one || three || push!(edges,isless(p1,p3) ? _extrude_ekey(p1,p6) :
                                         _extrude_ekey(p4,p3))
         end
     end
@@ -2356,6 +2359,7 @@ function _extrude_phase2!(records,edges,swapset)
     swap=0
     for v in records
         p1,p2,p3,p4,p5,p6=v
+        (p1==p4 || p2==p5 || p3==p6) && continue      # with one diagonal at most
         if _extrude_ein(edges,p4,p2) && _extrude_ein(edges,p5,p3) &&
            _extrude_ein(edges,p1,p6)
             swap+=1
@@ -2412,33 +2416,38 @@ function _extrude_phase3!(sweep::_ExtrudeVolumeSweep,edges)
     tets=sweep.tets
     for v in sweep.prism6
         p1,p2,p3,p4,p5,p6=v
-        if _extrude_ein(edges,p4,p2) && _extrude_ein(edges,p5,p3) &&
-           _extrude_ein(edges,p4,p3)
+        one,two,three=p1==p4,p2==p5,p3==p6
+        # a face without a diagonal agrees with either
+        cut12(a,b)=one || two || _extrude_ein(edges,a,b)
+        cut23(a,b)=two || three || _extrude_ein(edges,a,b)
+        cut13(a,b)=one || three || _extrude_ein(edges,a,b)
+        if cut12(p4,p2) && cut23(p5,p3) &&
+           cut13(p4,p3)
             _extrude_tet!(tets,p1,p2,p3,p4)
             _extrude_tet!(tets,p4,p5,p6,p3)
             _extrude_tet!(tets,p2,p4,p5,p3)
-        elseif _extrude_ein(edges,p4,p2) && _extrude_ein(edges,p2,p6) &&
-               _extrude_ein(edges,p4,p3)
+        elseif cut12(p4,p2) && cut23(p2,p6) &&
+               cut13(p4,p3)
             _extrude_tet!(tets,p1,p2,p3,p4)
             _extrude_tet!(tets,p4,p5,p6,p2)
             _extrude_tet!(tets,p4,p2,p6,p3)
-        elseif _extrude_ein(edges,p4,p2) && _extrude_ein(edges,p2,p6) &&
-               _extrude_ein(edges,p6,p1)
+        elseif cut12(p4,p2) && cut23(p2,p6) &&
+               cut13(p6,p1)
             _extrude_tet!(tets,p1,p2,p3,p6)
             _extrude_tet!(tets,p4,p5,p6,p2)
             _extrude_tet!(tets,p2,p4,p6,p1)
-        elseif _extrude_ein(edges,p5,p1) && _extrude_ein(edges,p5,p3) &&
-               _extrude_ein(edges,p4,p3)
+        elseif cut12(p5,p1) && cut23(p5,p3) &&
+               cut13(p4,p3)
             _extrude_tet!(tets,p1,p2,p3,p5)
             _extrude_tet!(tets,p4,p5,p6,p3)
             _extrude_tet!(tets,p1,p4,p5,p3)
-        elseif _extrude_ein(edges,p5,p1) && _extrude_ein(edges,p5,p3) &&
-               _extrude_ein(edges,p6,p1)
+        elseif cut12(p5,p1) && cut23(p5,p3) &&
+               cut13(p6,p1)
             _extrude_tet!(tets,p1,p2,p3,p5)
             _extrude_tet!(tets,p4,p5,p6,p1)
             _extrude_tet!(tets,p1,p3,p5,p6)
-        elseif _extrude_ein(edges,p5,p1) && _extrude_ein(edges,p2,p6) &&
-               _extrude_ein(edges,p6,p1)
+        elseif cut12(p5,p1) && cut23(p2,p6) &&
+               cut13(p6,p1)
             _extrude_tet!(tets,p1,p2,p3,p6)
             _extrude_tet!(tets,p4,p5,p6,p1)
             _extrude_tet!(tets,p1,p2,p5,p6)
