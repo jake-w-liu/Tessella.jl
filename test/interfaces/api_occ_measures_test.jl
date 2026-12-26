@@ -121,6 +121,17 @@ end
     v = solid(occ.cut([(3, occ.add_box(1e6, 0, 0, 1, 1, 1))], [(3, occ.add_box(1e6 + 0.25, 0.25, -1, 0.5, 0.5, 3))])[1])
     @test mass(3, v) ≈ 0.75 rtol = 1e-12
     @test center(3, v) ≈ [1e6 + 0.5, 0.5, 0.5] rtol = 0 atol = 1e-9
+    # A loft cut by a cylinder has whole spline patches beside a trimmed one. About the
+    # global origin the small gaps between them moved this centre by 0.038.
+    function cut_loft(x)
+        ring(z, h) = (p = [point(x + a, b, z) for (a, b) in ((-h, -h), (h, -h), (h, h), (-h, h))];
+            occ.add_wire([occ.add_line(p[i], p[mod1(i + 1, 4)]) for i in 1:4]))
+        loft = solid(occ.add_thru_sections([ring(0.0, 1.0), ring(1.0, 0.6), ring(2.0, 1.2)]))
+        return solid(occ.cut([(3, loft)], [(3, occ.add_cylinder(x + 0.4, 0, 1, 2, 0, 0, 0.2))])[1])
+    end
+    near, far = cut_loft(0.0), cut_loft(1e5)
+    @test mass(3, far) ≈ mass(3, near) rtol = 1e-10
+    @test center(3, far) .- [1e5, 0, 0] ≈ center(3, near) rtol = 0 atol = 1e-8
     # The disk keeps the plane record of a square centred 1.3e5 away; the
     # moments about that origin cancelled to (1.21, -0.14, 1.07).
     f = occ.intersect([(2, occ.add_rectangle(0, 0, 0, 2e5, 2e5))], [(2, occ.add_disk(1e4, 1e4, 0, 1, 1))])[1][1][2]

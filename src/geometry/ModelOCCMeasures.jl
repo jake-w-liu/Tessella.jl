@@ -1930,13 +1930,13 @@ end
 # ---- solids ----------------------------------------------------------
 
 # NURBS patch face divergence integrals: `∬ r·(∂u×∂v) dudv` over the knot
-# spans (GL8 per span like `_model_occ_face_measure`); returns the face's
-# V-contribution `I/3` and the raw first moment `∬ p·(p·n)dudv` — the
-# caller folds in the use sign and the global 1/4.
-function _model_occ_patch_face_div(kernel,id;want_centroid=true)
+# spans (GL8 per span like `_model_occ_face_measure`), with `r` from `origin`;
+# returns the face's V-contribution `I/3` and the raw first moment
+# `∬ r·(r·n)dudv` — the caller folds in the use sign and the global 1/4.
+function _model_occ_patch_face_div(kernel,id;want_centroid=true,origin=(0.0,0.0,0.0))
     rec=kernel.shapes[id].geometry.geometry
     fields=want_centroid ? (:volume,:div_first) : (:volume,)
-    integrals=_model_occ_full_patch_integrals(rec;fields)
+    integrals=_model_occ_full_patch_integrals(rec;fields,origin)
     return integrals.volume,integrals.div_first
 end
 
@@ -2303,18 +2303,12 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=noth
         cylinder || isempty(uses) ||
             (origin=_model_occ_plane_stats(kernel,first(first(uses)))[2])
     end
-    # Every other boundary whose faces all integrate about any point (cone
-    # and torus pieces, trimmed patches, reclassified planes) is integrated
-    # about one of its own vertices: about the global origin the divergence
-    # sums cancel fluxes of size |offset|, and a torus piece at offset 1e6
-    # measured 38.6 instead of 4.14. Natural faces and full patches keep the
-    # global origin.
-    if !local_frame && about===nothing && all(uses) do use
-            rec=_occ_measure_record(kernel.shapes[use[1]].geometry.geometry)
-            !hasproperty(rec,:natural_bounds) && (!haskey(rec,:patch) ||
-                get(rec,:occ,nothing)===:plane ||
-                (haskey(rec,:pcurves) && get(rec,:trimmed,false)))
-        end
+    # Every other boundary (cone and torus pieces, spline patches, reclassified
+    # planes) is integrated about one of its own vertices: about the global origin
+    # the divergence sums cancel fluxes of size |offset|, and a torus piece at offset
+    # 1e6 measured 38.6 instead of 4.14. The faces of an imported part leave small
+    # gaps, whose flux grows with the distance from the origin too.
+    if !local_frame && about===nothing
         anchor=_model_occ_solid_anchor(kernel,uses)
         anchor===nothing || (origin=anchor)
     end
@@ -2323,7 +2317,7 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=noth
         rec=_occ_measure_record(kernel.shapes[fid].geometry.geometry)
         σ=rev ? -1.0 : 1.0
         if hasproperty(rec,:natural_bounds)
-            integrals=_occ_natural_surface_integrals(rec)
+            integrals=_occ_natural_surface_integrals(rec;origin)
             V+=σ*integrals.volume
             want_centroid && (M=_occ3_add(M,_occ3_scale(integrals.div_first,σ)))
             continue
@@ -2349,8 +2343,7 @@ function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true,about=noth
             if haskey(rec,:pcurves) && get(rec,:trimmed,false)
                 Vp,Mp=_model_occ_trimmed_face_div(kernel,fid;origin)
             else
-                Vp,Mp=_model_occ_patch_face_div(kernel,fid;
-                                              want_centroid=want_centroid)
+                Vp,Mp=_model_occ_patch_face_div(kernel,fid;want_centroid,origin)
             end
             V+=σ*Vp
             want_centroid && (M=_occ3_add(M,_occ3_scale(Mp,σ)))
