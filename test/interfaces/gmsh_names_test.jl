@@ -1505,6 +1505,20 @@ end
     gmsh.finalize()
 end
 
+# Gmsh's examples tube_boundary_layer.py and remesh_cavity.py do this.
+@testset "layers counted in floats, and a geometry for Volumes" begin
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); m = gmsh.model
+    m.occ.addRectangle(0, 0, 0, 1, 1); m.occ.synchronize(); gmsh.option.setNumber("Mesh.MeshSizeMax", 0.5)
+    @test !isempty(m.geo.extrudeBoundaryLayer([(2, 1)], range(1, 1, 3), [0.1, 0.2, 0.3], true))
+    @test_throws "positive integers" m.geo.extrudeBoundaryLayer([(2, 1)], [1.5], [0.1], true)
+    m.add("cell"); m.addDiscreteEntity(3, 1); m.mesh.addNodes(3, 1, 1:4, [0.0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])
+    m.mesh.addElementsByType(1, 4, [1], 1:4); @test m.mesh.createGeometry([(3, 1)]) === nothing
+    gmsh.logger.start(); view = gmsh.view.add("v"); gmsh.view.addListData(view, "SP", 1, [0.0, 0, 0, 1])
+    @test gmsh.view.getListData(view, true) == gmsh.view.getListData(view)
+    @test count(contains("not refined adaptively"), gmsh.logger.get()) == 1; gmsh.logger.stop()
+    gmsh.finalize()
+end
+
 @testset "a Boolean with more Volumes than its tag can take" begin
     for abort in (0, 2)
         gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); occ = gmsh.model.occ

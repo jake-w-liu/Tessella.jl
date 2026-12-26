@@ -272,7 +272,8 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
     second=_flag(second,caller,"second")
     viewIndex isa Integer || throw(ArgumentError("$caller: viewIndex must be an integer"))
     layers=Int[]
-    for e in numElements
+    for value in numElements
+        e=_whole(value)
         (e isa Integer && !(e isa Bool) && e>0) || throw(ArgumentError(
             "$caller: numElements entries must be positive integers"))
         push!(layers,Int(e))

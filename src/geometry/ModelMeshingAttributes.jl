@@ -2347,8 +2347,8 @@ function create_geometry!(m::GeoModel,dim_tags=nothing)
                 length(entry)==2 || throw(ArgumentError(
                     "$caller: dim_tags entries must be (dim, tag) pairs"))
             dimension=Int(first(entry));tag=Int(last(entry))
-            dimension in (1,2) || throw(ArgumentError(
-                "$caller: only curve and surface entities can be parametrized"))
+            # Points and Volumes need no parameters. Gmsh takes them too.
+            dimension in (1,2) || continue
             haskey(m.discrete,(dimension,tag)) || throw(ArgumentError(
                 "$caller: unknown discrete entity ($dimension,$tag)"))
             push!(targets,(dimension,tag))

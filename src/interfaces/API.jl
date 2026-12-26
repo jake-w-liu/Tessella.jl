@@ -10329,9 +10329,11 @@ end
 
 function _view_get_list_data(tag,return_adaptive=false;with_counts=false)
     caller="API.view.get_list_data"
-    _flag(return_adaptive,caller,"returnAdaptive")
+    adaptive=_flag(return_adaptive,caller,"returnAdaptive")
     return lock(STATE_LOCK) do
         view=_session_view_data(tag,caller)
+        adaptive && _native_diagnostic_emit_locked(:warning,
+            "$caller: views are not refined adaptively, these are the stored data")
         if view.model_kind!==nothing
             message="View with tag $(Int(tag)) does not contain list data"
             NATIVE_LOOKUP_QUERY_ERRORS[]+=1;NATIVE_MSG_LAST_ERROR[]=message
