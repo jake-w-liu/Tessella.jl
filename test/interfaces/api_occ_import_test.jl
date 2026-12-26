@@ -152,11 +152,14 @@ end
     shell = "#345 = ORIENTED_CLOSED_SHELL('',*,#346,.F.);"
     for (edit, message) in ((shell => replace(shell, "#346" => "#999"), "references a missing shell"),
             (shell => replace(shell, ".F." => "\$"), "has no orientation flag"),
-            ("#346 = CLOSED_SHELL('',(#347));" => "#346 = OPEN_SHELL('',(#347));", "references OPEN_SHELL"),
-            ("#351 = CARTESIAN_POINT('',(1.,1.,0.5));" => "#351 = CARTESIAN_POINT('',(1.5,1.,1.));", "is not at a sphere pole"))
+            ("#346 = CLOSED_SHELL('',(#347));" => "#346 = OPEN_SHELL('',(#347));", "references OPEN_SHELL"))
         path = edited(text(name), edit)
         unchanged(message, () -> occ.import_shapes(path))
     end
+    # The point of a face without edges is not at a pole in every file.
+    load(edited(text(name), "#351 = CARTESIAN_POINT('',(1.,1.,0.5));" => "#351 = CARTESIAN_POINT('',(1.5,1.,1.));"))
+    @test counts() == [10, 15, 7, 1]
+    @test mass(3, 1) ≈ 8 - π / 6 rtol = 1e-12
 end
 
 # (`import_step` of such files: test/geometry/brep_step_sphere_functional_test.jl)
@@ -176,7 +179,13 @@ end
         @test sort([value(e...) for e in A.model.get_entities(0)]) ≈ [c - 2.5scale * axis, c + 2.5scale * axis] rtol = 1e-12
     end
     loop = "VERTEX_LOOP('',#22)"
-    for edit in (pole => "(2.,3.,1.6)", pole => "(2.,0.5,4.)", loop => "VERTEX_LOOP('',#25)", loop => "VERTEX_LOOP('',#9999)",
+    # the point can lie anywhere, and the face can have no bounds at all
+    for edit in (pole => "(2.,3.,1.6)", pole => "(2.,0.5,4.)", "('',(#18),#31,.T.)" => "('',(),#31,.T.)")
+        @test load(edited(source, edit)) == [(3, 1)]
+        @test counts() == [2, 3, 1, 1]
+        @test mass(3, 1) ≈ 4π * 2.5^3 / 3 rtol = 1e-12
+    end
+    for edit in (loop => "VERTEX_LOOP('',#25)", loop => "VERTEX_LOOP('',#9999)",
                  loop => "VERTEX_LOOP('',#22,#23)", "SPHERICAL_SURFACE('',#32,2.5)" => "SPHERICAL_SURFACE('',#32,-2.5)",
                  "('',(#18),#31,.T.)" => "('',(#18,#18),#31,.T.)", "CLOSED_SHELL('',(#17))" => "CLOSED_SHELL('',(#17,#17))")
         path = edited(source, edit)
@@ -378,6 +387,41 @@ end
         A.option("Mesh.MeshSizeMax", 0.5); A.mesh.generate(3)
         @test sum(A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]), "volume")) ≈ 1
     end
+end
+
+# Faces whose loops leave out the seam and the pole edges, as many CAD systems write them:
+# a tube whose circles begin at angles of 0.4 and 2, a cone with its tip, a ball cut beside
+# its axis, a cap whose circle begins at an angle of 1, a whole torus and an elbow. Counts,
+# loops and points are those of Gmsh 4.15.2.
+@testset "faces without seams" begin
+    volumes = [2π, 2π / 3, 4π / 3 - 0.16π * 2.6 / 3, 0.49π * 2.3 / 3, π^2, π^2 / 4]
+    @test load(file("occ_step_no_seams.step")) == [(3, k) for k in 1:6]
+    @test counts() == [14, 20, 13, 6]
+    @test [mass(3, k) for k in 1:6] ≈ volumes rtol = 1e-9
+    loops(f) = [t for (_, t) in A.model.get_boundary([(2, f)], false, true)]
+    @test loops(1) == [1, 2, -3, -4, -2]                       # the upper circle is parted at the seam
+    @test loops(4) == [5, -6, 7, 6]
+    @test loops(8) == [12, 13, 14, -13, 15]
+    @test value(0, 2) ≈ [cos(0.4), sin(0.4), 2] atol = 1e-12
+    A.option("Mesh.MeshSizeMax", 0.3); A.mesh.generate(3)
+    for k in 1:6
+        cells = only(A.mesh.get_elements(3, k)[2])
+        @test sum(A.mesh.get_element_qualities(cells, "volume")) ≈ volumes[k] rtol = 0.05
+        @test minimum(A.mesh.get_element_qualities(cells, "gamma")) > 0.05
+    end
+end
+
+# A spline dome on a cylinder, and a sphere on a spline zone: closed by one circle, or with
+# the pole edge first in its loop. Gmsh's volumes are 2e-4 to 2e-3 off, as it changes the splines.
+@testset "a dome: $name" for (name, volume) in (("brep_occ_nurbs_cyl_dome.step", 5π / 3),
+        ("brep_occ_nurbs_sph_cap.step", 9π / 8), ("brep_occ_nurbs_sph_seam.step", 9π / 8))
+    @test load(file(name)) == [(3, 1)]
+    @test counts() == [3, 5, 3, 1]
+    @test mass(3, 1) ≈ volume rtol = 1e-9
+    A.option("Mesh.MeshSizeMax", 0.2); A.mesh.generate(3)
+    cells = only(A.mesh.get_elements(3)[2])
+    @test sum(A.mesh.get_element_qualities(cells, "volume")) ≈ volume rtol = 0.02
+    @test minimum(A.mesh.get_element_qualities(cells, "gamma")) > 0.1
 end
 
 # An elliptic cylinder of radii 2 and 1, a plate with a spline side, and a closed spline turned

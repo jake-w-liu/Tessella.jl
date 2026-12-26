@@ -66,6 +66,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - STEP files can have faces swept by ellipses and splines, and mapped parts.
   Faces, loops and edges that a file holds the wrong way round are turned on
   reading, so that volumes are positive and normals look out of the solid.
+  Faces whose loops leave out a seam or a pole get these edges, and a closed
+  surface without edges is read as a whole.
 - STEP files give their parts names and colors (`Geometry.OCCImportLabels`).
   Small edges and faces are left out, faces sewn and closed shells made solid
   under `Geometry.OCCFixSmallEdges`, `OCCFixSmallFaces`, `OCCSewFaces` and
