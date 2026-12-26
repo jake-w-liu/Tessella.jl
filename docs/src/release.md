@@ -46,6 +46,8 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   rims, arcs, and edges that go on smoothly in one another.
 - Built-in curves, surfaces and volumes can use the entities of a mesh that was
   read or made discrete.
+- After Gmsh's optimizer a volume mesh can keep flat tetrahedra. They give way to
+  better ones where the cells around them allow it (`Mesh.OptimizeThreshold`).
 - The pyramids on recombined curved faces are never inverted. A quadrangle with a
   corner that stands off its plane, which has no valid pyramid, becomes two triangles.
 - Ruled faces can be recombined to quadrangles only, and so can the
