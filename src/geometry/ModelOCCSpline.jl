@@ -112,7 +112,80 @@ function _model_occ_spline_solve(flatknots,degree,taus,orders,values,caller)
                              for i in 1:poles]
 end
 
-function _model_occ_add_spline!(m::GeoModel,points;tag=-1,tolerance=1e-8)
+# The tangents of a spline through `count` points: none, two for the first and the last
+# point, or one for each of the `given` points, where a zero vector leaves a point free.
+# Any other number is ignored, as in Gmsh.
+function _model_occ_spline_tangents(tangents,given,count,tolerance,caller)
+    values=Float64[_finite_scalar(value,caller,"tangent") for value in tangents]
+    length(values)%3==0 || throw(ArgumentError(
+        "$caller: a tangent has three components, but $(length(values)) numbers were given"))
+    vectors=NTuple{3,Float64}[(values[i],values[i+1],values[i+2]) for i in 1:3:length(values)]
+    isempty(vectors) && return nothing
+    result=Union{Nothing,NTuple{3,Float64}}[nothing for _ in 1:count]
+    if length(vectors)==2
+        result[1],result[count]=vectors
+    elseif length(vectors)==given
+        given==count || throw(ArgumentError("$caller: a closed spline takes the tangents " *
+            "at its first and its last different point only"))
+        for (i,vector) in enumerate(vectors)
+            sum(abs2,vector)<1e-12 || (result[i]=vector)
+        end
+    else
+        @warn "$caller: $(length(vectors)) tangents for $given points are ignored"
+        return nothing
+    end
+    for vector in result
+        vector===nothing || sum(abs2,vector)>=tolerance^2 && sum(abs2,vector)>0 ||
+            throw(ArgumentError("$caller: a tangent is shorter than Geometry.Tolerance"))
+    end
+    return result
+end
+
+# OpenCASCADE uses the direction of a tangent only. The sum of its absolute components
+# becomes that of the parabola through three points. The first two tangents take the
+# first three points, and each further one starts a point later.
+function _model_occ_spline_scale(samples,parameters,tangents)
+    count=length(samples)
+    degree=count==2 ? 1 : 2
+    window=1
+    scaled=copy(tangents)
+    for (i,vector) in enumerate(tangents)
+        vector===nothing && continue
+        span=window:window+degree
+        slope=_model_occ_lagrange_tangent(samples[span],parameters[span],degree,parameters[i])
+        scaled[i]=vector.*(sum(abs,slope)/sum(abs,vector))
+        i==1 || (window=min(window+1,count-degree))
+    end
+    return scaled
+end
+
+# The cubic through the points with these tangents. Between them it is twice
+# differentiable, at an inner point with a tangent once.
+function _model_occ_spline_with_tangents(samples,parameters,tangents,periodic,caller)
+    count=length(samples)
+    scaled=_model_occ_spline_scale(samples,parameters,tangents)
+    function free(i,span)
+        scaled[i]===nothing || return scaled[i]
+        return _model_occ_lagrange_tangent(samples[span],parameters[span],length(span)-1,parameters[i])
+    end
+    degree=min(count-1,3)
+    first_tangent=free(1,1:degree+1)
+    last_tangent=periodic ? first_tangent : free(count,count-degree:count)
+    start,stop=parameters[1],last(parameters)
+    knots=periodic ? [parameters[count]-stop,parameters[count]-stop,start,start] : fill(start,4)
+    taus=[start,start];orders=[0,1];values=[samples[1],first_tangent]
+    for i in 2:(periodic ? count : count-1)
+        push!(knots,parameters[i]);push!(taus,parameters[i]);push!(orders,0);push!(values,samples[i])
+        scaled[i]===nothing && continue
+        push!(knots,parameters[i]);push!(taus,parameters[i]);push!(orders,1);push!(values,scaled[i])
+    end
+    append!(knots,periodic ? [stop,stop,parameters[2]+stop,parameters[2]+stop] : fill(stop,4))
+    append!(taus,(stop,stop));append!(orders,(1,0))
+    append!(values,(last_tangent,periodic ? samples[1] : samples[count]))
+    return knots,_model_occ_spline_solve(knots,3,taus,orders,values,caller)
+end
+
+function _model_occ_add_spline!(m::GeoModel,points;tag=-1,tolerance=1e-8,tangents=())
     caller="OCC.add_spline"
     kernel=m.occ_kernel
     allocated=_model_occ_next_tag(kernel,1,_model_occ_requested_tag(tag,caller),caller)
@@ -170,7 +243,12 @@ function _model_occ_add_spline!(m::GeoModel,points;tag=-1,tolerance=1e-8)
     flatknots=Float64[]
     degree=0
     controls=NTuple{3,Float64}[]
-    if !periodic
+    directions=_model_occ_spline_tangents(tangents,length(tags),count,geometric_tolerance,caller)
+    if directions!==nothing
+        degree=3
+        flatknots,controls=_model_occ_spline_with_tangents(
+            samples,parameters,directions,periodic,caller)
+    elseif !periodic
         if count==2
             degree=1
             append!(flatknots,(parameters[1],parameters[1],
