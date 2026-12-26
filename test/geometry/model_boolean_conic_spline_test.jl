@@ -85,6 +85,7 @@ end
     pc=(ellips2d=((0.0,0.0),(1.0,0.0),1.4,0.8),)
     tol=1e-9
     ev(t)=M._brep_pc_eval(pc,t)
+    crossings(pc,pu,pv)=M._brep_chain_crossings(_->(pc,0.0,2π),1,pu,pv,tol)
     @test _ueq(ev(0.0),(1.4,0.0))
     @test ev(π/2)[2]≈0.8
 
@@ -92,8 +93,7 @@ end
     # conic twice)
     for (pu,pv,inside) in ((0.0,0.0,true),(2.0,0.0,false),(0.0,0.5,true),
                            (0.0,0.9,false),(-2.0,0.3,false))
-        n=M._brep_pc_ray_crossings(pc,0.0,2π,pu,pv,tol)
-        @test isodd(n)==inside
+        @test isodd(crossings(pc,pu,pv))==inside
     end
 
     # section-line × ellipse intersections invert onto the line's parameter
@@ -129,8 +129,25 @@ end
     # spl2d pcurve through the same machinery (PCHIP fit of the ellipse)
     ts=[2π*i/16 for i in 0:16]
     sp=(spl2d=M._pchip_bspline_2d(ts,[ev(t) for t in ts]),)
-    @test isodd(M._brep_pc_ray_crossings(sp,0.0,2π,0.0,0.0,tol))
-    @test M._brep_pc_ray_crossings(sp,0.0,2π,2.0,0.0,tol)==0
+    @test isodd(crossings(sp,0.0,0.0))
+    @test crossings(sp,2.0,0.0)==0
+    # a joint level with the point, where rounding puts its two ends on either side
+    for gap in (-1e-12,-2e-16,0.0,2e-16,1e-12), turn in (false,true)
+        knots,degree,poles=M._pchip_bspline_2d(ts,[ev(turn ? -t : t) for t in ts])
+        poles[end]=(poles[end][1],poles[end][2]+gap)
+        oval=(spl2d=(knots,degree,poles),)
+        @test [isodd(crossings(oval,u,0.0)) for u in (-2.0,-1.0,0.0,1.0,2.0)]==[false,true,true,true,false]
+        halves=[((ellips2d=((0.0,0.0),(1.0,0.0),1.4,0.8),),0.0,1π),
+                ((ellips2d=((0.0,gap),(1.0,0.0),1.4,0.8),),1π,2π)]
+        turn && (halves=[(pc,b,a) for (pc,a,b) in reverse(halves)])
+        @test [isodd(M._brep_chain_crossings(i->halves[i],2,u,0.0,tol)) for u in (-2.0,0.0,2.0)]==[false,true,false]
+    end
+    # the sides of a square, listed head to tail and backwards
+    corners=((0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0))
+    for order in (1:4,4:-1:1), (u,v,inside) in ((0.5,0.5,true),(-0.5,0.5,false),(1.5,0.5,false),(-0.5,0.0,false),(-0.5,1.0,false))
+        side(i)=(k=order[i];a=corners[k];((lin2d=(a,corners[mod1(k+1,4)].-a),),0.0,1.0))
+        @test isodd(M._brep_chain_crossings(side,4,u,v,tol))==inside
+    end
     @test abs(M._brep_pc_arc_area(sp,0.0,2π)-π*1.4*0.8)<1e-2
     @test M._brep_pc_urange(sp,0.0,2π)[2]≈1.4 atol=1e-6
     spf=M._brep_flip_pc(sp,"test")

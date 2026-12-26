@@ -239,7 +239,7 @@ _brep_pc_iscirc(pc) = hasproperty(pc,:circ2d) ||
 # Boolean millions of look-ups at run time.
 const _BrepLin2d=NamedTuple{(:lin2d,),Tuple{NTuple{2,NTuple{2,Float64}}}}
 const _BrepLine=NamedTuple{(:kind,:o,:d),Tuple{Symbol,NTuple{3,Float64},NTuple{3,Float64}}}
-for (ask,answer) in ((:_brep_pc_ray_crossings,:_brep_pc_ray_crossings_of),(:_brep_pc_near,:_brep_pc_near_of),
+for (ask,answer) in ((:_brep_pc_crossings,:_brep_pc_crossings_of),(:_brep_pc_near,:_brep_pc_near_of),
                      (:_brep_pc_param,:_brep_pc_param_of),(:_brep_pc_urange,:_brep_pc_urange_of),
                      (:_brep_pc_vrange,:_brep_pc_vrange_of),(:_brep_pc_d0,:_occ_pcurve_d0),(:_brep_pc_d1,:_occ_pcurve_d1))
     @eval @inline $ask(pc,args...)=pc isa _BrepLin2d ? $answer(pc,args...) : $answer(pc,args...)
@@ -1241,104 +1241,79 @@ end
 
 # ── 2-D wire containment (even-odd parity) ──────────────────────────────────
 
-# Rightward crossings of a horizontal ray from (pu,pv) against one pcurve over
-# the edge's parameter range. Half-open convention: a vertex-level crossing
-# counts only when the edge enters the half-plane from below.
-function _brep_pc_ray_crossings_of(pc,t0,t1,pu,pv,tol)::Int
-    if hasproperty(pc,:neg2d)
-        return _brep_pc_ray_crossings(pc.neg2d[1],-t1,-t0,pu,pv,tol)
+# How often the ray from (pu,pv) towards larger u meets a closed chain of `n` arcs, of
+# which `arc(i)` gives the trace with its start and end in the direction of travel. A
+# joint lies above the ray or not, once for both arcs that meet there, and an arc
+# crosses where it changes sides, at its own ends as well: rounding at a joint level
+# with the point can neither lose a crossing nor add one.
+function _brep_chain_crossings(arc,n::Int,pu,pv,tol)::Int
+    level(pc,t)::Float64=(pc isa _BrepLin2d ? pc.lin2d[1][2]+t*pc.lin2d[2][2] : _brep_pc_eval(pc,t)[2])-pv
+    head(i)=(a=arc(i);level(a[1],a[2]))
+    tail(i)=(a=arc(i);level(a[1],a[3]))
+    # whether the end of one arc and the start of the next lie above
+    function sides(p,q)
+        p>tol && q>tol && return true,true
+        p< -tol && q< -tol && return false,false
+        low,high=extrema(f(i) for i in 1:n for f in (head,tail))
+        (n==1 || abs(p-q)<=1e-3*(high-low)) && return p+q>0,p+q>0
+        # they do not meet: OpenCASCADE lists the edges of a torus backwards
+        return p>tol,q>tol
     end
-    lo,hi=minmax(t0,t1)
-    if hasproperty(pc,:lin2d)
-        o,d=pc.lin2d
-        (iszero(d[2]) || abs(d[2])<tol) && return 0
-        t=(pv-o[2])/d[2]
-        (t<lo-tol || t>hi+tol) && return 0
-        x=o[1]+t*d[1]
-        x<=pu+tol && return 0
-        (t<=lo+tol && d[2]<0) && return 0
-        (t>=hi-tol && d[2]>0) && return 0
-        return 1
-    elseif hasproperty(pc,:circ2d)
-        c,x,r=pc.circ2d
-        dy=pv-c[2]
-        dy*dy>r*r && return 0
-        # u(t)=c1+r·cos(t+α), v(t)=c2+r·sin(t+α), α=atan2(x2,x1)
-        α=atan(x[2],x[1])
-        β=asin(clamp(dy/r,-1.0,1.0))
-        hits=0
-        for γ in (β,π-β)
-            t=mod(γ-α,_OCC_TWO_PI)
-            px=c[1]+r*cos(γ)
-            px<=pu+tol && continue
-            # v'(t)=r·cos(t+α)=px−c1 — the endpoint rule mirrors lin2d: a
-            # crossing at an arc's v-lower endpoint counts, at its v-upper
-            # endpoint does not (vertex crossings count exactly once).
-            dv=r*cos(γ)
-            ok=false
-            for k in -2:2
-                tk=t+k*_OCC_TWO_PI
-                (tk<lo-tol || tk>hi+tol) && continue
-                if (tk>lo+tol && tk<hi-tol) ||
-                   (tk<=lo+tol && dv>0) || (tk>=hi-tol && dv<0)
-                    ok=true;break
-                end
-            end
-            ok && (hits+=1)
-        end
-        return hits
-    elseif hasproperty(pc,:ellips2d)
-        o,x,a,b=pc.ellips2d
-        # v(t)=o2+a·x2·cos+b·x1·sin — A·cos+B·sin=pv−o2
-        A=a*x[2];B=b*x[1];C=pv-o[2]
-        amp=hypot(A,B)
-        amp<tol && return 0
-        abs(C)>amp && return 0
-        φ=atan(B,A);δ=acos(clamp(C/amp,-1.0,1.0))
-        hits=0
-        for γ in (φ-δ,φ+δ)
-            px=o[1]+a*x[1]*cos(γ)-b*x[2]*sin(γ)
-            px<=pu+tol && continue
-            dv=-a*x[2]*sin(γ)+b*x[1]*cos(γ)
-            ok=false
-            for k in -2:2
-                tk=γ+k*_OCC_TWO_PI
-                (tk<lo-tol || tk>hi+tol) && continue
-                if (tk>lo+tol && tk<hi-tol) ||
-                   (tk<=lo+tol && dv>0) || (tk>=hi-tol && dv<0)
-                    ok=true;break
-                end
-            end
-            ok && (hits+=1)
-        end
-        return hits
+    closing,above=sides(tail(n),head(1));crossings=0
+    for i in 1:n
+        pc,a,b=arc(i);here,next=i<n ? sides(tail(i),head(i+1)) : (closing,false)
+        crossings+=a<=b ? _brep_pc_crossings(pc,a,b,above,here,pu,pv,tol) :
+            _brep_pc_crossings(pc,b,a,here,above,pu,pv,tol)
+        above=next
     end
-    # generic records (spl2d, tan2d/tan2dv): sign changes of v(t)−pv over
-    # the curve's own sample grid; tangency on the ray adds an even count,
-    # so parity follows the interior sign-change roots alone
-    hits=0
-    for t in _brep_spl_linear_roots(t->_brep_pc_eval(pc,t)[2]-pv,pc,0,
-                                    0.0,1.0,-Float64(pv),lo,hi,tol;
-                                    tangents=false)
-        px=_brep_pc_eval(pc,t)[1]
-        px<=pu+tol && continue
-        dv=_brep_pc_tangent(pc,t)[2]
-        if (t>lo+tol && t<hi-tol) ||
-           (t<=lo+tol && dv>0) || (t>=hi-tol && dv<0)
-            hits+=1
-        end
-    end
-    return hits
+    return crossings
 end
 
-function _brep_uv_in_wire(edges,wire,pu,pv,tol)::Bool
-    crossings=0
-    for (eidx,sign,pc) in wire
-        e=edges[eidx]
-        crossings+=_brep_pc_ray_crossings(pc,e.t0,e.t1,pu,pv,tol)
+# Those of one trace from `lo` to `hi`, whose ends lie above the ray or not as told.
+function _brep_pc_crossings_of(pc,lo,hi,low_above,high_above,pu,pv,tol)::Int
+    hasproperty(pc,:neg2d) &&
+        return _brep_pc_crossings(pc.neg2d[1],-hi,-lo,high_above,low_above,pu,pv,tol)
+    if hasproperty(pc,:lin2d)
+        low_above==high_above && return 0
+        o,d=pc.lin2d
+        t=iszero(d[2]) ? lo : clamp((pv-o[2])/d[2],lo,hi)
+        return o[1]+t*d[1]>pu+tol
     end
-    return isodd(crossings)
+    level(t)=_brep_pc_eval(pc,t)[2]-pv
+    changes=if hasproperty(pc,:circ2d) || hasproperty(pc,:ellips2d)
+        # v(t) = o + A*cos(t) + B*sin(t)
+        o,x,a,b=hasproperty(pc,:circ2d) ? (pc.circ2d[1],pc.circ2d[2],pc.circ2d[3],pc.circ2d[3]) : pc.ellips2d
+        A=a*x[2];B=b*x[1];C=pv-o[2];amp=hypot(A,B);found=Float64[]
+        if abs(C)<amp
+            middle=atan(B,A);half=acos(C/amp)
+            for angle in (middle-half,middle+half)
+                t=angle+_OCC_TWO_PI*ceil((lo-angle)/_OCC_TWO_PI)
+                while t<hi
+                    push!(found,t);t+=_OCC_TWO_PI
+                end
+            end
+            sort!(found)
+        end
+        found
+    else
+        _brep_spl_linear_roots(level,pc,0,0.0,1.0,-Float64(pv),lo,hi,tol;tangents=false)
+    end
+    right(t)=_brep_pc_eval(pc,t)[1]>pu+tol
+    crossings=0;above=low_above;from=lo
+    for k in 1:length(changes)+1
+        to=k>length(changes) ? hi : clamp(changes[k],lo,hi)
+        now=level((from+to)/2)>0
+        now==above || (crossings+=right(from))
+        above=now;from=to
+    end
+    above==high_above || (crossings+=right(hi))
+    return crossings
 end
+
+_brep_uv_in_wire(edges,wire,pu,pv,tol)::Bool=isodd(_brep_chain_crossings(length(wire),pu,pv,tol) do i
+    eidx,sign,pc=wire[i];e=edges[eidx]
+    sign>0 ? (pc,e.t0,e.t1) : (pc,e.t1,e.t0)
+end)
 
 # uv containment against a face (inside outer wire, outside hole wires).
 function _brep_uv_in_face(edges,face,uv,tol)::Bool
@@ -2971,6 +2946,12 @@ function _brep_face_sections(fa,fb,caller;Sa=nothing,Sb=nothing)
         tsec=_brep_sec_cylinder_torus_tangent(Sb,fb,Sa,fa,false)
         tsec===nothing || return tsec
     end
+    if ka===:sphere || kb===:sphere
+        first_is=ka===:sphere;ball,other=first_is ? (fa.sg,fb.sg) : (fb.sg,fa.sg)
+        round=other.occ===:torus ? _brep_sec_ball_in_tube(ball,other,first_is,caller) :
+            other.occ===:cone ? _brep_sec_ball_on_axis(ball,other,first_is,caller) : nothing
+        round===nothing || return round
+    end
     # generic level-set section: march the zero contour of one face's
     # signed-distance field over the other face's uv domain. The trace
     # domain is picked by chart quality — a tensor patch's knot-adapted
@@ -3822,6 +3803,53 @@ function _brep_sec_cylinder_torus_tangent(Scy,fcy,Sto,fto,cy_is_a)
     return NamedTuple[(curve=curve,closed=true,
                        pcA=cy_is_a ? pc_cy : pc_to,
                        pcB=cy_is_a ? pc_to : pc_cy)]
+end
+
+# A circle on a sphere and on another surface, with its trace there.
+function _brep_sec_round(ball,other,c,n,x,r,trace,ball_is_a,caller)
+    curve=(kind=:circle,c=c,n=n,x=x,y=_b3cross(n,x),r=r)
+    traces=if _brep_sphere_pc_ok(ball,c,n,r)
+        _brep_sphere_section_pcs(ball,c,n,x,curve.y,r,caller)
+    else
+        fit=_brep_fit_conic_pc(ball,other,curve)
+        fit===nothing && return nothing
+        NamedTuple[fit]
+    end
+    return _brep_sec_entries(curve,true,traces,NamedTuple[trace],ball_is_a)
+end
+
+# A ball of the tube's radius with its centre on the spine of a torus, as at the end
+# of a bend, touches the tube along the meridian circle there and nowhere else.
+function _brep_sec_ball_in_tube(ball,to,ball_is_a,caller)
+    tol=_BREP_TOL*max(1.0,to.r1);d=_b3(ball.center,to.center);reach=_b3norm(d)
+    abs(ball.radius-to.r2)<=tol && abs(_b3dot(d,to.axis))<=tol &&
+        abs(reach-to.r1)<=tol || return nothing
+    x=_b3mul(d,1/reach);u=mod(atan(_b3dot(x,_occ_frame_y(to)),_b3dot(x,to.X)),_OCC_TWO_PI)
+    return _brep_sec_round(ball,to,ball.center,_b3cross(x,to.axis),x,to.r2,
+        (lin2d=((u,0.0),(0.0,1.0)),),ball_is_a,caller)
+end
+
+# A ball with its centre on the axis of a cone meets it in circles around the axis,
+# two or, where it touches, one. Along the axis (r1+k*z)^2+(z-z0)^2 = R^2.
+function _brep_sec_ball_on_axis(ball,cn,ball_is_a,caller)
+    d=_b3(ball.center,cn.center);z0=_b3dot(d,cn.axis)
+    _b3norm(_b3(d,_b3mul(cn.axis,z0)))<=_BREP_TOL || return nothing
+    k=(cn.r2-cn.r1)/cn.height;w=1+k*k
+    middle=(z0-k*cn.r1)/w                       # nearest to the centre
+    # half the chord squared, from the distance of the ball's centre to the wall
+    off=(cn.r1+k*z0)/sqrt(w);h2=(ball.radius-off)*(ball.radius+off)
+    abs(ball.radius-off)<=_BREP_TOL && (h2=0.0)
+    out=NamedTuple[]
+    h2<0 && return out
+    for s in (h2==0 ? (0.0,) : (-1.0,1.0))
+        z=middle+s*sqrt(h2/w);r=cn.r1+k*z
+        r>_BREP_TOL || continue
+        c=_b3add(cn.center,_b3mul(cn.axis,z))
+        sec=_brep_sec_round(ball,cn,c,cn.axis,cn.X,r,_brep_pc_circ_on_cylinder(cn,c,cn.axis,cn.X,r),ball_is_a,caller)
+        sec===nothing && return nothing
+        append!(out,sec)
+    end
+    return out
 end
 
 # ── 2-D pcurve × pcurve intersections ───────────────────────────────────────
@@ -5319,13 +5347,10 @@ end
 
 # Point-in-cycle test (even-odd) for arc lists.
 function _brep_cycle_inside(arcs,cycle,uv,tol)::Bool
-    crossings=0
-    for (i,fwd) in cycle
-        ar=arcs[i]
-        t0,t1=fwd ? (ar.t0,ar.t1) : (ar.t1,ar.t0)
-        crossings+=_brep_pc_ray_crossings(ar.pc,t0,t1,uv[1],uv[2],tol)
-    end
-    return isodd(crossings)
+    return isodd(_brep_chain_crossings(length(cycle),uv[1],uv[2],tol) do k
+        i,fwd=cycle[k];ar=arcs[i]
+        fwd ? (ar.pc,ar.t0,ar.t1) : (ar.pc,ar.t1,ar.t0)
+    end)
 end
 
 function _brep_cycle_range(arcs,cycle)

@@ -1806,36 +1806,12 @@ end
 
 # uv containment against a kept region spec's wires (outer + holes —
 # parity toggles per wire)
-function _occ_spec_in_uv(spec,pu,pv,tol)
-    # The +u ray at pv must miss the wire vertices: through a vertex where a
-    # wire is tangent to the ray (a hole circle's leftmost point, as on
-    # component8.step's end face) the endpoint rule counts one crossing
-    # where there are none or two. Move pv off every vertex by a step far
-    # below any region's size.
-    scale=1.0
-    for w in spec.wires, ar in w, t in (ar.t0,ar.t1)
-        q=_brep_pc_eval(ar.pc,t)
-        scale=max(scale,abs(q[1]),abs(q[2]))
-    end
-    for k in 1:8
-        clash=false
-        for w in spec.wires, ar in w, t in (ar.t0,ar.t1)
-            q=_brep_pc_eval(ar.pc,t)
-            q[1]>pu-1e-9*scale && abs(q[2]-pv)<=1e-9*scale && (clash=true;break)
-        end
-        clash || break
-        pv+=1e-7*scale*k
-    end
-    inside=false
-    for w in spec.wires
-        c=0
-        for ar in w
-            c+=_brep_pc_ray_crossings(ar.pc,ar.t0,ar.t1,pu,pv,tol)
-        end
-        isodd(c) && (inside=!inside)
-    end
-    return inside
-end
+_occ_spec_in_uv(spec,pu,pv,tol)::Bool=isodd(count(spec.wires) do wire
+    isodd(_brep_chain_crossings(length(wire),pu,pv,tol) do i
+        ar=wire[i]
+        ar.fwd ? (ar.pc,ar.t0,ar.t1) : (ar.pc,ar.t1,ar.t0)
+    end)
+end)
 
 # One face's 3-D tangent at an edge midpoint — the fan's reference direction.
 function _occ_edge_tangent(crv,t,tol)

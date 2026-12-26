@@ -4844,12 +4844,9 @@ function _model_nurbs_face_state(m::GeoModel,stag::Int,g,P,Tol)
     wires=_model_face_wires(m,stag,g)
     periods(p)=p>0.0 ? (0.0,-p,p) : (0.0,)
     for du in periods(_brep_uperiod(g)),dv in periods(_brep_vperiod(g))
-        u,v=P[1]+du,P[2]+dv;crossings=0
-        for wire in wires,(pc,a,b) in wire
-            _brep_pc_near(pc,minmax(a,b)...,(u,v),Tol) && return :on
-            crossings+=_brep_pc_ray_crossings(pc,a,b,u,v,Tol)
-        end
-        isodd(crossings) && return :in
+        u,v=P[1]+du,P[2]+dv
+        any(_brep_pc_near(pc,minmax(a,b)...,(u,v),Tol) for wire in wires for (pc,a,b) in wire) && return :on
+        isodd(sum(wire->_brep_chain_crossings(i->wire[i],length(wire),u,v,Tol),wires)) && return :in
     end
     return :out
 end
