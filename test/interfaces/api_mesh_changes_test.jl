@@ -43,7 +43,7 @@ connection(type, tag=-1) = G.get_elements_by_type(type, tag)[2]
         reordered()
         @test connection(2) == stored
         @test accepted(ArgumentError, Any[[(G.reorder_elements, a) for a in ((2, 1, [0, 1]), (2, 1, [1, 2, 3]), (2, 99, 0:7), (1, 1, [0]))];
-            (G.get_ghost_elements, (2, 99)); (G.relocate_nodes, (2, 99)); (G.rebuild_node_cache, (1,))]) == []
+            (G.get_ghost_elements, (2, 99)); (G.relocate_nodes, (2, 99)); (G.rebuild_node_cache, (1.5,))]) == []
         # Nothing to do on a mesh without partitions, nodes to weld or errors.
         @test G.get_ghost_elements(2, 1) == ([], []) && G.get_last_entity_error() == [] && G.get_last_node_error() == []
         before = state()

@@ -226,12 +226,12 @@ end
     @test_throws ArgumentError Tessella.Model.model_boundary(model,[(1,true)])
     @test_throws ArgumentError Tessella.Model.model_boundary(
         model,[(1,-(big(2)^100))])
-    @test_throws ArgumentError Tessella.Model.model_boundary(
-        model,[(1,8)],1,false,false)
-    @test_throws ArgumentError Tessella.Model.model_boundary(
-        model,[(1,8)],true,1,false)
-    @test_throws ArgumentError Tessella.Model.model_boundary(
-        model,[(1,8)],true,false,1)
+    for k in 1:3
+        flags(x)=ntuple(i->i==k ? x : i==1,3)
+        @test Tessella.Model.model_boundary(model,[(1,8)],flags(1)...)==
+              Tessella.Model.model_boundary(model,[(1,8)],flags(true)...)
+        @test_throws ArgumentError Tessella.Model.model_boundary(model,[(1,8)],flags(1.5)...)
+    end
     @test_throws ArgumentError Tessella.Model.model_boundary(model,[(0,99)])
     @test_throws ArgumentError Tessella.Model.model_boundary(model,[(1,99)])
     @test_throws ArgumentError Tessella.Model.model_boundary(model,[(2,99)])

@@ -206,7 +206,9 @@ end
             for volume in 1:2
                 own,xyz,_=api.mesh.get_nodes(3,volume)
                 @test length(own)==1
-                @test Tuple(xyz)==(volume-.5,volume-.5,volume-.5)
+                # The centre follows the nodes around it, as in Gmsh, which has
+                # 0.4999999999986719 on a built-in unit cube too.
+                @test xyz ≈ fill(volume-.5,3) atol=3e-12 rtol=0
             end
         finally
             api.finalize()

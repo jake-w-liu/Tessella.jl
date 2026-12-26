@@ -94,7 +94,7 @@ end
         @test_throws ArgumentError _TOPOLOGY_API.model.get_entities(4)
         @test_throws ArgumentError _TOPOLOGY_API.model.get_boundary([(2,99)])
         @test_throws ArgumentError _TOPOLOGY_API.model.get_boundary(
-            [(2,21)],true,1,false)
+            [(2,21)],true,1.5,false)
         @test_throws ArgumentError _TOPOLOGY_API.model.get_adjacencies(1,99)
         @test _TOPOLOGY_API.LAST_MESH[]===cached
         @test mesh_crc(_TOPOLOGY_API.mesh.get())==generated_crc

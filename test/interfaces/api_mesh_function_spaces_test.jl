@@ -78,7 +78,7 @@ turned() = Tessella.Mesh([0.0 2 0 0; 0 0 3 0; 0 0 0 4]; segs=cells(2, 2, 1), tri
             (G.get_keys, (2, "CurlHcurlLegendre0"), (I[1, 1, 1], N[2, 1, 3], [0, 1.5, 0, 1, 0, 0, 1, 1.5, 0])),
             (G.get_keys, (4, "HcurlLegendre0"), (fill(I(1), 6), N[4, 1, 5, 6, 2, 3], [1.0, 0, 2, 1, 0, 0, 0, 0, 2, 0, 1.5, 2, 0, 1.5, 0, 1, 1.5, 0])),
             (G.get_all_edges, (), (N.(1:6), N[2, 1, 3, 1, 2, 3, 4, 2, 1, 4, 3, 4]))]) == []
-        @test accepted(ArgumentError, Any[(G.get_keys, (4, "HcurlLegendre0", -1, 1)); (G.get_keys, (4, "HcurlLegendre0", 0)); (G.get_keys_for_element, (3, "HcurlLegendre0", 1));
+        @test accepted(ArgumentError, Any[(G.get_keys, (4, "HcurlLegendre0", -1, 1.5)); (G.get_keys, (4, "HcurlLegendre0", 0)); (G.get_keys_for_element, (3, "HcurlLegendre0", 1.5));
             [(G.get_basis_functions_orientation, (4, "HcurlLegendre0", a...)) for a in ((0,), (-1, -1, 1), (-1, 0, 0), (-1, true, 1))]]; kept=topology) == []
         @test accepted(ErrorException("Unknown element 0"), Any[(G.get_keys_for_element, (0, "HcurlLegendre0"))]; kept=topology) == []
         # One element numbers its own edges; later queries use the same numbers.

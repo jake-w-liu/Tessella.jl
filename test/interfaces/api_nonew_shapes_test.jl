@@ -139,13 +139,14 @@ sides(shape) = shape.cert === B4Rec ? (true,) : shape.cert === B4Free ? (false,)
     end
 end
 
-@testset "order-two nodes without a Float64 place are refused" begin
+@testset "cells whose middle nodes have no place of their own are kept with a warning" begin
     f = Strip.fixture("precision"; layers=:one, offset=(0., 0., 2.0^50 + 2.))
     with_model(replace(f.source, "Layers{1}" => "Layers{4}")) do volume, sweep
         A.mesh.generate(3)
-        before = (A.mesh.get_nodes(), A.mesh.get_elements(), A.LAST_MESH_HIGH_ORDER[])
-        @test_throws ArgumentError A.mesh.set_order(2)
-        @test (A.mesh.get_nodes(), A.mesh.get_elements(), A.LAST_MESH_HIGH_ORDER[]) == before
+        A.logger.start()
+        A.mesh.set_order(2)
+        @test any(contains("folded"), A.logger.get())
+        A.logger.stop()
     end
 end
 

@@ -813,7 +813,7 @@ end
         # upstream's own default value and returns; entity scoping only warns
         # "Optimization of specified model entities is not interfaced yet" —
         # even nonexistent dim-tags return. The netgen name, a non-string
-        # method, and a non-Bool `force` still fail explicitly.
+        # method, and a `force` that is no whole number still fail explicitly.
         @test _API.mesh.optimize()===nothing
         @test validate(_API.mesh.get()).ok
         @test _API.mesh.optimize("",false,1,[(2,1)])===nothing
@@ -823,7 +823,7 @@ end
         # no regions to visit, a silent no-op like the other 3-D methods.
         @test _API.mesh.optimize("Netgen")===nothing
         for call in (()->_API.mesh.optimize(3),
-                     ()->_API.mesh.optimize("",3,1))
+                     ()->_API.mesh.optimize("",1.5,1))
             @test_throws ArgumentError call()
         end
         # Per-element visibility is raw display state like Gmsh 4.15.2: default

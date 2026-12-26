@@ -57,7 +57,7 @@ end
         @test_throws ArgumentError Tessella.CLI.main([geo,"-0","-setlist","ys","1","Inf"])
         @test read(dest)==saved
         before=readdir(dir)
-        @test_throws SystemError Tessella.CLI.main([joinpath(dir,"absent.geo"),
+        @test_throws "absent.geo" Tessella.CLI.main([joinpath(dir,"absent.geo"),
             "-setnumber","x","1"])
         @test readdir(dir)==before
 

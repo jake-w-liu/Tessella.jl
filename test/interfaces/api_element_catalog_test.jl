@@ -85,7 +85,7 @@ end
         ()->_CATALOG_API.mesh.get_element_type("Triangle",11),
         ()->_CATALOG_API.mesh.get_element_type(
             "Triangle",big(typemax(Int32))+1),
-        ()->_CATALOG_API.mesh.get_element_type("Triangle",1,0),
+        ()->_CATALOG_API.mesh.get_element_type("Triangle",1,1.5),
         ()->_CATALOG_API.mesh.get_element_properties(true),
         ()->_CATALOG_API.mesh.get_element_properties(0),
         ()->_CATALOG_API.mesh.get_element_properties(67),

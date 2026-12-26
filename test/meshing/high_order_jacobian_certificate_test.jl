@@ -380,14 +380,15 @@ _pri_pts(tstep,wstep)=((r,s,w) for (r,s) in _tri_pts(tstep) for w in -1.0:wstep:
         @test E.validate(E.MixedMesh(reversed,blocks);certify_jacobians=true).ok
     end
 
-    @testset "constructed-cell gate throws on uncertified cells" begin
+    @testset "constructed-cell gate names folded cells and refuses collapsed ones" begin
         ref=E.lagrange_nodes(29)
         nodes=[(point=(ref[1,k],ref[2,k],ref[3,k]),) for k in 1:20]
         good_cell=(msh=Int32(29),nodes=Int32.(collect(1:20)))
         @test HOAPI._ho_constructed_cell_certify(nodes,good_cell,"gate test")
         folded=copy(nodes);folded[16]=(point=(folded[16].point[1],folded[16].point[2],5.0),)
-        @test_throws ArgumentError HOAPI._ho_constructed_cell_certify(
-            folded,good_cell,"gate test")
+        @test !HOAPI._ho_constructed_cell_certify(folded,good_cell,"gate test")
+        flat=[(point=(n.point[1],n.point[2],0.0),) for n in nodes]
+        @test_throws ArgumentError HOAPI._ho_constructed_cell_certify(flat,good_cell,"gate test")
     end
 
     @testset "generation publishes certified order-3 cells" begin

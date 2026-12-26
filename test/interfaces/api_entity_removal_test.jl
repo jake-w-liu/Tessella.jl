@@ -39,7 +39,7 @@ end
         stable=deepcopy(_REMOVAL_API.CURRENT[])
         @test_throws ArgumentError _REMOVAL_API.model.remove_entities([(3,0)])
         @test_throws ArgumentError _REMOVAL_API.model.remove_entities([(4,1)])
-        @test_throws ArgumentError _REMOVAL_API.model.remove_entities([(3,1)],1)
+        @test_throws ArgumentError _REMOVAL_API.model.remove_entities([(3,1)],1.5)
         @test _REMOVAL_API.LAST_MESH[]===cached
         @test _REMOVAL_API.CURRENT[].volumes==stable.volumes
         @test _REMOVAL_API.CURRENT[].entity_names==stable.entity_names

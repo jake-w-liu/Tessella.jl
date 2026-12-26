@@ -502,7 +502,8 @@ end
 
     nonplanar=deepcopy(model)
     nonplanar.points[8]=(0.0,1.0,1.1)
-    @test_throws ArgumentError mesh_model_volume(nonplanar,1)
+    # A Plane Surface whose points are not on one plane is meshed, as in Gmsh.
+    @test validate(mesh_model_volume(nonplanar,1)).ok
 
     damaged=Mesh(mesh.coords;tets=mesh.tets[:,1:(end-1)])
     @test_throws ArgumentError model_to_mixed(model,damaged,3,1)

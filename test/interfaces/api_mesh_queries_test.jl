@@ -91,13 +91,13 @@ end
         @test wrong(table) == []
         @test accepted(Exception, Any[(G.get_node, (1,))]) == []       # a node of no entity
         @test accepted(ArgumentError, Any[
-            [(G.get_nodes, a) for a in ((false,), (-1, false), (-2,), (4,), (3, -1), (-1, -1, 0), (-1, -1, false, missing), (big(typemax(Int)) + 1,))];
+            [(G.get_nodes, a) for a in ((false,), (-1, false), (-2,), (4,), (3, -1), (-1, -1, 1.5), (-1, -1, false, missing), (big(typemax(Int)) + 1,))];
             [(G.get_elements, a) for a in ((false,), (-2,), (4,), (3, 1))]; (G.get_element_types, (3, 1));
             [(G.get_elements_by_type, a) for a in ((true,), (34,), (999,), (4, 1), (4, -1, -1, 1), (4, -1, 0, 0), (4, -1, 0, -1), (4, -1, 1, 0), (4, -1, true, 1), (4, -1, 0, false))];
-            [(G.get_nodes_by_element_type, a) for a in ((true,), (34,), (999,), (4, 1), (4, -1, 0))];
-            [(G.get_barycenters, a) for a in ((4, 1, false, false), (4, -1, 0, false), (4, -1, false, 0), (4, -1, false, false, -1, 1), (4, -1, false, false, 0, 0))];
-            [(G.get_element_edge_nodes, a) for a in ((4, 1), (4, -1, 0), (4, -1, false, -1, 1), (4, -1, false, 0, 0))];
-            [(G.get_element_face_nodes, a) for a in ((4, true), (4, 2), (4, 5), (4, 3, 1), (4, 3, -1, 0), (4, 3, -1, false, -1, 1), (4, 3, -1, false, 0, 0))];
+            [(G.get_nodes_by_element_type, a) for a in ((true,), (34,), (999,), (4, 1), (4, -1, 1.5))];
+            [(G.get_barycenters, a) for a in ((4, 1, false, false), (4, -1, 1.5, false), (4, -1, false, 1.5), (4, -1, false, false, -1, 1), (4, -1, false, false, 0, 0))];
+            [(G.get_element_edge_nodes, a) for a in ((4, 1), (4, -1, 1.5), (4, -1, false, -1, 1), (4, -1, false, 0, 0))];
+            [(G.get_element_face_nodes, a) for a in ((4, true), (4, 2), (4, 5), (4, 3, 1), (4, 3, -1, 1.5), (4, 3, -1, false, -1, 1), (4, 3, -1, false, 0, 0))];
             [(G.get_element_by_coordinates, a) for a in ((NaN, 0, 0), (0, Inf, 0), (false, 0, 0), (0, 0, 0, false), (0, 0, 0, 4), (0, 0, 0, -1, missing))];
             [(G.get_elements_by_coordinates, a) for a in ((0, 0, 0, big(typemax(Int)) + 1), (-5.0e-6, 0.2, 0.2, 3, true), (-1.1, 0.1, 0.1, 3, false), (0.25, 0.0, 0.0, 0, true))];
             [(G.get_local_coordinates_in_element, a) for a in ((true, 0, 0, 0), (1, missing, 0, 0))]]) == []
