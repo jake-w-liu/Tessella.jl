@@ -391,6 +391,31 @@ _pri_pts(tstep,wstep)=((r,s,w) for (r,s) in _tri_pts(tstep) for w in -1.0:wstep:
         @test_throws ArgumentError HOAPI._ho_constructed_cell_certify(flat,good_cell,"gate test")
     end
 
+    # A straight or hardly curved tetrahedron needs no Bezier bounds. This must never pass a
+    # cell that they reject. At order 10 the conversion to them has no digit left: a cell
+    # is called folded only if one of its determinants has the wrong sign.
+    @testset "nearly straight tetrahedra, order $p" for p in (3,5,10)
+        msh=E.msh_type(:tet,p)
+        reference,bound=Tessella.API._ho_straight_rule(E.msh_spec(msh))
+        rng=MersenneTwister(p)
+        for amplitude in (0.0,1e-14,1e-8,1e-3,0.3), mirror in (1,-1)
+            frame=[1.0 0.2 -0.3; 0.1 2.0 0.4; mirror*0.3 0.0 mirror*0.7]
+            cell=[Tuple([5.0,-3,2].+frame*(collect(q).+(k>4 ? amplitude.*randn(rng,3) : zeros(3))))
+                  for (k,q) in enumerate(reference)]
+            quick=Tessella.API._ho_nearly_straight_tetrahedron(cell,msh)
+            amplitude==0 && @test quick
+            amplitude==0.3 && @test !quick
+            status=Tessella.API._ho_cell_jacobian_verdict(cell,msh,"test").status
+            quick && @test status===(p==10 ? :unsupported : :certified)
+        end
+        folded=[(q[1]-3q[1]*q[2],q[2],q[3]) for q in reference]
+        @test !Tessella.API._ho_nearly_straight_tetrahedron(folded,msh)
+        @test Tessella.API._ho_cell_jacobian_verdict(folded,msh,"test").status===:invalid
+        points=reduce(vcat,[[q...] for q in ((0,0,0),(1,0,0),(0,0,1),(0.05,0.9,0.02),(0.3,0.3,0.3))])
+        slopes=Tessella.API.mesh_basis_functions(msh,Float64.(points),"GradLagrange";caller="test")[2]
+        @test all(cell->sum(abs,cell)<=bound,Iterators.partition(slopes,3length(reference)))
+    end
+
     @testset "generation publishes certified order-3 cells" begin
         A=Tessella.API
         A.finalize();A.initialize()
