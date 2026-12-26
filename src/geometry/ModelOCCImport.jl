@@ -1175,7 +1175,6 @@ function _occ_import_polygon_face(entities,bounds,caller)
             "$caller: $(be.kind) #$(be.id) references a missing loop"))
         return loop.kind=="POLY_LOOP"
     end
-    return true
 end
 
 # A face whose only bound is a VERTEX_LOOP: OpenCASCADE's STEP writer gives
@@ -1959,6 +1958,7 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,l
     end
     occurrences=_occ_step_assembly_occurrences(entities,representation_factors)
     colors=labels ? _occ_step_colors(entities) : Dict{Int,NTuple{2,Union{Nothing,NTuple{4,Int}}}}()
+    names,together=labels ? _occ_step_part_names(entities) : (Dict{Int,String}(),Set{Int}())
     # free curve and point sets with their placement (`nothing`: unplaced)
     curve_sets=Tuple{BRep.StepEntity,Union{Nothing,_OCCStepOccurrence}}[]
     if occurrences===nothing
@@ -1967,7 +1967,7 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,l
             parts=Tuple{Int,Tuple{Int,Int}}[]
             solids=_occ_import_step_solid(m,brep,geometry,caller;parts,colors)
             append!(out,solids)
-            labels && _occ_step_label!(m,only(solids),brep.id,_occ_step_part_name(entities,brep.id),colors,parts)
+            labels && _occ_step_label!(m,only(solids),brep.id,get(names,brep.id,""),colors,parts)
         end
         for e in sort!([e for e in values(entities) if _occ_step_curve_set(e.kind)];
                        by=e->e.id)
@@ -1985,7 +1985,8 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,l
             parts=Tuple{Int,Tuple{Int,Int}}[]
             solids=_occ_import_step_solid(m,occ.brep,geometry,caller;parts,colors)
             _occ_step_place_roots!(m,solids,occ,caller)
-            labels && _occ_step_label!(m,only(solids),occ.brep.id,occ.name,colors,parts)
+            labels && _occ_step_label!(m,only(solids),occ.brep.id,
+                occ.brep.id in together ? "" : occ.name,colors,parts)
             append!(out,solids)
         end
     end
@@ -1999,7 +2000,7 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false,l
     if !(highest_dim_only && !isempty(out))
         parts=Tuple{Int,Tuple{Int,Int}}[]
         _occ_import_step_surfaces!(m,entities,out,caller,factors,parts)
-        labels && _occ_step_label_faces!(m,entities,colors,parts)
+        labels && _occ_step_label_faces!(m,names,colors,parts)
     end
     # Free curves, then free points: `_multiBind`'s edge and vertex tiers,
     # each reached only below an empty higher tier when highestDimOnly is set.

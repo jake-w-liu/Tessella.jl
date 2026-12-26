@@ -142,6 +142,45 @@ end
     end
 end
 
+# Gmsh 4.15.2 gives the same colors and names, but none to solids that share a product
+@testset "names and colors of a STEP file" begin
+    g = Tessella.gmsh; g.initialize(); g.option.setNumber("General.Terminal", 0); occ, m = g.model.occ, g.model
+    path = tempname() * ".step"
+    style(n, item, rgb) = """
+        #$n=COLOUR_RGB('',$rgb);
+        #$(n+1)=FILL_AREA_STYLE_COLOUR('',#$n);
+        #$(n+2)=FILL_AREA_STYLE('',(#$(n+1)));
+        #$(n+3)=SURFACE_STYLE_FILL_AREA(#$(n+2));
+        #$(n+4)=SURFACE_SIDE_STYLE('',(#$(n+3)));
+        #$(n+5)=SURFACE_STYLE_USAGE(.BOTH.,#$(n+4));
+        #$(n+6)=PRESENTATION_STYLE_ASSIGNMENT((#$(n+5)));
+        #$(n+7)=STYLED_ITEM('',(#$(n+6)),#$item);
+        """
+    function colored(boxes)
+        g.clear(); for x in 1:boxes; occ.addBox(2x, 0, 0, 1, 1, 1); end
+        occ.synchronize(); g.write(path)
+        text = read(path, String)
+        ids(kind) = [match[1] for match in eachmatch(Regex("#(\\d+) *= *$kind"), text)]
+        styles = join(style(9000 + 10k, id, "1.,0.6,0.") for (k, id) in enumerate(ids("MANIFOLD_SOLID_BREP")))
+        write(path, replace(text, "ENDSEC;\nEND" => styles * style(9900, first(ids("ADVANCED_FACE")), "0.,1.,0.") * "ENDSEC;\nEND"))
+        g.clear()
+    end
+    color(e...) = Int.(m.getColor(e...))
+    colored(1); occ.importShapes(path); occ.synchronize()
+    @test m.getEntityName(3, 1) == "Shapes/Tessella" && color(3, 1) == (255, 153, 0, 255)
+    @test [color(2, t) for t in 1:6] == [(0, 255, 0, 255); fill((255, 153, 0, 255), 5)]
+    # a part keeps both when it is cut, and a copy gets them where the file had the part
+    occ.fragment([(3, 1)], [(0, occ.addPoint(2.5, 0.5, 0.5))]); copy = occ.copy([(3, 1)])
+    occ.translate(copy, 0, 0, 5); occ.synchronize()
+    @test m.getEntityName(3, 1) == "Shapes/Tessella" && m.getEntityName(only(copy)...) == ""
+    g.clear(); g.option.setNumber("Geometry.OCCImportLabels", 0); occ.importShapes(path); occ.synchronize()
+    @test m.getEntityName(3, 1) == "" && color(2, 1) == color(0, 1)
+    g.option.setNumber("Geometry.OCCImportLabels", 1)
+    colored(2); occ.importShapes(path); occ.synchronize()
+    @test [m.getEntityName(3, t) for t in 1:2] == ["", ""] && color(3, 2) == (255, 153, 0, 255)
+    g.finalize(); rm(path)
+end
+
 # Gmsh 4.15.2 numbers curves and points in the order of the file and runs the boundary
 # around the surface: turning the bound and the face over changes only the normal.
 @testset "a STEP face that is turned over" begin
@@ -156,4 +195,6 @@ end
         @test [m.getBoundary([(1, t)], false, false) for t in 1:4] == [[(0, t), (0, mod1(t + 1, 4))] for t in 1:4]
     end
     g.finalize(); rm(path)
+end
+
 end

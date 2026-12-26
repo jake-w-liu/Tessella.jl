@@ -77,6 +77,11 @@ each assembly frame's own length unit for its origin. Cone semi-angles use
 the declared plane-angle unit. A shape without a declared length context
 keeps its file coordinates.
 
+The names and colors of the parts of a STEP file go to its volumes, surfaces and
+curves. As in Gmsh, `synchronize` finds the entity by its bounding box, so a part
+keeps both after a Boolean. `Geometry.OCCImportLabels = 0` leaves them out. Names
+and colors of IGES files are not read.
+
 An invalid STEP or IGES root leaves the existing OCC model unchanged.
 The importer rejects cycles in STEP assemblies and IGES composite curves
 before publishing any shapes.
@@ -84,8 +89,9 @@ before publishing any shapes.
 ## MSH files
 
 The reader accepts ASCII and binary MSH 2.x and 4.1 files. Later 4.x
-versions use the 4.1 layout. ASCII MSH 4.0 uses a separate conversion
-step. Binary and partitioned 4.0 files are unsupported.
+versions use the 4.1 layout. Files of MSH 1, 3 (text and binary) and 4.0
+(text) are converted while they are read. The parts of a partitioned MSH 3 file
+are left out with a warning, and binary 4.0 files are unsupported.
 
 - MSH 2.x derives node ownership from element connectivity. It drops
   unreferenced nodes and rejects data or retained periodic links that

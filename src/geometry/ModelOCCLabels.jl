@@ -88,7 +88,8 @@ function _occ_step_color(entities,color)
     values!==nothing && all(x->x isa Real,values) || return nothing
     return (map(_occ_color_level,Tuple(values))...,255)
 end
-_occ_color_level(value)=clamp(floor(Int,value*255+0.5),0,255)
+# Halves go down: the colors of Gmsh have been through single precision.
+_occ_color_level(value)=clamp(ceil(Int,value*255-0.5),0,255)
 
 # Name and color of an imported solid; `parts` has the STEP numbers of its faces and
 # curves with their tags.
@@ -110,10 +111,10 @@ end
 
 # Free faces: the name of a part goes to a face that is all of it, a color to every
 # face of the shell that has it.
-function _occ_step_label_faces!(m,entities,colors,parts)
+function _occ_step_label_faces!(m,names,colors,parts)
     kernel=m.occ_kernel;shapes=Dict{String,Vector{Tuple{Int,Int}}}()
     for (number,face) in parts
-        name=_occ_step_part_name(entities,number)
+        name=get(names,number,"")
         isempty(name) || push!(get!(()->Tuple{Int,Int}[],shapes,name),face)
     end
     for (name,faces) in shapes
@@ -145,16 +146,25 @@ function _occ_step_curve_parts!(parts,entities,d,st,kernel,colors)
     return parts
 end
 
-# The label of a part that belongs to no assembly, `Shapes/` and the name of the
-# product whose representation lists the item.
-function _occ_step_part_name(entities,item)
-    lists(entity)=length(entity.args)>=2 && any(part->part.id==item,_occ_step_references(entities,entity.args[2]))
+# The label of every solid, shell and face of a file, `Shapes/` and the name of its
+# product. Several solids in one product have no name: it is that of all of them.
+function _occ_step_part_names(entities)
+    names=Dict{Int,String}();together=Set{Int}()
+    for entity in values(entities)
+        endswith(entity.kind,"SHAPE_REPRESENTATION") && length(entity.args)>=2 || continue
+        solids=[part.id for part in _occ_step_references(entities,entity.args[2]) if part.kind in BRep._STEP_BREP_SOLID_KINDS]
+        length(solids)>1 && union!(together,solids)
+    end
     for relation in values(entities)
         relation.kind=="SHAPE_DEFINITION_REPRESENTATION" && length(relation.args)>=2 || continue
         shape=BRep._deref_entity(entities,relation.args[1]);representation=BRep._deref_entity(entities,relation.args[2])
-        shape!==nothing && representation!==nothing && length(shape.args)>=3 && lists(representation) || continue
+        shape!==nothing && representation!==nothing && length(shape.args)>=3 &&
+            length(representation.args)>=2 || continue
         name=_occ_step_product_name(entities,shape.args[3])
-        isempty(name) || return "Shapes/"*name
+        isempty(name) && continue
+        for part in _occ_step_references(entities,representation.args[2])
+            names[part.id]=part.id in together ? "" : "Shapes/"*name
+        end
     end
-    return ""
+    return names,together
 end
