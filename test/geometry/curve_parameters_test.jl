@@ -135,20 +135,17 @@ end
 end
 
 # The integral of a Curve far from the origin can take millions of points, which move to
-# a file. Writing that file at its full capacity, 2.7 GB, took five seconds per Curve.
+# a file. The file grows with them: at its full capacity, 2.7 GB, it cost up to 20 seconds.
 @testset "a long curve integral moves to a file" begin
-    function fill_store()
-        store = M._gmsh_curve_point_store(100)
-        for i in 1:1000
-            push!(store, M._IntegrationPoint(i, 2i, 3i, 4i, 5i))
-        end
-        path = store.path
-        kept = isfile(path) && length(store) == 1000 && all(i -> store[i].t == i && store[i].h == 5i, 1:1000)
-        M._gmsh_curve_close_points!(store)
-        return kept && !isfile(path)
+    store = M._gmsh_curve_point_store(100)
+    for i in 1:10_000
+        push!(store, M._IntegrationPoint(i, 2i, 3i, 4i, 5i))
     end
-    @test fill_store()
-    @test (@elapsed fill_store()) < 2
+    path = store.path
+    @test isfile(path) && filesize(path) < 2_000_000
+    @test length(store) == 10_000 && all(i -> store[i].t == i && store[i].h == 5i, 1:10_000)
+    M._gmsh_curve_close_points!(store)
+    @test !isfile(path)
 end
 
 # An arc much shorter than the mesh size is one segment, as in Gmsh.

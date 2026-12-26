@@ -65,10 +65,7 @@ function _gmsh_curve_spill_points!(points::_GmshCurveIntegrationPoints)
     try
         write(stream,reinterpret(UInt8,points.memory))
         flush(stream)
-        # Let the mapping extend the file. `truncate` would write the whole capacity,
-        # 2.7 GB of zeros, for each long Curve on Windows.
-        mapping=Mmap.mmap(stream,Vector{_IntegrationPoint},_GMSH_CURVE_INTEGRATION_CAPACITY,0;grow=true)
-        points.mapping=mapping
+        _gmsh_curve_map_points!(points,4points.count)
         points.memory=_IntegrationPoint[]
     catch
         _gmsh_curve_close_points!(points)
@@ -77,12 +74,30 @@ function _gmsh_curve_spill_points!(points::_GmshCurveIntegrationPoints)
     return nothing
 end
 
+# Map the file for `capacity` points, which extends it. The file grows with the points:
+# at its full capacity, 2.7 GB, some file systems write every byte of it.
+function _gmsh_curve_map_points!(points::_GmshCurveIntegrationPoints,capacity::Int)
+    mapping=points.mapping
+    points.mapping=_GMSH_CURVE_NO_POINTS
+    isempty(mapping) || Base.finalize(mapping.ref.mem)
+    points.mapping=Mmap.mmap(points.stream,Vector{_IntegrationPoint},
+        min(capacity,_GMSH_CURVE_INTEGRATION_CAPACITY),0;grow=true)
+    return nothing
+end
+
 function Base.push!(points::_GmshCurveIntegrationPoints,value::_IntegrationPoint)
     points.closed && throw(ArgumentError("native Curve integration storage is closed"))
     points.count<_GMSH_CURVE_INTEGRATION_CAPACITY || throw(ArgumentError(
         "native Curve integration exceeded its recursion bound"))
-    if isempty(points.mapping) && points.count==points.memory_limit
-        _gmsh_curve_spill_points!(points)
+    if isempty(points.mapping)
+        points.count==points.memory_limit && _gmsh_curve_spill_points!(points)
+    elseif points.count==length(points.mapping)
+        try
+            _gmsh_curve_map_points!(points,4points.count)
+        catch
+            _gmsh_curve_close_points!(points)
+            rethrow()
+        end
     end
     next=points.count+1
     if isempty(points.mapping)
