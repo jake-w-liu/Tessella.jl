@@ -2229,8 +2229,10 @@ function _brep_msq_trace(fld2,refine,grid,ztol,caller;uper=0.0,vper=0.0,crossing
         end
         segs=segs[keep]
     end
+    # the grid line of a crossing: another crossing next to it can have moved it a little
+    line(x,ts)=argmin(abs.(ts.-x))
     return _brep_msq_chains(segs,caller,
-        Set{_BrepMsqKey}((:n,ci(findfirst(==(u),us)),cj(findfirst(==(v),vs))) for (u,v) in crossings))
+        Set{_BrepMsqKey}((:n,ci(line(u,us)),cj(line(v,vs))) for (u,v) in crossings))
 end
 
 # Chain cell segments through shared end keys (edge or node) into ordered

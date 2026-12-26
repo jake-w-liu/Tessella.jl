@@ -499,3 +499,16 @@ end
     @test isempty(hits(30.0)) && asked[]==0
     @test hits(0.5+2π;turn=2π)≈[0.3,0.7] && asked[]>0        # one turn of the chart further
 end
+
+# Two branches that cross on the border of a chart end there. Their grid line can lie
+# beside the crossing, where another crossing next to it has taken it.
+@testset "branches that cross on the border of a chart stay apart" begin
+    f(u,v)=(v-0.5)^2-(0.37u)^2
+    lines=collect(range(0.0,1.0,11))
+    grid=M._BrepMsqGrid(lines,lines,[(u,v,0.0) for u in lines, v in lines],
+        [f(u,v) for u in lines, v in lines],fill((NaN,NaN),11,11))
+    for v in (0.5,0.5+1e-9)
+        chains=M._brep_msq_trace(f,(u,v)->(u,v,true),grid,1e-12,"test";crossings=[(0.0,v)])
+        @test length(chains)==2 && all(c->(0.0,0.5) in (c[1][1],c[1][end]),chains)
+    end
+end
