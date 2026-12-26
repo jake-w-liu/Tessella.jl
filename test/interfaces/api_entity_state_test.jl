@@ -13,6 +13,11 @@ const _ENTITY_STATE_API=Tessella.API
             _,y,z=A.model.get_value(0,t,Float64[])
             A.model.set_coordinates(t,2,y,z)
         end
+        @test A.model.get_bounding_box(3,v)==(0.,0.,0.,2.,1.,1.)
+        @test A.model.is_inside(3,v,[1.5,0.5,0.5])==1
+        @test A.model.is_inside(3,v,[2.5,0.5,0.5])==0
+        # Reading must not commit or discard a pending coordinate edit.
+        @test A._with_model(m->m.box_extents[v])==(0.,0.,0.,1.,1.,1.)
         A.model.occ.synchronize()
         @test A.model.is_inside(3,v,[1.5,0.5,0.5])==1
         @test A.model.is_inside(3,v,[2.5,0.5,0.5])==0
@@ -29,6 +34,24 @@ const _ENTITY_STATE_API=Tessella.API
         A.model.occ.synchronize()
         @test A._with_model(m->!haskey(m.box_extents,v))
         @test A.model.is_inside(3,other,[4.5,0.5,0.5])==1
+    finally
+        A.finalize()
+    end
+end
+
+@testset "Containment uses the edited shell while a box is sheared" begin
+    A=_ENTITY_STATE_API
+    A.initialize()
+    try
+        v=A.model.add_box(0,0,0,1,1,1)
+        for t in 5:8
+            _,y,z=A.model.get_value(0,t,Float64[])
+            A.model.set_coordinates(t,2,y+0.25,z)
+        end
+        @test A.model.is_inside(3,v,[1.5,0.5,0.5, 1.5,0.1,0.5])==1
+        @test A.model.is_inside(3,v,[1.5,0.5,0.5])==1
+        A.model.occ.synchronize()
+        @test A.model.is_inside(3,v,[1.5,0.5,0.5, 1.5,0.1,0.5])==1
     finally
         A.finalize()
     end

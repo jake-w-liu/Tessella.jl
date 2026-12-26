@@ -176,7 +176,10 @@ function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
         grow!(upper.+gap)
     end
     # A Box stores its lower corner followed by spans.
-    for (tag,(x,y,z,dx,dy,dz)) in m.box_extents
+    for (tag,stored) in m.box_extents
+        ext=_current_box_extents(m,tag,stored)
+        ext===nothing && continue
+        x,y,z,dx,dy,dz=ext
         padded!(tag,(x,y,z),(x+dx,y+dy,z+dz))
     end
     # Finite-primitive extents — the same vertex-cloud role OCC geometric

@@ -7,6 +7,21 @@ using Tessella.Model: set_entity_visibility!, model_entity_visibility,
                       remove_model_attribute!, model_set_tag!, remove_entities!,
                       model_value, model_bounding_box
 
+@testset "Mesh bounds and copies see public box edits immediately" begin
+    model=GeoModel()
+    v=add_box!(model,0,0,0,1,1,1;builtin=true)
+    for t in 5:8
+        _,y,z=model.points[t]
+        set_point_coordinates!(model,t,0.5,y,z)
+    end
+    @test Tessella.Model._model_mesh_bbox(model,"test")[2]==0.5
+    _,copied=only(Tessella.Model.duplicate_entities!(model,[(3,v)]))
+    @test model.box_extents[copied]==(0.,0.,0.,0.5,1.,1.)
+    @test Tessella.Model.model_is_inside(model,3,copied,[0.25,0.5,0.5])==1
+    Tessella.Model._model_occ_synchronize!(model)
+    @test model.box_extents[v]==model.box_extents[copied]
+end
+
 function _entity_state_square()
     model=GeoModel()
     for (tag,x,y) in ((1,0.0,0.0),(2,1.0,0.0),

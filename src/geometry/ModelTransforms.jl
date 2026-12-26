@@ -960,7 +960,9 @@ function _volume_box_extents(m::GeoModel,owned,ext)
     x0,y0,z0,dx,dy,dz=ext
     scale=max(abs(x0),abs(y0),abs(z0),abs(dx),abs(dy),abs(dz))
     tol=1e-9*scale
-    length(owned)==8 || return nothing
+    # Built-in Duplicata gives each edge its own endpoint tags until
+    # coherence. The eight distinct corner positions are what matter.
+    length(owned)>=8 || return nothing
     mapped=[m.points[p] for p in owned]
     lo=ntuple(k->minimum(getindex.(mapped,k)),3)
     hi=ntuple(k->maximum(getindex.(mapped,k)),3)
@@ -970,6 +972,15 @@ function _volume_box_extents(m::GeoModel,owned,ext)
     (all(e->e>0,ext2) && length(unique(mapped))==8 && all(
         c->any(p->_points_close(p,c,tol),mapped),corners)) || return nothing
     return (lo[1],lo[2],lo[3],ext2[1],ext2[2],ext2[3])
+end
+
+# Public Point setters are immediate. Readers must see the edited shell
+# without changing the cached encoding while a face is being moved.
+function _current_box_extents(m::GeoModel,tag::Int,ext)
+    moved=m.occ_kernel.moved_points
+    isempty(moved) && return ext
+    _model_volume_has_point(m,tag,moved) || return ext
+    return _volume_box_extents(m,_model_volume_owned_points(m,tag),ext)
 end
 
 function _reconcile_box_encodings!(m::GeoModel, moved::Set{Int})
@@ -1858,7 +1869,10 @@ function _duplicate_volume!(m::GeoModel, src::Int, caller, memo=nothing)
     else
         m.volumes[t]=Int[]
     end
-    haskey(m.box_extents,src) && (m.box_extents[t]=m.box_extents[src])
+    if haskey(m.box_extents,src)
+        ext=_current_box_extents(m,src,m.box_extents[src])
+        ext===nothing || (m.box_extents[t]=ext)
+    end
     haskey(m.cylinders,src) && (m.cylinders[t]=m.cylinders[src])
     haskey(m.spheres,src) && (m.spheres[t]=m.spheres[src])
     haskey(m.cones,src) && (m.cones[t]=m.cones[src])
