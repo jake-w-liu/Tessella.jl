@@ -108,7 +108,7 @@ function _model_native_optimize_volume(mesh,options,births,input,faces,edges,cal
     if gmsh_passes>0 && !hybrid && ntets(mesh)>0
         tags=numbers()
         product=_replace_flat_tetrahedra(mesh;movable=movement,
-            element_numbers=tags,element_high_water=high_water(tags),
+            limit=min(0.2,2options.optimize_threshold/3),element_numbers=tags,element_high_water=high_water(tags),
             embedded_faces=faces,embedded_edges=edges)
         if length(product.rows)>nnodes(mesh)
             adopt!(product,product.rows)
