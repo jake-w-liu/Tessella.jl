@@ -301,8 +301,9 @@ get_bounding_box(dim,tag)=_read_model(m->Model._model_occ_get_bounding_box(m,dim
 get_entities_in_bounding_box(xmin,ymin,zmin,xmax,ymax,zmax;dim=-1)=
     _read_model(m->Model._model_occ_entities_in_bounding_box(
         m,xmin,ymin,zmin,xmax,ymax,zmax,dim))
-get_curve_loops(surface_tag)=_read_model(m->Model._model_occ_get_curve_loops(m,surface_tag))
-get_surface_loops(volume_tag)=_read_model(m->Model._model_occ_get_surface_loops(m,volume_tag))
+_loops(tags,members)=Int32.(tags),Vector{Int32}[Int32.(list) for list in members]
+get_curve_loops(surface_tag)=_loops(_read_model(m->Model._model_occ_get_curve_loops(m,surface_tag))...)
+get_surface_loops(volume_tag)=_loops(_read_model(m->Model._model_occ_get_surface_loops(m,volume_tag))...)
 # An entity a `.geo` OpenCASCADE statement left in the model only (a `Box`,
 # `Sphere`, ... the script never handed to a kernel operation) is bound the
 # way the script's own `Mass` query binds it: upstream every one of them is

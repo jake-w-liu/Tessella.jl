@@ -1106,7 +1106,8 @@ function _get_boundary(dim_tags,combined=true,oriented=false,recursive=false)
 end
 
 _get_adjacencies(dim,tag)=_read_model() do current
-    model_adjacencies(current,dim,tag)
+    upward,downward=model_adjacencies(current,dim,tag)
+    (Int32.(upward),Int32.(downward))
 end
 
 # The `entities` that belong to none of the highest dimension among them.
@@ -1188,7 +1189,8 @@ _get_entity_type(dim,tag)=_read_model() do current
 end
 
 _get_entity_properties(dim,tag)=_read_model() do current
-    model_entity_properties(current,dim,tag)
+    integers,reals=model_entity_properties(current,dim,tag)
+    (Int32.(integers),reals)
 end
 
 _get_value(dim,tag,parametric_coord)=_read_model() do current
@@ -1453,7 +1455,7 @@ _get_entities_for_physical_name(name)=_read_model() do current
 end
 
 _get_physical_groups_for_entity(dim,tag)=_read_model() do current
-    model_physical_groups_for_entity(current,dim,tag)
+    Int32.(model_physical_groups_for_entity(current,dim,tag))
 end
 
 _get_physical_name(dim,tag)=_read_model() do current
@@ -1748,7 +1750,7 @@ add_compound_bspline(curves,intervals=20,id=-1;numIntervals=intervals,tag=id)=
 add_curve_loop(curves,id=-1,orient=false;tag=id,reorient=orient)=
     _add_native_geo_curve_loop(curves;tag,reorient)
 """Declare one curve loop per closed component. Ignore open chains and reject branches."""
-add_curve_loops(curves)=_with_model(m->Model._native_geo_kernel_add_curve_loops!(m,curves))
+add_curve_loops(curves)=Int32.(_with_model(m->Model._native_geo_kernel_add_curve_loops!(m,curves)))
 add_plane_surface(loops,id=-1;tag=id)=_add_native_geo_plane_surface(loops;tag)
 """Fill a three- or four-sided GEO boundary, optionally constrained by a sphere center point."""
 add_surface_filling(loops,id=-1,center=-1;tag=id,sphereCenterTag=center)=
@@ -1788,7 +1790,7 @@ mirror(dim_tags,a,b,c,d)=_native_geo_transform(dim_tags,
 """The former name of `mirror`."""
 symmetrize(dim_tags,a,b,c,d)=mirror(dim_tags,a,b,c,d)
 """Break a line, spline or B-spline at some of its control points. Returns the new curves."""
-split_curve(curve,points)=_native_geo_split_curve(curve,points)
+split_curve(curve,points)=Int32.(_native_geo_split_curve(curve,points))
 """Merge coincident built-in points, curves and surfaces."""
 remove_all_duplicates()=(_native_geo_edit(m->Model.coherence!(m;
     remove_degenerated=OPTIONS["Geometry.AutoCoherence"]>1));nothing)
@@ -2073,7 +2075,7 @@ get_parent(dim,tag)=_get_parent(dim,tag)
 get_number_of_partitions()=_get_number_of_partitions()
 
 """Return an empty detached partition-membership list for an existing native entity."""
-get_partitions(dim,tag)=_get_partitions(dim,tag)
+get_partitions(dim,tag)=Int32.(_get_partitions(dim,tag))
 
 """Return detached, sorted Physical `(dimension, tag)` pairs; `dim=-1` selects all."""
 get_physical_groups(dim=-1)=_get_physical_groups(dim)
