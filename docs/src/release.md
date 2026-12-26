@@ -108,9 +108,9 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 
 ## Existing meshes and scripts
 
-- `getEntities` lists what `geo.extrude`, `geo.copy` and other calls of the
-  built-in kernel make after the next `geo.synchronize`, as in Gmsh. It listed
-  it at once before.
+- The entities that `geo.extrude`, `geo.copy` and other edits of the built-in
+  kernel make appear in `getEntities` after the next `geo.synchronize`, as in
+  Gmsh. Earlier versions listed them at once.
 - Entities can be given as `[[2, 1], [2, 2]]` or `[2, 1, 2, 2]` besides
   `[(2, 1), (2, 2)]`, and a float without a fraction counts as an integer.
 - A Boolean whose result does not fit the requested tag raises an error when
