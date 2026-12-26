@@ -420,11 +420,13 @@ function _pipe_sweep!(m,kernel,dimension,ids,parts,requested,caller)
     total,ahead=_pipe_course(kernel,dimension,ids,parts,origin,closed,caller)
     # the edges that sweep walls, each with whether its face lies on its left
     profiles=[dimension==1 ? [(id,true)] : _model_occ_profile_edges(kernel,id,caller) for id in ids]
-    edges=unique(edge for profile in profiles for (edge,_) in profile)
+    inner=[dimension==1 ? UInt64[] : _occ_inner(kernel,id,1) for id in ids]
+    edges=unique!(append!([edge for profile in profiles for (edge,_) in profile],inner...))
     inward=Dict{UInt64,Bool}()
     for (profile,forth) in zip(profiles,ahead), (edge,left) in profile
         get!(inward,edge,dimension==2 && left!=forth)
     end
+    foreach(edge->get!(inward,edge,false),edges)
     # Copies of the profiles start the pipe, a closed one has no caps. The points of the
     # pipe keep no mesh size: Gmsh looks one up by place, so a section where the profile
     # lies has its sizes and the others have none.
@@ -432,8 +434,8 @@ function _pipe_sweep!(m,kernel,dimension,ids,parts,requested,caller)
     start=_pipe_back(origin)
     first_edge(edge)=_pipe_moved_edge!(m,sw,kernel,edge,start,caller)
     starts=dimension==1 || closed ? UInt64[] :
-        UInt64[_model_occ_sweep_cap!(first_edge,sw,kernel,id,start,forth,xp,caller)
-            for (id,forth) in zip(ids,ahead)]
+        UInt64[_model_occ_sweep_cap!(first_edge,q->_occ_trsf_apply(start,q),
+            sw,kernel,id,start,forth,xp,caller) for (id,forth) in zip(ids,ahead)]
     foreach(first_edge,edges)
     begun=copy(sw.emap);section=copy(begun)
     _pipe_publish!(kernel,sw,xp)
@@ -498,17 +500,22 @@ function _pipe_sweep!(m,kernel,dimension,ids,parts,requested,caller)
                 (wall.face,xor(left!=ahead[index],part.kind===:arc)))
         end
         closed || push!(shells[1],(_model_occ_sweep_cap!(
-            edge->_pipe_moved_edge!(m,sw,kernel,edge,total,caller),sw,kernel,id,total,
-            !ahead[index],xp,caller),!ahead[index]))
+            edge->_pipe_moved_edge!(m,sw,kernel,edge,total,caller),q->_occ_trsf_apply(total,q),
+            sw,kernel,id,total,!ahead[index],xp,caller),!ahead[index]))
         filter!(!isempty,shells)
-        _model_occ_sweep_solid!(sw,kernel,id,shells,
+        held=UInt64[wall.face for edge in inner[index] for wall in walls[edge]]
+        _model_occ_sweep_solid!(sw,kernel,id,shells,merge(
             length(parts)==1 && parts[1].kind===:line ?
-                _model_occ_prism_record(kernel,id,profile,parts[1].d) : (kind=:solid,),caller)
+                _model_occ_prism_record(kernel,id,profile,parts[1].d) : (kind=:solid,),
+            _model_occ_held(held)),caller)
         push!(results,last(sw.pending)[3])
         list(last(results));foreach(list,shape_of(last(results)).children)
         closed || list_cap(starts[index],Dict(begun[edge]=>left for (edge,left) in profile))
         for (edge,left) in profile, wall in walls[edge]
             list_wall(wall,left)
+        end
+        for edge in inner[index], wall in walls[edge]
+            list_wall(wall,true)
         end
         closed || list_cap(shells[1][end][1],Dict(section[edge]=>left for (edge,left) in profile))
     end
