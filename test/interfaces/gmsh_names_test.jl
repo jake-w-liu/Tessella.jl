@@ -1442,6 +1442,8 @@ end
     m.mesh.setTransfiniteCurve(1, ceil(1 / 0.3)); m.mesh.setSize([[0, 1], [0, 2]], 0.5); m.mesh.generate(1)
     @test length(m.mesh.getNodes(1, 1)[1]) == 2
     @test_throws ArgumentError m.mesh.setTransfiniteCurve(1, 3.5)
+    gmsh.option.setNumber("Mesh.RecombineAll", true); @test gmsh.option.getNumber("Mesh.RecombineAll") == 1
+    gmsh.option.setNumber("Mesh.RecombineAll", false)
     gmsh.clear()
     m.addDiscreteEntity(2, 1); m.mesh.addNodes(2, 1, 1:4, [0., 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0])
     m.mesh.addElementsByType(1, 3, Int[], UInt64(1):UInt64(4))
