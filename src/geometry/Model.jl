@@ -4837,10 +4837,15 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
         # inverse map's own convergence scale, `1e-8·lc`, matching the
         # `XYZtoUV` error bound.
         ruled_lc=_model_lc(m)
+        mean=_surface_type(m,surface)===:plane ? _gmsh_native_surface_frame(m,surface,
+            _model_default_mesh1d_options(m,caller),caller) : nothing
         ruled_lift=(u,v)->_ruled_surface_point(m,surface,u,v,caller)
         ruled_tol=max(geometric_tolerance,1e-8*ruled_lc)
         ruled_silent=Returns(nothing)
-        ruled_offset=(coordinate)->begin
+        # A Plane Surface whose Points are not on one plane has its nodes on the mean plane.
+        ruled_offset=mean!==nothing ? (coordinate)->abs(Mesh2D._gmsh_dot3(mean.normal,
+                Mesh2D._gmsh_sub3(coordinate,mean.origin)))/Mesh2D._gmsh_norm3(mean.normal) :
+            (coordinate)->begin
             # The audit needs the strict inverse: a stalled Newton iterate
             # that converges in (u,v) but lifts away from the target is not
             # an on-surface certificate. `test_xyz=true` rejects those
@@ -4893,7 +4898,9 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
     any(curve->curve in curve_tags,embedded_curves) && throw(ArgumentError(
         "$caller: a surface curve cannot be both bounding and embedded"))
     all_curve_tags=sort!(unique!(vcat(curve_tags,embedded_curves)))
-    if plane===nothing
+    if plane===nothing && _surface_type(m,surface)===:plane
+        # Its Points are where they are, beside the mean plane.
+    elseif plane===nothing
         # Only the boundary curves' endpoints are guaranteed to lie on a
         # non-planar ruled patch: the patch interpolates its bounding curves
         # as parametric edges, while auxiliary control points — a Circle's
@@ -5873,9 +5880,10 @@ end
 # cannot be coplanar is admissible (it routes to the parameter-domain ruled
 # fill, matching upstream's `RuledSurface` GFace triangulation); every other
 # plane-fit failure — unknown entities, degenerate loops, collinear wires —
-# still reports through the planar-surface contract.
+# still reports through the planar-surface contract. A Plane Surface whose Points are
+# not on one plane is meshed on its mean plane, as in Gmsh.
 _model_surface_plane_admission(m::GeoModel,t::Int,caller)=_model_surface_plane(m,t,caller;
-    allow_ruled=true,admit_warped=_surface_type(m,t) in (:ruled,:tric))
+    allow_ruled=true,admit_warped=_surface_type(m,t) in (:plane,:ruled,:tric))
 
 # Signed distance from `point` to `plane`, in absolute units. On an axis plane
 # this reduces to the single dropped-coordinate difference the historical z=0
