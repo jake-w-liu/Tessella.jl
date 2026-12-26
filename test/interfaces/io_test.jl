@@ -90,7 +90,7 @@ end
 
     @testset "MSH format errors are explicit and writes are atomic" begin
         m=_cube(); p=joinpath(dir,"atomic.msh")
-        @test_throws ArgumentError write_msh(p,m;version=3.0)
+        @test_throws ArgumentError write_msh(p,m;version=5.0)
         @test_throws ArgumentError write_msh(p,m;version="2.2")
         @test_throws ArgumentError write_msh(p,m;version=true)
         @test_throws ArgumentError write_msh(1,m)

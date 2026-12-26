@@ -181,11 +181,10 @@ end
             @test head[1]==raw"$MeshFormat"
             @test startswith(head[2],want)
         end
-        for ext in ("msh1","msh3","msh40")
+        for (ext,want) in (("msh1","\$NOD"),("msh3","\$MeshFormat\n3 0 8"),("msh40","\$MeshFormat\n4 0 8"))
             path=joinpath(dir,"out.$ext")
-            err=_errtext(()->A.write(path))
-            @test occursin("unsupported MSH extension",err)
-            @test !isfile(path)
+            A.write(path)
+            @test startswith(read(path,String),want)
         end
     finally
         A.finalize()
@@ -209,11 +208,11 @@ end
     head=readlines(out_msh)
     @test head[1]==raw"$MeshFormat" && startswith(head[2],"4.1")
     err=_geo_error("""
-        Save "$(_geo_path(joinpath(dir,"bad.msh3")))";
+        Save "$(_geo_path(joinpath(dir,"bad.msh5")))";
         """)
     @test err isa ArgumentError
-    @test occursin("unsupported MSH extension",sprint(showerror,err))
-    @test !isfile(joinpath(dir,"bad.msh3"))
+    @test occursin("Unknown output file format",sprint(showerror,err))
+    @test !isfile(joinpath(dir,"bad.msh5"))
 end
 
 const _PIPE_SQUARE="""

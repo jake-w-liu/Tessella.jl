@@ -62,7 +62,7 @@ The filename extension is case insensitive. [Import](model_import.md) and
 
 | Format | Output extensions | What the file contains |
 | --- | --- | --- |
-| Gmsh MSH | `.msh`, `.msh2`, `.msh22`, `.msh4`, `.msh41` | ASCII or binary mesh and supported metadata |
+| Gmsh MSH | `.msh`, `.msh1`, `.msh2`, `.msh22`, `.msh3`, `.msh4`, `.msh40`, `.msh41` | ASCII or binary mesh and supported metadata |
 | [MED and CGNS](hierarchical_meshes.md) | `.med`, `.mmed`, `.omm`, `.cgns` | Unstructured mesh, requires HDF5.jl |
 | I-DEAS Universal | `.unv` | Node and element datasets and optional groups |
 | Medit | `.mesh`, `.meshb` | ASCII or binary records, respectively |
@@ -143,7 +143,7 @@ element. `Print.PostElement`, `Print.PostSICN`, `Print.PostSIGE`,
 measures; `Print.PostElementary = 0` removes the entity tag.
 
 `Save View[i] "name.ext";` exports a post-processing view instead: parsed text
-for `.pos`, an MSH 2.2 or 4.1 file for `.msh`, the surface elements for `.stl`
+for `.pos`, an MSH file for `.msh`, the surface elements for `.stl`
 and one row per element and step for `.txt` and any other extension.
 
 ## Choose an MSH version
@@ -155,6 +155,7 @@ overrides this option for one write.
 | --- | --- | --- |
 | 4.1 | `.msh4`, `.msh41` | Preserves public node and element tags, explicit physical group zero and unused nodes on selected entities. Supports partition and ghost records. |
 | 2.2 | `.msh2`, `.msh22` | Writes only referenced nodes, with dense node and element numbering by default. An element has one record for each group of its entity, with its nodes reversed where the group holds the entity reversed. Zero denotes no group. `Mesh.SaveAll = 1` writes each element once, without a group, and keeps the physical names. |
+| 4.0, 3, 1 | `.msh40`, `.msh3`, `.msh1` | For older programs: the content of 4.1 (4.0 and 3) or 2.2 (1) in the older layout. MSH 1 is text and has no names of groups. |
 
 For MSH 2.2, `API.option("Mesh.PreserveNumberingMsh2", 1)` keeps the stored
 node and element tags, which must fit in a positive signed 32-bit integer.

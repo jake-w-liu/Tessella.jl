@@ -14583,7 +14583,6 @@ function _geo_exec_save!(m::GeoModel,path::AbstractString,
         kind=="Print" ? "Print" : "Mesh",0,"Format"),10.0),caller)
     extension=format==10 ? lowercase(splitext(file)[2]) : get(_GEO_OUTPUT_FORMATS,format,"")
     extension in (".brep",".xao",".geo_unrolled") && _geo_mark_unbound_occ!(m,allocator_state)
-    api._model_export_reject_msh(extension,caller)
     if !api._model_export_known(extension)
         # `CreateOutputFile` reports an unrecognized extension as a
         # `Msg::Error` and the stream continues.
