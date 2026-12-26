@@ -102,6 +102,29 @@ end
     @test gmsh.isInitialized() == 0
 end
 
+@testset "The logger holds the messages of a script" begin
+    mktempdir() do dir
+        path = joinpath(dir, "messages.geo")
+        write(path, "Printf(\"hello %g\", 3);a = missing_name + 1;" *
+            "Warning(\"careful\");Error(\"own error\");Printf(\"bye\");\n")
+        for run in (gmsh.open, gmsh.merge, gmsh.parser.parse)
+            gmsh.initialize()
+            try
+                gmsh.option.setNumber("General.AbortOnError", 0)
+                gmsh.logger.start()
+                run(path)
+                log = gmsh.logger.get(); gmsh.logger.stop()
+                @test log[[1,3,4,5]] == ["Direct: hello 3", "Warning: careful", "Error: own error", "Direct: bye"]
+                @test startswith(log[2], "Error: ") && endswith(log[2], "line 1: Unknown variable 'missing_name'")
+                @test gmsh.logger.getLastError() == "own error"
+            finally
+                gmsh.logger.stop()
+                gmsh.finalize()
+            end
+        end
+    end
+end
+
 # Values of Gmsh 4.15.2.
 @testset "View options have Gmsh's defaults and describe the data" begin
     gmsh.initialize()
@@ -1403,6 +1426,40 @@ end
         pipe = occ.addPipe([(2,profile)],occ.addWire([line]),"")
         @test occ.getMass(3,only(t for (d,t) in pipe if d == 3)) ≈ pi/4
     finally
+        gmsh.finalize()
+    end
+end
+
+@testset "lists of entities and numbers of other types" begin
+    gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0)
+    m = gmsh.model; m.occ.addBox(0, 0, 0, 1, 1, 1); m.occ.synchronize()
+    curves = m.getBoundary([(2, 1), (2, 2)])
+    for list in ([[2, 1], [2, 2]], [2, 1, 2, 2], [2 => 1, 2 => 2], [2.0, 1.0, 2.0, 2.0], ((2, 1), (2, 2)))
+        @test m.getBoundary(list) == curves
+    end
+    @test m.getBoundary((2, 1)) == m.getBoundary([(2, 1)])
+    @test_throws ArgumentError m.getBoundary([2, 1, 2])
+    m.mesh.setTransfiniteCurve(1, ceil(1 / 0.3)); m.mesh.setSize([[0, 1], [0, 2]], 0.5); m.mesh.generate(1)
+    @test length(m.mesh.getNodes(1, 1)[1]) == 2
+    @test_throws ArgumentError m.mesh.setTransfiniteCurve(1, 3.5)
+    gmsh.clear()
+    m.addDiscreteEntity(2, 1); m.mesh.addNodes(2, 1, 1:4, [0., 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0])
+    m.mesh.addElementsByType(1, 3, Int[], UInt64(1):UInt64(4))
+    m.mesh.addElementsByType(1, 2, UInt64(5):UInt64(6), [1, 2, 3, 1, 3, 4])
+    @test m.mesh.getElementQualities(UInt64(5):UInt64(6)) == m.mesh.getElementQualities([5, 6])
+    @test m.mesh.getElements(2, 1)[3] == [[1, 2, 3, 1, 3, 4], [1, 2, 3, 4]]
+    gmsh.finalize()
+end
+
+@testset "a Boolean with more Volumes than its tag can take" begin
+    for abort in (0, 2)
+        gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); occ = gmsh.model.occ
+        gmsh.option.setNumber("General.AbortOnError", abort); gmsh.logger.start()
+        occ.addBox(0, 0, 0, 1, 1, 1); occ.addBox(5, 0, 0, 1, 1, 1)
+        fuse() = occ.fuse([(3, 1)], [(3, 2)], 7)
+        abort == 2 ? @test_throws("Cannot bind multiple volumes to single tag 7", fuse()) : @test(fuse()[1] == [(3, 7)])
+        @test "Error: Cannot bind multiple volumes to single tag 7" in gmsh.logger.get()
+        occ.synchronize(); gmsh.logger.stop(); @test gmsh.model.getEntities(3) == [(3, 7)]
         gmsh.finalize()
     end
 end

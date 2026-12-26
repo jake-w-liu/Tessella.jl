@@ -166,6 +166,25 @@ wave() = [point(x...) for x in ((0, 0, 0), (1, 1, 0), (2, 0, 0.5), (3, 1, 0))]
     @test all(isapprox(areas[end]; rtol=0.02), areas)
 end
 
+# Gmsh 4.15.2: the same tags, embedded parts and numbers of nodes
+@testset "$name with a curve and a point inside the face" for (name, sweep, volume, nodes) in (
+        ("extrude", (f, layers) -> occ.extrude(f, 0, 0, 1; numElements=layers), 1.0, 62),
+        ("revolve", (f, layers) -> occ.revolve(f, 2, 0, 0, 0, 1, 0, 1.0; numElements=layers), 1.5, 50)), layers in (Int[], [3])
+    fresh()
+    occ.add_rectangle(0, 0, 0, 1, 1)
+    occ.fragment([(2, 1)], [(1, line((0.2, 0.2, 0), (0.6, 0.5, 0))), (0, point(0.8, 0.8, 0))])
+    @test sweep([(2, 1)], layers) == [(2, 7), (3, 1), (2, 2), (2, 3), (2, 4), (2, 5), (2, 6)]
+    occ.synchronize()
+    @test counts() == [14, 16, 7, 1] && occ.get_mass(3, 1) ≈ volume
+    @test A.mesh.get_embedded(3, 1) == [(2, 6)] && A.mesh.get_embedded(2, 7) == [(0, 18), (1, 20)]
+    A.option("Mesh.MeshSizeMax", 0.4); A.mesh.generate(3)
+    isempty(layers) || @test length(A.mesh.get_nodes(3, 1)[1]) == nodes
+    # the wall inside the solid is made of faces of the tetrahedra
+    faces(cells, slots) = Set(Set(cell[collect(s)]) for cell in Iterators.partition(cells, maximum(maximum, slots)) for s in slots)
+    wall = faces(only(A.mesh.get_elements(2, 6)[3]), ((1, 2, 3),))
+    @test wall ⊆ faces(only(A.mesh.get_elements(3, 1)[3]), ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4)))
+end
+
 @testset "rejected extrusions change nothing" begin
     fresh()
     f = occ.add_rectangle(0, 0, 0, 2, 1); v = occ.add_box(10, 0, 0, 1, 1, 1)
