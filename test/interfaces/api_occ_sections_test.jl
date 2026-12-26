@@ -146,8 +146,8 @@ line(a, b) = (lin2d=(a, b .- a),)
 @testset "trimming in a chart" begin
     # a side along the ray
     corners = [(1.0, 0.75), (0.0, 0.75), (0.5, 1.5)]
-    side(i) = (line(corners[i], corners[mod1(i + 1, 3)]), 0.0, 1.0)
-    @test [isodd(M._brep_chain_crossings(side, 3, u, v, 0.0)) for (u, v) in ((1.375, 0.75), (-1.0, 0.75), (0.5, 1.0), (0.5, 0.5))] == [false, false, true, false]
+    side(i) = line(corners[i], corners[mod1(i + 1, 3)])
+    @test [isodd(M._brep_chain_crossings(side, _ -> (0.0, 1.0), 3, u, v, 0.0)) for (u, v) in ((1.375, 0.75), (-1.0, 0.75), (0.5, 1.0), (0.5, 0.5))] == [false, false, true, false]
     # A quadratic dip touches v = 0.75: two crossings of a ray or none.
     dip = (spl2d=([0.0, 0, 0, 1, 1, 1], 2, [(4.0, 1.75), (3.5, -0.25), (3.0, 1.75)]),)
     sides = (line((0.0, 0.0), (4.0, 0.0)), line((4.0, 0.0), (4.0, 1.75)), dip, line((3.0, 1.75), (0.0, 1.75)), line((0.0, 1.75), (0.0, 0.0)))

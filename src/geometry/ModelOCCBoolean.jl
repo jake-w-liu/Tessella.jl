@@ -1807,10 +1807,8 @@ end
 # uv containment against a kept region spec's wires (outer + holes —
 # parity toggles per wire)
 _occ_spec_in_uv(spec,pu,pv,tol)::Bool=isodd(count(spec.wires) do wire
-    isodd(_brep_chain_crossings(length(wire),pu,pv,tol) do i
-        ar=wire[i]
-        ar.fwd ? (ar.pc,ar.t0,ar.t1) : (ar.pc,ar.t1,ar.t0)
-    end)
+    isodd(_brep_chain_crossings(i->wire[i].pc,i->(ar=wire[i];ar.fwd ? (ar.t0,ar.t1) : (ar.t1,ar.t0)),
+        length(wire),pu,pv,tol))
 end)
 
 # One face's 3-D tangent at an edge midpoint — the fan's reference direction.
@@ -2220,15 +2218,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             push!(get!(Vector{Int},compsd,findroot(pos[fi])),fi)
         end
         comp_faces=sort!(collect(values(compsd));by=minimum)
-        ncomp=length(comp_faces)
-        inside=falses(ncomp,ncomp);inside_count=zeros(Int,ncomp)
-        for a in 1:ncomp,b in 1:ncomp
-            a==b && continue
-            if _brep_spec_inside(kept,comp_faces[a],
-                    _brep_spec_solid_view(kept,comp_faces[b]),tol,caller)
-                inside[b,a]=true;inside_count[a]+=1
-            end
-        end
+        inside,inside_count=_brep_nested_shells(kept,comp_faces,tol,caller)
         for vg in _brep_volume_groups(inside,inside_count,caller)
             comps=[comp_faces[x] for x in vg]
             srcs=c.mask&volmask

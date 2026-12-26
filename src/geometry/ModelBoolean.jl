@@ -1241,15 +1241,15 @@ end
 
 # ── 2-D wire containment (even-odd parity) ──────────────────────────────────
 
-# How often the ray from (pu,pv) towards larger u meets a closed chain of `n` arcs, of
-# which `arc(i)` gives the trace with its start and end in the direction of travel. A
+# How often the ray from (pu,pv) towards larger u meets a closed chain of `n` arcs:
+# `trace(i)` is an arc and `range(i)` its start and end in the direction of travel. A
 # joint lies above the ray or not, once for both arcs that meet there, and an arc
 # crosses where it changes sides, at its own ends as well: rounding at a joint level
 # with the point can neither lose a crossing nor add one.
-function _brep_chain_crossings(arc,n::Int,pu,pv,tol)::Int
-    level(pc,t)::Float64=(pc isa _BrepLin2d ? pc.lin2d[1][2]+t*pc.lin2d[2][2] : _brep_pc_eval(pc,t)[2])-pv
-    head(i)=(a=arc(i);level(a[1],a[2]))
-    tail(i)=(a=arc(i);level(a[1],a[3]))
+function _brep_chain_crossings(trace::A,range::B,n::Int,pu,pv,tol)::Int where {A,B}
+    @inline level(pc,t)::Float64=(pc isa _BrepLin2d ? pc.lin2d[1][2]+t*pc.lin2d[2][2] : _brep_pc_eval(pc,t)[2])-pv
+    head(i)=level(trace(i),range(i)[1])
+    tail(i)=level(trace(i),range(i)[2])
     # whether the end of one arc and the start of the next lie above
     function sides(p,q)
         p>tol && q>tol && return true,true
@@ -1261,7 +1261,7 @@ function _brep_chain_crossings(arc,n::Int,pu,pv,tol)::Int
     end
     closing,above=sides(tail(n),head(1));crossings=0
     for i in 1:n
-        pc,a,b=arc(i);here,next=i<n ? sides(tail(i),head(i+1)) : (closing,false)
+        pc=trace(i);a,b=range(i);here,next=i<n ? sides(tail(i),head(i+1)) : (closing,false)
         crossings+=a<=b ? _brep_pc_crossings(pc,a,b,above,here,pu,pv,tol) :
             _brep_pc_crossings(pc,b,a,here,above,pu,pv,tol)
         above=next
@@ -1310,10 +1310,8 @@ function _brep_pc_crossings_of(pc,lo,hi,low_above,high_above,pu,pv,tol)::Int
     return crossings
 end
 
-_brep_uv_in_wire(edges,wire,pu,pv,tol)::Bool=isodd(_brep_chain_crossings(length(wire),pu,pv,tol) do i
-    eidx,sign,pc=wire[i];e=edges[eidx]
-    sign>0 ? (pc,e.t0,e.t1) : (pc,e.t1,e.t0)
-end)
+_brep_uv_in_wire(edges,wire,pu,pv,tol)::Bool=isodd(_brep_chain_crossings(i->wire[i][3],
+    i->(e=edges[wire[i][1]];wire[i][2]>0 ? (e.t0,e.t1) : (e.t1,e.t0)),length(wire),pu,pv,tol))
 
 # uv containment against a face (inside outer wire, outside hole wires).
 function _brep_uv_in_face(edges,face,uv,tol)::Bool
@@ -5355,10 +5353,8 @@ end
 
 # Point-in-cycle test (even-odd) for arc lists.
 function _brep_cycle_inside(arcs,cycle,uv,tol)::Bool
-    return isodd(_brep_chain_crossings(length(cycle),uv[1],uv[2],tol) do k
-        i,fwd=cycle[k];ar=arcs[i]
-        fwd ? (ar.pc,ar.t0,ar.t1) : (ar.pc,ar.t1,ar.t0)
-    end)
+    return isodd(_brep_chain_crossings(k->arcs[cycle[k][1]].pc,
+        k->(ar=arcs[cycle[k][1]];cycle[k][2] ? (ar.t0,ar.t1) : (ar.t1,ar.t0)),length(cycle),uv[1],uv[2],tol))
 end
 
 function _brep_cycle_range(arcs,cycle)
@@ -8639,6 +8635,24 @@ function _brep_point_on_view(solid,P,tol)
     return false
 end
 
+# Which of the shells lie in which: `inside[j,i]` tells that shell i is in shell j, and
+# `count[i]` how many hold it.
+function _brep_nested_shells(kept,shells,tol,caller)
+    n=length(shells);inside=falses(n,n);count=zeros(Int,n)
+    n==1 && return inside,count
+    places=[_brep_spec_rep(kept,shell) for shell in shells]
+    for j in 1:n
+        view=_brep_spec_solid_view(kept,shells[j]);boxes=_brep_ray_boxes(view)
+        low=reduce((a,b)->min.(a,b),(box[1] for box in boxes))
+        high=reduce((a,b)->max.(a,b),(box[2] for box in boxes))
+        for i in 1:n
+            i!=j && all(low.<=places[i].<=high) && _brep_spec_inside(kept,shells[i],view,tol,caller) || continue
+            inside[j,i]=true;count[i]+=1
+        end
+    end
+    return inside,count
+end
+
 # Whether the shell component `fis` lies inside the solid view `outer`. The
 # first of its points off `outer`'s boundary decides — its representative
 # vertex, then points along its edges, then inside its faces. Where the two
@@ -8907,16 +8921,7 @@ function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
     comp_faces=sort!(collect(values(comps));by=minimum)
     # exterior components first: a component inside another component's shell
     # is a cavity
-    ncomp=length(comp_faces)
-    inside=falses(ncomp,ncomp)          # inside[j,i] — comp i sits inside comp j
-    inside_count=zeros(Int,ncomp)
-    for i in 1:ncomp, j in 1:ncomp
-        i==j && continue
-        if _brep_spec_inside(kept,comp_faces[i],
-                _brep_spec_solid_view(kept,comp_faces[j]),tol,caller)
-            inside[j,i]=true;inside_count[i]+=1
-        end
-    end
+    inside,inside_count=_brep_nested_shells(kept,comp_faces,tol,caller)
     groups=_brep_volume_groups(inside,inside_count,caller)
     # materialize — every new entity is tracked for rollback
     points=Int[];curves=Int[];loops=Int[];surfaces=Int[];shells=Int[]
@@ -9110,15 +9115,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     for (gi,fis) in enumerate(gspecs)
         comp_faces=_brep_face_shells(kept,fis,fi->op===:union ? kept[fi].uses[1][2] :
             kept[fi].uses[findfirst(u->u[1]==gmasks[gi],kept[fi].uses)][2])
-        ncomp=length(comp_faces)
-        inside=falses(ncomp,ncomp);inside_count=zeros(Int,ncomp)
-        for i in 1:ncomp, j in 1:ncomp
-            i==j && continue
-            if _brep_spec_inside(kept,comp_faces[i],
-                    _brep_spec_solid_view(kept,comp_faces[j]),tol,caller)
-                inside[j,i]=true;inside_count[i]+=1
-            end
-        end
+        inside,inside_count=_brep_nested_shells(kept,comp_faces,tol,caller)
         for vg in _brep_volume_groups(inside,inside_count,caller)
             comps=[comp_faces[ci] for ci in vg]
             srcs=_BrepMask(0)

@@ -312,6 +312,16 @@ end
     end
 end
 
+@testset "only the Delaunay algorithm fills between quadrangles" begin
+    session() do
+        A.model.occ.add_box(0, 0, 0, 1, 1, 1); A.model.occ.synchronize(); A.option("Mesh.RecombineAll", 1)
+        for algorithm in (4, 7)
+            A.option("Mesh.Algorithm3D", algorithm)
+            @test_throws "quadrangles on its boundary" A.mesh.generate(3)
+        end
+    end
+end
+
 @testset "the OptimizePyramids option" begin
     session() do
         @test A.option("Mesh.OptimizePyramids") == 0

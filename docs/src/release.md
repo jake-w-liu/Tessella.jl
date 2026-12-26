@@ -93,6 +93,9 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   quality with Gmsh's meshes, not counts.
 - An option that has an effect in Gmsh and none here prints a warning with
   the reason when it is first changed.
+- Flow solutions of CGNS files, fields of MED files and names and colors of IGES
+  files are not read, and nothing is written as IGES.
+- `model.occ.fillet` takes one radius for each edge, not two.
 - Pointed cones cannot be meshed with `Mesh.MeshSizeFromCurvature`, as in
   Gmsh: the curvature at the apex has no bound.
 - A Boolean that cuts an imported part along one of its edges is refused when the

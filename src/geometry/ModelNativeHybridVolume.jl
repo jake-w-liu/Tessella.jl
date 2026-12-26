@@ -196,8 +196,11 @@ function _model_native_hybrid_volume_production(m,tag,constructor,options,births
     _model_native_hybrid_volume_scope(m,tag,constructor,caller)
     isfinite(optimize_pyramids) || throw(ArgumentError(
         "$caller: native hybrid Pyramid optimization value must be finite"))
-    m.meshing.algorithm_3d==1 &&
-        (isempty(get(m.embeds,(3,tag),NTuple{2,Int}[])) ||
+    # Gmsh 4.15.2 refuses the frontal algorithm too; with 7 it leaves out the pyramids.
+    m.meshing.algorithm_3d==1 || throw(ArgumentError(
+        "$caller: Volume[$tag] has quadrangles on its boundary, which " *
+        "Mesh.Algorithm3D = $(m.meshing.algorithm_3d) cannot use. Set it to 1 (Delaunay)"))
+    (isempty(get(m.embeds,(3,tag),NTuple{2,Int}[])) ||
          constructor.embedded_point!==nothing || constructor.embedded_curve!==nothing ||
          constructor.embedded_surface!==nothing || constructor.embedded_constraints!==nothing) &&
         !get(m.meshing.reverse,(3,tag),false) && get(m.meshing.smoothing,(3,tag),0)==0 || throw(ArgumentError(

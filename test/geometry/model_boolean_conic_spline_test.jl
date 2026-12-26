@@ -85,7 +85,7 @@ end
     pc=(ellips2d=((0.0,0.0),(1.0,0.0),1.4,0.8),)
     tol=1e-9
     ev(t)=M._brep_pc_eval(pc,t)
-    crossings(pc,pu,pv)=M._brep_chain_crossings(_->(pc,0.0,2π),1,pu,pv,tol)
+    crossings(pc,pu,pv)=M._brep_chain_crossings(_->pc,_->(0.0,2π),1,pu,pv,tol)
     @test _ueq(ev(0.0),(1.4,0.0))
     @test ev(π/2)[2]≈0.8
 
@@ -140,13 +140,13 @@ end
         halves=[((ellips2d=((0.0,0.0),(1.0,0.0),1.4,0.8),),0.0,1π),
                 ((ellips2d=((0.0,gap),(1.0,0.0),1.4,0.8),),1π,2π)]
         turn && (halves=[(pc,b,a) for (pc,a,b) in reverse(halves)])
-        @test [isodd(M._brep_chain_crossings(i->halves[i],2,u,0.0,tol)) for u in (-2.0,0.0,2.0)]==[false,true,false]
+        @test [isodd(M._brep_chain_crossings(i->halves[i][1],i->halves[i][2:3],2,u,0.0,tol)) for u in (-2.0,0.0,2.0)]==[false,true,false]
     end
     # the sides of a square, listed head to tail and backwards
     corners=((0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0))
     for order in (1:4,4:-1:1), (u,v,inside) in ((0.5,0.5,true),(-0.5,0.5,false),(1.5,0.5,false),(-0.5,0.0,false),(-0.5,1.0,false))
-        side(i)=(k=order[i];a=corners[k];((lin2d=(a,corners[mod1(k+1,4)].-a),),0.0,1.0))
-        @test isodd(M._brep_chain_crossings(side,4,u,v,tol))==inside
+        side(i)=(k=order[i];a=corners[k];(lin2d=(a,corners[mod1(k+1,4)].-a),))
+        @test isodd(M._brep_chain_crossings(side,_->(0.0,1.0),4,u,v,tol))==inside
     end
     @test abs(M._brep_pc_arc_area(sp,0.0,2π)-π*1.4*0.8)<1e-2
     @test M._brep_pc_urange(sp,0.0,2π)[2]≈1.4 atol=1e-6
