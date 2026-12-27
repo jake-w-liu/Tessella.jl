@@ -47,6 +47,12 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   converted to NURBS.
 - `model.occ.fillet` and `model.occ.chamfer` also take concave edges, circular
   rims, arcs, and edges that go on smoothly in one another.
+- `model.occ.defeature` removes faces of every kind: holes, bosses, pockets, grooves,
+  fillets and chamfers, also through an edge or on a curved face. The faces around
+  them grow or shrink until they meet again. Where they cannot, it is an error.
+- With `removeVolume=false`, `model.occ.fillet` and `model.occ.chamfer` share the
+  faces, curves and points that do not change between the old and the new volume,
+  as in Gmsh. A solid that is chamfered beside another one keeps their common face.
 - Built-in curves, surfaces and volumes can use the entities of a mesh that was
   read or made discrete.
 - After Gmsh's optimizer a volume mesh can keep flat tetrahedra. They give way to
@@ -123,7 +129,9 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - `model.occ.fillet` and `model.occ.chamfer` take straight edges and arcs between
   faces whose section does not change along the edge: planes, cylinders along
   it, and faces around its axis. An edge where two round bodies cross at an
-  angle is refused, and so are two radii for one edge.
+  angle is refused.
+- `model.occ.fillet` takes two radii for a straight edge between planes, the first
+  at its start. Two such blends that meet in a corner are refused.
 - Pointed cones cannot be meshed with `Mesh.MeshSizeFromCurvature`, as in
   Gmsh: the curvature at the apex has no bound.
 - `occ.addThickSolid` takes convex solids with plane faces. With a positive

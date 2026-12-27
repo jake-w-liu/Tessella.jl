@@ -285,3 +285,17 @@ end
         @test center(3, v) ≈ c atol = 1e-12
     end
 end
+
+# A filleted copy shares faces with its box. Moved away it gets new ones, and the box keeps its own.
+@testset "a solid leaves another with which it shares faces" begin
+    fresh()
+    occ.add_box(0, 0, 0, 1, 1, 1); occ.synchronize()
+    @test occ.fillet([1], [10], [0.1]; removeVolume=false) == [(3, 2)]
+    occ.synchronize(); @test counts() == [12, 20, 11, 2]
+    occ.translate([(3, 2)], 3, 0, 0); occ.synchronize()
+    @test counts() == [18, 27, 13, 2]
+    @test box(3, 1) ≈ [0, 0, 0, 1, 1, 1] atol = 1e-9
+    @test box(3, 2) ≈ [3, 0, 0, 4, 1, 1] atol = 1e-9
+    A.option("Mesh.MeshSizeMax", 0.3); A.mesh.generate(3)
+    @test sum(A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]), "volume")) ≈ 2 - 0.01 * (1 - π / 4) rtol = 1e-3
+end

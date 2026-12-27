@@ -2530,6 +2530,8 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
         _model_nurbs_surface(S) || return nothing
         lo,hi=_model_nurbs_surface_bounds(S);(hi[1]-lo[1],hi[2]-lo[2])
     end
+    limits=map(S->_model_nurbs_surface(S) ? _model_nurbs_surface_bounds(S) : nothing,(sg,sgB))
+    beyond(side,uv)=limits[side]!==nothing && any(k->!(-0.5<=(uv[k]-limits[side][1][k])/spans[side][k]<=1.5),1:2)
     function node(q,ref,along)
         A=_occ_surface_d2(sg,q[1],q[2]);foot=_brep_surface_uv(sgB,A[1])
         b=ref===nothing ? foot : lift(foot,ref,periods[2]);B=_occ_surface_d2(sgB,b[1],b[2])
@@ -2569,8 +2571,10 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
             A=_quintic_poles(h,_brep_section_ends(x,y,1,h)...)
             B=_quintic_poles(h,_brep_section_ends(x,y,2,h)...)
             fits=all((0.3,0.5,0.7)) do s
-                _b3dist(_brep_surface_eval(sg,_quintic_point(A,s)...),
-                        _brep_surface_eval(sgB,_quintic_point(B,s)...))<=tolfit
+                a,b=_quintic_point(A,s),_quintic_point(B,s)
+                # a long piece from a point where the surfaces touch can leave the patches far behind
+                (beyond(1,a) || beyond(2,b)) && return false
+                _b3dist(_brep_surface_eval(sg,a...),_brep_surface_eval(sgB,b...))<=tolfit
             end
         end
         if fits
@@ -6274,7 +6278,8 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;join
                 pcu=ar.pc
                 if uper>0
                     umid=_brep_pc_eval(ar.pc,(ua+ub)/2)[1]
-                    band=floor(Int,(umid-ulo)/uper)
+                    # (the middle of a rim may be its leftmost point, to the rounding)
+                    band=floor(Int,(umid-ulo+tol)/uper)
                     band>0 && umid-ulo-band*uper<tol && (band-=1)
                     band==0 || (pcu=_brep_shift_pc(ar.pc,band*uper))
                 end
@@ -6289,7 +6294,7 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;join
                     pc2=pcu
                     if vper>0
                         vmid=_brep_pc_eval(pcu,(ta+tb)/2)[2]
-                        vband=floor(Int,(vmid-vlo)/vper)
+                        vband=floor(Int,(vmid-vlo+tol)/vper)
                         vband>0 && vmid-vlo-vband*vper<tol && (vband-=1)
                         vband==0 || (pc2=_brep_shift_pc_v(pcu,vband*vper))
                     end
@@ -8990,7 +8995,10 @@ function _brep_vertex_contacts!(touched,esplits,solids,coinc,touches,boxes,besid
             t=_brep_edge_param_at(e,P,tol)
             t===nothing && continue
             on_edge=touched[j]=true
-            push!(get!(Vector{Float64},esplits[j],eidx),t)
+            # a crossing with a face that touches the edge there is found beside the vertex
+            splits=get!(Vector{Float64},esplits[j],eidx)
+            filter!(s->_b3dist(_brep_curve_eval(e.curve,s),P)>_BREP_TANGENT_REACH,splits)
+            push!(splits,t)
         end
         on_edge && continue
         for (fj,f) in enumerate(S.faces)

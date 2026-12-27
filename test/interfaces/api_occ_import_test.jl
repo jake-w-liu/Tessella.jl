@@ -452,3 +452,22 @@ end
     @test minimum(volumes) > 0
     @test sum(volumes) ≈ volume rtol = 0.01
 end
+
+# OpenCASCADE writes FACE_BOUND for all loops of a face with holes, and any of them first.
+@testset "the outer loop of a face comes last" begin
+    name = "brep_occ_planar_through_hole.step"
+    load(file(name)); volume = mass(3, 1); areas = [mass(2, t) for (_, t) in occ.get_entities(2)]
+    path = edited(text(name), "(#214,#262)" => "(#262,#214)", "(#418,#444)" => "(#444,#418)")
+    @test load(path) == [(3, 1)]
+    @test mass(3, 1) ≈ volume
+    @test [mass(2, t) for (_, t) in occ.get_entities(2)] ≈ areas
+    # the walls of the hole go, and so does the hole
+    middle = center(3, 1)
+    walls = [t for (_, t) in occ.get_entities(2) if box(2, t)[1] > box(3, 1)[1] + 1e-3 && box(2, t)[4] < box(3, 1)[4] - 1e-3 &&
+        box(2, t)[2] > box(3, 1)[2] + 1e-3 && box(2, t)[5] < box(3, 1)[5] - 1e-3]
+    outer = box(3, 1)
+    occ.defeature([(3, 1)], walls); occ.synchronize()
+    @test counts() == [8, 12, 6, 1]
+    @test mass(3, 1) ≈ prod(outer[4:6] .- outer[1:3]) rtol = 1e-6
+    @test center(3, 1) ≈ middle
+end

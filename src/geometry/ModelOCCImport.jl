@@ -1223,6 +1223,12 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
             entry.rev===nothing || (pcurves[etag]=merge(entry,(fwd=entry.rev,rev=entry.fwd)))
         end
     end
+    # Without a FACE_OUTER_BOUND, which OpenCASCADE does not write, the outer loop is the one
+    # around the others.
+    if laid===nothing && isempty(outers) && length(wire_uses)>1
+        areas=[_model_occ_wire_uv_area(kernel,merge(base_g,(pcurves=pcurves,)),uses) for uses in wire_uses]
+        any(isnothing,areas) || (k=argmax(abs.(areas));wire_uses=vcat(wire_uses[k:k],wire_uses[1:k-1],wire_uses[k+1:end]))
+    end
     # OpenCASCADE also turns a loop that a file runs the wrong way: the outer one
     # goes counterclockwise in the parameters of the surface, a hole clockwise.
     for (k,uses) in enumerate(wire_uses)

@@ -1411,8 +1411,11 @@ end
 # Curved faces reject loudly (analytic curved offsets remain with the
 # 3-D fillet backlog). The offset solid's points, faces and shells bind
 # before `add_volume` can refuse the requested tag.
-_model_occ_thick_solid(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
-    ()->_model_occ_thick_solid_build(m,args...;kwargs...),m)
+_model_occ_thick_solid(m::GeoModel,tag,volume_tag,exclude_tags,offset;caller="OCC.addThickSolid")=
+    last(only(_model_occ_share_unchanged!(m,[volume_tag],false,caller;
+            requested=max(_model_occ_requested_tag(tag,caller),0)) do stage
+        [_model_occ_thick_solid_build(stage,tag,volume_tag,exclude_tags,offset;caller)]
+    end))
 
 function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
                                 offset;caller="OCC.addThickSolid")
@@ -1639,84 +1642,6 @@ function _occ_halfspace_verts(planes,bs)
     return verts
 end
 
-# ── `defeature` ───────────────────────────────────────────────────────────────
-#
-# `BRepAlgoAPI_Defeature`: remove the listed faces of a planar-faced
-# solid and refill the gap — the classic use is dropping a boss or
-# pocket's faces so the surrounding face planes close over it. The
-# defeatured body is the half-space intersection of the *kept* faces'
-# outward planes: exact whenever that result is convex (boss-on-box →
-# the plain box; the pocket case likewise). Newly intersected corners
-# are published through the same shared-edge path `addThickSolid` uses;
-# kept faces are re-bound fresh from their polygons (half-space
-# membership can grow their extent past the original wire), numbered
-# after the source volume is released, and the healed solid takes the
-# next free volume tag. The transaction restores the source volume when
-# the kept planes close no solid.
-_model_occ_defeature(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
-    ()->_model_occ_defeature_build(m,args...;kwargs...),m)
-
-function _model_occ_defeature_build(m::GeoModel,volume_tag,remove_tags;
-                              caller="OCC.defeature")
-    kernel=m.occ_kernel
-    vt=abs(_model_occ_requested_tag(volume_tag,caller))
-    vid=get(kernel.bindings,(3,vt),nothing)
-    vid===nothing && throw(ArgumentError("$caller: unknown OCC Volume[$vt]"))
-    rem=Set(abs(_model_occ_requested_tag(t,caller)) for t in remove_tags)
-    isempty(rem) && throw(ArgumentError(
-        "$caller: no faces given to remove"))
-    planes=NTuple{3,Float64}[]; bs=Float64[]; in_volume=Set{Int}()
-    for shell_id in kernel.shapes[vid].children
-        for (fid,rev) in kernel.shapes[shell_id].geometry.uses
-            fg=kernel.shapes[fid].geometry
-            get(fg.geometry,:occ,nothing)!==:plane && throw(ArgumentError(
-                "$caller: defeature needs planar faces (got occ=" *
-                "$(get(fg.geometry,:occ,nothing)))"))
-            ftag=_model_occ_shape_tag(kernel,fid,caller)
-            push!(in_volume,ftag)
-            ftag in rem && continue
-            σ=rev ? -1.0 : 1.0
-            n=_occ3_scale(fg.geometry.axis,σ)
-            n=_occ3_scale(n,1.0/_occ_modulus(n))
-            push!(planes,n); push!(bs,_dot3(n,fg.geometry.center))
-        end
-    end
-    for t in rem
-        t in in_volume || throw(ArgumentError(
-            "$caller: Surface[$t] is not a face of Volume[$vt]"))
-    end
-    P=length(planes)
-    P<4 && throw(ArgumentError(
-        "$caller: removing $(length(rem)) faces leaves no closed body"))
-    verts=_occ_halfspace_verts(planes,bs)
-    if isempty(verts)
-        # Boolean-produced shells store faces inside-out (rev+reversed
-        # bookkeeping): retry with every plane flipped.
-        planes=[(.-n) for n in planes]; bs=(.-bs)
-        verts=_occ_halfspace_verts(planes,bs)
-        isempty(verts) && throw(ArgumentError(
-            "$caller: kept faces bound an empty body"))
-    end
-    # `OCC_Internals::defeature` unbinds the volume with its sub-shapes
-    # (removeVolume) before `_multiBind` binds the healed solid above the
-    # maxima that remain: Gmsh 4.15.2 numbers a healed box 1-6 in faces and,
-    # next to a second box, makes it Volume 3. Shapes another bound shape
-    # still uses keep their tags.
-    old_ids=UInt64[vid]
-    stack=copy(kernel.shapes[vid].children)
-    while !isempty(stack)
-        x=pop!(stack); x in old_ids && continue
-        push!(old_ids,x); append!(stack,kernel.shapes[x].children)
-        hasproperty(kernel.shapes[x].geometry,:uses) &&
-            append!(stack,(u for (u,_) in
-                           kernel.shapes[x].geometry.uses))
-    end
-    _occ_unbind_orphans!(kernel,Set(old_ids))
-    _occ_invalidate_volume_tables!(m,vt)
-    shell=_occ_solid_from_planes!(m,planes,bs,verts,caller)
-    return _model_occ_add_volume!(m,[shell];autofix=false)
-end
-
 # A volume whose shell was rebuilt in place keeps its kernel binding
 # but its imported model records — the `m.volumes` surface-loop list
 # plus any primitive or Boolean encodings — still describe the
@@ -1920,7 +1845,7 @@ end
 # edge contributes one new half-space — the plane through the lines
 # parallel to the edge at distances d1/d2 inside its two adjacent
 # faces — so the chamfered body is exactly the original half-space
-# intersection plus those planes (same enumeration as `defeature`).
+# intersection plus those planes (`_occ_halfspace_verts`).
 # The plane must clip only the edge's corner region: its midpoint is
 # forced onto the removed side, and any *other* original vertex on the
 # removed side means the chamfer overruns a neighboring corner — a
@@ -2079,11 +2004,11 @@ end
 # every curve, one per curve, or a pair per curve (on the given surface,
 # then on the other face of the edge). A surface tag 0 leaves the choice
 # to the first face that uses the edge.
-_model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
-                   surface_tags::AbstractVector,distances::AbstractVector;
-                   kwargs...)=_model_occ_transaction(
-    ()->_model_occ_chamfer_build(m,volume_tags,curve_tags,surface_tags,
-                                 distances;kwargs...),m)
+_model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,surface_tags::AbstractVector,
+                   distances::AbstractVector;remove::Bool=true,caller="OCC.chamfer")=
+    _model_occ_share_unchanged!(m,volume_tags,remove,caller) do stage
+        last.(_model_occ_chamfer_build(stage,volume_tags,curve_tags,surface_tags,distances;caller))
+    end
 
 function _model_occ_chamfer_build(m::GeoModel,volume_tags,curve_tags,
                             surface_tags::AbstractVector,
@@ -4017,8 +3942,10 @@ end
 
 # A fillet rebuilds faces and releases the old shell before its later
 # checks (mixed rim kinds, corner blends) can still refuse the request.
-_model_occ_fillet(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
-    ()->_model_occ_fillet_build(m,args...;kwargs...),m)
+_model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;remove::Bool=true,caller="OCC.fillet")=
+    _model_occ_share_unchanged!(m,volume_tags,remove,caller) do stage
+        last.(_model_occ_fillet_build(stage,volume_tags,curve_tags,radii;caller))
+    end
 
 function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
                            caller="OCC.fillet")
@@ -4027,26 +3954,34 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
         fill(Float64(radii),length(curve_tags))
     # `OCC_Internals::_fillet`: one radius serves every curve
     length(rs)==1 && (rs=fill(rs[1],length(curve_tags)))
-    length(rs)==2length(curve_tags) && throw(ArgumentError(
-        "$caller: two radii per curve (a radius that varies along the curve) are not supported"))
-    length(rs)==length(curve_tags) || throw(ArgumentError(
-        "$caller: radii and curveTags must have the same length"))
-    all(>(0.0),rs) || throw(ArgumentError(
+    # two per curve: at its start and at its end
+    count=length(curve_tags)
+    second=length(rs)==2count && count>0 ? rs[2:2:end] : rs
+    second===rs || (rs=rs[1:2:end])
+    length(rs)==count || throw(ArgumentError(
+        "$caller: radii must hold one value, one per curve or two per curve"))
+    all(>(0.0),rs) && all(>(0.0),second) || throw(ArgumentError(
         "$caller: fillet radii must be positive"))
     # The builder takes each edge once (Gmsh 4.15.2 ignores a repeat); a
     # repeated curve registered twice at its corners and failed.
     keep=_occ_first_occurrences(curve_tags,caller)
-    curve_tags=curve_tags[keep]; rs=rs[keep]
+    curve_tags=curve_tags[keep]; rs=rs[keep]; second=second[keep]
+    # around a closed curve the radius is the first one, as in OpenCASCADE
+    ends(ct)=(id=get(kernel.bindings,(1,abs(_model_occ_requested_tag(ct,caller))),nothing);
+              id===nothing ? UInt64[] : unique(kernel.shapes[id].children))
+    amounts=Tuple{Float64,Vararg{Float64}}[a==b || length(ends(ct))==1 ? (a,) : (a,b,0.0)
+        for (a,b,ct) in zip(rs,second,curve_tags)]
     # Every volume is planned before any is rebuilt (the transaction
     # restores the model when a rebuild still refuses).
     vts,vids,groups=_occ_blend_groups(kernel,volume_tags,curve_tags,caller)
     plans=Any[]
     for (vt,vid,g) in zip(vts,vids,groups)
-        push!(plans,isempty(g) ? nothing : try
+        push!(plans,isempty(g) ? nothing : any(_occ_blend_varies,amounts[g]) ?
+            _occ_blend_wanted(kernel,vid,vt,curve_tags[g],zeros(Int,length(g)),amounts[g],caller) : try
             _occ_fillet_plan(kernel,vid,vt,curve_tags[g],rs[g],g,caller)
         catch e
             e isa _OCCBlendRefusal || rethrow()
-            _occ_blend_wanted(kernel,vid,vt,curve_tags[g],zeros(Int,length(g)),tuple.(rs[g]),caller)
+            _occ_blend_wanted(kernel,vid,vt,curve_tags[g],zeros(Int,length(g)),amounts[g],caller)
         end)
     end
     # A same-face seam edge is skipped per-edge (OCC `Add` treats it as

@@ -136,3 +136,40 @@ end
         unchanged(message, () -> occ.defeature(volumes, faces))
     end
 end
+
+# Features with curved faces, and gaps that the faces around them grow over: volumes, and
+# points, curves and surfaces as many as in Gmsh 4.15.2 (with Geometry.OCCAutoFix=0, without
+# which it finds no faces of a blend).
+box(o...; size=(1, 1, 1)) = occ.add_box(o..., size...)
+rod(o...; along=(0, 0, 3), r=0.2) = occ.add_cylinder(o..., along..., r)
+cut(v, w...) = last(only(occ.cut([(3, v)], [(3, t) for t in w])[1]))
+fuse(v, w...) = last(only(occ.fuse([(3, v)], [(3, t) for t in w])[1]))
+faces(v, ok) = (occ.synchronize(); [t for (_, t) in A.model.get_boundary([(3, v)], false, false)
+    if ok(A.model.get_type(2, t), occ.get_center_of_mass(2, t), mass(2, t))])
+edges(ok) = (occ.synchronize(); [t for (_, t) in occ.get_entities(1) if ok(A.model.get_type(1, t), occ.get_center_of_mass(1, t))])
+blend(v, r, ok) = last(only(occ.fillet([v], edges(ok), [r])))
+curved(kind, c, area) = kind != "Plane"
+defeatures = (
+    ("a hole", () -> cut(box(0, 0, 0), rod(0.5, 0.5, -1)), curved, 1, [8, 12, 6]),
+    ("a counterbore", () -> cut(box(0, 0, 0), rod(0.5, 0.5, -1; r=0.15), rod(0.5, 0.5, 0.6; r=0.3)),
+        (k, c, a) -> k == "Cylinder" && c[3] > 0.6 || abs(c[3] - 0.6) < 1e-9, 1 - 0.15^2 * π, [10, 15, 7]),
+    ("the foot of a boss", () -> blend(fuse(box(0, 0, 0), rod(0.5, 0.5, 1; along=(0, 0, 0.4))), 0.05,
+        (k, c) -> k == "Circle" && c[3] < 1.1), (k, c, a) -> k == "Torus", 1 + 0.4 * 0.2^2 * π, [10, 15, 8]),
+    ("one fillet", () -> blend(box(0, 0, 0), 0.1, (k, c) -> c == (0.5, 0, 1)), curved, 1, [8, 12, 6]),
+    ("three fillets", () -> blend(box(0, 0, 0), 0.1, (k, c) -> sum(c) ≈ 0.5), curved, 1, [8, 12, 6]),
+    ("twelve fillets", () -> blend(box(0, 0, 0), 0.1, (k, c) -> true), curved, 1, [8, 12, 6]),
+    ("a hole through an edge", () -> cut(box(0, 0, 0), rod(0.5, -0.5, 1.5; along=(0, 2, -2))), curved, 1, [8, 12, 6]),
+    ("a rod with a hole across its seam", () -> cut(rod(0, 0, 0; along=(0, 0, 2), r=0.5), rod(-2, 0, 1; along=(4, 0, 0))),
+        (k, c, a) -> k == "Cylinder" && a < 1.3, π / 2, [2, 3, 3]),
+    ("a ball with a flat", () -> cut(occ.add_sphere(0, 0, 0, 1), box(-2, -2, 0.7; size=(4, 4, 4))), (k, c, a) -> k == "Plane", 4π / 3, [2, 3, 1]),
+    ("a groove around a rod", () -> cut(rod(0, 0, 0; along=(0, 0, 2), r=0.5), cut(rod(0, 0, 0.8; along=(0, 0, 0.3), r=1), rod(0, 0, 0.5; r=0.4))),
+        (k, c, a) -> 0.7 < c[3] < 1.2, π / 2, [2, 3, 3]),
+    # the wall loses the corner that the filled blend covers
+    ("a fillet that ends at a wall", () -> (v = fuse(box(0, 0, 0), box(1, -1, -1; size=(1, 3, 3)));
+        blend(v, 0.1, (k, c) -> c == (0.5, 0, 1))), curved, 10, [16, 24, 11]))
+@testset "defeature $name" for (name, build, picked, volume, n) in defeatures
+    fresh(); v = build()
+    out = last(only(occ._defeature_volumes([v], faces(v, picked))))
+    @test mass(3, out) ≈ volume rtol = 1e-7
+    @test counts() == [n; 1]
+end

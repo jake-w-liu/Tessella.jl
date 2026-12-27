@@ -200,6 +200,15 @@ end
 function _model_occ_synchronize!(m::GeoModel)
     caller="OCC.synchronize"
     kernel=m.occ_kernel
+    # Parts whose tags went with a moved neighbour stay in the model under those, as in Gmsh.
+    # Where other shapes have the tags now, what has such parts is made again.
+    # (A free point has no such say: there the model's point stays.)
+    function taken((id,t))
+        (haskey(kernel.shape_tags,id) || !haskey(kernel.shapes,id)) && return false
+        d=kernel.shapes[id].dimension;other=get(kernel.bindings,(d,t),nothing)
+        return other!==nothing && (d>0 || !isempty(_model_occ_users(kernel.shapes,other)))
+    end
+    kernel.parts_left && any(taken,kernel.former_tags) && _model_occ_bind_parts!(m,kernel,caller;renew=true)
     removed=sort!([(d,t) for (d,t) in kernel.removed if d>=0];by=e->(-e[1],e[2]))
     # A changed entity is made again under its tag, which keeps its name.
     names=copy(m.entity_names)
@@ -554,7 +563,7 @@ function _model_occ_unbind_all!(kernel,id,freed)
         _model_occ_entity_map_unbind!(kernel.entity_maps[dimension+3],tag)
         delete!(kernel.bindings,entry);delete!(kernel.shape_tags,part)
         dimension==0 && delete!(kernel.mirrored_points,tag)
-        dimension in (0,1) && (kernel.former_tags[part]=tag)
+        dimension in (0,1,2) && (kernel.former_tags[part]=tag)
         push!(kernel.removed,entry);push!(dimensions,dimension)
     end
     _model_occ_drop_maxima!(kernel,dimensions)
@@ -622,7 +631,7 @@ function _model_occ_bind_parts!(m::GeoModel,kernel,caller;renew::Bool=false)
         for id in _model_occ_closure(kernel,UInt64[face])
             shape=kernel.shapes[id]
             shape.dimension==1 && (affected[id]=shape)
-            former=get(kernel.former_tags,id,nothing)
+            former=shape.dimension in (0,1) ? get(kernel.former_tags,id,nothing) : nothing
             former===nothing || ((shape.dimension==0 ? points : edges)[former]=_model_occ_shape_tag(kernel,id,caller))
         end
         isempty(edges) && isempty(points) && continue

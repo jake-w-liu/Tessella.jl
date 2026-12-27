@@ -247,9 +247,12 @@ end
 
         # The elliptical end extends below v=0. The trim and its spline
         # trace scale together, and the conversion keeps this full range.
+        # (The two solids share faces, so those of the scaled one get other tags.)
+        place = 2 .* occ.get_center_of_mass(2, f)
         occ.dilate(result, 0, 0, 0, 2, 2, 2)
         occ.synchronize()
         @test occ.get_mass(3, 2) ≈ 8volume rtol=1e-12
+        f = only(t for (_, t) in m.get_entities(2) if maximum(abs, occ.get_center_of_mass(2, t) .- place) < 1e-9)
         occ.convert_to_nurbs([(2, f)])
         occ.synchronize()
         lo, hi = m.get_parametrization_bounds(2, f)
