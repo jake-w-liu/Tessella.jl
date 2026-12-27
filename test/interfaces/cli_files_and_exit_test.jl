@@ -19,6 +19,15 @@ end
         write(geo,"Point(1)={0,0,0,1};")
         write(other,"x=1;")
         write(mesh,"old output")
+        # A link to an output directory can alias two files before
+        # either one exists. Reject the collision before opening the log.
+        target = mkdir(joinpath(dir,"products"))
+        link = joinpath(dir,"linked")
+        symlink(abspath(target),link; dir_target=true)
+        dest = joinpath(target,"new.msh")
+        alt = joinpath(link,"new.msh")
+        @test_throws "alias" Tessella.CLI.main([geo,"-2","-o",dest,"-log",alt])
+        @test !ispath(dest)
         alias=joinpath(dir,"alias.geo")
         Sys.iswindows() ? hardlink(geo,alias) : symlink(geo,alias)
         for flags in (["-log",geo],["-log",alias],["-statreport",geo],

@@ -819,6 +819,7 @@ function finalize()
         empty!(MODEL_SLOTS)
         _slot_clear_globals_locked!()
         _reset_options_locked!()
+        _reset_native_context_locked!()
         FIELD_TAG_MAX[]=0
         empty!(SESSION_VIEWS);VIEW_TAG_MAX[]=-1
         empty!(SESSION_PLUGINS)

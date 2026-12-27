@@ -1245,6 +1245,13 @@ end
         @test mesh.getBarycenters(2,-1,false,true) ≈ centres && mesh.getJacobians(2,[1/3,1/3,0])[3] ≈ centres
         by_type = mesh.getNodesByElementType(2)
         @test by_type[1] == all_nodes && reshape(by_type[2],3,:) == reduce(hcat,[place[n] for n in all_nodes])
+        # An empty task does not query unknown tags belonging to other tasks.
+        @test mesh.getElementQualities([all_tags[1],maximum(all_tags)+10000],"gamma",0,3) == [0.0,0.0]
+        # Compute the last task's starting position without overflowing Int.
+        many = typemax(Int)
+        tail = mesh.getElementsByType(2,-1,many-1,many)[1]
+        @test tail[end] == all_tags[end] && count(!iszero,tail) == 1
+        @test_throws ArgumentError mesh.getElementsByType(2,-1,-1,length(all_tags)+1)
         # Tasks take parts of the same arrays, which keep their length: zeros stand for the
         # rest. The sum over the tasks is the whole, also with more tasks than elements.
         for (n, part, whole) in ((3,1:length(all_tags)÷3,all_tags),(2length(all_tags),1:0,all_tags))

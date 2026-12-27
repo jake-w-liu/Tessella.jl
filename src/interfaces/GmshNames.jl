@@ -33,14 +33,20 @@ module gmsh
     # tasks are the last two of `all` arguments.
     function _task_part(f, all::Int, count, args...; kwargs...)
         length(args) == all && args[end] > 1 || return f(args...; kwargs...)
-        task, tasks = args[end-1:end]
+        task, tasks = API._mesh_query_tasks(args[end-1], args[end], string(f))
         n = count(args...)
-        first, stop = task * n ÷ tasks, min((task + 1) * n ÷ tasks, n)
-        # a task without elements: the lengths are those of the whole
-        first < stop || return map(zero, f(args[1:end-2]...; kwargs...))
+        slots = API._mesh_task_range(n, task, tasks)
+        if isempty(slots)
+            # Qualities take one slot per input tag. Query only the selected
+            # slice, since an unknown tag on another task must stay untouched.
+            if f === API.mesh.get_element_qualities
+                return zeros(eltype(f(args...; kwargs...)), n)
+            end
+            return map(zero, f(args[1:end-2]...; kwargs...))
+        end
         function pad(part)
-            width = length(part) ÷ (stop - first)
-            return copyto!(zeros(eltype(part), width * n), width * first + 1, part, 1, length(part))
+            width = length(part) ÷ length(slots)
+            return copyto!(zeros(eltype(part), width * n), width * (first(slots) - 1) + 1, part, 1, length(part))
         end
         part = f(args...; kwargs...)
         return part isa Tuple ? map(pad, part) : pad(part)

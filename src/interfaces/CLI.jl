@@ -436,7 +436,16 @@ function _same_file_target(a::String,b::String)
     left=normpath(abspath(a));right=normpath(abspath(b))
     left==right && return true
     Sys.iswindows() && lowercase(left)==lowercase(right) && return true
-    return ispath(a) && ispath(b) && samefile(a,b)
+    if ispath(a) && ispath(b)
+        return samefile(a,b)
+    end
+    # Two new files can already name the same destination through
+    # different links to the directory. Check before opening the log.
+    x,y=basename(a),basename(b)
+    (x==y || (Sys.iswindows() && lowercase(x)==lowercase(y))) || return false
+    parent(path)=isempty(dirname(path)) ? "." : dirname(path)
+    d,e=parent(a),parent(b)
+    return isdir(d) && isdir(e) && samefile(d,e)
 end
 
 function _check_no_caller_session()

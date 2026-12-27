@@ -50,6 +50,12 @@ end
 
 function _native_lookup_remove_slot_locked!(slot::_ModelSlot)
     delete!(NATIVE_LOOKUP_CATALOGUES,slot)
+    # The tree owns its source mesh. Changes to the current slot need
+    # not be captured in slot.mesh before the model is removed.
+    tree=LAST_LOCATION_OCTREE[]
+    if tree!==nothing && (tree.source===slot.mesh || tree.source===LAST_MESH[])
+        LAST_LOCATION_OCTREE[]=nothing
+    end
     return nothing
 end
 

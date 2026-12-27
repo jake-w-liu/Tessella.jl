@@ -20,6 +20,19 @@ function same(found,tag,type,nodes,uvw)
         isapprox(collect(found[4:6]),uvw;atol=1e-12)
 end
 
+@testset "the location index releases a discarded mesh" for action in (:clear, :remove, :clear_other)
+    try
+        load("square_o1")
+        @test first(find(0.25,0.5,0.0)) == 9
+        @test A.LAST_LOCATION_OCTREE[] !== nothing
+        action === :clear_other && A.model.add("other")
+        action === :remove ? A.model.remove() : A.clear()
+        @test A.LAST_LOCATION_OCTREE[] === nothing
+    finally
+        A.finalize()
+    end
+end
+
 @testset "elements at a point, in MElementOctree's order" begin
     try
         load("square_o1")

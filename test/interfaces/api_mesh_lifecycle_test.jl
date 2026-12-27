@@ -78,6 +78,20 @@ end
     end
 end
 
+@testset "parametric geometries end with the session" begin
+    A.initialize()
+    tag = A.model.geo.add_geometry("Sphere", [0, 0, 0, 1])
+    A.finalize()
+    try
+        # model.add can start a model without a preceding initialize.
+        A.model.add("fresh")
+        @test_throws ArgumentError A.model.geo.add_point_on_geometry(tag, 0, 0)
+        @test A.model.geo.add_geometry("Sphere", [0, 0, 0, 1]) == 1
+    finally
+        A.finalize()
+    end
+end
+
 @testset "models of one name, and the model after a removal" begin
     session() do                                                    # Gmsh 4.15.2
         for (name, points) in (("A", 1), ("B", 2), ("C", 3), ("A", 4))
