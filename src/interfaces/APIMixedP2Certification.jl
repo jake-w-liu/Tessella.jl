@@ -120,6 +120,95 @@ _api_p2_exact_coefficients(coords,cells,column,::Val{11})=HighOrder._p2_bernstei
 _api_p2_exact_coefficients(coords,cells,column,::Val{12})=HighOrder._p2hex_bernstein_coeffs(coords,cells,column)[1]
 _api_p2_exact_coefficients(coords,cells,column,::Val{13})=HighOrder._p2pri_bernstein_coeffs(coords,cells,column)[1]
 
+# A single box around all derivatives is a poor bound for a warped Hex27.
+# Enclose the same 216 determinant coefficients as _p2hex_bernstein_coeffs.
+# First convolve du and dv into the 4×4×5 coefficients of their cross product,
+# then dot with dw. The omitted Bernstein denominators are strictly positive.
+@inline function _api_hex_cross(a,b)
+    return ntuple(Val(3)) do d
+        i=d==3 ? 1 : d+1
+        j=d==1 ? 3 : d-1
+        HighOrder._p2_jac_interval_sub(HighOrder._p2_jac_interval_mul(a[i],b[j]),
+                                     HighOrder._p2_jac_interval_mul(a[j],b[i]))
+    end
+end
+
+function _api_hex_derivatives(v)
+    # Scaling by powers of two preserves the signs even when the volume would
+    # overflow or underflow. Translate each axis before applying the weights.
+    power=ntuple(Val(3)) do d
+        scale=maximum(x->abs(x[d]),v)
+        iszero(scale) ? 0 : -exponent(scale)
+    end
+    differences=ntuple(Val(27)) do n
+        ntuple(Val(3)) do d
+            a,b=v[n][d],v[1][d]
+            a==b ? HighOrder._P2_JAC_ZERO :
+                HighOrder._p2_jac_interval_sub(
+                    HighOrder._p2_jac_interval_scaled_value(a,power[d]),
+                    HighOrder._p2_jac_interval_scaled_value(b,power[d]))
+        end
+    end
+    values=Matrix{NTuple{3,HighOrder._P2JacInterval}}(undef,18,3)
+    for d in 1:3
+        weights=_API_P2_HEX_DERIVATIVES[d]
+        for j in 1:18
+            # The derivative axis has degree one. Include the two
+            # degree-two binomial weights before either convolution.
+            ij,k=divrem(j-1,d==3 ? 2 : 3)
+            i,l=divrem(ij,d==2 ? 2 : 3)
+            factor=(d==1 ? 1 : HighOrder._P2B2[i+1]) *
+                   (d==2 ? 1 : HighOrder._P2B2[l+1]) *
+                   (d==3 ? 1 : HighOrder._P2B2[k+1])
+            values[j,d]=ntuple(Val(3)) do axis
+                total=HighOrder._P2_JAC_ZERO
+                for n in 1:27
+                    c=weights[n,j]
+                    iszero(c) && continue
+                    term=HighOrder._p2_jac_interval_scale(differences[n][axis],Float64(c*factor))
+                    total=HighOrder._p2_jac_interval_add(total,term)
+                end
+                total
+            end
+        end
+    end
+    return values
+end
+
+function _api_hex_interval_sign(v,orientation)
+    values=_api_hex_derivatives(v)
+    cross=fill(ntuple(_->HighOrder._P2_JAC_ZERO,3),5,4,4)
+    for i in 0:1,j in 0:2,k in 0:2
+        a=values[9i+3j+k+1,1]
+        for l in 0:2,m in 0:1,n in 0:2
+            b=values[6l+3m+n+1,2]
+            idx=CartesianIndex(k+n+1,j+m+1,i+l+1)
+            cross[idx]=map(HighOrder._p2_jac_interval_add,cross[idx],_api_hex_cross(a,b))
+        end
+    end
+    coefficients=fill(HighOrder._P2_JAC_ZERO,6,6,6)
+    for i in 0:2,j in 0:2,k in 0:1
+        w=values[6i+2j+k+1,3]
+        for l in 0:3,m in 0:3,n in 0:4
+            a=cross[n+1,m+1,l+1]
+            value=HighOrder._P2_JAC_ZERO
+            for d in 1:3
+                term=HighOrder._p2_jac_interval_mul(a[d],w[d])
+                value=HighOrder._p2_jac_interval_add(value,term)
+            end
+            idx=CartesianIndex(k+n+1,j+m+1,i+l+1)
+            coefficients[idx]=HighOrder._p2_jac_interval_add(coefficients[idx],value)
+        end
+    end
+    certain=true
+    for coefficient in coefficients
+        oriented=orientation==1 ? coefficient : HighOrder._p2_jac_interval_neg(coefficient)
+        oriented.hi<=0 && return false
+        certain &= oriented.lo>0
+    end
+    return certain ? true : nothing
+end
+
 # Whether the Jacobian of a new second-order cell keeps its sign. Corners that span
 # nothing are an error. A cell that its curved nodes fold is kept, as in Gmsh, which
 # warns: `optimize("HighOrder")` and `Mesh.HighOrderOptimize` can repair it.
@@ -134,6 +223,13 @@ function _api_p2_cell_certify(v::NTuple{N,NTuple{3,Float64}},kind::Val{MSH},call
         "$caller: newly constructed MSH $MSH has degenerate primary reference orientation"))
     MSH==14 && return HighOrder._p2_pyramid_jacobian_certified(v,orientation)
     _api_p2_interval_positive(v,kind,orientation) && return true
+    if MSH==12
+        # Only an interval straddling zero needs the exact dyadic sum.
+        # Allocating BigInts for every warped hex otherwise accumulates
+        # finalizers for the duration of the locked mesh transaction.
+        sign=_api_hex_interval_sign(v,orientation)
+        sign===nothing || return sign
+    end
     if coords===nothing
         coords=Matrix{Float64}(undef,3,N)
         cells=Matrix{Int32}(undef,N,1)

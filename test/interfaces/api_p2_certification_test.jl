@@ -623,3 +623,32 @@ end
         _P2C.finalize()
     end
 end
+
+# Subdividing a recombined torus produces thousands of warped hexahedra.
+# Their derivative boxes overlap zero even for many strictly positive maps.
+# Compare the coefficient intervals with exact integer arithmetic, including
+# reversed maps and scales whose cubed values exceed Float64 range.
+@testset "warped Hex27 Jacobian coefficients" begin
+    H=Tessella.HighOrder
+    for scale in (1e-120,1.0,1e115), direction in (-1,1), warp in (0.44,4.0)
+        v=ntuple(27) do n
+            x,y,z=H._P2HEX_NODES[n].-2
+            p=(direction*(x+warp*y*z),y+0.24x*z,z+0.13x*y)
+            ntuple(k->scale*p[k],3)
+        end
+        orientation=_P2C._api_p2_primary_orientation(v,Val(12))
+        coords=[v[j][i] for i in 1:3,j in 1:27]
+        coeffs,_=H._p2hex_bernstein_coeffs(coords,reshape(1:27,27,1),1)
+        expected=orientation==1 ? all(>(0),coeffs) : all(<(0),coeffs)
+        @test _P2C._api_hex_interval_sign(v,orientation)===expected
+        @test _P2C._api_p2_cell_certify(v,Val(12),"hex test")==expected
+    end
+    # The x derivative is exactly zero on one face. An inconclusive
+    # interval must defer to the exact coefficients.
+    v=ntuple(27) do n
+        x,y,z=H._P2HEX_NODES[n].-2
+        (x+0.5x*x,Float64(y),Float64(z))
+    end
+    @test _P2C._api_hex_interval_sign(v,1)===nothing
+    @test !_P2C._api_p2_cell_certify(v,Val(12),"hex test")
+end
