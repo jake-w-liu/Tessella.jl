@@ -6,8 +6,9 @@ julia --project=. --check-bounds=yes test/runtests.jl                # the same
 julia --project=. --check-bounds=yes test/runtests.jl api_occ cli_   # paths containing either text
 ```
 
-`runtests.jl` finds every `*_test.jl` below `test/`, except in `integration/`,
-and runs them on a pool of worker processes. There is no list to maintain.
+`runtests.jl` finds `*_test.jl` files below `test/` and runs them on a pool of
+worker processes. It skips the optional `integration/` tests and the generated
+`tmp/` and `artifacts/` directories. There is no list to maintain.
 Each file runs in its own module with `Test`, `LinearAlgebra` and `Tessella`
 loaded, and a file that runs no assertion fails. The report ends with the
 slowest files and the totals.
@@ -17,7 +18,9 @@ slowest files and the totals.
 | `TESSELLA_TEST_WORKERS` | number of workers; by default limited by cores and memory |
 | `TESSELLA_TEST_TIMINGS` | file that receives the counts and seconds of every test file |
 | `TESSELLA_TEST_FILES` | file that lists the test files to run, one per line |
-| `TESSELLA_TEST_PART` | `k/n`: only part `k` of the files cut in `n` parts |
+| `TESSELLA_TEST_PART` | `k/n` runs the k-th of n parts |
+
+The runner rejects a missing or empty file list and a part that selects no files.
 
 Leave the precompile workload on when you run many files. The workers take
 most of their code from the package image. Without it (`precompile_workload =

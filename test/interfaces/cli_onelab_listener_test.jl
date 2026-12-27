@@ -1,9 +1,9 @@
 module CliOnelabListenerChecks
 using Test,Tessella,Sockets,Random
 const A=Tessella.API
-# A child with coverage counters cannot use the package image and would take
-# minutes to compile; the interpreter connects in time.
-const CHILD=Base.JLOptions().code_coverage==0 ? Base.julia_cmd().exec :
+# Use the package image when available. A cold CLI JIT can consume the
+# whole connection deadline before the remote mesher even opens a socket.
+const CHILD=Base.JLOptions().code_coverage==0 ? [Base.julia_cmd().exec;"--compile=min"] :
     [Base.julia_cmd().exec[1],"--compile=min","--compiled-modules=no"]
 # Its limits then have to allow for compilation as well.
 const SLOW=Base.JLOptions().code_coverage==0 ? 1. : 20.
@@ -122,6 +122,20 @@ function pending_write(state)
     finally
         Base.iolock_end()
     end
+end
+
+# The deadline covers the blocked write and the subsequent Exit RPC. Compile
+# the CLI and GEO handler before opening a socket, even on a cold worker.
+mktempdir() do dir
+    path=joinpath(dir,"warmup.geo")
+    write(path,"Point(1)={0,0,0,1};")
+    C.main([path,"-parse_and_exit"])
+end
+A.initialize()
+try
+    A._onelab_live_command(A._ONELAB_MSG.PARSE_STRING,"a=1;","Listen",A._ONELAB_SESSION_EPOCH[])
+finally
+    A.finalize()
 end
 
 @testset "Listener deadlines and reset release a surviving nonreading controller" begin

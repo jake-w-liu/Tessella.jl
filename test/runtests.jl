@@ -1,5 +1,5 @@
-# Every `*_test.jl` below test/ (except test/integration, which needs optional
-# packages) runs compiled, in its own module, on a pool of worker processes.
+# Source tests run compiled, in their own modules, on a pool of workers.
+# Optional integrations and local build products are outside that pool.
 # There is no list to maintain. See README.md for filters and settings.
 #
 #     julia --project=. test/runtests.jl [filter...]      # filters match paths
@@ -44,8 +44,10 @@ end
 # The next file: the one after `last`, or if another worker has it, the middle
 # of the longest run of files that nobody has claimed.
 function next_file(queue, n, last)
+    # Workers normally take the adjacent file. Only scan the whole queue
+    # when another worker has already taken it or we reached the end.
+    last < n && !ispath(joinpath(queue, "claim-$(last+1)")) && return last + 1
     free = [!ispath(joinpath(queue, "claim-$i")) for i in 1:n]
-    last < n && free[last+1] && return last + 1
     best = run = 0
     at = nothing
     for i in 1:n
@@ -63,10 +65,15 @@ function worker(queue, id, last)
         while (i = next_file(queue, length(files), last)) !== nothing
             try
                 mkdir(joinpath(queue, "claim-$i"))
-            catch
+            catch err
+                err isa Base.IOError && err.code == Base.UV_EEXIST || rethrow()
                 continue
             end
             last = i
+            if haskey(ENV, "GITHUB_ACTIONS")
+                println("Worker ", id, " starting ", files[i])
+                flush(stdout)
+            end
             write(joinpath(queue, "claim-$i", "worker"), id)
             row = Base.invokelatest(run_file, files[i], joinpath(queue, "log-$i"))
             println(results, join((i, row...), '\t'))
@@ -78,12 +85,14 @@ end
 # ------------------------------------------------------------------- the pool
 function discover(filters)
     files = String[]
-    for (dir, _, names) in walkdir(ROOT), name in names
-        endswith(name, "_test.jl") || continue
-        path = replace(relpath(joinpath(dir, name), ROOT), '\\' => '/')
-        startswith(path, "integration/") && continue
-        isempty(filters) || any(f -> occursin(f, path), filters) || continue
-        push!(files, path)
+    for (dir, subdirs, names) in walkdir(ROOT)
+        dir == ROOT && filter!(d -> d ∉ ("integration", "tmp", "artifacts"), subdirs)
+        for name in names
+            endswith(name, "_test.jl") || continue
+            path = replace(relpath(joinpath(dir, name), ROOT), '\\' => '/')
+            isempty(filters) || any(f -> occursin(f, path), filters) || continue
+            push!(files, path)
+        end
     end
     isempty(files) && error("no test file matches $(join(filters, ", "))")
     return sort!(files; by=f -> (something(findfirst(s -> occursin(s, f), SUBJECTS), typemax(Int)), f))
@@ -91,10 +100,16 @@ end
 
 # One part of the queue, so that files on the same subject stay together.
 function part_of(files, part)
+    isempty(files) && error("no test files selected")
     isempty(part) && return files
-    k, n = parse.(Int, split(part, '/'))
+    pair = split(part, '/')
+    length(pair) == 2 || error("TESSELLA_TEST_PART=$part needs k/n")
+    k, n = parse.(Int, pair)
     1 <= k <= n || error("TESSELLA_TEST_PART=$part is not a part")
-    return files[(k-1)*length(files)÷n+1:k*length(files)÷n]
+    stop(i) = Int(widemul(i, length(files)) ÷ n)
+    before, after = stop(k-1), stop(k)
+    before < after || error("TESSELLA_TEST_PART=$part selects no test files")
+    return files[before+1:after]
 end
 
 # A worker needs one core and about 2.5 GB (measured peaks: 1.6 to 2.4 GB).
@@ -115,7 +130,8 @@ function run_pool(files)
     run(`$julia -e "using Tessella"`)       # build the package image once
     workers = map(1:n) do id
         cmd = `$julia $(@__FILE__) --worker $queue $id $((id - 1) * length(files) ÷ n)`
-        run(pipeline(ignorestatus(cmd); stdout=joinpath(queue, "out-$id"),
+        output = haskey(ENV, "GITHUB_ACTIONS") ? stdout : joinpath(queue, "out-$id")
+        run(pipeline(ignorestatus(cmd); stdout=output,
                      stderr=joinpath(queue, "err-$id")); wait=false)
     end
     foreach(wait, workers)
@@ -177,8 +193,8 @@ end
 if length(ARGS) == 4 && ARGS[1] == "--worker"
     worker(ARGS[2], ARGS[3], parse(Int, ARGS[4]))
 else
-    files = isfile(get(ENV, "TESSELLA_TEST_FILES", "")) ?
-        readlines(ENV["TESSELLA_TEST_FILES"]) : discover(ARGS)
+    list = get(ENV, "TESSELLA_TEST_FILES", "")
+    files = isempty(list) ? discover(ARGS) : readlines(list)
     files = part_of(files, get(ENV, "TESSELLA_TEST_PART", ""))
     bad = report(files, run_pool(files)...)
     bad == 0 || error("$bad test files failed")

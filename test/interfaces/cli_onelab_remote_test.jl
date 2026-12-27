@@ -1,9 +1,9 @@
 module CliOnelabRemoteChecks
 using Test,Tessella,Sockets,Random
 const A=Tessella.API
-# A child with coverage counters cannot use the package image and would take
-# minutes to compile; the interpreter connects in time.
-const CHILD=Base.JLOptions().code_coverage==0 ? Base.julia_cmd().exec :
+# Use the package image when available. A cold CLI JIT can consume the
+# whole connection deadline before the remote mesher even opens a socket.
+const CHILD=Base.JLOptions().code_coverage==0 ? [Base.julia_cmd().exec;"--compile=min"] :
     [Base.julia_cmd().exec[1],"--compile=min","--compiled-modules=no"]
 const C=Tessella.CLI
 function send(peer,kind,payload="")

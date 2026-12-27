@@ -57,8 +57,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         julia: ['1.12', '1.13']
+        # Limit peak memory and wall time on hosted Macs.
+        # Split each version at the same boundary and run one worker per job.
+        include:
+          - {os: macos-latest, julia: '1.12', part: '1/2', workers: 1}
+          - {os: macos-latest, julia: '1.12', part: '2/2', workers: 1}
+          - {os: macos-latest, julia: '1.13', part: '1/2', workers: 1}
+          - {os: macos-latest, julia: '1.13', part: '2/2', workers: 1}
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -80,6 +87,7 @@ jobs:
       # Without a package image: building one for these flags took 25 to 45
       # minutes, compiling only what the nine files use takes a few.
       - name: Run optimized numerical and public contract tests
+        if: matrix.part != '2/2'
         run: >-
           julia --project=. --startup-file=no --compiled-modules=no --check-bounds=yes -O2
           -e 'foreach(include,ARGS)'
@@ -95,6 +103,8 @@ jobs:
         shell: julia --project=. --startup-file=no --check-bounds=yes {0}
         env:
           JULIA_PKG_PRECOMPILE_AUTO: '0'
+          TESSELLA_TEST_PART: ${{ matrix.part }}
+          TESSELLA_TEST_WORKERS: ${{ matrix.workers }}
         run: |
           using Pkg
           Pkg.test()
