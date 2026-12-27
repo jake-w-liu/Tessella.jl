@@ -128,7 +128,8 @@ julia --project=. --startup-file=no --check-bounds=yes -e 'using Pkg; Pkg.test()
 ```
 
 The default tests use small real fixtures and analytic/topological checks.
-They select minimal compilation automatically and need no external mesher.
+The worker processes run with bounds checking and `-O0`. The default suite
+needs no external mesher.
 Optimized compiler checks and extended campaigns are described in
 [test/README.md](test/README.md). See the
 [contribution guide](docs/src/contributing.md) for development and documentation commands.

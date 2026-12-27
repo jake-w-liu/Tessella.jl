@@ -57,13 +57,20 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   read or made discrete.
 - After Gmsh's optimizer a volume mesh can keep flat tetrahedra. They give way to
   better ones where the cells around them allow it (`Mesh.OptimizeThreshold`).
-- The pyramids on recombined curved faces are never inverted. A quadrangle with a
-  corner that stands off its plane, which has no valid pyramid, becomes two triangles.
+- When a warped boundary quadrangle cannot support a valid linear pyramid,
+  the volume mesher splits it into two triangles. Curving a higher-order
+  element can still fold it. Check the mesh warnings and `minDetJac` after
+  raising the order.
+- Element quality queries evaluate complete and incomplete cubic prisms
+  without constructing face permutations. For quadratic hexahedra, interval
+  bounds on the Jacobian coefficients reduce the need for exact arithmetic.
 - Ruled faces can be recombined to quadrangles only, and so can the
   triangles at the poles of spheres and cones.
 - The faces of a classified STL file have curvature, which sizes their mesh
   under `Mesh.MeshSizeFromCurvature`. MSH 4.1 files keep their geometry
   (`$Parametrizations`), so a reopened file can be meshed again.
+- Pointed cones can be meshed with `Mesh.MeshSizeFromCurvature`. The sizes stop
+  at a ten thousandth of the cone from its tip, where the curvature has no bound.
 - `Mesh.MeshSizeFromCurvature` acts by direction along curves with
   algorithm 7. A Point also takes the curvature of the faces beside its
   straight edges.
@@ -107,7 +114,14 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 
 - A `Compound Surface` and other parametrized discrete surfaces refuse
   full-quad recombination (`Mesh.RecombinationAlgorithm` 2 and 3).
-- Faces with a period or a seam refuse full-quad recombination, as in Gmsh.
+- Faces with a period or a seam refuse full-quad recombination.
+- A shared face between two volumes must keep its triangles when the
+  volume mesher builds pyramids from boundary quadrangles. Recombine
+  the exterior faces only.
+- For tetrahedra of orders nine and ten, converting sampled Jacobians
+  to Bézier coefficients can lose the sign in double precision.
+  `validate(mesh; certify_jacobians=true)` reports an inconclusive
+  certificate as a failure. A sampled reversal still identifies a fold.
 - Full-quad recombination is also refused on a face with a `BoundaryLayer`
   field.
 - `Mesh.Algorithm` 9 (packing of parallelograms, on which Gmsh 4.15.2 mostly
@@ -126,16 +140,17 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   the reason when it is first changed.
 - Flow solutions of CGNS files, fields of MED files and names and colors of IGES
   files are not read, and models are not written as IGES.
-- `model.occ.fillet` and `model.occ.chamfer` take straight edges and arcs between
-  faces whose section does not change along the edge: planes, cylinders along
-  it, and faces around its axis. An edge where two round bodies cross at an
-  angle is refused.
+- `model.occ.fillet` and `model.occ.chamfer` follow the intersection of
+  round bodies, including a branch on a cylinder or an off-axis hole in a
+  sphere. A blend along such a contour can close on itself or end on one
+  face at either end. It cannot cross another edge or end at a corner
+  shared by several other faces.
 - `model.occ.fillet` takes two radii for a straight edge between planes, the first
   at its start. Two such blends that meet in a corner are refused.
-- Pointed cones cannot be meshed with `Mesh.MeshSizeFromCurvature`, as in
-  Gmsh: the curvature at the apex has no bound.
-- `occ.addThickSolid` takes convex solids with plane faces. With a positive
-  offset the edges between the moved faces must meet at right angles.
+- `occ.addThickSolid` takes full solids of revolution with coaxial cylinders,
+  cones, spheres, tori and end planes. The wall must stay connected, reach
+  the openings and preserve the faces in its axial section. On convex
+  polyhedra, edges between faces moved outward must meet at right angles.
 - `geo.extrudeBoundaryLayer` takes curves that lie in one plane.
 - A Boolean that cuts an imported part along one of its edges is refused when the
   file places that edge more than about 1e-6 of the part's size beside its faces.
