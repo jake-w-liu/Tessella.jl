@@ -702,7 +702,10 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     background=_gmsh_chart_background(chart,m,tag,options,size_field,caller)
     # The cross field for right triangles also spans the narrow rim of
     # a frustum. Use its parallel circles and straight generators directly.
-    if get(geometry,:occ,nothing)===:cone && options.from_curvature>0 && algorithm in (1,5,6,8) &&
+    # MeshAdapt can repeatedly halve the boundary at a cone's pole before
+    # recombination. Sweep the existing seam instead of refining the cap too.
+    if get(geometry,:occ,nothing)===:cone && algorithm in (1,5,6,8) &&
+            (options.from_curvature>0 || (algorithm==1 && _model_surface_recombined(m,tag))) &&
             (algorithm==8 || iszero(geometry.r1) || iszero(geometry.r2)) &&
             options.inner_field===nothing && options.callback===nothing && size_field===nothing
         rings=_gmsh_cone_rings(m,tag,geometry,sheet,chart,background,lc,element_high_water,caller)

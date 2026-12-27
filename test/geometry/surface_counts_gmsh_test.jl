@@ -299,6 +299,23 @@ end
     end
 end
 
+# Halving the whole boundary three times produced 8977 quads and nearly
+# 60000 tetrahedra. Curving the rim then folded cells between pyramids.
+@testset "recombined quadratic cone, radii $a and $b" for (a,b) in ((.57,0.),(0.,.57))
+    session(.27; Algorithm=2, Algorithm3D=1, RecombineAll=1, ElementOrder=2) do
+        occ.add_cone(0, 0, 0, 0, 0, 1.01, a, b)
+        occ.synchronize()
+        A.mesh.generate(3)
+        types, tags, _ = A.mesh.get_elements(3)
+        @test sort(types) == [11, 14]
+        cells = reduce(vcat, tags)
+        @test length(cells) < 5000
+        @test minimum(A.mesh.get_element_qualities(cells, "minSICN")) > 0
+        volume = sum(A.mesh.get_element_qualities(cells, "volume"))
+        @test isapprox(volume, pi * 1.01 * .57^2 / 3; rtol=.02)
+    end
+end
+
 # A long, narrow cone used to produce over 100,000 triangles and then
 # fail to fill. Exercise both directions of the generator. Its eight-sided
 # rim limits the volume accuracy at this resolution.

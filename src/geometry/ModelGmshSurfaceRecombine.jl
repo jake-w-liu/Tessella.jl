@@ -1171,15 +1171,18 @@ function _finish_occ_surface(m,tag,product,options,caller,return_production)
         # Three corners on a cone's circular rim define the plane of the cap.
         # Even when the four normals agree, a pyramid on that quadrangle can
         # require a tip beyond the cap. Split along the interior chart diagonal.
-        rims=if get(geometry,:occ,nothing)===:cone
+        # At the rim of a pointed cone, curving the shared edge can also fold
+        # the tetrahedron trapped between the tips of two adjacent pyramids.
+        # Keep the triangular strip there, retaining quads away from the rim.
+        rims,limit=if get(geometry,:occ,nothing)===:cone
             lo,hi=_occ_surface_bounds(geometry)
-            (lo[2],hi[2])
+            (lo[2],hi[2]), (iszero(geometry.r1) || iszero(geometry.r2) ? 2 : 3)
         else
-            ()
+            (),3
         end
         _native_recombine_split_if!(state;admissible) do q
             !_occ_quad_normals_agree(state,q) ||
-                any(v->count(i->state.uv[2,i]==v,q)>=3,rims)
+                any(v->count(i->state.uv[2,i]==v,q)>=limit,rims)
         end
         rec=_native_recombine_export(product,state,tag,caller)
         survivors=findall(state.alive)
