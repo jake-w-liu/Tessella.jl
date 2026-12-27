@@ -17,6 +17,20 @@ away_query(field)=F.field_value(field,.3,.4,.5)
         @test query(F.LaplacianField(field;delta))==0.
         @test query(F.MaxEigenHessianField(field;delta))==0.
     end
+    # Each sample is represented exactly, including the change of one
+    # ulp. Summing before subtracting the centre hid that change.
+    d = 2.0^-26
+    square = SampleField((x,y,z) -> 1 + x*x)
+    tilted = SampleField((x,y,z) -> 1 + 0.5*x*(x+d))
+    @test query(F.LaplacianField(square;delta=d)) == 2
+    @test query(F.MaxEigenHessianField(tilted;delta=d)) == 1
+    # The x component contributes a small difference to the divergence.
+    # The y component is a constant unit vector at the two sample points.
+    bowl = SampleField((x,y,z) -> y + x*x/2)
+    @test query(F.CurvatureField(bowl;delta=2.0^-54)) == 1.0
+    asymmetric = SampleField((x,y,z) -> x>0 ? 1e16 : x<0 ? 1.0 : y>0 ? -1e16 : 0.0)
+    @test query(F.MeanField(asymmetric)) == 1/7
+
     # Intermediate differences and sums overflow, although the stencil divided
     # by its actual spacing is finite.
     linear=F.MathEvalField("5e307*x")

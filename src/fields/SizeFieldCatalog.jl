@@ -4,7 +4,7 @@
 # constructors; the .geo builder rejects them until their required model context
 # is available instead of pretending that a coordinate-only substitute is parity.
 
-using ..Predicates: orient2, orient3, _two_diff_pair, _two_two_diff
+using ..Predicates: orient2, orient3, _two_sum_pair, _two_product_pair, _two_diff_pair, _two_two_diff
 using ..Elements: lagrange_nodes
 using ..DiscreteCurvature: triangle_mesh_curvatures
 using LinearAlgebra: SingularException
@@ -1622,21 +1622,31 @@ end
     return Float64(_fd_stencil_numerator(samples,weights)/(R(delta)^degree*divisor))
 end
 
-# Keep the ordinary stencil allocation-free; only unrepresentable intermediate
-# sums or spacing powers require exact arithmetic on the already held samples.
+# Keep the ordinary stencil allocation-free. Use the same samples for
+# exact arithmetic on overflow, underflow or unresolved cancellation.
 @inline function _fd_stencil(samples,weights,delta,::Val{degree},divisor=1) where {degree}
     if all(sample->sample==samples[1],samples)
         iszero(sum(weights)) && return 0.0
         degree==0 && sum(weights)==divisor && return Float64(samples[1])
     end
-    numerator=0.0
+    # Summing nearly equal samples before subtracting the centre can
+    # erase the second difference. Carry the product and sum residuals,
+    # and track what rounding their accumulation still loses.
+    numerator=tail=lost=0.0
     for i in eachindex(samples)
-        sample=Float64(samples[i])
-        numerator=muladd(Float64(weights[i]),sample,numerator)
+        term,low=_two_product_pair(Float64(weights[i]),Float64(samples[i]))
+        numerator,error=_two_sum_pair(numerator,term)
+        tail,e=_two_sum_pair(tail,error)
+        lost+=abs(e)
+        if low!=0.0
+            tail,e=_two_sum_pair(tail,low)
+            lost+=abs(e)
+        end
     end
+    numerator+=tail
     denominator=delta^degree*divisor
     value=numerator/denominator
-    if !isfinite(value) || !isfinite(denominator) || abs(denominator)<floatmin(Float64)
+    if !isfinite(value) || !isfinite(denominator) || abs(denominator)<floatmin(Float64) || lost>=eps(numerator)
         return _fd_stencil_exact(samples,weights,delta,degree,divisor)
     end
     return value
@@ -1745,7 +1755,7 @@ function _curvature_value(field::CurvatureOpField,x,y,z,entity)
     gp=gp::NTuple{3,Float64}; gm=gm::NTuple{3,Float64}
     hp=hp::NTuple{3,Float64}; hm=hm::NTuple{3,Float64}
     kp=kp::NTuple{3,Float64}; km=km::NTuple{3,Float64}
-    value=(gp[1]-gm[1]+hp[2]-hm[2]+kp[3]-km[3])/d
+    value=_fd_stencil((gp[1],gm[1],hp[2],hm[2],kp[3],km[3]),(1,-1,1,-1,1,-1),d,Val(1))
     return _checked_field_result(value,"CurvatureField",x,y,z)
 end
 field_value(field::CurvatureOpField,x,y,z)=_curvature_value(field,x,y,z,nothing)
