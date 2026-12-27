@@ -1168,7 +1168,19 @@ function _finish_occ_surface(m,tag,product,options,caller,return_production)
         whole || ((state,admissible,_)=attempt(true))
         # Relocation follows the quality split. Certify the actual output,
         # including when the caller disabled the quality threshold.
-        _native_recombine_split_if!(q->!_occ_quad_normals_agree(state,q),state;admissible)
+        # Three corners on a cone's circular rim define the plane of the cap.
+        # Even when the four normals agree, a pyramid on that quadrangle can
+        # require a tip beyond the cap. Split along the interior chart diagonal.
+        rims=if get(geometry,:occ,nothing)===:cone
+            lo,hi=_occ_surface_bounds(geometry)
+            (lo[2],hi[2])
+        else
+            ()
+        end
+        _native_recombine_split_if!(state;admissible) do q
+            !_occ_quad_normals_agree(state,q) ||
+                any(v->count(i->state.uv[2,i]==v,q)>=3,rims)
+        end
         rec=_native_recombine_export(product,state,tag,caller)
         survivors=findall(state.alive)
         index=zeros(Int32,length(state.alive))

@@ -2653,8 +2653,12 @@ function _brep_msq_steps(knots,map,lo,hi,period)
         push!(ks,hi)
     end
     n=clamp(div(160,length(ks)-1),6,24)
-    steps=Float64[fma(ks[i+1]-ks[i],j/n,ks[i]) for i in 1:length(ks)-1 for j in 0:n-1]
-    return unique!(push!(steps,ks[end]))
+    steps=Vector{Float64}(undef,n*(length(ks)-1)+1)
+    for i in 1:length(ks)-1, j in 0:n-1
+        steps[(i-1)*n+j+1]=fma(ks[i+1]-ks[i],j/n,ks[i])
+    end
+    steps[end]=ks[end]
+    return unique!(steps)
 end
 
 # Generic section-builder for a level-set trace: the zero contour of the

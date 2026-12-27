@@ -283,6 +283,22 @@ end
     end
 end
 
+# A quadrangle with three corners on the base circle forced its pyramid
+# below the cap. Recover the whole shell and keep the other quadrangles.
+@testset "pyramids along the rim of a frustum" begin
+    session(.36; Algorithm=2, Algorithm3D=1, RecombineAll=1, HighOrderOptimize=4) do
+        occ.add_cone(0, 0, 0, 0, 0, 1.01, .78, .14)
+        occ.synchronize()
+        A.mesh.generate(3)
+        types, tags, _ = A.mesh.get_elements(3)
+        @test sort(types) == [4, 7]
+        cells = reduce(vcat, tags)
+        @test minimum(A.mesh.get_element_qualities(cells, "minSICN")) > 0
+        volume = sum(A.mesh.get_element_qualities(cells, "volume"))
+        @test isapprox(volume, pi * 1.01 * (.78^2 + .78 * .14 + .14^2) / 3; rtol=.03)
+    end
+end
+
 # A long, narrow cone used to produce over 100,000 triangles and then
 # fail to fill. Exercise both directions of the generator. Its eight-sided
 # rim limits the volume accuracy at this resolution.
