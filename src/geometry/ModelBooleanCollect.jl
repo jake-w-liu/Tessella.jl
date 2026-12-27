@@ -657,18 +657,16 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
                         touched[k]=rebuilt[k]=true
                     end
                 end
-                spec=(sg=f.sg,stag=f.stag,wires=wires,uses=uses,
-                      sgn=uses[1][2],oi=i,ruv=uv,rk=ri,stored=spots,against=flipped)
-                isempty(sec_edges) ||
-                    (spec=merge(spec,(sev=sec_edges,)))
+                piece=(sg=f.sg,stag=f.stag,wires=wires,uses=uses,
+                       sgn=uses[1][2],oi=i,ruv=uv,rk=ri,stored=spots,against=flipped)
                 # the vertices and curves of other operands that end inside it
-                holds(uv)=_brep_spec_holds(spec,uv,tol)
+                holds(uv)=_brep_spec_holds(piece,uv,tol)
                 inner=filter(get(contacts,(i,fidx),NTuple{3,Float64}[])) do Q
                     holds(_brep_wrap_uv(_brep_surface_uv(f.sg,Q),S.edges,f))
                 end
-                isempty(inner) || (spec=merge(spec,(inner=inner,)))
                 emb=filter(ar->holds(_brep_pc_eval(ar.pc,(ar.t0+ar.t1)/2)),inner_arcs)
-                isempty(emb) || (spec=merge(spec,(emb=emb,)))
+                spec=merge(piece,isempty(sec_edges) ? (;) : (sev=sec_edges,),
+                    isempty(inner) ? (;) : (inner=inner,),isempty(emb) ? (;) : (emb=emb,))
                 isempty(inner) && isempty(emb) || (touched[i]=rebuilt[i]=true)
                 # A piece of a sheet that a fuse or a common keeps is a face
                 # of the result, and bounds no solid.
@@ -699,16 +697,16 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
     # Operands that come to share an edge of fragments, and sheets of a union, are
     # both rebuilt around the one curve.
     function weld_rims!(faces;cross=false)
-        before=[Set(ar.key for w in s.wires for ar in w) for s in faces]
-        faces=_occ_shared_rim_keys(faces,tol;cross)
-        for (k,s) in enumerate(faces), w in s.wires, ar in w
-            ar.key in before[k] && continue
+        own=[Set(ar.key for w in s.wires for ar in w) for s in faces]
+        welded=_occ_shared_rim_keys(faces,tol;cross)
+        for (k,s) in enumerate(welded), w in s.wires, ar in w
+            ar.key in own[k] && continue
             touched[s.oi]=rebuilt[s.oi]=true
-            for (k2,s2) in enumerate(faces)
-                ar.key in before[k2] && (touched[s2.oi]=rebuilt[s2.oi]=true)
+            for (k2,s2) in enumerate(welded)
+                ar.key in own[k2] && (touched[s2.oi]=rebuilt[s2.oi]=true)
             end
         end
-        return faces
+        return welded
     end
     if op===:fragments && mixed
         kept=weld_rims!(kept)
@@ -732,8 +730,7 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
     if join!==false
         names(faces)=Set(ar.key for s in faces for w in s.wires for ar in w)
         before=(length(kept),names(kept))
-        shells=op===:union ? [_brep_shell_bfs(cf,kept) for cf in
-            _brep_face_shells(kept,collect(eachindex(kept)),fi->kept[fi].uses[1][2])] : nothing
+        shells=op===:union ? _brep_fused_shells(kept) : nothing
         added=join===:added
         kept=_brep_unify_union(kept,tol,caller;same_uses=op!==:union && !added,shells,added)
         merged=(length(kept),names(kept))!=before
@@ -751,6 +748,10 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
     end
     return (;kept,sheet_out,touched,paired,merged,ranks)
 end
+
+# The shells of the faces that a fuse keeps, in the order of OpenCASCADE's walk.
+_brep_fused_shells(kept)=[_brep_shell_bfs(cf,kept) for cf in
+    _brep_face_shells(kept,collect(eachindex(kept)),fi->kept[fi].uses[1][2])]
 
 # Is the region the whole face, with its original edges uncut?
 function _brep_region_is_face(S,arcs,cycles,region)

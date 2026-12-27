@@ -642,18 +642,21 @@ function _bamg_grade!(m::_BamgMesh,ratio)
             queued[v]=false
         end
         for v in current
-            _bamg_each_neighbor(m,v) do w
-                l=_bamg_length(m.metric[v],m.x[w]-m.x[v],m.y[w]-m.y[v])
-                g,changed=_bamg_intersection(m.metric[w],
-                    _bamg_scale(m.metric[v],1/(1+growth*l)^2))
-                changed || return
-                m.metric[w]=g
-                queued[w] || (queued[w]=true;push!(following,w))
-            end
+            _bamg_grade_from!(m,v,growth,queued,following)
         end
         current,following=following,empty!(current)
     end
     return nothing
+end
+function _bamg_grade_from!(m::_BamgMesh,v,growth,queued,following)
+    _bamg_each_neighbor(m,v) do w
+        l=_bamg_length(m.metric[v],m.x[w]-m.x[v],m.y[w]-m.y[v])
+        g,changed=_bamg_intersection(m.metric[w],
+            _bamg_scale(m.metric[v],1/(1+growth*l)^2))
+        changed || return
+        m.metric[w]=g
+        queued[w] || (queued[w]=true;push!(following,w))
+    end
 end
 
 # Give no edge of the background more than ten parts (MaxSubDivision): the length

@@ -877,6 +877,52 @@ function _occ_spl2d_local(knots,p::Int,cps,t,order::Int)
     return (U,V)
 end
 
+# The basis functions at `u` in the knot span `s`: those of degree p and of the K
+# degrees below, which are the stages they come from.
+const _OCC_FIRST_ROW=(1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0)
+@inline function _occ_spl2d_rows(knots,p::Int,s::Int,u,::Val{K}) where {K}
+    rows=ntuple(_->_OCC_FIRST_ROW,Val(K+1));N=_OCC_FIRST_ROW
+    left=ntuple(_->0.0,8);right=left
+    @inbounds for j in 1:p
+        left=Base.setindex(left,u-knots[s-j+1],j)
+        right=Base.setindex(right,knots[s+j]-u,j)
+        saved=0.0
+        for r in 0:j-1
+            den=right[r+1]+left[j-r]
+            tmp=den>0.0 ? N[r+1]/den : 0.0
+            N=Base.setindex(N,saved+right[r+1]*tmp,r+1)
+            saved=left[j-r]*tmp
+        end
+        N=Base.setindex(N,saved,j+1)
+        p-j<=K && (rows=Base.setindex(rows,N,p-j+1))
+    end
+    return rows
+end
+
+# The spline with its first K derivatives: the values of `_occ_spl2d_local`, bit for
+# bit, whose knot span is the same for all of them. Where the end knots of a derivative
+# lie apart from the spline's, each is evaluated alone.
+function _occ_spl2d_jet(knots,p::Int,cps,t,::Val{K}) where {K}
+    u=clamp(t,knots[1],knots[end])
+    u==clamp(t,knots[1+K],knots[end-K]) || return ntuple(k->k<=p+1 && k<=length(cps) ?
+        _occ_spl2d_local(knots,p,cps,t,k-1) : (0.0,0.0),Val(K+1))
+    s=NURBS._span(p,knots,u)+1
+    rows=_occ_spl2d_rows(knots,p,s,u,Val(K))
+    return ntuple(k->_occ_spl2d_sum(knots,p,cps,s,rows[k],k-1),Val(K+1))
+end
+@inline function _occ_spl2d_sum(knots,p::Int,cps,s::Int,row,order::Int)
+    n=length(cps)-order;U=V=0.0
+    for r in 0:p-order
+        i=s-p+r
+        1<=i<=n || continue
+        b=row[r+1]
+        b==0.0 && continue
+        pole=_occ_spl2d_pole(knots,p,cps,i,order)
+        U+=b*pole[1]; V+=b*pole[2]
+    end
+    return (U,V)
+end
+
 # One derivative step: degree-p B-spline → degree-(p−1) with derived poles.
 _occ_spl2d_derive(knots,p,cps)=begin
     n=length(cps)
@@ -906,8 +952,8 @@ function _occ_pcurve_d1(pc,t::Float64)
         return (uu,_occ_fma(vs,s,v0)),(0.0,vs*ds)
     elseif hasproperty(pc,:spl2d)
         knots,p,cps=pc.spl2d
+        1<=p<=7 && return _occ_spl2d_jet(knots,Int(p),cps,t,Val(1))
         uv=_occ_spl2d_eval(knots,p,cps,t)
-        1<=p<=7 && return uv,_occ_spl2d_local(knots,Int(p),cps,t,1)
         k2,p2,cps2=_occ_spl2d_derive(knots,p,cps)
         return uv,_occ_spl2d_eval(k2,p2,cps2,t)
     else
@@ -961,12 +1007,8 @@ function _occ_pcurve_d2(pc,t::Float64)
         return (uu,_occ_fma(vs,s,v0)),(0.0,vs*ds),(0.0,vs*dds)
     elseif hasproperty(pc,:spl2d)
         knots,p,cps=pc.spl2d
+        1<=p<=7 && return _occ_spl2d_jet(knots,Int(p),cps,t,Val(2))
         uv=_occ_spl2d_eval(knots,p,cps,t)
-        if 1<=p<=7
-            d1=_occ_spl2d_local(knots,Int(p),cps,t,1)
-            d2=p>1 && length(cps)>2 ? _occ_spl2d_local(knots,Int(p),cps,t,2) : (0.0,0.0)
-            return uv,d1,d2
-        end
         k1,p1,cps1=_occ_spl2d_derive(knots,p,cps)
         d1=_occ_spl2d_eval(k1,p1,cps1,t)
         if p1>0 && length(cps1)>1
@@ -1985,23 +2027,32 @@ function _occ_surface_point(g, u::Float64, v::Float64)
                 _occ_fma(u,X[2],v*Y[2])+C[2],
                 _occ_fma(u,X[3],v*Y[3])+C[3])
     end
-    s,c=_gm87_sincos(u)
+    return _occ_round_point(g,v,_gm87_sincos(u),_occ_profile_sincos(g,v))
+end
+
+# The sine and cosine that the point at `v` of a meridian takes.
+function _occ_profile_sincos(g,v)
+    # OCCT stores the half-angle atan((R2−R1)/H) (BRepPrim_Cone::
+    # SetParameters) and ConeValue calls sin/cos on it per eval; the
+    # slant-ratio forms differ by ~1ulp from the libm trig values.
+    g.occ===:cone && return _gm87_sincos(_gm_atan((g.r2-g.r1)/g.height))
+    return g.occ===:cylinder ? (0.0,1.0) : _gm87_sincos(v)
+end
+
+# The point of a cylinder, sphere, cone or torus from the sine and cosine of u and those
+# of `_occ_profile_sincos`.
+function _occ_round_point(g,v::Float64,(s,c),(sv,cv))
+    Y=_occ_frame_y(g)
+    C,X,Z=g.center,g.X,g.axis
     if g.occ===:cylinder
         A1,A2,A3=g.radius*c,g.radius*s,v
     elseif g.occ===:sphere
-        sv,cv=_gm87_sincos(v)
         R,A3=g.radius*cv,g.radius*sv
         A1,A2=R*c,R*s
     elseif g.occ===:cone
-        # OCCT stores the half-angle atan((R2−R1)/H) (BRepPrim_Cone::
-        # SetParameters) and ConeValue calls sin/cos on it per eval; the
-        # slant-ratio forms differ by ~1ulp from the libm trig values.
-        sa=_gm_atan((g.r2-g.r1)/g.height)
-        ssa,csa=_gm87_sincos(sa)
-        R,A3=_occ_fma(v,ssa,g.r1),v*csa
+        R,A3=_occ_fma(v,sv,g.r1),v*cv
         A1,A2=R*c,R*s
     elseif g.occ===:torus
-        sv,cv=_gm87_sincos(v)
         R,A3=_occ_fma(g.r2,cv,g.r1),g.r2*sv
         A1,A2=R*c,R*s
         clamp_eps=10.0*(g.r2+g.r1)*eps()
@@ -2015,6 +2066,17 @@ function _occ_surface_point(g, u::Float64, v::Float64)
     return (_occ_fma(A3,Z[1],_occ_fma(A1,X[1],A2*Y[1]))+C[1],
             _occ_fma(A3,Z[2],_occ_fma(A1,X[2],A2*Y[2]))+C[2],
             _occ_fma(A3,Z[3],_occ_fma(A1,X[3],A2*Y[3]))+C[3])
+end
+
+# The points of a grid over the chart: those of `_occ_surface_point`, with the sines and
+# cosines of each line worked out once.
+function _occ_surface_points(g,us,vs)
+    if g.occ in (:cylinder,:sphere,:cone,:torus)
+        across=map(_gm87_sincos,us);up=[_occ_profile_sincos(g,v) for v in vs]
+        return NTuple{3,Float64}[_occ_round_point(g,vs[j],across[i],up[j]) for i in eachindex(us), j in eachindex(vs)]
+    end
+    scratch=_occ_surface_scratch(g)
+    return NTuple{3,Float64}[_occ_surface_point(g,u,v,scratch) for u in us, v in vs]
 end
 
 # OCC-reported parametrization bounds per surface kind.
@@ -2085,6 +2147,14 @@ function _occ_surface_d1(g,u::Float64,v::Float64)
     du=ntuple(i->_occ_fma(-A2,X[i],A1*Y[i]),3)
     return p,du,dv
 end
+
+# Many points of one surface: with the work space `_occ_surface_scratch(g)` the
+# evaluation of a spline patch allocates nothing.
+_occ_surface_scratch(g)=_model_nurbs_surface(g) ? _model_nurbs_scratch(g.patch) : nothing
+@inline _occ_surface_point(g,u,v,::Nothing)=_occ_surface_point(g,u,v)
+@inline _occ_surface_point(g,u,v,scratch)=_model_nurbs_surface_point(g,u,v,scratch)
+@inline _occ_surface_d1(g,u,v,::Nothing)=_occ_surface_d1(g,u,v)
+@inline _occ_surface_d1(g,u,v,scratch)=_model_nurbs_surface_d1(g,u,v,scratch)
 
 # `ElSLib::*D2` ports — returns (point, du, dv, duu, dvv, duv). `Som1` is the
 # shared `A1·X + A2·Y` term; `Vuu` is its negation.

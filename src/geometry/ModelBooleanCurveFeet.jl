@@ -60,11 +60,11 @@ function _brep_make_curve_pieces(crv)
         end
     else
         # known by its points only
-        ts=unique!(_brep_curve_grid(crv,lo,hi;subs=4));p=_brep_curve_eval(crv,ts[1])
-        for (a,b) in zip(ts,Iterators.drop(ts,1))
-            q=_brep_curve_eval(crv,b)
-            bulge=maximum(x->_brep_segment_near3(_brep_curve_eval(crv,a+x*(b-a)),p,q)[1],(0.25,0.5,0.75))
-            push!(pieces,_BrepCurvePiece(a,b,p,q,1.5bulge));p=q
+        ts=unique!(_brep_curve_grid(crv,lo,hi;subs=4));points=[_brep_curve_eval(crv,t) for t in ts]
+        for k in 2:length(ts)
+            a,b=ts[k-1],ts[k];ends=points[k-1],points[k]
+            bulge=maximum(x->_brep_segment_near3(_brep_curve_eval(crv,a+x*(b-a)),ends...)[1],(0.25,0.5,0.75))
+            push!(pieces,_BrepCurvePiece(a,b,ends...,1.5bulge))
         end
     end
     groups=map(1:16:length(pieces)) do k
@@ -99,16 +99,17 @@ function _brep_curve_descend(curve,P,t,a,b)
             next=(lo+hi)/2
         end
         moved=abs(next-t);t=next
-        moved<=2eps(Float64)*max(1.0,abs(t)) && (S=first(_model_occ_curve_d2(curve,t));break)
+        moved<=2eps(Float64)*max(1.0,abs(t)) && (S=_model_occ_curve_point(curve,t);break)
     end
     r=_b3(S,P)
     return t,S,_b3dot(r,r)
 end
 
 # The point of the spline curve `crv` between `lo` and `hi` nearest to P: its parameter,
-# the point and the distance.
-function _brep_curve_nearest(crv,P,lo=-Inf,hi=Inf)
-    (;pieces,groups)=_brep_curve_pieces(crv);best=(NaN,(NaN,NaN,NaN),Inf)
+# the point and the distance. One that is not nearer than `within` is not searched for;
+# then that is the distance.
+function _brep_curve_nearest(crv,P,lo=-Inf,hi=Inf,within=Inf)
+    (;pieces,groups)=_brep_curve_pieces(crv);best=(NaN,(NaN,NaN,NaN),Float64(within)^2)
     # the groups by the distance of their boxes, the nearest first
     reach(g)=(d=max.(g[2].-P,P.-g[3],0.0);_b3dot(d,d))
     order=length(groups)==1 ? [1] : sortperm([reach(g) for g in groups])

@@ -96,14 +96,13 @@ function _ld_select!(m::GeoModel,op::Symbol,st,in_dt::Vector{Tuple{Int,Int}},obj
             d==0 && !(x in points) && kept(i,j->holds(j,sm.points[x])) && push!(points,x)
         end
     end
-    whole=Dict{Int,Int}(e=>e for e in edges)
-    join && ((edges,whole)=_ld_unify!(sm,edges))
+    edges,whole=join ? _ld_unify!(sm,edges) : (edges,Dict{Int,Int}(e=>e for e in edges))
     ends=Set{Int}(x for e in edges for x in sm.curves[e])
     # shapes: what no operand changed is the shape it was
     ids=Dict{Tuple{Int,Int},UInt64}()
-    next=kernel.next_shape;fresh=Dict{UInt64,_ModelOCCShape}()
+    fresh=Dict{UInt64,_ModelOCCShape}()
     function make!(key,shape)
-        ids[key]=next;fresh[next]=shape;next+=UInt64(1)
+        id=kernel.next_shape+UInt64(length(fresh));ids[key]=id;fresh[id]=shape
     end
     for x in union(ends,points)
         id=get(matmap,(0,x),UInt64(0))

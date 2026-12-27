@@ -673,11 +673,11 @@ end
 function getvertexstar!(m,searchpt,tetlist,fullstar=true,vertlist=nothing,shlist=nothing)
     t=enextesym(point2tetorg(m,searchpt))
     infect!(m,t);push!(tetlist,t)
-    dummy=false
+    dummy=Ref(false)                           # is the outer vertex in the link?
     function vertex!(p)
         if p==DUMMY
-            dummy && return nothing
-            dummy=true
+            dummy[] && return nothing
+            dummy[]=true
         else
             (m.pflag[p]&Int32(1))!=0 && return nothing
             m.pflag[p]|=Int32(1)
@@ -883,19 +883,7 @@ end
 # or inverted by that much; later flips repair it, and the final check of the
 # mesh finds one that stays.
 function _vertexflipstar(m,t,loc,vt)
-    if loc==LOC_ONEDGE
-        n=0;s=t
-        while true
-            n+=1;s=fnext(m,s)
-            s.tet==t.tet && break
-        end
-        F=Vector{Tri}(undef,2n)
-        F[1]=t                                     # [p,d,p_0,p_1]
-        for i in 2:n;F[i]=fnext(m,F[i-1]);end
-        F[n+1]=eprev(esym(fnext(m,eprev(t))))      # [e,p,p_0,p_1]
-        for i in n+2:2n;F[i]=fnext(m,F[i-1]);end
-        return F
-    end
+    loc==LOC_ONEDGE && return _edgeflipstar(m,t)
     F=Vector{Tri}(undef,loc==LOC_INTET ? 4 : 6)
     F[1]=t;F[2]=fnext(m,t);F[3]=fnext(m,F[2])      # [p,d,a,b],[p,d,b,c],[p,d,c,a]
     s=fnext(m,eprev(t))
@@ -913,6 +901,21 @@ function _vertexflipstar(m,t,loc,vt)
         end
         F[2],F[3]=F[3],F[2];F[5],F[6]=F[6],F[5]
     end
+    return F
+end
+
+# The same for a point on an edge: both fans around the edge.
+function _edgeflipstar(m,t)
+    n=0;s=t
+    while true
+        n+=1;s=fnext(m,s)
+        s.tet==t.tet && break
+    end
+    F=Vector{Tri}(undef,2n)
+    F[1]=t                                     # [p,d,p_0,p_1]
+    for i in 2:n;F[i]=fnext(m,F[i-1]);end
+    F[n+1]=eprev(esym(fnext(m,eprev(t))))      # [e,p,p_0,p_1]
+    for i in n+2:2n;F[i]=fnext(m,F[i-1]);end
     return F
 end
 

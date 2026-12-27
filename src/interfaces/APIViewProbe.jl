@@ -563,39 +563,38 @@ end
 # point belongs to the simplex under the tolerance of the general inverse: a
 # line or triangle is completed by the normals of its reference map, whose
 # length follows from its largest edge component `span`.
-function _probe_simplex(edges::NTuple{N,NTuple{3,T}},offset::NTuple{3,T},span::T,
-        tolerance) where {N,T}
-    none=zero(T);void=(none,none,none);a=edges[1]
-    within(part,denominator,slack)=_probe_at_least(part,denominator,-slack)
-    near(part,denominator)=within(part,denominator,tolerance) && within(-part,denominator,tolerance)
-    if N==1
-        denominator=_probe_dot(a,a);magnitude=map(component->abs(_probe_float(component)),a)
-        side=magnitude[3]<=max(magnitude[1],magnitude[2]) ? (a[2],-a[1],none) : (none,a[3],-a[2])
-        normal=_probe_cross(a,side);part=_probe_dot(offset,a);twice(x)=x+x
-        _probe_float(denominator)>0 && within(part,denominator,tolerance/2) &&
-            within(denominator-part,denominator,tolerance/2) &&
-            near(twice(_probe_dot(offset,side)),_probe_dot(side,side)) &&
-            near(twice(twice(span*_probe_dot(offset,normal))),_probe_dot(normal,normal)) || return nothing
-        return (part,none,none),denominator,(a,void,void)
-    end
-    b=edges[2]
-    if N==2
-        normal=_probe_cross(a,b);denominator=_probe_dot(normal,normal)
-        duals=(_probe_cross(b,normal),_probe_cross(normal,a))
-        parts=map(dual->_probe_dot(offset,dual),duals)
-        _probe_float(denominator)>0 && all(part->within(part,denominator,tolerance),parts) &&
-            within(denominator-parts[1]-parts[2],denominator,tolerance) &&
-            near(span*_probe_dot(offset,normal),denominator) || return nothing
-        return (parts...,none),denominator,(duals...,void)
-    end
-    c=edges[3];duals=(_probe_cross(b,c),_probe_cross(c,a),_probe_cross(a,b))
-    denominator=_probe_dot(a,duals[1])
-    if _probe_float(denominator)<0
-        denominator=-denominator;duals=map(dual->map(-,dual),duals)
-    end
+_probe_within(part,denominator,slack)=_probe_at_least(part,denominator,-slack)
+_probe_near(part,denominator,tolerance)=_probe_within(part,denominator,tolerance) &&
+    _probe_within(-part,denominator,tolerance)
+function _probe_simplex((a,)::NTuple{1,NTuple{3,T}},offset::NTuple{3,T},span::T,tolerance) where {T}
+    none=zero(T);void=(none,none,none)
+    denominator=_probe_dot(a,a);magnitude=map(component->abs(_probe_float(component)),a)
+    side=magnitude[3]<=max(magnitude[1],magnitude[2]) ? (a[2],-a[1],none) : (none,a[3],-a[2])
+    normal=_probe_cross(a,side);part=_probe_dot(offset,a);twice(x)=x+x
+    _probe_float(denominator)>0 && _probe_within(part,denominator,tolerance/2) &&
+        _probe_within(denominator-part,denominator,tolerance/2) &&
+        _probe_near(twice(_probe_dot(offset,side)),_probe_dot(side,side),tolerance) &&
+        _probe_near(twice(twice(span*_probe_dot(offset,normal))),_probe_dot(normal,normal),tolerance) ||
+        return nothing
+    return (part,none,none),denominator,(a,void,void)
+end
+function _probe_simplex((a,b)::NTuple{2,NTuple{3,T}},offset::NTuple{3,T},span::T,tolerance) where {T}
+    none=zero(T);normal=_probe_cross(a,b);denominator=_probe_dot(normal,normal)
+    duals=(_probe_cross(b,normal),_probe_cross(normal,a))
     parts=map(dual->_probe_dot(offset,dual),duals)
-    _probe_float(denominator)>0 && all(part->within(part,denominator,tolerance),parts) &&
-        within(denominator-parts[1]-parts[2]-parts[3],denominator,tolerance) || return nothing
+    _probe_float(denominator)>0 && all(part->_probe_within(part,denominator,tolerance),parts) &&
+        _probe_within(denominator-parts[1]-parts[2],denominator,tolerance) &&
+        _probe_near(span*_probe_dot(offset,normal),denominator,tolerance) || return nothing
+    return (parts...,none),denominator,(duals...,(none,none,none))
+end
+function _probe_simplex((a,b,c)::NTuple{3,NTuple{3,T}},offset::NTuple{3,T},span::T,tolerance) where {T}
+    normals=(_probe_cross(b,c),_probe_cross(c,a),_probe_cross(a,b));signed=_probe_dot(a,normals[1])
+    # an inverted cell counts by its mirror image
+    inverted=_probe_float(signed)<0;denominator=inverted ? -signed : signed
+    duals=inverted ? map(normal->map(-,normal),normals) : normals
+    parts=map(dual->_probe_dot(offset,dual),duals)
+    _probe_float(denominator)>0 && all(part->_probe_within(part,denominator,tolerance),parts) &&
+        _probe_within(denominator-parts[1]-parts[2]-parts[3],denominator,tolerance) || return nothing
     return parts,denominator,duals
 end
 

@@ -589,12 +589,12 @@ function _model_curve_curvature_metric(m::GeoModel,curve::Int,u::Float64,base::F
     floor=inv(base*base)
     density=Ref((own>0 ? max(floor,own*own) : floor,floor,floor))
     _model_curve_surface_curvatures(m,curve,u) do largest,smallest,first,last
-        sizes=(_model_curvature_size(largest,options,1,curve),_model_curvature_size(smallest,options,1,curve))
-        options.curvature_isotropic && (sizes=(minimum(sizes),minimum(sizes)))
-        normal=_b3cross(first,last)
+        both=(_model_curvature_size(largest,options,1,curve),_model_curvature_size(smallest,options,1,curve))
+        sizes=options.curvature_isotropic ? (minimum(both),minimum(both)) : both
+        outward=_b3cross(first,last)
         density[]=map(density[],frame) do value,direction
             max(value,(_b3dot(first,direction)/sizes[1])^2+(_b3dot(last,direction)/sizes[2])^2+
-                (_b3dot(normal,direction)/options.lc_max)^2)
+                (_b3dot(outward,direction)/options.lc_max)^2)
         end
     end
     return metric_from_axes(density[]...,frame...)
@@ -1875,15 +1875,15 @@ function _model_discrete_curve_transfinite_params(m::GeoModel,curve::Int,geometr
     line.points[1]=(0.0,0.0,0.0);line.points[2]=(total,0.0,0.0)
     line.curves[curve]=(1,2);line.meshing=m.meshing
     fractions=_model_curve_transfinite_native_params(line,curve,0.0,1.0,spec,caller,options)
-    segment=1
-    result=map(fractions) do fraction
+    segment=1;result=Vector{Float64}(undef,length(fractions))
+    for (k,fraction) in enumerate(fractions)
         s=fraction*total
         while segment<length(points)-1 && arc[segment+1]<s
             segment+=1
         end
         span=arc[segment+1]-arc[segment]
         along=span>0.0 ? clamp((s-arc[segment])/span,0.0,1.0) : 0.0
-        parameters[segment]+along*(parameters[segment+1]-parameters[segment])
+        result[k]=parameters[segment]+along*(parameters[segment+1]-parameters[segment])
     end
     result[1]=geometry.t0;result[end]=geometry.t1
     return result

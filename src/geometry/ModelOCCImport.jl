@@ -564,9 +564,8 @@ function _occ_import_project_pcurve(m,kernel,face_g,eid,hint,rev,caller;periods=
         uv=_occ_import_project_hinted(face_g,P,prev===nothing ? nothing : inside(prev))
         uv===nothing && throw(ArgumentError(
             "$caller: Curve[$etag] does not project onto the surface"))
-        prev===nothing || (uv=ntuple(i->periods[i]>0 ?
-            uv[i]+periods[i]*round((prev[i]-uv[i])/periods[i]) : uv[i],2))
-        prev=uv; uvs[i]=uv
+        prev=prev===nothing ? uv : _occ_uv_beside(uv,prev,periods)
+        uvs[i]=prev
     end
     a0,aN=uvs[1],uvs[end]
     du=(aN[1]-a0[1])/(t1-t0),(aN[2]-a0[2])/(t1-t0)
@@ -585,6 +584,10 @@ function _occ_import_project_pcurve(m,kernel,face_g,eid,hint,rev,caller;periods=
     return (spl2d=_pchip_bspline_2d(
         Float64[t0+(t1-t0)*i/(ns-1) for i in 0:ns-1],uvs),)
 end
+
+# `uv` on the turn of a periodic chart that is nearest to `near`.
+_occ_uv_beside(uv,near,periods)=ntuple(i->periods[i]>0 ?
+    uv[i]+periods[i]*round((near[i]-uv[i])/periods[i]) : uv[i],2)
 
 # The uv trace of a degenerate (pole/slit) edge in edge-param order:
 # the straight connector between its predecessor's end and successor's
@@ -2310,8 +2313,8 @@ function _occ_move_traces!(kernel,id,ecanon,turned,caller)
     for u in moved
         entry=pop!(traces,tag(u),nothing);entry===nothing && continue
         old=kernel.shapes[u].geometry.geometry;new=kernel.shapes[ecanon[u]].geometry.geometry
-        c1,lo,hi=_brep_record_curve(new);c2,t0,t1=_brep_record_curve(old)
-        turned[u] && ((t0,t1)=(t1,t0))
+        c1,lo,hi=_brep_record_curve(new);c2,start,stop=_brep_record_curve(old)
+        t0,t1=turned[u] ? (stop,start) : (start,stop)
         # one curve over other parameters, or another curve of the same course
         α=(t1-t0)/(hi-lo);β=t0-α*lo
         same=all(s->_b3dist(_brep_curve_eval(c1,s),_brep_curve_eval(c2,α*s+β))<=1e-9*max(1.0,_b3norm(_brep_curve_eval(c1,s))),

@@ -98,7 +98,7 @@ function _symmetric_jacobi(A::Matrix{Float64})
             A=R'*A*R;V=V*R
         end
     end
-    return V[:,reverse!(sortperm([A[k,k] for k in 1:3]))]
+    return V[:,reverse!(sortperm(LinearAlgebra.diag(A)))]
 end
 
 # One edge of the wire in the direction of travel, over a fraction of its

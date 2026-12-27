@@ -117,17 +117,19 @@ function _occ_bind_result!(m::GeoModel,made,result::Vector{UInt64},images,gone,
             (f,r) in kernel.shapes[s].geometry.uses
         get!(against,f,r)
     end
-    function bind_all!(id,tag=0)
-        bound(id) && return nothing
-        d=kernel.shapes[id].dimension
-        d==2 && haskey(against,id) && _occ_point_outward!(kernel,id,against[id])
-        bind!(d,tag>0 ? tag : next(d),id)
-        d>=2 && foreach(x->bound(x) || bind!(d==3 ? -2 : -1,next(d==3 ? -2 : -1),x),
-            kernel.shapes[id].children)
-        parts=d==3 ? _occ_explored_faces(kernel,id) : d==2 ? _occ_face_edges(kernel,id) :
-            d==1 ? _occ_edge_ends(kernel,id) : ()
-        foreach(bind_all!,parts)
-        return nothing
+    # a shape, and after it what is below it, each part before the next one
+    function bind_all!(top,tag=0)
+        todo=UInt64[top]
+        while !isempty(todo)
+            id=pop!(todo);bound(id) && continue
+            d=kernel.shapes[id].dimension
+            d==2 && haskey(against,id) && _occ_point_outward!(kernel,id,against[id])
+            bind!(d,id==top && tag>0 ? tag : next(d),id)
+            d>=2 && foreach(x->bound(x) || bind!(d==3 ? -2 : -1,next(d==3 ? -2 : -1),x),
+                kernel.shapes[id].children)
+            append!(todo,Iterators.reverse(d==3 ? _occ_explored_faces(kernel,id) :
+                d==2 ? _occ_face_edges(kernel,id) : d==1 ? _occ_edge_ends(kernel,id) : ()))
+        end
     end
     out=Tuple{Int,Int}[]
     for (d,below) in ((3,(k,id)->k.shapes[id].dimension==3 ? UInt64[id] : UInt64[]),

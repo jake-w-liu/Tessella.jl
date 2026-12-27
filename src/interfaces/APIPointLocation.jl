@@ -184,6 +184,19 @@ function _location_tetrahedron_uvw(elements::_LocationElements,element::Int,p::N
     return (u*reciprocal,v*reciprocal,w*reciprocal)
 end
 
+function _location_nearest_node(elements::_LocationElements,element::Int,p::NTuple{3,Float64})
+    nearest=1;distance=Inf
+    for node in 1:_location_node_count(elements,element)
+        point=_location_node(elements,element,node)
+        candidate=(point[1]-p[1])*(point[1]-p[1])+(point[2]-p[2])*(point[2]-p[2])+
+            (point[3]-p[3])*(point[3]-p[3])
+        if node==1 || candidate<distance
+            nearest=node;distance=candidate
+        end
+    end
+    return nearest
+end
+
 # `MElement::xyz2uvw`. The Newton loop stops on the size of its step, so a
 # point off a Curve or Surface element keeps adding its out-of-element offset
 # to the unused coordinates until the nineteenth step; that is the value Gmsh
@@ -196,15 +209,7 @@ function _location_uvw(elements::_LocationElements,element::Int,p::NTuple{3,Floa
     family=elements.family[element];order=Int(elements.order[element])
     uvw=(0.0,0.0,0.0)
     if order>2
-        nearest=1;distance=Inf
-        for node in 1:_location_node_count(elements,element)
-            point=_location_node(elements,element,node)
-            candidate=(point[1]-p[1])*(point[1]-p[1])+(point[2]-p[2])*(point[2]-p[2])+
-                (point[3]-p[3])*(point[3]-p[3])
-            if node==1 || candidate<distance
-                nearest=node;distance=candidate
-            end
-        end
+        nearest=_location_nearest_node(elements,element,p)
         reference=Elements.lagrange_nodes(msh)
         dim=Int(elements.dim[element])
         uvw=ntuple(axis->axis<=dim ? reference[axis,nearest] : 0.0,3)

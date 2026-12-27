@@ -127,11 +127,11 @@ function _brep_face_orders(S,f,regions,arcs,cycles,tol;sections=(),joined=(),
         same[j]=i
         return k[]
     end
-    ends=map(arcs) do ar
+    own_ends=map(arcs) do ar
         lo,hi=minmax(ar.vt0,ar.vt1);a,b=ar.neg ? (ar.b,ar.a) : (ar.a,ar.b)
         vertex(a,_brep_vertex_eval(ar.crv,lo)),vertex(b,_brep_vertex_eval(ar.crv,hi))
     end
-    ends=[first_of_all.(pair) for pair in ends]
+    ends=[first_of_all.(pair) for pair in own_ends]
     function lists_end_first(k)
         ar=arcs[k]
         ar.key isa Tuple && ar.key[1]===:e || return false
@@ -208,8 +208,8 @@ function _brep_face_orders(S,f,regions,arcs,cycles,tol;sections=(),joined=(),
             [natural[c][mod1(q-i,n)] for i in 1:n]
         end
     end
-    late=(typemax(Int),0,0,0)
-    return sort(regions;by=r->get(first_of,r[1],late)),stored,flip,true
+    nowhere=(typemax(Int),0,0,0)
+    return sort(regions;by=r->get(first_of,r[1],nowhere)),stored,flip,true
 end
 
 # The arcs of a result face in the order its wires store them. `stored` holds

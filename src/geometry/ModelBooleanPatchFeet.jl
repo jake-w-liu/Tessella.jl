@@ -10,11 +10,11 @@ struct _BrepPatchSpan
     box::NTuple{2,NTuple{3,Float64}}
     samples::Vector{Tuple{NTuple{2,Float64},NTuple{3,Float64}}}
 end
-struct _BrepPatchFeet{S}
+struct _BrepPatchFeet
     patch::_ModelNURBSSurface
     spans::Vector{_BrepPatchSpan}
     bounds::Vector{Float64}                            # squared, of the current point
-    scratch::S
+    scratch::NTuple{2,Vector{NTuple{4,Float64}}}
 end
 
 # The nonempty knot spans of a patch with the hulls of their poles, which hold the patch
@@ -34,14 +34,14 @@ function _brep_patch_hulls(patch::_ModelNURBSSurface)
     return out
 end
 
-function _brep_patch_feet(sg)
+function _brep_patch_feet(sg)::_BrepPatchFeet
     domain=_model_nurbs_projection_domain(sg)
     lower,upper=domain===nothing ? _model_nurbs_patch_bounds(sg) : domain
     # kept while the operation runs
     layouts=_BREP_SPL_SPAN_LAYOUTS[]
     layouts===nothing && return _brep_make_patch_feet(sg.patch,lower,upper)
     lock(layouts.lock) do
-        made=get!(()->Tuple{Vector{Float64},Vector{Float64},Any}[],layouts.feet,sg.patch)
+        made=get!(()->Tuple{Vector{Float64},Vector{Float64},_BrepPatchFeet}[],layouts.feet,sg.patch)
         k=findfirst(x->x[1]==lower && x[2]==upper,made)
         k===nothing || return made[k][3]
         push!(made,(collect(lower),collect(upper),_brep_make_patch_feet(sg.patch,lower,upper)))
@@ -52,8 +52,8 @@ end
 function _brep_make_patch_feet(patch,lower,upper)
     s=patch.surface
     spans=_BrepPatchSpan[]
-    for (a,b,lo,hi) in _brep_patch_hulls(patch)
-        a=max.(a,(lower[1],lower[2]));b=min.(b,(upper[1],upper[2]))
+    for (from,to,lo,hi) in _brep_patch_hulls(patch)
+        a=max.(from,(lower[1],lower[2]));b=min.(to,(upper[1],upper[2]))
         all(a.<b) || continue
         nu,nv=s.degree_u+1,s.degree_v+1
         samples=[(uv=(a[1]+(b[1]-a[1])*(i/nu),a[2]+(b[2]-a[2])*(j/nv));(uv,_model_nurbs_patch_point(patch,uv...)))
@@ -119,6 +119,29 @@ function _brep_patch_project(sg,P)
     S,_,_,uv=_brep_patch_foot(_brep_patch_feet(sg),P)
     return _model_nurbs_public_parameters(sg,uv[1],uv[2])...,S
 end
+
+# A patch as the partner of a traced section (`_brep_partner_field`): project P onto it
+# and take the signed distance along the foot normal. The zero set is exactly the patch
+# (P on S ⇒ foot≈P ⇒ f≈0); off-surface the field is a faithful signed distance, which is
+# all the level-set tracer needs. A Newton step asks for the distance and the normal of
+# one point: the last are kept.
+mutable struct _BrepPatchField
+    const sg::NamedTuple
+    const turn::Float64
+    const feet::_BrepPatchFeet
+    last::NTuple{3,Float64}
+    foot::Tuple{Float64,NTuple{3,Float64}}
+end
+function _brep_patch_field!(f::_BrepPatchField,P)
+    P===f.last && return f.foot
+    S,Su,Sv=_brep_patch_foot(f.feet,P)
+    m=_b3cross(Su,Sv);l=_b3norm(m)
+    # at a pole of the patch only its own normal is defined
+    n=l>1e-12*_b3norm(Su)*_b3norm(Sv) ? _b3mul(m,f.turn/l) : _brep_projected_normal(f.sg,P)
+    f.foot=(_b3dot(_b3(P,S),n),n);f.last=P
+    return f.foot
+end
+_brep_projected_normal(sg,P)=(q=_model_nurbs_surface_project(sg,P);_brep_surface_normal(sg,q[1],q[2]))
 
 # The chart direction (1 or 2) that a spline patch has lost at `uv`, where one of its
 # sides is a single point (the nose of a revolved profile); 0 elsewhere.

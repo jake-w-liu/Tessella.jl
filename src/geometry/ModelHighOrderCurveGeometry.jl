@@ -113,7 +113,7 @@ function _model_high_order_curve_point(adapter::_ModelHighOrderCurveGeometry,u,c
     kind===:occ_circle && return _occ_circle_point(frame,u)
     kind===:occ_ellipse && return _occ_ellipse_point(frame,u)
     kind===:occ_surface_iso && return _model_surface_iso_point(frame,u)
-    kind===:occ_copied_curve && return first(_model_occ_curve_d2(frame.curve,u))
+    kind===:occ_copied_curve && return _model_occ_curve_point(frame.curve,u)
     kind===:occ_line && return _occ_line_point(frame,u)
     kind===:occ_degenerate && return _occ_degenerate_point(frame,adapter.tag,u)
     throw(ArgumentError("$caller: unsupported high-order Curve geometry $kind"))

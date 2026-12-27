@@ -140,47 +140,52 @@ end
 # at most three independent directions. Thus a thickness is measured normal
 # to the wall, also at a corner or where an oblique side meets it.
 function _blv_direction(walls, sides, line, caller)
-    if line !== nothing
+    direction = if line !== nothing
         ray = _bl_unit(line, caller)
         projection = sum(n -> _bl_dot(ray, n), walls) / length(walls)
         projection > 0 || throw(ArgumentError("$caller: side curve does not enter the volume"))
-        direction = ray ./ projection
+        ray ./ projection
     else
-        basis = _BLVolumePoint[]
-        direction = (0.0, 0.0, 0.0)
-        tangent_constraints = 0
-        for (normals, offset) in ((sides, 0.0), (walls, 1.0))
-            for n in normals
-                length(basis) == 3 && break
-                residual = n
-                for u in basis
-                    residual = residual .- _bl_dot(residual, u) .* u
-                end
-                magnitude = hypot(residual...)
-                magnitude > 1e-8 || continue
-                unit = residual ./ magnitude
-                push!(basis, unit)
-                direction = direction .+ ((offset - _bl_dot(direction, n)) / magnitude) .* unit
-            end
-            iszero(offset) && (tangent_constraints = length(basis))
-        end
+        met, basis, tangents = _blv_common_point(walls, sides)
         # A curved, triangulated wall can supply more independent offset
         # equations than coordinates. Use its mean normal in the tangent
         # space of the sides if the individual planes cannot meet.
-        if any(n -> abs(_bl_dot(n, direction) - 1) > 1e-7, walls)
-            ray = reduce(_bl_add, walls)
-            for i in 1:tangent_constraints
-                n = basis[i]
-                ray = ray .- _bl_dot(ray, n) .* n
-            end
-            direction = ray ./ (sum(n -> _bl_dot(ray, n), walls) / length(walls))
-        end
+        any(n -> abs(_bl_dot(n, met) - 1) > 1e-7, walls) ? _blv_mean_direction(walls, basis[1:tangents]) : met
     end
     all(isfinite, direction) && all(n -> _bl_dot(n, direction) > 0, walls) ||
         throw(ArgumentError("$caller: wall normals do not admit an inward layer"))
     all(n -> abs(_bl_dot(n, direction)) <= 1e-7 * hypot(direction...), sides) ||
         throw(ArgumentError("$caller: the layer cannot follow the side surfaces"))
     return direction
+end
+
+# The point at which up to three of those planes meet, the orthonormal directions used and
+# how many of them come from the sides.
+function _blv_common_point(walls, sides)
+    basis = _BLVolumePoint[]
+    point = (0.0, 0.0, 0.0)
+    tangents = 0
+    for (normals, offset) in ((sides, 0.0), (walls, 1.0))
+        for n in normals
+            length(basis) == 3 && break
+            residual = n
+            for u in basis
+                residual = residual .- _bl_dot(residual, u) .* u
+            end
+            magnitude = hypot(residual...)
+            magnitude > 1e-8 || continue
+            unit = residual ./ magnitude
+            push!(basis, unit)
+            point = point .+ ((offset - _bl_dot(point, n)) / magnitude) .* unit
+        end
+        iszero(offset) && (tangents = length(basis))
+    end
+    return point, basis, tangents
+end
+
+function _blv_mean_direction(walls, tangents)
+    ray = foldl((ray, n) -> ray .- _bl_dot(ray, n) .* n, tangents; init=reduce(_bl_add, walls))
+    return ray ./ (sum(n -> _bl_dot(ray, n), walls) / length(walls))
 end
 
 # Select the lowest-dimensional entity along each new column. A side line
