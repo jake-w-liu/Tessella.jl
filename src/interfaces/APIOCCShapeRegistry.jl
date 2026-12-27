@@ -149,6 +149,16 @@ add_trimmed_surface(wire_tag,surface_tag=-1;tag=-1,wire_3d=true)=_with_model() d
     Model._model_occ_trimmed_surface(m,tag,wire_tag,surface_tag;wire_3d)
 end
 
+"""
+    add_thick_solid(volume_tag, exclude_surface_tags, offset; tag=-1)
+
+Move faces by a signed distance, outward for a positive offset. With no
+excluded surfaces, return the tag of the offset body. Otherwise, return the
+tag of the wall between the old and new faces, open at the excluded surfaces.
+The original volume stays in the model. Supports convex polyhedra and full
+solids of revolution with a connected wall made of planes, cylinders, cones,
+spheres and tori.
+"""
 add_thick_solid(volume_tag,exclude_surface_tags,offset;tag=-1)=
     _with_model() do m
         Model._model_occ_thick_solid(m,tag,volume_tag,exclude_surface_tags,
@@ -195,8 +205,14 @@ chamfer(volume_tags,curve_tags,distance1,distance2)=_with_model() do m
         Float64(distance1),Float64(distance2))
 end
 
-# Gmsh's form: `chamfer(volumeTags, curveTags, surfaceTags, distances)`,
-# the first distance of each curve measured on its surface.
+"""
+    chamfer(volume_tags, curve_tags, surface_tags, distances; removeVolume=true)
+
+Bevel the selected edges and their smooth continuations. Give one distance for all
+edges, one per edge, or two per edge. The first distance of a pair is measured on
+the listed surface. A bevel between crossing round faces follows their intersection.
+With `removeVolume=false`, keep the original solids. Returns the new dim-tags.
+"""
 chamfer(volume_tags,curve_tags,surface_tags::Union{AbstractVector,Tuple},
         distances::Union{AbstractVector,Tuple};removeVolume=true)=_with_model() do m
     Model._model_occ_chamfer(m,volume_tags,collect(curve_tags),
@@ -207,9 +223,11 @@ end
 """
     fillet(volume_tags, curve_tags, radii; removeVolume=true)
 
-Round edges of volumes with one radius for all, one per curve, or two per curve: at its start and
-at its end. With `removeVolume=false`, keep the original solids. They share with the new ones what
-the blends leave as it is. Returns the new dim-tags.
+Round edges of volumes with one radius for all or one per curve. A straight edge
+between planes can take a radius at each end. On crossing round faces a ball rolls
+along the smooth contour, which may close or end on another face. With
+`removeVolume=false`, keep the original solids and share unchanged faces with the
+new ones. Returns the new dim-tags.
 """
 fillet(volume_tags,curve_tags,radii;removeVolume=true)=_with_model() do m
     Model._model_occ_fillet(m,volume_tags,collect(curve_tags),radii isa Tuple ? collect(radii) : radii;

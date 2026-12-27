@@ -500,6 +500,32 @@ end
     @test hits(0.5+2π;turn=2π)≈[0.3,0.7] && asked[]>0        # one turn of the chart further
 end
 
+# A short fitted section can need the spatial check at a chart crossing.
+# Reversing a circular edge must leave the same hit inside the section.
+@testset "spatial intersection on a reversed pcurve" begin
+    trace=M._hermite_bspline_2d([0.0,0.01],[(0.001,0.995),(0.001,1.005)],[(0.0,1.0),(0.0,1.0)])
+    section=(spl2d=trace,lvl2d=M._BrepLevel(uv->uv[1]))
+    edge=(circ2d=((0.0,0.0),(1.0,0.0),1.0),)
+    sec_crv=(kind=:line,o=(0.0,0.995,0.0),d=(0.0,1.0,0.0))
+    for sign in (1.0,-1.0)
+        edge_crv=(kind=:circle,c=(0.0,0.0,0.0),x=(1.0,0.0,0.0),y=(0.0,sign,0.0),r=1.0)
+        pc=sign>0 ? edge : (neg2d=(edge,),)
+        a,b=minmax(sign*π/4,sign*3π/4)
+        @test M._brep_pc_intersect(section,pc,a,b,1e-9;sec_crv,edge_crv)≈[0.005]
+    end
+end
+
+@testset "section grids respect narrow trims and unwrapped knots" begin
+    knots=[0.,0.,0.,.375,.5,.5,.522,.75,1.,1.,1.]
+    for (lo,hi,period,knot) in ((1/3,2/3,0.,.375),(.521,.523,0.,.522),
+                               (.92,1.07,1.,1.),(-.2001,.081,1.,0.))
+        grid=M._brep_msq_steps(knots,nothing,lo,hi,period)
+        @test extrema(grid)==(lo,hi)
+        @test knot in grid && all(diff(grid).>0)
+    end
+    @test length(M._brep_msq_steps(knots,nothing,.31,.32,0.))==25
+end
+
 # Two branches that cross on the border of a chart end there. Their grid line can lie
 # beside the crossing, where another crossing next to it has taken it.
 @testset "branches that cross on the border of a chart stay apart" begin

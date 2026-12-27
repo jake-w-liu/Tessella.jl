@@ -110,10 +110,71 @@ end
     # Gmsh rounds outward offsets with cylinders and spheres
     for (message, volume, faces, d, options) in (
             ("already exists", 1, Int[], -0.1, (; tag=0)), ("already exists", 1, [6], -0.1, (; tag=1)),
-            ("planar", rod, Int[], -0.1, (;)),
+            ("not a face", rod, [1], -0.1, (;)), ("finite", rod, Int[], NaN, (;)),
             ("unknown", 99, Int[], -0.1, (;)), (ArgumentError, 1, Int[], 0.0, (;)), ("not a face", 1, [99], -0.1, (;)))
         unchanged(message, () -> occ.add_thick_solid(volume, faces, d; options...))
     end
+end
+
+# For an outward offset each closed end adds the disk swept up to
+# the quarter-circle join. Its volume is the integral of
+# π (1 + sqrt(d² - z²))² from z = 0 to d.
+@testset "cylindrical offset d=$d, openings=$openings" for d in (-0.2, 0.2), openings in (Int[], [2], [2, 3])
+    fresh()
+    v = occ.add_cylinder(0, 0, 0, 0, 0, 2, 1)
+    cap = d < 0 ? π * (1 + d)^2 * d : π * (d + π * d^2 / 2 + 2d^3 / 3)
+    offset = 2π * (1 + d)^2 + (2 - length(openings)) * cap
+    want = isempty(openings) ? offset : abs(offset - 2π)
+    @test occ.add_thick_solid(v, openings, d; tag=47) == 47
+    @test mass(3, 47) ≈ want rtol = 1e-12
+    @test mass(3, v) ≈ 2π rtol = 1e-12
+    joins = d > 0 ? 2 - length(openings) : 0
+    @test counts() == [4 + joins, 6 + 2joins, 6 + joins, 2]
+    openings == [2] || continue
+    occ.remove([(3, v)], true)
+    occ.synchronize()
+    A.option("Mesh.MeshSizeMax", 0.2)
+    A.mesh.generate(3)
+    volumes = A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]), "volume")
+    @test minimum(volumes) > 0
+    @test sum(volumes) ≈ want rtol = 0.02
+end
+
+@testset "offset of a solid of revolution, d=$d" for d in (-0.1, 0.1)
+    fresh()
+    sphere = occ.add_sphere(0, 0, 0, 1)
+    @test mass(3, occ.add_thick_solid(sphere, Int[], d)) ≈ 4π / 3 * (1 + d)^3 rtol = 1e-12
+    fresh()
+    torus = occ.add_torus(0, 0, 0, 2, 0.5)
+    @test mass(3, occ.add_thick_solid(torus, Int[], d)) ≈ 4π^2 * (0.5 + d)^2 rtol = 1e-12
+    unchanged("collapses", () -> occ.add_thick_solid(torus, Int[], -0.5))
+    unchanged("collapses", () -> occ.add_thick_solid(torus, Int[], 1.5))
+    fresh()
+    # A sloping wall shifts by d along its normal.
+    cone = occ.add_cone(0, 0, 0, 0, 0, 2, 1, 0.5)
+    r = d * hypot(1, 0.25)
+    frustum(a,b) = 2π / 3 * (a^2 + a*b + b^2)
+    @test mass(3, occ.add_thick_solid(cone, [2, 3], d)) ≈
+        abs(frustum(1+r, 0.5+r) - frustum(1, 0.5)) rtol = 1e-12
+    fresh()
+    # The inner wall of a tube moves in the opposite direction.
+    tube = last(only(occ.cut([(3, occ.add_cylinder(0, 0, 0, 0, 0, 2, 1))],
+                             [(3, occ.add_cylinder(0, 0, -1, 0, 0, 4, 0.5))])[1]))
+    @test mass(3, occ.add_thick_solid(tube, Int[], d)) ≈
+        (d < 0 ? 2.544690049 : 7.216627537) atol = 1e-9  # Gmsh, absolute volumes
+end
+
+@testset "a turned cylinder and two rounded openings" begin
+    fresh()
+    a = occ.add_cylinder(10, -3, 25, 1, 1, sqrt(2), 1)
+    @test mass(3, occ.add_thick_solid(a, Int[], -0.2)) ≈ π * 0.8^2 * 1.6 rtol = 1e-12
+    fresh()
+    a = last(only(occ.fillet([occ.add_cylinder(0, 0, 0, 0, 0, 2, 1)], [1, 3], [0.25])))
+    occ.synchronize()
+    ends = [f for (_, f) in occ.get_entities(2) if A.model.get_type(2, f) == "Plane"]
+    b = occ.add_thick_solid(a, ends, 0.1)
+    @test mass(3, b) ≈ 1.369061318 atol = 1e-9  # Gmsh
+    @test collect(occ.get_center_of_mass(3, b)) ≈ [0, 0, 1] atol = 1e-12
 end
 
 # The volume is released before the healed solid is bound above the remaining
@@ -151,6 +212,9 @@ blend(v, r, ok) = last(only(occ.fillet([v], edges(ok), [r])))
 curved(kind, c, area) = kind != "Plane"
 defeatures = (
     ("a hole", () -> cut(box(0, 0, 0), rod(0.5, 0.5, -1)), curved, 1, [8, 12, 6]),
+    ("a slot with round ends", () -> cut(box(0, 0, 0), fuse(box(0.3, 0.4, -1; size=(0.4, 0.2, 3)),
+        rod(0.3, 0.5, -1; r=0.1), rod(0.7, 0.5, -1; r=0.1))),
+        (k, c, a) -> 0.15 < c[1] < 0.85 && 0.35 < c[2] < 0.65 && 0.4 < c[3] < 0.6, 1, [8, 12, 6]),
     ("a counterbore", () -> cut(box(0, 0, 0), rod(0.5, 0.5, -1; r=0.15), rod(0.5, 0.5, 0.6; r=0.3)),
         (k, c, a) -> k == "Cylinder" && c[3] > 0.6 || abs(c[3] - 0.6) < 1e-9, 1 - 0.15^2 * π, [10, 15, 7]),
     ("the foot of a boss", () -> blend(fuse(box(0, 0, 0), rod(0.5, 0.5, 1; along=(0, 0, 0.4))), 0.05,

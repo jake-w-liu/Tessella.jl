@@ -164,6 +164,23 @@ const cap, slab, short = 2π * 0.1^3 / 3, π * 0.1^3 * 11 / 24, π * 0.1^2
     @test out == V(1) && counts() == n && closed(out[1])
     @test masses(out) ≈ [volume * s^3] rtol = tol
 end
+# The wall of a rod starting at the equator contains just one pole.
+# Its infinite extension contains the other one. In polar coordinates
+# the overlap spans 0 ≤ ρ ≤ 2r cos(θ) and 0 ≤ |z| ≤ sqrt(1 - ρ²).
+@testset "a rod through one pole, height $h" for h in (2, -2)
+    fresh()
+    r = 0.3
+    overlap = simpson(θ -> (1 - (1 - (2r * cos(θ))^2)^(3/2)) / 3, -π/2, π/2)
+    out, _ = boolean(:fuse, [(3, occ.add_sphere(0, 0, 0, 1))], [cylinder(r, 0, 0, 0, 0, h, r)])
+    @test masses(out) ≈ [4π / 3 + π * r^2 * abs(h) - overlap] atol = 1e-9
+    @test closed(only(out))
+    crossing = [e for (_, e) in occ.get_entities(1) if A.model.get_type(1, e) == "BSpline"]
+    made = occ.fillet([last(only(out))], crossing, [0.06])
+    occ.synchronize()
+    @test masses(made) ≈ [4.492450573] atol = 1e-6  # Gmsh
+    @test closed(only(made))
+end
+
 # A ball of the cylinder's radius on its axis touches the wall in a circle.
 @testset "a ball centred on the axis of $rod, at $o" for (rod, z, volumes, n) in (
         ((0, 0, 0, 0, 0, 1, 0.1), (0, 0, 1), (cap, short - cap, short + cap), ([2, 3, 2, 1], [3, 5, 3, 1], [3, 5, 3, 1])),

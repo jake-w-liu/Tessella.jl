@@ -60,6 +60,7 @@ end
 
 # The solid S without the faces of the Surfaces `gone`.
 function _occ_without_faces(S,gone,fresh,tol,caller)
+    any(f->f.stag in gone,S.faces) || return S
     lost(S)=findall(f->f.stag in gone,S.faces)
     around=_occ_faces_around(S);out=Set{Int}();rims=Dict{Int,Vector{Int}}()
     for feature in _occ_features(S,around,lost(S))
@@ -683,9 +684,9 @@ function _occ_solid_specs(solids,tol,caller)
     return kept
 end
 
-# What `defeature` makes of the volumes `in_dt` without the Surfaces `gone`, as the plan of
-# a Boolean (`_occ_finish_boolean!`).
-function _occ_defeature_plan(m::GeoModel,in_dt,gone,caller)
+# What becomes of the volumes `in_dt` as the plan of a Boolean (`_occ_finish_boolean!`):
+# `change(S,fresh,tol)` gives the new solid for each, S itself where nothing changes.
+function _occ_rework_plan(change,m::GeoModel,in_dt,caller)
     kernel=m.occ_kernel;tags=Int[t for (_,t) in in_dt];n=length(tags);tol=_BREP_TOL
     sm=GeoModel();seen=Set{UInt64}();matmap=Dict{Tuple{Int,Int},UInt64}();snap=NTuple{3,Float64}[]
     for t in tags
@@ -700,7 +701,7 @@ function _occ_defeature_plan(m::GeoModel,in_dt,gone,caller)
     pieces,image=_brep_with_span_layouts() do
         fresh=_OCCFreshEdges(maximum(keys(sm.curves);init=0),[])
         parts=[_brep_extract(sm,t,caller;listing) for t in tags]
-        solids=[_occ_without_faces(S,gone,fresh,tol,caller) for S in parts]
+        solids=[change(S,fresh,tol) for S in parts]
         kept=_occ_solid_specs(solids,tol,caller)
         # OpenCASCADE makes the solid anew from its first face that stays as it is on
         whole=[Dict(f.stag=>f for f in S.faces) for S in parts]
@@ -712,7 +713,7 @@ function _occ_defeature_plan(m::GeoModel,in_dt,gone,caller)
             Dict(k=>r for (r,k) in enumerate(sort(mine;by=k->(changed[k],k))))
         end
         kept=[changed[k] ? merge(s,(oi=0,)) : s for (k,s) in enumerate(kept)]
-        touched=[any(f->f.stag in gone,S.faces) for S in parts]
+        touched=[now!==S for (now,S) in zip(solids,parts)]
         _brep_materialize_multi!(sm,:fragments,tags,kept,touched,n,n,caller;listing,stored_out=stored,ranks)
     end
     pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap;stored)
@@ -794,7 +795,9 @@ function _model_occ_defeature_build(m::GeoModel,volume_tags,remove_tags;remove::
     _model_occ_need_parts!(m,kernel,_model_occ_closure(kernel,UInt64[kernel.bindings[e] for e in in_dt]),caller)
     out,_=_occ_in_boolean_frame(m,in_dt) do
         k=m.occ_kernel
-        plan=Base.inferencebarrier(_occ_defeature_plan)(m,in_dt,gone,caller)
+        plan=_occ_rework_plan(m,in_dt,caller) do S,fresh,tol
+            _occ_without_faces(S,gone,fresh,tol,caller)
+        end
         made=Dict{UInt64,_ModelOCCShape}(id=>sh for (id,sh) in plan.shapes if !haskey(k.shapes,id))
         orders=Dict{UInt64,Vector{UInt64}}(id=>o for (id,o) in plan.explorer if haskey(made,id))
         operands=UInt64[k.bindings[e] for e in in_dt]

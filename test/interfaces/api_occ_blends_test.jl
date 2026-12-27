@@ -266,15 +266,6 @@ three_circles(x=0) = loft(occ.add_circle(x, 0, 0, 0.5), occ.add_circle(x + 0.1, 
     end
     unchanged("unknown OCC Curve", () -> occ.fillet([1], [99], 0.1))
     unchanged("unknown OCC Curve", () -> occ.chamfer([1], [99], 0.1, 0.1))
-    fresh()
-    oval = occ.add_ellipse(0.05, 0.02, 1, 0.4, 0.25); loft(occ.add_circle(0, 0, 0, 0.5), oval); occ.synchronize()
-    unchanged("must be a line or a full circle", () -> occ.fillet([1], [oval], 0.05))
-    fresh()                                 # two round bodies that cross
-    occ.fuse([(3, occ.add_cylinder(0, 0, -1, 0, 0, 2, 0.3))], [(3, occ.add_cylinder(0, 0, 0, 1, 0, 0, 0.2))]); occ.synchronize()
-    crossing = first(e for (_, e) in occ.get_entities(1) if !(A.model.get_type(1, e) in ("Circle", "Line")))
-    before = counts()
-    @test_throws "neither straight nor an arc" occ.chamfer([1], [crossing], faces([crossing]), [0.02])
-    @test counts() == before
     # a smooth loft has rims of its own; the circles it was built from stay free
     fresh()
     three_circles(); occ.synchronize()
@@ -522,4 +513,87 @@ end
     boxes(1)
     unchanged("meet in a corner", () -> occ.fillet([1], [1, 4], [0.1, 0.2, 0.1, 0.2]))
     unchanged("one per curve or two", () -> occ.fillet([1], [1, 4], [0.1, 0.2, 0.1]))
+end
+
+
+@testset "fillet on an elliptical loft rim" begin
+    fresh()
+    oval = occ.add_ellipse(0.05, 0.02, 1, 0.4, 0.25)
+    loft(occ.add_circle(0, 0, 0, 0.5), oval)
+    @test occ.fillet([1], [oval], 0.05) == [(3, 1)]
+    @test counts() == [3, 5, 4, 1]
+    @test mass(3, 1) ≈ 0.535992877 atol = 1e-6  # Gmsh
+end
+
+# A ball of radius r rolls along a tee with its centre on both cylinders
+# of radii R + r and b + r. Integrating the gap between the ball and the
+# two cylinders along that curve gives the fillet volume below. The
+# chamfer reference is Gmsh's. Cutting in the plane of the axes halves
+# both volumes and turns each closed contour into an open one.
+@testset "$op of a tee, half=$half" for (op, volume, tol) in (
+        (:fillet, 1.7761805265707, 2e-9), (:chamfer, 1.778750899, 1e-6)), half in (false, true)
+    fresh()
+    occ.fuse([(3, occ.add_cylinder(0, 0, -1, 0, 0, 2, 0.5))],
+             [(3, occ.add_cylinder(0, 0, 0, 1.2, 0, 0, 0.3))])
+    half && occ.cut([(3, 1)], [(3, occ.add_box(-2, -2, -2, 4, 2, 4))])
+    occ.synchronize()
+    crossing = [e for (_, e) in occ.get_entities(1) if !(A.model.get_type(1, e) in ("Circle", "Line"))]
+    if op === :fillet && !half
+        # A deep copy gives spline evaluators a new identity.
+        before = M._model_occ_kernel_copy(kernel())
+        @test_throws "runs over" occ.fillet([1], crossing, [0.8])
+        @test_throws "constant radius" occ.fillet([1], crossing, [0.03, 0.06])
+        @test kernel() == before
+    end
+    # One of the two edges suffices for a closed contour.
+    @test blend(op, [1], [first(crossing)], [0.06]) == [(3, 1)]
+    @test counts() == (half ? [10, 15, 7, 1] : [7, 12, 7, 1])
+    @test mass(3, 1) ≈ volume / (half ? 2 : 1) atol = tol
+    for (_, f) in occ.get_entities(2), c in adjacent(2, f)
+        lo, hi = only.(A.model.get_parametrization_bounds(1, c))
+        t = collect(range(lo, hi; length=11))
+        uv = A.model.reparametrize_on_surface(1, c, t, f)
+        @test A.model.get_value(2, f, uv) ≈ A.model.get_value(1, c, t) atol = 1e-7
+    end
+    A.option("Mesh.MeshSizeMax", 0.14)
+    A.option("Mesh.MeshSizeMin", 0.14)
+    A.mesh.generate(3)
+    volumes = A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]), "volume")
+    @test minimum(volumes) > 0
+    @test sum(volumes) ≈ mass(3, 1) rtol = 0.02
+end
+
+# The end of a chamfer can cross a seam on an oblique or curved cut.
+# On the last body, the contact curve goes from a plane to a cylinder.
+@testset "chamfer of a branch at a $kind" for (kind, width, n, volume) in (
+        (:slope, 0.04, [10, 16, 8, 1], 0.707276481),
+        (:cylinder, 0.05, [15, 24, 11, 1], 1.111776268),
+        (:join, 0.05, [13, 21, 10, 1], 2.850539687))
+    fresh()
+    occ.add_cylinder(0, 0, -1, 0, 0, 2, 0.5)
+    if kind === :join
+        occ.fuse([(3, 1)], [(3, occ.add_box(-1, -0.5, -1, 1, 1, 2))])
+        occ.fuse([(3, 1)], [(3, occ.add_cylinder(0, 0, 0, 0, 1, 0, 0.2))])
+    else
+        occ.fuse([(3, 1)], [(3, occ.add_cylinder(0, 0, 0, 1.2, 0, 0, 0.3))])
+        if kind === :slope
+            occ.add_box(-3, -3, -3, 6, 3, 6)
+            occ.translate([(3, 2)], 0, 0.1, 0)
+            occ.rotate([(3, 2)], 0, 0, 0, 1, 0, 0, 0.6)
+        else
+            occ.add_cylinder(0, -2.05, -2, 0, 0, 4, 2)
+        end
+        occ.cut([(3, 1)], [(3, 2)])
+    end
+    occ.synchronize()
+    function on_branch(e)
+        x, y, z = occ.get_center_of_mass(1, e)
+        t = A.model.get_type(1, e)
+        kind === :join && return t != "Line" && abs(z) < 0.21 && 0.1 < y < 0.9 && mass(1, e) < 1
+        return !(t in ("Line", "Circle", "Ellipse")) && 0.3 < x < 0.6 && abs(z) <= 0.3
+    end
+    crossing = [e for (_, e) in occ.get_entities(1) if on_branch(e)]
+    @test blend(:chamfer, [1], crossing, [width]) == [(3, 1)]
+    @test counts() == n
+    @test mass(3, 1) ≈ volume atol = 2e-6
 end

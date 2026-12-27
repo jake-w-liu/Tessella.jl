@@ -1408,9 +1408,8 @@ end
 # arc joins close with cylinders and spheres (`_model_occ_thick_outward!`).
 # With no face excluded Gmsh's rounded solid comes out inside-out (a 2-box
 # offset by 0.2 has the mass −13.5875); here it has its volume.
-# Curved faces reject loudly (analytic curved offsets remain with the
-# 3-D fillet backlog). The offset solid's points, faces and shells bind
-# before `add_volume` can refuse the requested tag.
+# For curved solids of revolution the corresponding construction takes
+# place in an axial plane (`_occ_thick_revolution!`).
 _model_occ_thick_solid(m::GeoModel,tag,volume_tag,exclude_tags,offset;caller="OCC.addThickSolid")=
     last(only(_model_occ_share_unchanged!(m,[volume_tag],false,caller;
             requested=max(_model_occ_requested_tag(tag,caller),0)) do stage
@@ -1429,7 +1428,7 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
     vt=abs(_model_occ_requested_tag(volume_tag,caller))
     vid=get(kernel.bindings,(3,vt),nothing)
     vid===nothing && throw(ArgumentError("$caller: unknown OCC Volume[$vt]"))
-    offset==0.0 && throw(ArgumentError("$caller: offset must be non-zero"))
+    isfinite(offset) && offset!=0.0 || throw(ArgumentError("$caller: offset must be finite and non-zero"))
     excl=Set(abs(_model_occ_requested_tag(t,caller)) for t in exclude_tags)
     # Per-face-use outward planes n̂·x ≤ b. Plane duplicates (two uses of
     # the same face tag can only appear once in a closed shell, so fuses
@@ -1441,22 +1440,24 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
     for shell_id in kernel.shapes[vid].children
         for (fid,rev) in kernel.shapes[shell_id].geometry.uses
             fg=kernel.shapes[fid].geometry
-            get(fg.geometry,:occ,nothing)!==:plane && throw(ArgumentError(
-                "$caller: addThickSolid needs planar faces (got occ=" *
-                "$(get(fg.geometry,:occ,nothing)))"))
             ftag=_model_occ_shape_tag(kernel,fid,caller)
             push!(in_volume,ftag)
+            push!(fuses,(fid,rev)); push!(ftags,ftag)
+            get(fg.geometry,:occ,nothing)===:plane || continue
             σ=rev ? -1.0 : 1.0
             n=_occ3_scale(fg.geometry.axis,σ)
             n=_occ3_scale(n,1.0/_occ_modulus(n))
             push!(planes,n); push!(bs,_dot3(n,fg.geometry.center))
             push!(kept,!(ftag in excl))
-            push!(fuses,(fid,rev)); push!(ftags,ftag)
         end
     end
     for t in excl
         t in in_volume || throw(ArgumentError(
             "$caller: Surface[$t] is not a face of Volume[$vt]"))
+    end
+    if length(planes)!=length(fuses)
+        faces=collect(zip(ftags,first.(fuses)))
+        return _occ_thick_revolution!(m,vid,faces,excl,Float64(offset),caller)
     end
     # Offset half-spaces: kept planes shift outward by `offset`; excluded
     # planes stay and bound the opening.
@@ -2047,7 +2048,7 @@ function _model_occ_chamfer_build(m::GeoModel,volume_tags,curve_tags,
     orders=Any[]
     for p in plans
         push!(orders,p===nothing ? nothing : p isa _OCCBlendWanted ?
-            _occ_blend_with_tools!(m,kernel,p.vid,p.vt,p.edges,caller) :
+            _occ_blend_edges!(m,kernel,p.vid,p.vt,p.edges,caller) :
             _occ_chamfer_apply!(m,kernel,p,caller))
     end
     firsts=Int[isempty(g) ? 0 : first(g) for g in groups]
@@ -3992,7 +3993,7 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
     orders=Any[]
     for p in plans
         push!(orders,p===nothing ? nothing : p isa _OCCBlendWanted ?
-            _occ_blend_with_tools!(m,kernel,p.vid,p.vt,p.edges,caller) :
+            _occ_blend_edges!(m,kernel,p.vid,p.vt,p.edges,caller) :
             _occ_fillet_apply!(m,kernel,p,caller))
     end
     firsts=Int[p===nothing ? 0 : p isa _OCCBlendWanted ? first(g) : p.first for (p,g) in zip(plans,groups)]
@@ -4083,6 +4084,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
         eid===nothing && throw(ArgumentError(
             "$caller: unknown OCC Curve[$et]"))
         fids=get(edge_faces,eid,nothing)
+        get(kernel.shapes[eid].geometry.geometry,:occ,nothing)===:degenerate && continue
         (fids===nothing || length(fids)!=2) && throw(ArgumentError(
             "$caller: Curve[$et] is not an edge shared by two " *
             "faces of Volume[$vt]"))
@@ -4130,9 +4132,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
             end
             continue
         end
-        eocc===:line || throw(ArgumentError(
-            "$caller: fillet edge must be a line or a full circle " *
-            "on coaxial revolution faces (Curve[$et] is occ=$eocc)"))
+        eocc===:line || throw(_OCCBlendRefusal("$caller: Curve[$et] is neither straight nor a circle"))
         t=_occ3_scale(eg.dir,1.0/_occ_modulus(eg.dir))
         va,vb=kernel.shapes[eid].children
         pa,pb=vert_pos[va],vert_pos[vb]

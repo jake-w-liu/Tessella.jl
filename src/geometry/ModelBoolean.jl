@@ -2531,7 +2531,16 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
         lo,hi=_model_nurbs_surface_bounds(S);(hi[1]-lo[1],hi[2]-lo[2])
     end
     limits=map(S->_model_nurbs_surface(S) ? _model_nurbs_surface_bounds(S) : nothing,(sg,sgB))
-    beyond(side,uv)=limits[side]!==nothing && any(k->!(-0.5<=(uv[k]-limits[side][1][k])/spans[side][k]<=1.5),1:2)
+    # A periodic coordinate follows the unwrapped chain. Bound its
+    # excursion from this piece instead of from the chart's first turn.
+    function beyond(side,uv,x,y)
+        limits[side]===nothing && return false
+        return any(1:2) do k
+            period=periods[side][k]
+            period>0 && return abs(uv[k]-(x.uv[side][k]+y.uv[side][k])/2)>period
+            !(-0.5<=(uv[k]-limits[side][1][k])/spans[side][k]<=1.5)
+        end
+    end
     function node(q,ref,along)
         A=_occ_surface_d2(sg,q[1],q[2]);foot=_brep_surface_uv(sgB,A[1])
         b=ref===nothing ? foot : lift(foot,ref,periods[2]);B=_occ_surface_d2(sgB,b[1],b[2])
@@ -2560,9 +2569,9 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
     end
     k=1;hs=Float64[]
     while k<length(nodes)
+        k==1 && !closed && (nodes[k]=at_end(nodes[k],nodes[k+1],1))
+        k+1==length(nodes) && !closed && (nodes[k+1]=at_end(nodes[k+1],nodes[k],-1))
         x,y=nodes[k],nodes[k+1]
-        k==1 && !closed && (x=nodes[1]=at_end(x,y,1))
-        k+1==length(nodes) && !closed && (y=nodes[k+1]=at_end(y,x,-1))
         h=_brep_section_length(x,y);i,j=marks[k],marks[k+1]
         fits=h>0
         # the piece runs the way of the chain between its ends
@@ -2573,7 +2582,7 @@ function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.
             fits=all((0.3,0.5,0.7)) do s
                 a,b=_quintic_point(A,s),_quintic_point(B,s)
                 # a long piece from a point where the surfaces touch can leave the patches far behind
-                (beyond(1,a) || beyond(2,b)) && return false
+                (beyond(1,a,x,y) || beyond(2,b,x,y)) && return false
                 _b3dist(_brep_surface_eval(sg,a...),_brep_surface_eval(sgB,b...))<=tolfit
             end
         end
@@ -2615,17 +2624,37 @@ function _brep_msq_window(ts)
         lo,hi=_model_nurbs_surface_bounds(ts);s=ts.patch.surface
         maps=_model_nurbs_reparametrized(ts) ? ts.reparam : (u=nothing,v=nothing)
         return lo[1],hi[1],lo[2],hi[2],
-            _brep_msq_steps(s.knots_u[s.degree_u+1:end-s.degree_u],maps.u),
-            _brep_msq_steps(s.knots_v[s.degree_v+1:end-s.degree_v],maps.v)
+            _brep_msq_steps(s.knots_u[s.degree_u+1:end-s.degree_u],maps.u,lo[1],hi[1],_brep_uperiod(ts)),
+            _brep_msq_steps(s.knots_v[s.degree_v+1:end-s.degree_v],maps.v,lo[2],hi[2],_brep_vperiod(ts))
     end
     lo,hi=_occ_surface_bounds(ts)
     return lo[1],hi[1],lo[2],hi[2],collect(range(lo[1],hi[1],97)),collect(range(lo[2],hi[2],97))
 end
-function _brep_msq_steps(knots,map)
+function _brep_msq_steps(knots,map,lo,hi,period)
     ks=map===nothing ? unique(knots) : unique!(Float64[_occ_conic_reparam_inv(map,k) for k in knots])
+    # March on the same face window used by the level-set refinement.
+    # A trim can fit entirely inside one span or cross the seam of a
+    # closed patch. Keep the knot breaks in the unwrapped chart.
+    if lo!=first(ks) || hi!=last(ks)
+        lo<hi || throw(ArgumentError("empty spline section window"))
+        if period>0 && (lo<first(ks) || hi>last(ks))
+            breaks=Float64[]
+            for t in ks
+                for turn in ceil(Int,(lo-t)/period):floor(Int,(hi-t)/period)
+                    q=t+turn*period
+                    lo<q<hi && push!(breaks,q)
+                end
+            end
+            ks=sort!(unique!(breaks))
+        else
+            filter!(t->lo<t<hi,ks)
+        end
+        pushfirst!(ks,lo)
+        push!(ks,hi)
+    end
     n=clamp(div(160,length(ks)-1),6,24)
     steps=Float64[fma(ks[i+1]-ks[i],j/n,ks[i]) for i in 1:length(ks)-1 for j in 0:n-1]
-    return push!(steps,ks[end])
+    return unique!(push!(steps,ks[end]))
 end
 
 # Generic section-builder for a level-set trace: the zero contour of the
@@ -2864,14 +2893,27 @@ function _brep_msq_pole_split(ts,sgB,comps,ftol,uper)
     poles=_brep_chart_poles(sgB)
     isempty(poles) && return comps
     fldT,_=_brep_partner_field(ts)
+    lo,hi=_occ_surface_bounds(ts);periods=(_brep_uperiod(ts),_brep_vperiod(ts))
     for P in poles
-        abs(fldT(P))<=100ftol && (comps=_brep_msq_split_at(ts,comps,P,uper))
+        abs(fldT(P))<=100ftol || continue
+        # The distance field also vanishes on the infinite extension
+        # of a cylinder or cone. Only a pole in the traced window can
+        # replace a vertex. Test in space since u and v can have
+        # different units and a section may cross a periodic seam.
+        raw=_brep_surface_uv(ts,P)
+        uvP=ntuple(2) do k
+            turn=periods[k]
+            t=turn>0 ? raw[k]+turn*round(((lo[k]+hi[k])/2-raw[k])/turn) : raw[k]
+            clamp(t,lo[k],hi[k])
+        end
+        _b3dist(_brep_surface_eval(ts,uvP...),P)<=100ftol || continue
+        comps=_brep_msq_split_at(ts,comps,P,uper,uvP)
     end
     return comps
 end
 
 # The chains with that next to the pole `P` cut there.
-function _brep_msq_split_at(ts,comps,P,uper)
+function _brep_msq_split_at(ts,comps,P,uper,uvP=_brep_surface_uv(ts,P))
     # the traced vertex nearest the pole, over every chain
     best=Inf;ci=0;k=0
     for (c,(chain,_)) in enumerate(comps), (i,q) in enumerate(chain)
@@ -2879,7 +2921,7 @@ function _brep_msq_split_at(ts,comps,P,uper)
         d<best && (best=d;ci=c;k=i)
     end
     ci==0 && return comps
-    verts=copy(comps[ci][1]);n=length(verts);uvP=_brep_surface_uv(ts,P)
+    verts=copy(comps[ci][1]);n=length(verts)
     verts[k]=uper>0 ? (uvP[1]+uper*round((verts[k][1]-uvP[1])/uper),uvP[2]) : uvP
     pieces=if comps[ci][2]
         ring=NTuple{2,Float64}[verts[mod1(k+j,n)] for j in 0:n]
@@ -4267,11 +4309,11 @@ function _brep_pc_intersect_of(sec_pc,edge_pc,et0,et1,tol;
             _brep_ix_sec_lin(sec_pc,edge_pc.lin2d,et0,et1,tol;pu=pu,pv=pv)
         else
             _brep_ix_generic(sec_pc,edge_pc,et0,et1,tol;
-                             sec_crv=sec_crv,edge_crv=edge_crv,pu=pu,pv=pv)
+                             sec_crv,edge_crv,pu,pv,nedge,nsec)
         end
     else
         _brep_ix_generic(sec_pc,edge_pc,et0,et1,tol;
-                         sec_crv=sec_crv,edge_crv=edge_crv,pu=pu,pv=pv)
+                         sec_crv,edge_crv,pu,pv,nedge,nsec)
     end
     return nsec ? .-out : out
 end
@@ -4542,7 +4584,11 @@ end
 # on the matching uv translate.
 function _brep_ix_generic(sec_pc,edge_pc,et0,et1,tol;
                           sec_crv=nothing,edge_crv=nothing,
-                          pu=0.0,pv=0.0)
+                          pu=0.0,pv=0.0,nedge=false,nsec=false)
+    # The caller has unwrapped reversed pcurves. The spatial curves still
+    # use their original parameters, including for the bounding-box check.
+    spatial_edge(t)=nedge ? -t : t
+    spatial_section(t)=nsec ? -t : t
     lo,hi=minmax(et0,et1)
     lvl=_brep_pc_level(sec_pc)
     # fitted traces (spl2d carrying lvl2d) deviate from the true contour by
@@ -4550,7 +4596,7 @@ function _brep_ix_generic(sec_pc,edge_pc,et0,et1,tol;
     # crossing defeats the nominal inversion tolerance, so such sections
     # get a second, slack-bounded inversion pass
     fitted=lvl!==nothing && hasproperty(sec_pc,:spl2d)
-    fitted && _brep_ix_apart(sec_pc,edge_pc,lo,hi,tol,sec_crv,edge_crv,pu,pv) && return Float64[]
+    fitted && _brep_ix_apart(sec_pc,edge_pc,lo,hi,tol,sec_crv,edge_crv,pu,pv,nedge) && return Float64[]
     if lvl!==nothing
         line=_brep_pc_level_linear(sec_pc)
         hits=line===nothing ?
@@ -4611,17 +4657,17 @@ function _brep_ix_generic(sec_pc,edge_pc,et0,et1,tol;
                         # the slack bound: verify in 3-D — the wire pierce
                         # lies on the traced curve within its fit residual,
                         # a different component stays macroscopically far
-                        V=_brep_curve_eval(edge_crv,te)
+                        V=_brep_curve_eval(edge_crv,spatial_edge(te))
                         vtol=2e-3*max(1.0,_b3norm(V))
                         if best!==nothing &&
-                                _b3dist(_brep_curve_eval(sec_crv,best),V)<=vtol
+                                _b3dist(_brep_curve_eval(sec_crv,spatial_section(best)),V)<=vtol
                             st=best
                         else
                             t2=_brep_curve_param(sec_crv,V,0.0)
-                            if t2!==nothing &&
+                            if t2!==nothing && dlo<=spatial_section(t2)<=dhi &&
                                     _b3dist(_brep_curve_eval(sec_crv,t2),V)<=
                                     vtol
-                                st=t2
+                                st=spatial_section(t2)
                             end
                         end
                     end
@@ -4630,7 +4676,7 @@ function _brep_ix_generic(sec_pc,edge_pc,et0,et1,tol;
                     # unfitted trace on a periodic domain: no level slack to
                     # spend, but a shifted projection may still be nearest —
                     # admit it only on a strict 3-D check
-                    V=_brep_curve_eval(edge_crv,te)
+                    V=_brep_curve_eval(edge_crv,spatial_edge(te))
                     vtol=2e-3*max(1.0,_b3norm(V))
                     best=nothing;bd=Inf
                     for ku in kulo:kuhi, kv in kvlo:kvhi
@@ -4640,7 +4686,7 @@ function _brep_ix_generic(sec_pc,edge_pc,et0,et1,tol;
                         pr[2]<bd && (bd=pr[2];best=pr[1])
                     end
                     if best!==nothing &&
-                            _b3dist(_brep_curve_eval(sec_crv,best),V)<=vtol
+                            _b3dist(_brep_curve_eval(sec_crv,spatial_section(best)),V)<=vtol
                         st=best
                     end
                 end
@@ -4655,7 +4701,7 @@ end
 # further from it than the slack of the inversion, in the chart on every turn, and than
 # the check in space allows. Its level is a projection onto a patch for each point, which
 # takes longest far away.
-function _brep_ix_apart(sec_pc,edge_pc,lo,hi,tol,sec_crv,edge_crv,pu,pv)
+function _brep_ix_apart(sec_pc,edge_pc,lo,hi,tol,sec_crv,edge_crv,pu,pv,nedge=false)
     a,b=_b3box(sec_pc.spl2d[3]);u=_brep_pc_urange(edge_pc,lo,hi);v=_brep_pc_vrange(edge_pc,lo,hi)
     slack=max(0.05*hypot((b.-a)...),10tol*max(100.0,maximum(abs,(a...,b...,u...,v...))+pu+pv))
     function apart((x0,x1),(y0,y1),period)
@@ -4665,7 +4711,7 @@ function _brep_ix_apart(sec_pc,edge_pc,lo,hi,tol,sec_crv,edge_crv,pu,pv)
     end
     apart((a[1],b[1]),u,pu) || apart((a[2],b[2]),v,pv) || return false
     (sec_crv===nothing || edge_crv===nothing) && return true
-    box=_brep_curve_box(edge_crv,lo,hi)
+    box=nedge ? _brep_curve_box(edge_crv,-hi,-lo) : _brep_curve_box(edge_crv,lo,hi)
     box!==nothing && sec_crv.kind===:bspline && sec_crv.curve isa _ModelOCCSectionCurve || return false
     # its points; between two of them the section is no further off than they are apart
     P=sec_crv.curve.curve.controls;c,d=_b3box(P)
@@ -6228,6 +6274,16 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;join
         # sliver arc around a single vertex
         extra=_brep_edge_splits(e.curve,get(edge_splits,eidx,Float64[]),
                                 e.t0,e.t1,tol)
+        if !isempty(extra) && e.curve.kind!==:degenerate
+            # A contact already at an endpoint may have a different
+            # parameter there. On a small circle even a large angular
+            # separation can represent less than one spatial tolerance.
+            endpoint1,endpoint2=_brep_curve_eval(e.curve,e.t0),_brep_curve_eval(e.curve,e.t1)
+            filter!(extra) do t
+                p=_brep_curve_eval(e.curve,t)
+                _b3dist(p,endpoint1)>tol && _b3dist(p,endpoint2)>tol
+            end
+        end
         for (k,(ta,tb)) in enumerate(_brep_split_ranges(e.t0,e.t1,extra,tol))
             dup=any(ks->_brep_pc_along(pc,ta,tb,ks.pc,ks.span...,tol),kept_secs)
             # a degenerate-section imprint carries the shared edge's own key

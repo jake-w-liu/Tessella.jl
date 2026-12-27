@@ -124,8 +124,8 @@ function _occ_blend_edge(kernel,B,id,f1,f2,caller)
     g=kernel.shapes[id].geometry.geometry;tag=_model_occ_shape_tag(kernel,id,caller)
     a,b=kernel.shapes[id].children[1],kernel.shapes[id].children[end]
     occ=get(g,:occ,nothing)
-    occ in (:line,:circle) || throw(ArgumentError(
-        "$caller: Curve[$tag] is neither straight nor an arc of a circle; such edges are not blended"))
+    occ in (:line,:circle) || throw(_OCCBlendRefusal(
+        "$caller: Curve[$tag] is neither straight nor an arc of a circle"))
     if occ===:line
         p=kernel.shapes[a].geometry.point;d=_occ3_sub(kernel.shapes[b].geometry.point,p)
         l=_occ_modulus(d);axis=_occ3_scale(d,1/l)
@@ -165,8 +165,8 @@ function _occ_blend_edge(kernel,B,id,f1,f2,caller)
         else
             kind===:plane || kind in (:cylinder,:cone) && parallel && beside<1e-7*R
         end
-        constant && abs(_dot3(n,along))<1e-7 || throw(ArgumentError(
-            "$caller: the section of Surface[$surface] changes along Curve[$tag]; such edges are not blended"))
+        constant && abs(_dot3(n,along))<1e-7 || throw(_OCCBlendRefusal(
+            "$caller: the section of Surface[$surface] changes along Curve[$tag]"))
         rad==0.0 ? (kind=:line,P=frame.rim,d=d,out=out) :
             (kind=:circ,P=frame.rim,d=d,out=out,O=center,rad=rad)
     end
@@ -575,9 +575,15 @@ function _occ_blend_with_tools!(m::GeoModel,kernel,vid,vt,wanted,caller)
         now=_occ_blend_one(_model_occ_boolean(m,op,[(3,now)],[(3,t) for t in tools],-1,false,true,
             caller;join=:added),edge,caller)
     end
+    return _occ_blend_replace!(m,kernel,vid,vt,now,before,old)
+end
+
+# The volume `vid` (tag vt) becomes what the volume `now` is. What was made on the way, and
+# what the blend replaced, loses its tags: `before` holds the shapes that had one, `old` those
+# of the volume.
+function _occ_blend_replace!(m::GeoModel,kernel,vid,vt,now,before,old)
     result=kernel.bindings[(3,now)]
     kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),copy(kernel.shapes[result].children))
-    # what was made on the way, and what the blend replaced, loses its tags
     kept=Set(_model_occ_closure(kernel,UInt64[vid]))
     made=setdiff(Set(values(kernel.bindings)),before)
     for id in setdiff(made,kept)
@@ -607,6 +613,8 @@ function _occ_blend_wanted(kernel,vid,vt,curve_tags,surface_tags,amounts,caller)
     for (ct,st,amount) in zip(curve_tags,surface_tags,amounts)
         tag=abs(_model_occ_requested_tag(ct,caller));id=kernel.bindings[(1,tag)]
         fs=B.around[id]
+        # the pole of a sphere is no edge to blend, as a seam is none
+        get(kernel.shapes[id].geometry.geometry,:occ,nothing)===:degenerate && continue
         length(fs)==2 || throw(ArgumentError(
             "$caller: Curve[$tag] is not an edge shared by two faces of Volume[$vt]"))
         fs[1]==fs[2] && continue                       # a seam
