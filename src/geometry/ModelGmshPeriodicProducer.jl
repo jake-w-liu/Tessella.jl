@@ -599,6 +599,84 @@ function _gmsh_periodic_sheet_cells!(sheet::_GmshPeriodicSheet,metric)
                                  for (a,b,c) in faces]
 end
 
+# At the pole the angular coordinate spans a full turn at a single point.
+# Triangulating that rectangle in (u,v) connects even the shortest segments
+# on the seam to the far rim. With curvature sizes this creates an expanding
+# fan of nearly coincident splits. A complete cone admits a nonsingular
+# construction: sweep the meshed generator around the axis, then connect
+# adjacent rings in angular order. Reuse every node of the seam and rim.
+function _gmsh_cone_rings(m,tag,geometry,sheet,chart,background,lc,element_high_water,caller)
+    (;nodes,u,v,lo,hi,node)=sheet
+    length(sheet.loops)==1 && isempty(sheet.embedded) && isempty(sheet.vertices) || return nothing
+    bottom=geometry.r1<geometry.r2
+    small,large=minmax(geometry.r1,geometry.r2)
+    span=hi[1]-lo[1]
+    abs(span-2π)<=64eps(2π) || return nothing
+    length_v=hypot(geometry.height,geometry.r2-geometry.r1)
+    tol=64eps(length_v)
+    abs(lo[2])<=tol && abs(hi[2]-length_v)<=tol || return nothing
+    tip=bottom ? lo[2] : hi[2]
+    rim=bottom ? hi[2] : lo[2]
+    left=sort!(findall(x->abs(x-lo[1])<=64eps(2π),u);by=i->abs(v[i]-tip))
+    right=sort!(findall(x->abs(x-hi[1])<=64eps(2π),u);by=i->abs(v[i]-tip))
+    base=sort!(findall(x->abs(x-rim)<=tol,v);by=i->u[i])
+    inner=sort!(findall(x->abs(x-tip)<=tol,v);by=i->u[i])
+    length(left)>=2 && length(base)>=4 && node[left]==node[right] &&
+        (iszero(small) ? length(inner)==2 : length(inner)>=4) &&
+        first(inner)==first(left) && last(inner)==first(right) &&
+        first(base)==last(left) && last(base)==last(right) &&
+        length(u)==length(base)+2length(left)+length(inner)-4 || return nothing
+    # All angular edges of one ring have the same length in space. The
+    # generator fixes the radial spacing and the field sets the target arc.
+    # Reserve the diagonal of a square cell when sizing the angular edges.
+    rows=[(tag=nodes.tags[r],owner=nodes.owners[r],parameter=nodes.parameters[r],
+        retained=nodes.owners[r][1]<2,uv=_gmsh_periodic_default_parameters(m,tag,geometry,nodes,r,lc,caller),
+        world=nodes.world[r]) for r in eachindex(nodes.tags)]
+    bds=sheet.bds
+    cells=NTuple{3,Int32}[]
+    previous=iszero(small) ? Int32[first(left)] : Int32.(inner)
+    angles=u[previous]
+    for k in 2:length(left)
+        q=left[k]
+        if k==length(left)
+            ring=Int32.(base)
+            next_angles=u[base]
+        else
+            level=v[q]
+            radius=small+(large-small)*(abs(level-tip)/length_v)
+            step=abs(level-v[left[k-1]])
+            step>0 || return nothing
+            size=min(background(lo[1],level),step)
+            n=max(3,ceil(Int,sqrt(2.0)*span*radius/size))
+            ring=Int32[q]
+            next_angles=collect(range(lo[1],hi[1];length=n+1))
+            for j in 2:n
+                a=next_angles[j]
+                p=Mesh2D._gmsh_bds_add_point!(bds,bds.maxpoint+1,a,level,chart.lift(a,level)...)
+                push!(ring,p)
+            end
+            push!(ring,right[k])
+        end
+        # Choose the shorter diagonal. At the tip the previous ring is
+        # just the apex, and each step adds one triangle of its fan.
+        i=j=1
+        while i<length(previous) || j<length(ring)
+            if j==length(ring) || (i<length(previous) &&
+                    abs(angles[i+1]-next_angles[j])<=abs(next_angles[j+1]-angles[i]))
+                push!(cells,(previous[i],ring[j],previous[i+1]))
+                i+=1
+            else
+                push!(cells,(previous[i],ring[j],ring[j+1]))
+                j+=1
+            end
+        end
+        previous=ring
+        angles=next_angles
+    end
+    product,physical=_gmsh_meshadapt_product(tag,bds,node,cells,rows,sheet.boundary_tag,element_high_water)
+    return _gmsh_periodic_finish(m,tag,geometry,product,physical,sheet.boundary_tag,sheet.chains,caller)
+end
+
 """
     _gmsh_native_periodic_surface(m, tag, options, input, high_water, caller; ...)
 
@@ -622,6 +700,14 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     n==3 && (algorithm=3)
     ground=chart.form
     background=_gmsh_chart_background(chart,m,tag,options,size_field,caller)
+    # The cross field for right triangles also spans the narrow rim of
+    # a frustum. Use its parallel circles and straight generators directly.
+    if get(geometry,:occ,nothing)===:cone && options.from_curvature>0 && algorithm in (1,5,6,8) &&
+            (algorithm==8 || iszero(geometry.r1) || iszero(geometry.r2)) &&
+            options.inner_field===nothing && options.callback===nothing && size_field===nothing
+        rings=_gmsh_cone_rings(m,tag,geometry,sheet,chart,background,lc,element_high_water,caller)
+        rings===nothing || return rings
+    end
     # trueBoundary: 300 samples of every curve, both sides of a seam.
     domain=NTuple{2,Float64}[]
     if algorithm in (1,6)

@@ -70,7 +70,7 @@ function _occ_surface_param_size(background::_OCCSurfaceParamBackgroundSize,u,v)
         GMSH_MAX_SIZE
     end
     if options.from_curvature>0
-        defined,cmax,cmin,_,_=_occ_surface_curvatures(background.geometry,
+        defined,cmax,cmin,_,_=_occ_sizing_curvatures(background.geometry,
             Float64(u),Float64(v))
         curvature=defined ? max(abs(cmax),abs(cmin)) : 1e-12
         curvature>0 &&

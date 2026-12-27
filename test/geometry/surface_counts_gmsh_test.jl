@@ -267,6 +267,37 @@ end
     end
 end
 
+# Sizes from the curvature at the tip of a cone, where it has no bound. Gmsh 4.15.2 leaves
+# cells of 1e-9 with algorithm 1, or runs without end, and fails with 5 and 6. A cone cut
+# off just below its tip has Gmsh's triangles.
+@testset "sizes from curvature at the tip of a cone, algorithm $algorithm" for algorithm in (1, 5, 6, 8)
+    for (radius, height, top, cells) in ((0.65, 0.75, 0.0, nothing), (0.54, 1.21, 0.0, nothing), (0.65, 0.75, 0.003, 1003))
+        session(0.26; Algorithm = algorithm, MeshSizeFromCurvature = 8) do
+            occ.add_cone(0, 0, 0, 0, 0, height, radius, top); occ.synchronize(); A.mesh.generate(3)
+            tetrahedra = only(A.mesh.get_elements(3)[2])
+            @test sum(A.mesh.get_element_qualities(tetrahedra, "volume")) ≈ π * height * (radius^2 + radius * top + top^2) / 3 rtol = 0.025
+            @test minimum(A.mesh.get_element_qualities(tetrahedra, "gamma")) > 0.1
+            count = length(only(A.mesh.get_elements(2, 1)[2]))
+            @test algorithm == 1 && cells !== nothing ? count == cells : 500 < count < 3000
+        end
+    end
+end
+
+# A long, narrow cone used to produce over 100,000 triangles and then
+# fail to fill. Exercise both directions of the generator. Its eight-sided
+# rim limits the volume accuracy at this resolution.
+@testset "graded seam of a slender cone" for (bottom, top) in ((0.2, 0.0), (0.0, 0.2))
+    session(0.26; MeshSizeFromCurvature = 8) do
+        occ.add_cone(0, 0, 0, 0, 0, 3, bottom, top)
+        occ.synchronize()
+        A.mesh.generate(3)
+        @test length(only(A.mesh.get_elements(2, 1)[2])) < 6000
+        volumes = A.mesh.get_element_qualities(only(A.mesh.get_elements(3)[2]), "volume")
+        @test all(>(0), volumes)
+        @test sum(volumes) ≈ π * 0.2^2 rtol = 0.05
+    end
+end
+
 # MeshAdapt gives up on a periodic face with triangles turned against its
 # normal; Gmsh then halves its whole boundary: 26 segments on the cone.
 @testset "a boundary halved for turned triangles" begin

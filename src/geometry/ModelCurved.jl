@@ -2265,6 +2265,19 @@ function _occ_improve_root(a::Float64,b::Float64,c::Float64,ini::Float64)
     return abs(val)<=abs(ini_val) ? sol : ini
 end
 
+# A cone has unbounded curvature at its apex. Integrating its reciprocal
+# target size along a generator would require infinitely many segments.
+# Hold the sizing curvature constant over the innermost 0.01% of that
+# generator. The public curvature queries and finite rims are unchanged.
+function _occ_sizing_curvatures(g,u::Float64,v::Float64)
+    if get(g,:occ,nothing)===:cone && (iszero(g.r1) || iszero(g.r2))
+        length_v=hypot(g.height,g.r2-g.r1)
+        near=1e-4*length_v
+        v=iszero(g.r1) ? max(v,near) : min(v,length_v-near)
+    end
+    return _occ_surface_curvatures(g,u,v)
+end
+
 # `BRepLProp_SLProps` (myCN=4, LinTol=eps) curvature block on the D2
 # derivatives: `CSLib::Normal` gate, the ombilic shortcut, and the two
 # `math_DirectPolynomialRoots` branches. Returns

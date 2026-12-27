@@ -517,7 +517,7 @@ function _model_curve_surface_curvatures(visit::V,m::GeoModel,curve::Int,u::Floa
             entry=get(geometry.pcurves,curve,nothing)
             entry===nothing && continue
             su,sv=_occ_pcurve_d0(entry.fwd,u)
-            _occ_surface_curvatures(geometry,Float64(su),Float64(sv))
+            _occ_sizing_curvatures(geometry,Float64(su),Float64(sv))
         end
         defined && isfinite(largest) && isfinite(smallest) &&
             visit(largest,smallest,first,last)

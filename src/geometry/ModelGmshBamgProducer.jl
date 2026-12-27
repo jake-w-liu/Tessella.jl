@@ -26,7 +26,7 @@ struct _BamgCurvatures{F}
     triangle::Bool # the domain of a built-in patch, see `_ruled_principal_curvatures`
 end
 (curvatures::_BamgCurvatures{<:_GmshOCCFirstForm})(u,v)=
-    _occ_surface_curvatures(curvatures.form.geometry,u,v)
+    _occ_sizing_curvatures(curvatures.form.geometry,u,v)
 (curvatures::_BamgCurvatures{<:_GmshRuledFirstForm})(u,v)=
     _ruled_principal_curvatures(curvatures.form.lift,u,v,curvatures.triangle)
 _bamg_curvatures(m,tag,form,caller)=_BamgCurvatures(form,
