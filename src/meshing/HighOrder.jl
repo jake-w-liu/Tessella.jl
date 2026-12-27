@@ -2462,8 +2462,10 @@ end
 @inline function _p2opt_scaled_jac(coords, fam, conn, t, r, s, u)
     grads=_p2opt_grads(fam.kind, r, s, u)
     j11=0.0;j12=0.0;j13=0.0;j21=0.0;j22=0.0;j23=0.0;j31=0.0;j32=0.0;j33=0.0
+    first_node=conn[1,t]
+    x0=coords[1,first_node]; y0=coords[2,first_node]; z0=coords[3,first_node]
     @inbounds for k in eachindex(grads)
-        v=conn[k,t]; x=coords[1,v]; y=coords[2,v]; z=coords[3,v]; g=grads[k]
+        v=conn[k,t]; x=coords[1,v]-x0; y=coords[2,v]-y0; z=coords[3,v]-z0; g=grads[k]
         j11+=x*g[1]; j12+=x*g[2]; j13+=x*g[3]
         j21+=y*g[1]; j22+=y*g[2]; j23+=y*g[3]
         j31+=z*g[1]; j32+=z*g[2]; j33+=z*g[3]
@@ -2612,7 +2614,7 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
                            h::Float64, hmin::Float64,
                            itermax::Int, tolerance::Float64,
                            normal::Union{Nothing,NTuple{3,Float64}}=nothing,
-                           measure::F=_p2opt_node_jac) where {F}
+                           measure::F=_p2opt_node_jac, probe::P=measure) where {F,P}
     f_old = measure(coords, fams, conns, inc_v)
     moved = false
     evals = 1
@@ -2625,13 +2627,13 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
         @inbounds begin
             ox = coords[1,v]; oy = coords[2,v]; oz = coords[3,v]
             coords[1,v] = ox + h
-            gx = measure(coords, fams, conns, inc_v) - f_old
+            gx = probe(coords, fams, conns, inc_v) - f_old
             coords[1,v] = ox
             coords[2,v] = oy + h
-            gy = measure(coords, fams, conns, inc_v) - f_old
+            gy = probe(coords, fams, conns, inc_v) - f_old
             coords[2,v] = oy
             coords[3,v] = oz + h
-            gz = measure(coords, fams, conns, inc_v) - f_old
+            gz = probe(coords, fams, conns, inc_v) - f_old
             coords[3,v] = oz
         end
         evals += 3
@@ -3111,6 +3113,7 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
         return (0, min_before, min_before, 0, 0)
     sort!(candidates; by = last, alg = Base.Sort.MergeSort)
 
+    probe_terms = Float64[]
     moved = falses(nn)
     evals = 0
     sweeps = 0
@@ -3138,9 +3141,14 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                 normal = _p2opt_support_normal(coords, fams, conns, inc_v, mid,
                                                interiors)
                 normal === false && continue
+                probe = if band_lo != Inf && midfam[mid] == 12 && iters >= 4 && frac > 8hfrac
+                    _p2_hex_probe!(probe_terms, coords, conns, inc_v, mid, band_hi, measure)
+                else
+                    measure
+                end
                 node_moved, node_evals = _p2_opt_relocate!(
                     coords, fams, conns, inc_v, mid,
-                    frac*elen, hfrac*elen, iters, tol, normal, measure)
+                    frac*elen, hfrac*elen, iters, tol, normal, measure, probe)
             else
                 node_moved, node_evals = _p2_opt_slide!(
                     coords, fams, conns, inc_v, mid, slide,

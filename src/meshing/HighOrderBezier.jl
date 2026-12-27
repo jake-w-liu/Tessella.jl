@@ -88,10 +88,28 @@ end::_P2BezierScratch
 # and the largest node offset. The loops run over the lattice points inside those over
 # the nodes, so that they vectorize; each sum keeps the order of the nodes.
 function _p2_bezier_coefficients(value::F,table::_P2BezierTable,coords,conn,t) where {F}
+    scratch=_p2_bezier_scratch()
+    sums=scratch.sums
+    extent=_p2_bezier_sums!(sums,table,coords,conn,t)
+    points=size(table.derivatives[1],1)
+    coefficients=scratch.values
+    @inbounds begin
+        @simd ivdep for point in 1:points
+            coefficients[point]=value((sums[point,1],sums[point,2],sums[point,3]),
+                (sums[point,4],sums[point,5],sums[point,6]),(sums[point,7],sums[point,8],sums[point,9]))
+        end
+        coefficients=_p2_bezier_convert!(table,coefficients,scratch.converted)
+        low=high=coefficients[1]
+        for point in 2:points
+            low=min(low,coefficients[point]);high=max(high,coefficients[point])
+        end
+    end
+    return low,high,extent
+end
+
+function _p2_bezier_sums!(sums,table,coords,conn,t)
     dr,ds,dt=table.derivatives
     points,nodes=size(dr)
-    scratch=_p2_bezier_scratch()
-    sums=scratch.sums;coefficients=scratch.values;converted=scratch.converted
     extent=0.0
     @inbounds begin
         first_node=conn[1,t]
@@ -108,10 +126,13 @@ function _p2_bezier_coefficients(value::F,table::_P2BezierTable,coords,conn,t) w
                 end
             end
         end
-        @simd ivdep for point in 1:points
-            coefficients[point]=value((sums[point,1],sums[point,2],sums[point,3]),
-                (sums[point,4],sums[point,5],sums[point,6]),(sums[point,7],sums[point,8],sums[point,9]))
-        end
+    end
+    return extent
+end
+
+function _p2_bezier_convert!(table,coefficients,converted)
+    points=size(table.derivatives[1],1)
+    @inbounds begin
         inner=1
         for matrix in table.conversion
             n=size(matrix,1)
@@ -127,12 +148,8 @@ function _p2_bezier_coefficients(value::F,table::_P2BezierTable,coords,conn,t) w
             end
             coefficients,converted=converted,coefficients;inner*=n
         end
-        low=high=coefficients[1]
-        for point in 2:points
-            low=min(low,coefficients[point]);high=max(high,coefficients[point])
-        end
     end
-    return low,high,extent
+    return coefficients
 end
 
 @inline _p2_cross(a,b)=(a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1])
@@ -163,6 +180,41 @@ end
 # normal). An element without a straight Jacobian is unboundedly bad.
 function _p2_scaled_range(fam,coords,conn,t)
     primary=_p2_straight_columns(fam,coords,conn,t)
+    length_scale=maximum(c->maximum(abs,c),primary)
+    if !(1e-70 < length_scale < 1e70)
+        return _p2_rescaled_range(fam,coords,conn,t)
+    end
+    return _p2_range_from_columns(fam,coords,conn,t,primary)
+end
+
+# A change of length units cancels between numerator and denominator.
+# Outside the ordinary range, normalize before forming any area or volume.
+# Use one exponent for the whole element so anisotropy is preserved.
+function _p2_rescaled_range(fam,coords,conn,t)
+    nodes=size(conn,1)
+    local_coords=Matrix{Float64}(undef,3,nodes)
+    for k in 1:nodes, d in 1:3
+        local_coords[d,k]=coords[d,conn[k,t]]-coords[d,conn[1,t]]
+    end
+    extent=maximum(abs,local_coords)
+    if !isfinite(extent)
+        # Subtracting two finite coordinates of opposite sign can overflow.
+        for k in 1:nodes, d in 1:3
+            local_coords[d,k]=0.5*coords[d,conn[k,t]]-0.5*coords[d,conn[1,t]]
+        end
+        extent=maximum(abs,local_coords)
+    end
+    (isfinite(extent) && extent>0) || return (-Inf,Inf)
+    shift=-exponent(extent)
+    for i in eachindex(local_coords)
+        local_coords[i]=ldexp(local_coords[i],shift)
+    end
+    indices=reshape(1:nodes,nodes,1)
+    primary=_p2_straight_columns(fam,local_coords,indices,1)
+    return _p2_range_from_columns(fam,local_coords,indices,1,primary)
+end
+
+function _p2_range_from_columns(fam,coords,conn,t,primary)
     area=_p2_cross(primary[1],primary[2])
     if !fam.volume
         scale=hypot(area...)
@@ -190,23 +242,28 @@ function _p2_scaled_range(fam,coords,conn,t)
 end
 
 function _p2_columns(fam,coords,conn,t,point)
-    columns=ntuple(3) do axis
-        x=y=z=0.0
-        for (node,g) in enumerate(_p2opt_grads(fam.kind,point...))
-            v=conn[node,t];x+=g[axis]*coords[1,v];y+=g[axis]*coords[2,v];z+=g[axis]*coords[3,v]
-        end
-        (x,y,z)
-    end
+    columns=_p2_local_columns(_p2opt_grads(fam.kind,point...),coords,conn,t)
     return columns[1],_p2_cross(columns[2],columns[3])
 end
 
 # x_r, x_s, x_t of the straight (primary) element at its barycentre.
 function _p2_straight_columns(fam,coords,conn,t)
     gradients=_P2_STRAIGHT_GRADIENTS[fam.primary==4 && !fam.volume ? 1 : fam.primary+1]
+    return _p2_local_columns(gradients,coords,conn,t)
+end
+
+# The shape gradients sum to zero. Subtract the same origin as the
+# Bernstein numerator before summing, even for an exactly straight cell.
+function _p2_local_columns(gradients,coords,conn,t)
+    first_node=conn[1,t]
+    x0=coords[1,first_node];y0=coords[2,first_node];z0=coords[3,first_node]
     return ntuple(3) do axis
         x=y=z=0.0
         for (node,g) in enumerate(gradients)
-            v=conn[node,t];x+=g[axis]*coords[1,v];y+=g[axis]*coords[2,v];z+=g[axis]*coords[3,v]
+            v=conn[node,t]
+            x+=g[axis]*(coords[1,v]-x0)
+            y+=g[axis]*(coords[2,v]-y0)
+            z+=g[axis]*(coords[3,v]-z0)
         end
         (x,y,z)
     end
@@ -221,3 +278,72 @@ const _P2_STRAIGHT_GRADIENTS=[get(()->NTuple{3,Float64}[],Dict{Int,Vector{NTuple
     8=>[(a/8,b/8,c/8) for (a,b,c) in ((-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),
                                        (-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1))]),primary)
     for primary in 0:8]
+
+# Moving one non-corner node by d changes J by d * grad(N)'. Its
+# determinant is therefore affine in d. Convert the constant and the three
+# cofactor terms once per incident Hex27, then reuse them for all forward
+# differences at this node. The trial move, its strict improvement and the
+# positivity gate are still evaluated directly at the proposed coordinates.
+struct _P2HexProbe
+    terms::Vector{Float64}
+    node::Int
+    origin::NTuple{3,Float64}
+    upper::Float64
+end
+
+function (probe::_P2HexProbe)(coords,fams,conns,inc)
+    v=probe.node
+    x=coords[1,v]-probe.origin[1]
+    y=coords[2,v]-probe.origin[2]
+    z=coords[3,v]-probe.origin[3]
+    c=probe.terms
+    n=length(c)÷4
+    low=Inf;high=-Inf
+    @inbounds for i in 1:n
+        value=c[i]+x*c[n+i]+y*c[2n+i]+z*c[3n+i]
+        low=min(low,value);high=max(high,value)
+    end
+    return high>probe.upper ? min(low,probe.upper/high) : low
+end
+
+function _p2_hex_probe!(terms,coords,conns,inc,v,upper,fallback)
+    # Cap this reusable buffer at 216 KiB for unusually large edge fans.
+    length(inc)<=32 || return fallback
+    table=_P2_BEZIER_HEX
+    dr,ds,dt=table.derivatives
+    points=size(dr,1)
+    n=points*length(inc)
+    resize!(terms,4n)
+    scratch=_p2_bezier_scratch()
+    sums=scratch.sums
+    gradients=_P2_STRAIGHT_GRADIENTS[8+1]  # eight primary corners
+    for (i,(b,t)) in enumerate(inc)
+        conn=conns[b]
+        slot=findfirst(==(v),view(conn,:,t))
+        (slot!==nothing && slot>8) || return fallback
+        r,s,w=_p2_local_columns(gradients,coords,conn,t)
+        scale=abs(_p2_dot(_p2_cross(r,s),w))
+        extent=_p2_bezier_sums!(sums,table,coords,conn,t)
+        (1e-70<extent<1e70 && scale>1e-8*extent^3) || return fallback
+        offset=(i-1)*points
+        @inbounds for p in 1:points
+            a=(sums[p,1],sums[p,2],sums[p,3])
+            d=(sums[p,4],sums[p,5],sums[p,6])
+            e=(sums[p,7],sums[p,8],sums[p,9])
+            u1=_p2_cross(d,e);u2=_p2_cross(e,a);u3=_p2_cross(a,d)
+            terms[offset+p]=_p2_dot(a,u1)
+            for axis in 1:3
+                terms[axis*n+offset+p]=dr[p,slot]*u1[axis]+ds[p,slot]*u2[axis]+dt[p,slot]*u3[axis]
+            end
+        end
+        for axis in 0:3
+            first=axis*n+offset+1
+            copyto!(scratch.values,1,terms,first,points)
+            coeffs=_p2_bezier_convert!(table,scratch.values,scratch.converted)
+            @inbounds for p in 1:points
+                terms[first+p-1]=coeffs[p]/scale
+            end
+        end
+    end
+    return _P2HexProbe(terms,v,(coords[1,v],coords[2,v],coords[3,v]),upper)
+end

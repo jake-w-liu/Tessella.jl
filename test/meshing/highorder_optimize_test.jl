@@ -821,6 +821,60 @@ end
         @test coords == before
     end
 
+    @testset "scaled Jacobians are independent of origin and length units" begin
+        H = Tessella.HighOrder
+        for (kind, msh) in ((:tri6,9), (:quad9,10), (:hex27,12), (:pri18,13), (:pyr14,14))
+            coords, conn, _ = _opt_assemble([kind], [identity])
+            fam = H._p2opt_family(msh)
+            base = H._p2_scaled_range(fam, coords, conn, 1)
+            sampled = H._p2opt_elem_jac(coords, fam, conn, 1)
+            @test all(x -> isapprox(x, 1.0; atol=1e-10), base)
+            for factor in (2.0^600, 2.0^-600)
+                scaled = H._p2_scaled_range(fam, factor .* coords, conn, 1)
+                @test scaled == base
+            end
+            # Every coordinate difference is exact even at this offset.
+            translated = 2 .* coords .+ 2.0^52
+            @test translated .- 2.0^52 == 2 .* coords
+            @test H._p2_scaled_range(fam, translated, conn, 1) == base
+            @test H._p2opt_elem_jac(translated, fam, conn, 1) == sampled
+            @test H._p2_scaled_range(fam, zero(coords), conn, 1) == (-Inf,Inf)
+        end
+    end
+
+    @testset "Hex27 forward probes across a shared face" begin
+        H = Tessella.HighOrder
+        coords, conn, index = _opt_assemble([:hex27,:hex27],
+            [identity, p -> (p[1]+1.0, p[2], p[3])])
+        v = index[(1.,.5,.5)]
+        coords[:,v] .+= (0.,-.14,.11)
+        fams = [H._p2opt_family(12)]
+        conns = [conn]
+        incident = [(1,Int32(1)),(1,Int32(2))]
+        origin = copy(coords[:,v])
+        terms = Float64[]
+        for hi in (1.01, 2.0, Inf)
+            direct = () -> H._p2opt_node_range(coords,fams,conns,incident,hi)
+            estimate = H._p2_hex_probe!(terms,coords,conns,incident,v,hi,nothing)
+            @test estimate isa H._P2HexProbe
+            for step in ((.125,0.,0.), (-.01,.02,-.05), (0.,.08,-.06), (.35,.2,.1))
+                coords[:,v] .= origin .+ step
+                @test isapprox(estimate(coords,fams,conns,incident),direct(); atol=1e-10)
+            end
+            coords[:,v] .= origin
+        end
+        @test isnothing(H._p2_hex_probe!(terms,zero(coords),conns,incident,v,2.,nothing))
+        @test isnothing(H._p2_hex_probe!(terms,coords,conns,repeat(incident,17),v,2.,nothing))
+        fixed = copy(coords)
+        movable = falses(size(coords,2))
+        movable[v] = true
+        result = optimize_p2_interior!(coords,(12,conn),movable;
+            threshold_min=.99, threshold_max=2., passes=2)
+        @test result[1] == 1 && result[3] > result[2]
+        @test coords[:,.!movable] == fixed[:,.!movable]
+        @test p2_hex_min_jacobian(coords,conn) > 0
+    end
+
     @testset "Hex27 body center relocates on a single element" begin
         coords, h27, index = _opt_assemble([:hex27], [identity])
         body = Int(index[(0.5,0.5,0.5)])
