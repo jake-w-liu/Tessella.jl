@@ -265,6 +265,12 @@ end
         @test fastest(()->A.mesh.get_nodes(1,-1))<=8reference
         @test fastest(()->A.mesh.get_nodes(-1,-1,true,false))<=60reference
         payload(result)=sum(sizeof,result)
+        # Ordered owners can be copied straight into the output arrays.
+        # A per-entity gather used to allocate 22 times the curve payload.
+        for dim in (1,2)
+            owned=A.mesh.get_nodes(dim,-1)
+            @test (@allocated A.mesh.get_nodes(dim,-1))<=3payload(owned)+16384
+        end
         closure=A.mesh.get_nodes(2,-1,true)
         @test (@allocated A.mesh.get_nodes(2,-1,true))<=20payload(closure)
         by_type=A.mesh.get_nodes_by_element_type(2)

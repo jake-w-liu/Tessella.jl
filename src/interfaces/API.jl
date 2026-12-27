@@ -4952,6 +4952,49 @@ function _get_nodes(dim=-1,tag=-1,include_boundary=false,
     end
 end
 
+# Native meshes usually store a dimension's nodes in ascending entity order.
+# In that case the stored order already matches a bulk query. Size the output
+# once and copy only the requested rows. Interleaved owners, standalone records
+# and quadratic overlays still use the general merge below.
+function _ordered_dimension_nodes(model,mesh,class::_MeshClassification,dim,parametric)
+    previous=typemin(Int32)
+    count=0
+    for (d,tag) in class.node_entities
+        d==dim || continue
+        tag<previous && return nothing
+        previous=tag
+        count+=1
+    end
+    tags=Vector{UInt64}(undef,count)
+    coords=Vector{Float64}(undef,Base.checked_mul(3,count))
+    values=Float64[]
+    store=parametric && (dim==1 || dim==2)
+    store && sizehint!(values,dim*count)
+    layer=false
+    row=0
+    for (i,(d,tag)) in enumerate(class.node_entities)
+        d==dim || continue
+        if store && dim==2 && (row==0 || tag!=previous)
+            layer=Model._model_boundary_layer_entity(model,2,Int(tag))
+            previous=tag
+        end
+        row+=1
+        tags[row]=_cache_node_tag(class.public_tags,i)
+        for axis in 1:3
+            coords[3row-3+axis]=mesh.coords[axis,i]
+        end
+        if store && (dim!=2 || !layer)
+            parameter=class.node_parametric[i]
+            if parameter!==nothing
+                for axis in 1:min(dim,length(parameter))
+                    push!(values,parameter[axis])
+                end
+            end
+        end
+    end
+    return tags,coords,values
+end
+
 # `_get_nodes` on checked arguments. A query that visits several entities (a
 # dimension, a boundary closure, every entity) reads each entity's node rows
 # from one `_entity_node_index` built for the whole query.
@@ -5089,11 +5132,17 @@ function _get_nodes_locked(model,dimension::Int,entity::Int,boundary::Bool,
             class===nothing && throw(ArgumentError(
                 "$caller: dimension-specific nodes require mesh " *
                 "classification metadata; use dim=-1 for all cached nodes"))
-            index=_entity_node_index(class)
-            meshed=_mesh_classified_entities(class,dimension;node_index=index)
         end
         records=Dict(Int(etag)=>record for (edim,etag,record) in
             _discrete_mesh_records(model;dim=dimension) if edim==dimension)
+        if class!==nothing
+            if isempty(records) && _high_order_overlay(cached)===nothing
+                ordered=_ordered_dimension_nodes(model,cached,class,dimension,parametric)
+                ordered===nothing || return ordered
+            end
+            index=_entity_node_index(class)
+            meshed=_mesh_classified_entities(class,dimension;node_index=index)
+        end
         classified=isempty(records) ? nothing : Set{Int}(meshed)
         for entity_tag in (isempty(records) ? meshed : sort!(collect(union(classified,keys(records)))))
             if classified===nothing || entity_tag in classified
