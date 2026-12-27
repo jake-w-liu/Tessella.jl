@@ -530,6 +530,12 @@ end
 function _native_cell_numeric_contract(spec,caller)
     spec.family===:pri && spec.order>2 && throw(ArgumentError(
         "$caller: Gmsh 4.15.2 does not implement Prism nodal full closure above order two"))
+    return _native_cell_quality_contract(spec,caller)
+end
+
+# Cell measures evaluate shape functions or their derivatives at quadrature
+# and sampling points. They need no permutations of the nodes on each face.
+function _native_cell_quality_contract(spec,caller)
     spec.family===:pyr && spec.serendipity && spec.order>2 && throw(ArgumentError(
         "$caller: Gmsh 4.15.2 does not implement incomplete Pyramid bases above order two"))
     return nothing

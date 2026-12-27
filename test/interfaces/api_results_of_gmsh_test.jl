@@ -71,17 +71,24 @@ end
     end
 end
 
-@testset "quality of a curved prism" begin
+# Gmsh 4.15.2 with General.AbortOnError = 0. The same quadratic map
+# interpolates differently on the incomplete cubic prism.
+@testset "quality of a curved prism $kind" for (kind, volume, sj, det) in (
+        (13, .936858666666669, .80592, .80592),
+        (90, .9368586666666702, .80592, .80592),
+        (111, .9369920000000025, .7961557142853117, .7973685714286296))
     session() do _
-        _, _, _, count, local_nodes, _ = mesh.getElementProperties(13)
+        _, _, _, count, local_nodes, _ = mesh.getElementProperties(kind)
         points = Float64[]
         for (u, v, w) in Iterators.partition(local_nodes, 3)
             append!(points, (u + .1u*w, v - .08u*v, w + .12u*u - .1v*w))
         end
         model.addDiscreteEntity(3, 1); mesh.addNodes(3, 1, 1:count, points)
-        mesh.addElementsByType(1, 13, [1], 1:count)
-        for (name, value) in ("minIsotropy" => .7197509426833661, "minSICN" => .71428338253747, "minSJ" => .80592)
-            @test only(mesh.getElementQualities([1], name)) ≈ value rtol = 1e-12
+        mesh.addElementsByType(1, kind, [1], 1:count)
+        for (name, value) in ("minIsotropy" => .7197509426833661, "minSICN" => .71428338253747,
+                              "minSIGE" => .8703532154339867, "minSJ" => sj, "volume" => volume,
+                              "minDetJac" => det, "maxDetJac" => 1.1)
+            @test only(mesh.getElementQualities([1], name)) ≈ value rtol = (kind == 13 ? 1e-12 : 1e-9)
         end
     end
 end

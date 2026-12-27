@@ -932,9 +932,8 @@ function mesh_element_qualities(mesh::MixedMesh,element_tags,quality_name="minSI
         # Jacobian-based measures apply to every catalogued element. Orders
         # above two always take the native paths; linear and quadratic
         # hexahedra, prisms and pyramids — and quadratic quadrangles — take
-        # them at their low orders too. (Prisms above order two still hit the
-        # unsupported-closure contract; linear/quadratic triangles and
-        # tetrahedra and MSH_QUA_4 keep their dedicated branches below.)
+        # them at their low orders too. Linear and quadratic triangles and
+        # tetrahedra and MSH_QUA_4 keep their dedicated branches below.
         elseif jacobian_native &&
                name in ("minDetJac","maxDetJac","minSJ") &&
                family in (:tri,:qua,:tet,:hex,:pri,:pyr)

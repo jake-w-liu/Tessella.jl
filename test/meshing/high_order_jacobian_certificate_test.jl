@@ -392,11 +392,18 @@ _pri_pts(tstep,wstep)=((r,s,w) for (r,s) in _tri_pts(tstep) for w in -1.0:wstep:
     end
 
     # A straight or hardly curved tetrahedron needs no Bezier bounds. This must never pass a
-    # cell that they reject. At order 10 the conversion to them has no digit left: a cell
+    # cell that they reject. At orders 9 and 10 the conversion loses its digits. A cell
     # is called folded only if one of its determinants has the wrong sign.
-    @testset "nearly straight tetrahedra, order $p" for p in (3,5,10)
+    @testset "nearly straight tetrahedra, order $p" for p in (3,5,9,10)
         msh=E.msh_type(:tet,p)
         reference,bound=Tessella.API._ho_straight_rule(E.msh_spec(msh))
+        if p>=9
+            nodes=reshape(Int32.(eachindex(reference)),:,1)
+            mesh=E.MixedMesh(E.lagrange_nodes(msh),[E.ElementBlock(msh,nodes,Int32[1])])
+            diagnostic=E.validate(mesh;certify_jacobians=true)
+            @test !diagnostic.ok
+            @test any(msg->occursin("double precision",msg),diagnostic.messages)
+        end
         rng=MersenneTwister(p)
         for amplitude in (0.0,1e-14,1e-8,1e-3,0.3), mirror in (1,-1)
             frame=[1.0 0.2 -0.3; 0.1 2.0 0.4; mirror*0.3 0.0 mirror*0.7]
@@ -406,7 +413,7 @@ _pri_pts(tstep,wstep)=((r,s,w) for (r,s) in _tri_pts(tstep) for w in -1.0:wstep:
             amplitude==0 && @test quick
             amplitude==0.3 && @test !quick
             status=Tessella.API._ho_cell_jacobian_verdict(cell,msh,"test").status
-            quick && @test status===(p==10 ? :unsupported : :certified)
+            quick && @test status===(p>=9 ? :unsupported : :certified)
         end
         folded=[(q[1]-3q[1]*q[2],q[2],q[3]) for q in reference]
         @test !Tessella.API._ho_nearly_straight_tetrahedron(folded,msh)

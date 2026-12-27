@@ -245,7 +245,7 @@ function _native_cell_isotropy_rule(msh,space,caller)
 end
 
 function _native_cell_quality_isotropy(mesh,cells,cell,msh,caller)
-    spec=msh_spec(msh);_native_cell_numeric_contract(spec,caller)
+    spec=msh_spec(msh);_native_cell_quality_contract(spec,caller)
     rule=_native_bezier_jacobian_rule(msh,caller)
     samples=_native_bezier_sample_jacobian(mesh,cells,cell,rule,false)
     coefficients=_native_bezier_coefficients(rule.space,samples)

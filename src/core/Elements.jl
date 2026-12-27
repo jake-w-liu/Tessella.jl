@@ -2832,8 +2832,7 @@ function validate(m::MixedMesh; reject_duplicate_cells=true,
                 if verdict.status===:unsupported
                     b.msh in unsupported ||
                         (push!(unsupported,b.msh);push!(messages,
-                        "block $bi type $(b.msh) lacks a Jacobian determinant " *
-                        "space for certification"))
+                        "block $bi type $(b.msh) $(verdict.detail)"))
                     continue
                 end
                 verdict.status===:certified || push!(messages,

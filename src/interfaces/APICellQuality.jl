@@ -124,7 +124,7 @@ end
 
 function _native_cell_measure_rule(msh,caller)
     spec=msh_spec(msh)
-    _native_cell_numeric_contract(spec,caller)
+    _native_cell_quality_contract(spec,caller)
     coordinates,weights=mesh_integration_points(msh,"Gauss$(spec.order+3)";caller=caller)
     data=spec.family in (:tri,:qua,:tet,:hex,:pri) ? _native_cell_polynomial(msh,caller) : nothing
     shapes=Tuple{Vector{Float64},Vector{NTuple{3,Float64}}}[]

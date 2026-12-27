@@ -3075,6 +3075,7 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
     # references still keep a slider fixed.
     fedge = fixed_edges === nothing ? NTuple{2,Int32}[] : fixed_edges
     ffacet = fixed_facets === nothing ? Tuple{Vararg{Int32}}[] : fixed_facets
+    patch = _p2opt_patches(bad, conns, nn)
     candidates = Tuple{Int32,Float64}[]
     for (mid, fmsh) in midfam
         fmsh > 0 || continue
@@ -3100,11 +3101,12 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
             f = facetof[mid]
             (f in bfacets[fmsh] || f in ffacet) && continue
         end
+        # Measuring a node evaluates every incident cell. Only the nodes of
+        # the active patch participate in the initial ordering.
+        _p2opt_touches(patch, incident[mid]) || continue
         push!(candidates, (mid, measure(coords, fams, conns, incident[mid])))
     end
     min_before = _p2opt_minimum(coords, fams, conns, band_lo)
-    patch = _p2opt_patches(bad, conns, nn)
-    filter!(candidate -> _p2opt_touches(patch, incident[candidate[1]]), candidates)
     isempty(candidates) &&
         return (0, min_before, min_before, 0, 0)
     sort!(candidates; by = last, alg = Base.Sort.MergeSort)

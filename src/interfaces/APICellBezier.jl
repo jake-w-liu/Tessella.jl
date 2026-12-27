@@ -54,7 +54,7 @@ function _native_bezier_choose(n,k)
     return value
 end
 
-function _native_bezier_space_build(family,degree,nij,nk)
+function _native_bezier_space_build(family,degree,nij,nk;certificate=false,samples_only=false)
     exponents=NTuple{3,Int}[]
     points=NTuple{3,Float64}[]
     if family===:tri
@@ -134,7 +134,7 @@ function _native_bezier_space_build(family,degree,nij,nk)
             Int[1,nij+1,m*m,m*nij+1,m*m*nk+1,m*m*nk+nij+1,count,m*m*nk+m*nij+1]
     end
     inverse=nothing
-    if family in (:tri,:tet)
+    if family in (:tri,:tet) && !samples_only
         matrix=Matrix{Float64}(undef,count,count)
         simplex_dimension=family===:tri ? 2 : 3
         scale=degree==0 ? 0.0 : 1.0/degree
@@ -149,7 +149,9 @@ function _native_bezier_space_build(family,degree,nij,nk)
             value*=_native_bezier_integer_power(complement,remaining)
             matrix[sample,coefficient]=value
         end
-        inverse=_native_cell_inverse(matrix)
+        # Only the independent whole-cell certificate can use LAPACK here.
+        # Public quality queries retain the native order of operations.
+        inverse=certificate ? LinearAlgebra.inv(matrix) : _native_cell_inverse(matrix)
         all(isfinite,inverse) || throw(ArgumentError("native Bernstein inverse is not finite"))
     end
     return _NativeBezierSpace(family,degree,nij,nk,exponents,points,corners,inverse)
@@ -170,12 +172,7 @@ end
 
 function _native_bezier_jacobian_build(msh,caller)
     spec=msh_spec(msh);family=spec.family;p=spec.order
-    # The shared numeric contract still applies to every full-closure
-    # consumer. Jacobian sampling is coefficient space only: it needs the
-    # family evaluator, which upstream supports for complete Prism orders and
-    # Tessella additionally provides through the nodal engine.
-    spec.family===:pyr && spec.serendipity && spec.order>2 && throw(ArgumentError(
-        "$caller: Gmsh 4.15.2 does not implement incomplete Pyramid bases above order two"))
+    _native_cell_quality_contract(spec,caller)
     family in (:tri,:qua,:tet,:hex,:pri,:pyr) || throw(ArgumentError(
         "$caller: native Bernstein determinant space is unavailable for $family"))
     degree=family===:tri ? 2p-2 : family===:qua ? 2p-1 : family===:tet || family===:pyr ? 3p-3 : 3p-1
@@ -717,6 +714,20 @@ end
 
 const _HO_JACOBIAN_RULES=Dict{Int,_NativeBezierJacobianRule}()
 
+# Estimate the amplification of gradient dot-product roundoff on the unit
+# tetrahedron. Once it reaches unity, even an affine map can appear folded.
+# The samples and coefficients on a triangular face depend only on that face.
+# Its inverse therefore gives a lower bound on the full inverse infinity norm.
+# Check this small matrix before allocating a 4060 x 4060 inverse at order 10.
+function _ho_tet_space(grid,gradients)
+    n=size(gradients[1],2)
+    scale=n*eps(Float64)*maximum(g->LinearAlgebra.opnorm(g,Inf),gradients)
+    face=_native_bezier_space_build(:tri,grid.degree,0,0;certificate=true)
+    scale*LinearAlgebra.opnorm(face.inverse,Inf)>=1 && return grid
+    full=_native_bezier_space_build(:tet,grid.degree,0,0;certificate=true)
+    return scale*LinearAlgebra.opnorm(full.inverse,Inf)>=1 ? grid : full
+end
+
 function _ho_jacobian_rule_build(msh,caller)
     spec=msh_spec(msh);family=spec.family;p=spec.order
     family in (:tri,:qua,:tet,:hex,:pri,:pyr) || throw(ArgumentError(
@@ -757,17 +768,19 @@ function _ho_jacobian_rule_build(msh,caller)
     end
     degree=family===:tri ? 2p-2 : family===:qua ? 2p-1 :
         family===:tet ? 3p-3 : 3p-1
-    space=_native_bezier_space(family,degree)
-    flat=Vector{Float64}(undef,3length(space.points))
-    for (sample,point) in enumerate(space.points)
+    grid=family===:tet ? _native_bezier_space_build(family,degree,0,0;samples_only=true) :
+        _native_bezier_space(family,degree)
+    flat=Vector{Float64}(undef,3length(grid.points))
+    for (sample,point) in enumerate(grid.points)
         flat[3sample-2]=point[1];flat[3sample-1]=point[2];flat[3sample]=point[3]
     end
     _,sampled,_=mesh_basis_functions(msh,flat,"GradLagrange";caller=caller)
     count=spec.nnodes
-    gradients=ntuple(_->Matrix{Float64}(undef,length(space.points),count),3)
-    for sample in eachindex(space.points),node in 1:count,axis in 1:3
+    gradients=ntuple(_->Matrix{Float64}(undef,length(grid.points),count),3)
+    for sample in eachindex(grid.points),node in 1:count,axis in 1:3
         gradients[axis][sample,node]=sampled[3(count*(sample-1)+node-1)+axis]
     end
+    space=family===:tet ? _ho_tet_space(grid,gradients) : grid
     primary=msh_type(family,1)
     _,primary_sampled,_=mesh_basis_functions(primary,[0.0,0.0,0.0],"GradLagrange";caller=caller)
     primary_count=Elements.msh_num_nodes(primary)
@@ -800,9 +813,8 @@ _ho_primary_orientation(v,family::Symbol)=
 _ho_bezier_coefficients(space,values)=space.inverse===nothing ?
     _native_bezier_coefficients(space,values) : space.inverse*values
 
-# How far the conversion to Bezier coefficients misses the coefficients of the constant 1.
-# It loses digits with the degree: 1e-6 for a tetrahedron of order 6, 0.2 at order 8, and
-# from order 9 on nothing is left.
+# Check the conversion on the constant 1. This alone misses the amplification
+# of nonuniform errors from computing the gradients at the sample points.
 const _HO_CONVERSION_ERRORS=Dict{Tuple{Symbol,Int},Float64}()
 _ho_conversion_error(space)=space.inverse===nothing ? 0.0 : lock(_NATIVE_BEZIER_LOCK) do
     get!(()->maximum(row->abs(sum(row)-1),eachrow(space.inverse)),_HO_CONVERSION_ERRORS,(space.family,space.degree))
@@ -886,6 +898,15 @@ function _ho_cell_jacobian_verdict(vertices,msh,caller)
     orientation=_ho_primary_orientation(vertices,spec.family)
     orientation==0 && return (status=:degenerate,
         detail="has degenerate primary reference orientation",lower=NaN,upper=NaN)
+    if spec.family===:tet && rule.space.inverse===nothing
+        # An observed reversal still disproves validity. Samples alone never
+        # establish positivity on the full cell.
+        all(value->isfinite(value) && orientation*value>0,values) ||
+            return (status=:invalid,detail="has an invalid sampled Jacobian",
+                lower=NaN,upper=NaN)
+        return (status=:unsupported,detail="has a Jacobian that double precision cannot judge",
+            lower=NaN,upper=NaN)
+    end
     coefficients=_ho_bezier_coefficients(rule.space,values)
     lower,upper=_native_bezier_extrema(rule.space,coefficients)
     certified=orientation==1 ? lower>0.0 : upper<0.0

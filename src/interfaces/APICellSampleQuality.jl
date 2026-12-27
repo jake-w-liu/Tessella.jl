@@ -87,7 +87,7 @@ end
 
 function _native_cell_sample_rule_build(msh,caller)
     spec=msh_spec(msh);family=spec.family
-    _native_cell_numeric_contract(spec,caller)
+    _native_cell_quality_contract(spec,caller)
     points=_native_cell_quality_points(family,spec.order)
     data=family===:pyr ? _native_bezier_pyramid_reference(msh,caller) : _native_cell_polynomial(msh,caller)
     gradients=ntuple(_->Matrix{Float64}(undef,length(points),spec.nnodes),3)
