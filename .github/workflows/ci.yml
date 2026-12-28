@@ -58,6 +58,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
+        workers: [2]
         julia: ['1.12', '1.13']
         # Windows 1.12 exceeded the six-hour budget in the functional suite.
         # Use the same two single-worker parts as on the smaller Mac runners.
@@ -65,11 +66,7 @@ jobs:
           - {os: windows-latest, julia: '1.12', part: '1/2', workers: 1}
           - {os: windows-latest, julia: '1.12', part: '2/2', workers: 1}
           - {os: windows-latest, julia: '1.13'}
-          - {os: macos-latest, julia: '1.12', part: '1/2', workers: 1}
-          - {os: macos-latest, julia: '1.12', part: '2/2', workers: 1}
-          - {os: macos-latest, julia: '1.13', part: '1/2', workers: 1}
-          - {os: macos-latest, julia: '1.13', part: '2/2', workers: 1}
-    steps:
+    steps: &package-tests
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
@@ -112,9 +109,23 @@ jobs:
           using Pkg
           Pkg.test()
 
-  # Coverage disables package images. Keep the eight workers on separate
-  # runners so two compilers never compete for the same runner's memory.
-  # The next job combines the line hits across all eight parts.
+  # Two Mac jobs failed to acquire runners before executing any steps.
+  # Request at most two Macs at a time. This limits the whole workflow
+  # to 20 simultaneous jobs across all platforms.
+  test-macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        julia: ['1.12', '1.13']
+        part: ['1/2', '2/2']
+        workers: [1]
+    steps: *package-tests
+
+  # Each part runs one worker. Compiling the full precompile workload
+  # with counters used over 8 GiB before the first test. Keep the normal
+  # package build in the functional jobs and instrument the tests here.
   coverage:
     runs-on: ubuntu-latest
     strategy:
@@ -138,6 +149,9 @@ jobs:
           free -g
       - name: Instantiate dependencies
         run: julia --project=. --startup-file=no -e 'using Pkg; Pkg.instantiate(;allow_autoprecomp=false)'
+      - name: Disable the optional precompile workload for coverage
+        run: |
+          printf '[Tessella]\nprecompile_workload = false\n' > LocalPreferences.toml
       - name: Run an eighth of the suite with coverage counters
         env:
           TESSELLA_TEST_PART: ${{ matrix.part }}/8
