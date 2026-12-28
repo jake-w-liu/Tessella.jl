@@ -2515,12 +2515,23 @@ end
 # them that `refine` puts on both surfaces. `tuper` and `tvper` are the periods of the
 # chart of `sg`. Returns `(ts, uvA, uvB, traceA, traceB)`.
 function _brep_fit_section_pcs(sg,sgB,refine,verts,closed,tolfit,caller;tuper=0.0,tvper=0.0)
-    chain=NTuple{2,Float64}[verts[1]]
-    for q in verts
-        hypot(q[1]-chain[end][1],q[2]-chain[end][2])>1e-14 && push!(chain,q)
-    end
-    length(chain)>=(closed ? 4 : 2) || return nothing
+    # A ring can visit the same seam point at both ends of a chart span.
+    # Compare consecutive points in the unwrapped chart. Otherwise a
+    # zero-length piece is bisected forever, even on a regular cylinder.
+    chain=NTuple{2,Float64}[q for q in verts]
     _brep_unwrap_v!(_brep_unwrap_u!(chain,tuper),tvper)
+    kept=1
+    for i in 2:length(chain)
+        q=chain[i];p=chain[kept]
+        if hypot(q[1]-p[1],q[2]-p[2])>1e-14
+            kept+=1
+            chain[kept]=q
+        elseif i==length(chain)
+            chain[kept]=q
+        end
+    end
+    kept>=(closed ? 4 : 2) || return nothing
+    resize!(chain,kept)
     n=length(chain);places=[_brep_surface_eval(sg,q...) for q in chain]
     travelled=cumsum([0.0;[_b3dist(places[i],places[i+1]) for i in 1:n-1]])
     periods=((tuper,tvper),(_brep_uperiod(sgB),_brep_vperiod(sgB)))

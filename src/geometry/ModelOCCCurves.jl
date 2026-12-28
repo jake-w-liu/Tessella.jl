@@ -414,6 +414,10 @@ end
 # s → t: the angle the internal parameter reaches, θ = m + 2·atan(u·tan(Δ/4)).
 function _occ_conic_reparam_inv(r::_ModelOCCConicReparam,s)
     a,span,mid,factor=_occ_conic_reparam_lookup(r,Float64(s))
+    # The public and rational parameters agree at every knot. An atan
+    # round trip can put an endpoint one ulp inside the face, introducing
+    # a spurious final span in the section grid.
+    (s==a || s==last(r.knots)) && return Float64(s)
     return mid+2.0*_gm_atan((2*(s-a)/span-1)*factor)
 end
 

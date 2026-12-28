@@ -524,6 +524,30 @@ end
         @test knot in grid && all(diff(grid).>0)
     end
     @test length(M._brep_msq_steps(knots,nothing,.31,.32,0.))==25
+    # An extruded ellipse has three rational spans in one turn.
+    step=2π/3
+    breaks=[k*step for k in 0:3]
+    conic=M._ModelOCCConicReparam(breaks,fill(M._gm_tan(step/4),3))
+    @test [M._occ_conic_reparam_inv(conic,t) for t in breaks]==breaks
+    grid=M._brep_msq_steps(breaks,conic,0.,2π,2π)
+    @test length(grid)==73 && all(>(0.08),diff(grid))
+end
+
+@testset "a closed section crosses the same seam only once" begin
+    frame=(center=(0.,0.,0.),axis=(0.,0.,1.),X=(1.,0.,0.),Y=(0.,1.,0.),reversed=false)
+    cylinder=(;frame...,occ=:cylinder,radius=1.,height=1.)
+    plane=(;frame...,occ=:plane)
+    ring=[(k*π/2,0.) for k in 0:3]
+    push!(ring,ring[1])
+    fit(pts)=M._brep_fit_section_pcs(cylinder,plane,(u,v)->(mod(u,2π),0.,true),
+        pts,true,5e-10,"test";tuper=2π)
+    original=fit(ring)
+    @test all(>(0),diff(original[1]))
+    @test original[2][end]==(2π,0.)
+    for u in (2π,prevfloat(2π),nextfloat(2π))
+        @test fit(insert!(copy(ring),2,(u,0.)))==original
+        @test fit(insert!(copy(ring),length(ring),(u,0.)))==original
+    end
 end
 
 # Two branches that cross on the border of a chart end there. Their grid line can lie
