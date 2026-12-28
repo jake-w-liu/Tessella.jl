@@ -15,7 +15,7 @@ end
 function connect_peer(runner)
     # The test process is the socket peer. Get the listening port as soon
     # as the job starts, without charging a second Julia startup against
-    # the three-second write timeout or racing a partial address file.
+    # the run deadline or racing a partial address file.
     ready() = lock(A._ONELAB_RUN_LOCK) do
         istaskdone(runner) || any(engine -> any(job -> job.reader !== nothing,
             engine.jobs), keys(A._ONELAB_ACTIVE_ENGINES))
@@ -64,12 +64,12 @@ end
     A.initialize();A.option("General.Terminal",0)
     try
         mktempdir() do directory
-            for reset in (false,true)
+            for reset in (true,false)
                 A.onelab.set_string("huge",[repeat("x",4*1024*1024)])
                 command=relay_peer(directory)
                 runner=@async try
                     A.onelab.run("separate client",command;
-                        timeout=reset ? 30. : 3.,connect_timeout=10.)
+                        timeout=reset ? 30. : 15.,connect_timeout=10.)
                     nothing
                 catch exception
                     exception
@@ -77,25 +77,35 @@ end
                 peer,engine=connect_peer(runner)
                 @test only(engine.jobs).process !== nothing
                 emergency_fired=Ref(false)
-                emergency=Timer(6.) do timer
-                    emergency_fired[]=true
-                    close(peer)
-                end
+                emergency=nothing
                 try
-                    @test timedwait(()->pending_write(engine),2.;pollint=.01)==:ok
-                    start=time()
+                    # Compiling the first reply and serializing the 4 MiB
+                    # parameter can take seconds on a cold worker. Verify a
+                    # blocked write before timing cancellation or arming the
+                    # emergency close. Leave the server's watchdog untouched.
+                    @test timedwait(()->pending_write(engine),12.;pollint=.01)==:ok
+                    now=A._onelab_monotonic_time()
+                    due=reset ? now : engine.deadline
+                    @test due>=now
+                    remaining=max(0.,due-now)
+                    emergency=Timer(remaining+6.) do timer
+                        emergency_fired[]=true
+                        close(peer)
+                    end
                     reset && A.initialize()
-                    @test timedwait(()->istaskdone(runner),5.;pollint=.01)==:ok
+                    @test timedwait(()->istaskdone(runner),remaining+5.;pollint=.01)==:ok
+                    elapsed=A._onelab_monotonic_time()-due
                     result=fetch(runner)
                     @test result isa ArgumentError
                     @test occursin(reset ? "cancelled" : "timed out",sprint(showerror,result))
-                    @test time()-start<4.
+                    @test 0.0 <= elapsed < (reset ? 4. : 1.)
                     @test !emergency_fired[]
                     @test isempty(A._ONELAB_ACTIVE_ENGINES)
                     @test all(job->job.process.closed && istaskdone(job.reader),engine.jobs)
                     @test all(job->!isopen(job.socket) && !isopen(job.listener),engine.jobs)
                 finally
-                    close(emergency);isopen(peer) && close(peer)
+                    emergency===nothing || close(emergency)
+                    isopen(peer) && close(peer)
                 end
             end
         end
