@@ -116,9 +116,14 @@ end
         link=only(filter(l->l.dim==2 && l.slave_entity==slave,projected.periodic_links))
         @test link.master_entity==master
         @test length(unique(link.slave_nodes))==length(unique(link.master_nodes))==count
+        shift=slave==22 ? [1.0,0.0,0.0] : [0.0,1.0,0.0]
+        @test projected.coords[:,link.slave_nodes] ≈ projected.coords[:,link.master_nodes] .+ shift atol=1e-13
     end
-    @test mixed_crc(projected).sha==
+    # As for mesh_crc above, mixed_crc includes the coordinate bits.
+    expected=Sys.isapple() && Sys.ARCH===:aarch64 ?
+          "35b08d7046c4f9a0c28d3a1bbcc30be7f9141e44cfda4cdefc0d78d84ef8cbf3" :
           "4f5c1af2ceabf716cc9db76bccdf5edce9eda7b1c791d9bc649d7e1363252585"
+    @test mixed_crc(projected).sha==expected
 
     primitive_source=raw"""
         SetFactory("OpenCASCADE");
