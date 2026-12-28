@@ -1,3 +1,5 @@
+import ..Recombine3D: _HEX_CORNER_NEIGHBORS
+
 # Gmsh 4.15.2 src/mesh/meshRefine.cpp: complete order-two support nodes
 # followed by family-preserving linear subdivision. The pyramid transition
 # produces four pyramids and eight tetrahedra, with matching boundary faces.
@@ -202,6 +204,25 @@ function _mixed_refine_plan(mesh,node_limit,cell_limit,caller;split::Int=0)
     nodes<=typemax(Int32) || throw(ArgumentError("$caller: output node count exceeds Int32 indexing"))
     Refine._checked_mul(Refine._checked_mul(3,nodes,"coordinate entry"),sizeof(Float64),"coordinate byte")
     return counts,nodes
+end
+
+# The trilinear Jacobian at a corner is proportional to the oriented
+# volume spanned by its three incident edges. A positive total volume
+# can hide a reversal here. Count a child once even if several corners
+# fail. Passing this test does not certify the interior.
+function _mixed_refine_bad_hex_corners(coords,cells)
+    bad=0
+    for col in axes(cells,2)
+        v=ntuple(i->ntuple(d->coords[d,cells[i,col]],Val(3)),Val(8))
+        for i in eachindex(v)
+            a,b,c=_HEX_CORNER_NEIGHBORS[i]
+            if orient3(v[i],v[a],v[b],v[c])>=0
+                bad+=1
+                break
+            end
+        end
+    end
+    return bad
 end
 
 function _mixed_refine_certify(coords,cells,column,msh,orientation,caller)
@@ -453,7 +474,7 @@ end
 
 function _mixed_refine_detached(m,cached::MixedMesh,stored_class,max_nodes,max_cells;
         node_max::UInt64,element_max::UInt64,renumber::Bool,save_all::Bool,linear_nodes::Bool=false,
-        split::Int=0)
+        split::Int=0, warn=msg->_native_diagnostic_emit_locked(:warning,msg))
     caller="API.mesh.refine"
     node_limit=_mixed_refine_limit(max_nodes,"max_nodes")
     cell_limit=_mixed_refine_limit(max_cells,"max_cells")
@@ -582,6 +603,12 @@ function _mixed_refine_detached(m,cached::MixedMesh,stored_class,max_nodes,max_c
         # RefineMesh's final setAllVolumesPositive normalizes every volume
         # child, including a mesh the caller explicitly reversed beforehand.
         Model._extrude_make_positive!(quadratic.coords,connectivity[msh],msh)
+        if split==2 && msh==5
+            bad=_mixed_refine_bad_hex_corners(quadratic.coords,connectivity[msh])
+            bad==0 || warn("Mesh.SubdivisionAlgorithm=2 produced $bad hexahedra with " *
+                "a nonpositive corner Jacobian. Check minDetJac before solving. " *
+                "Try a finer mesh or disable subdivision.")
+        end
         split==0 || continue
         for column in axes(connectivity[msh],2)
             _mixed_refine_certify(quadratic.coords,connectivity[msh],column,msh,1.0,caller)

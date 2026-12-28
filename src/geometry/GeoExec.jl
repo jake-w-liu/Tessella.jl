@@ -11431,7 +11431,7 @@ function _geo_subdivide_actual_mesh!(m,context,split::Int,caller;homology=false)
     else
         result=api._mixed_refine_detached(source,actual,class,typemax(Int32),typemax(Int32);
             node_max=UInt64(context.mesh_node_max),element_max=UInt64(context.mesh_element_max),
-            renumber,save_all,split,linear_nodes=!iszero(something(
+            renumber,save_all,split,warn=msg->_geo_msg_warn!(context,msg),linear_nodes=!iszero(something(
                 _geo_option_number(context,"Mesh",0,"SecondOrderLinear"),0.0)))
         result.plan===nothing && error("$caller: actual refinement lost entity metadata")
         api._higher_rebind_plan_authority!(result.plan,source.meshing.mesh_authority)

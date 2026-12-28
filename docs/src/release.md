@@ -131,9 +131,13 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - `mesh.optimize` refuses `"HighOrderFastCurving"`, `"QuadQuasiStructured"` and
   `"UntangleMeshGeometry"`. For high-order meshes, `"HighOrder"` and `"HighOrderElastic"`
   are available.
-- `mesh.refine` refuses a mesh so coarse on a curved face that a refined cell
-  would be flat or folded, where Gmsh keeps such cells. Generate it with
-  smaller cells first.
+- Ordinary `mesh.refine` refuses a mesh so coarse on a curved face that a
+  refined cell would be flat or folded. Generate it with smaller cells first.
+  With `Mesh.SubdivisionAlgorithm = 2`, Tessella keeps the hexahedral split
+  and warns if any child has a nonpositive corner Jacobian. A positive total
+  volume or eight positive corners cannot certify the interior. Check
+  `minDetJac` before solving. If a faceted boundary is acceptable,
+  `Mesh.SecondOrderLinear = 1` keeps the new edge nodes on the chords.
 - `Mesh.MetisObjective` and `Mesh.MetisMinConn` do not change a partition: it
   has the least cut.
 - An option that has an effect in Gmsh and none here prints a warning with

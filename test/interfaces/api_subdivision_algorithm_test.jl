@@ -42,6 +42,37 @@ function _run(source,dim,algorithm;refine=false)
     end
 end
 
+@testset "Hex subdivision detects a bad corner despite positive volume" begin
+    gm=Tessella.gmsh
+    for z in (1.0,0.0,-0.125)
+        gm.initialize()
+        try
+            gm.option.setNumber("General.Terminal",0)
+            gm.model.add("warped")
+            gm.model.addDiscreteEntity(3,1)
+            # The corner over (1,1) drops through the bottom face.
+            xyz=[0.,0,0, 1,0,0, 1,1,0, 0,1,0, 0,0,1, 1,0,1, 1,1,z, 0,1,1]
+            gm.model.mesh.addNodes(3,1,1:8,xyz)
+            gm.model.mesh.addElementsByType(1,5,[1],1:8)
+            gm.option.setNumber("Mesh.SubdivisionAlgorithm",2)
+            gm.logger.start()
+            gm.model.mesh.refine()
+            warnings=filter(m->occursin("nonpositive corner Jacobian",m),gm.logger.get())
+            gm.logger.stop()
+            @test length(warnings)==(z>0 ? 0 : 1)
+            elements=only(gm.model.mesh.getElements(3)[2])
+            @test length(elements)==8
+            @test all(>(0),gm.model.mesh.getElementQualities(elements,"volume"))
+            # Both children along the collapsed or reversed vertical edge
+            # fail, although each still has positive integrated volume.
+            @test count(<=(0),gm.model.mesh.getElementQualities(elements,"minDetJac"))==(z>0 ? 0 : 2)
+            z<=0 && @test occursin("2 hexahedra",only(warnings))
+        finally
+            gm.finalize()
+        end
+    end
+end
+
 @testset "Mesh.SubdivisionAlgorithm as in Gmsh" begin
     # Triangles into three quadrangles after generate(2).
     @test _run(_SQUARE,2,1)==(51,Dict(1=>16,3=>42,15=>4))
