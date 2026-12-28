@@ -57,11 +57,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]
         julia: ['1.12', '1.13']
-        # Limit peak memory and wall time on hosted Macs.
-        # Split each version at the same boundary and run one worker per job.
+        # Windows 1.12 exceeded the six-hour budget in the functional suite.
+        # Use the same two single-worker parts as on the smaller Mac runners.
         include:
+          - {os: windows-latest, julia: '1.12', part: '1/2', workers: 1}
+          - {os: windows-latest, julia: '1.12', part: '2/2', workers: 1}
+          - {os: windows-latest, julia: '1.13'}
           - {os: macos-latest, julia: '1.12', part: '1/2', workers: 1}
           - {os: macos-latest, julia: '1.12', part: '2/2', workers: 1}
           - {os: macos-latest, julia: '1.13', part: '1/2', workers: 1}
@@ -109,16 +112,15 @@ jobs:
           using Pkg
           Pkg.test()
 
-  # The whole suite with normal compilation and coverage counters. Coverage
-  # turns package images off, so each worker compiles everything itself: four
-  # of them took all memory of a runner. The files are split over four jobs of
-  # two workers with swap, and the next job checks all parts together.
+  # Coverage disables package images. Keep the eight workers on separate
+  # runners so two compilers never compete for the same runner's memory.
+  # The next job combines the line hits across all eight parts.
   coverage:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -136,10 +138,10 @@ jobs:
           free -g
       - name: Instantiate dependencies
         run: julia --project=. --startup-file=no -e 'using Pkg; Pkg.instantiate(;allow_autoprecomp=false)'
-      - name: Run a quarter of the suite with coverage counters
+      - name: Run an eighth of the suite with coverage counters
         env:
-          TESSELLA_TEST_PART: ${{ matrix.part }}/4
-          TESSELLA_TEST_WORKERS: '2'
+          TESSELLA_TEST_PART: ${{ matrix.part }}/8
+          TESSELLA_TEST_WORKERS: '1'
         run: julia --project=. --startup-file=no --check-bounds=yes --code-coverage=user test/runtests.jl
       - uses: julia-actions/julia-processcoverage@v1
         with:
@@ -177,7 +179,7 @@ jobs:
           print(text)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               summary.write(text + "\n")
-          if len(reports) != 4 or hit < 0.85 * found or found < 150_000:
+          if len(reports) != 8 or hit < 0.85 * found or found < 150_000:
               raise SystemExit("Coverage fell below 85% of the source lines")
 
   docs:
