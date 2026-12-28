@@ -6,7 +6,7 @@ validated surface meshes. The result uses Gmsh's fixed-node mixed-element model.
 """
 module Recombine
 
-using ..Predicates: orient2
+using ..Predicates: orient2, _common_ints
 import ..MeshTypes
 import ..Elements
 using ..GmshLibm: _gm87_atan2, _gm87_exp
@@ -122,9 +122,12 @@ end
     return (unit,(exponent,mantissa),true)
 end
 
-function _quad_quality_exact_range(coords,nodes::NTuple{4,Int32})
-    R=Rational{BigInt}
-    points=ntuple(i->ntuple(d->R(coords[d,Int(nodes[i])]),3),4)
+function _quad_quality_exact_range(coords,nodes::NTuple{4,Int32})::Tuple{Float64,Bool}
+    # The ratios below are homogeneous. Scale all binary coordinates by
+    # the same power of two so the dot and cross products use integers.
+    values=ntuple(i->Float64(coords[mod1(i,3),nodes[cld(i,3)]]),Val(12))
+    scaled=_common_ints(values)::NTuple{12,BigInt}
+    points=ntuple(i->ntuple(d->scaled[3i-3+d],3),4)
     edges=ntuple(i->_sub3(points[mod1(i+1,4)],points[i]),4)
     squared=ntuple(i->_dot3(edges[i],edges[i]),4)
     minimum(squared)>0 || return (0.0,false)
@@ -133,9 +136,20 @@ function _quad_quality_exact_range(coords,nodes::NTuple{4,Int32})
     minimum(normal_squared)>0 || return (0.0,false)
     alignment=_dot3(corners[1],corners[3])
     alignment>0 || return (0.0,false)
-    squared_quality=min(minimum(squared)/maximum(squared),
-        minimum(ntuple(i->normal_squared[i]/(squared[i]*squared[mod1(i+1,4)]),4)),
-        alignment^2/(normal_squared[1]*normal_squared[3]),one(R))
+    # Geometry is valid even if the quality rounds to zero. A positive
+    # integer with k bits lies in [2^(k-1), 2^k). If the length ratio or
+    # any corner sine squared is strictly below 2^-2150, the score is
+    # below half the smallest subnormal. Leave ties to the exact ratios.
+    l2,h2=extrema(squared)
+    bits=ntuple(i->ndigits(squared[i],base=2),4)
+    minimum(bits)+2150<maximum(bits) && return (0.0,true)
+    for i in 1:4
+        ndigits(normal_squared[i],base=2)+2151<bits[i]+bits[mod1(i+1,4)] &&
+            return (0.0,true)
+    end
+    squared_quality=min(l2//h2,
+        minimum(ntuple(i->normal_squared[i]//(squared[i]*squared[mod1(i+1,4)]),4)),
+        alignment^2//(normal_squared[1]*normal_squared[3]))
     score=setrounding(BigFloat,RoundNearest) do
         setprecision(BigFloat,256) do
             Float64(sqrt(BigFloat(squared_quality)),RoundNearest)

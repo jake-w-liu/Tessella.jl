@@ -858,10 +858,10 @@ end
     return total
 end
 
-@noinline function range_sum(coords,repetitions)
+@noinline function range_sum(coords,repetitions,quality=R._quad_quality_range_result)
     total=0.0
     for _ in 1:repetitions
-        score,valid=R._quad_quality_range_result(coords,NODES)
+        score,valid=quality(coords,NODES)
         valid || throw(ErrorException("expected valid represented geometry"))
         total+=score
     end
@@ -882,6 +882,19 @@ end
         numerator,_=perpendicular_alignment(nearby[3,2],height)
         @test (candidate(nearby)!==nothing)==(numerator>0)
     end
+end
+
+@testset "A positive quality can round to zero" begin
+    tiny=nextfloat(0.0)
+    for (steps,expected) in ((1,0.0),(2,0.0),(3,tiny),(4,tiny),(7,2tiny))
+        h=steps*tiny
+        for offset in (0.,4.)
+            coords=Float64[0 4 4+offset offset;0 0 h h;0 0 0 0]
+            @test R._quad_quality_exact_range(coords,NODES)==(expected,true)
+        end
+    end
+    flat=Float64[0 4 8 4;0 0 0 0;0 0 0 0]
+    @test R._quad_quality_exact_range(flat,NODES)==(0.0,false)
 end
 
 @testset "Candidate exact range work has a single helper allocation budget" begin
@@ -905,12 +918,23 @@ end
         @test candidate(coords).quality===0.0
         repetitions=16
         candidate_sum(coords,repetitions);range_sum(coords,repetitions)
-        helper_bytes=minimum(@allocated(range_sum(coords,repetitions)) for _ in 1:3)
-        candidate_bytes=minimum(@allocated(candidate_sum(coords,repetitions)) for _ in 1:3)
-        @test helper_bytes>32_000repetitions
-        # The budget admits one exact geometric computation plus fixed call
-        # overhead. The prior duplicate evaluation exceeded it by about2x.
-        @test candidate_bytes<=helper_bytes+1024
+        # Check one exact evaluation directly. Its byte cost can decrease
+        # when the exact kernel improves, so measure it on this runtime.
+        exact=R._quad_quality_exact_range
+        range_sum(coords,repetitions,exact)
+        exact_count=@allocations range_sum(coords,repetitions,exact)
+        @test exact_count>0
+        @test (@allocations range_sum(coords,repetitions))==exact_count
+        @test (@allocations candidate_sum(coords,repetitions))==exact_count
+        # GMP byte counts vary even across repeated calls to the helper
+        # alone on Linux. Compare adjacent samples and use the median
+        # difference to exclude isolated allocator fluctuations.
+        differences=map(1:15) do _
+            helper_bytes=@allocated range_sum(coords,repetitions)
+            candidate_bytes=@allocated candidate_sum(coords,repetitions)
+            candidate_bytes-helper_bytes
+        end
+        @test sort!(differences)[8]<=1024
         @test coords==snapshot
     end
 end
