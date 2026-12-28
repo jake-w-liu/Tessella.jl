@@ -109,17 +109,28 @@ jobs:
           using Pkg
           Pkg.test()
 
-  # Two Mac jobs failed to acquire runners before executing any steps.
-  # Request at most two Macs at a time. This limits the whole workflow
-  # to 20 simultaneous jobs across all platforms.
+  # The fourth job in a single Mac matrix waited over three hours and
+  # never acquired a runner. Request the second pair after the first
+  # finishes. Keep the two halves in separate runner time budgets.
   test-macos:
     runs-on: macos-latest
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
         julia: ['1.12', '1.13']
-        part: ['1/2', '2/2']
+        part: ['1/2']
+        workers: [1]
+    steps: *package-tests
+
+  test-macos-second:
+    needs: test-macos
+    if: ${{ !cancelled() }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        julia: ['1.12', '1.13']
+        part: ['2/2']
         workers: [1]
     steps: *package-tests
 
