@@ -108,29 +108,28 @@ jobs:
         run: |
           using Pkg
           Pkg.test()
+      - name: Run the second half of the macOS tests
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: julia --project=. --startup-file=no --check-bounds=yes {0}
+        env:
+          JULIA_PKG_PRECOMPILE_AUTO: '0'
+          TESSELLA_TEST_PART: '2/2'
+          TESSELLA_TEST_WORKERS: ${{ matrix.workers }}
+        run: |
+          using Pkg
+          Pkg.test()
 
-  # The fourth job in a single Mac matrix waited over three hours and
-  # never acquired a runner. Request the second pair after the first
-  # finishes. Keep the two halves in separate runner time budgets.
+  # A second request for a Mac runner repeatedly expired before checkout.
+  # Keep each version on its first runner. The two single-worker test
+  # processes finish separately so the second starts with a fresh heap.
   test-macos:
+    name: Run both parts on macOS (Julia ${{ matrix.julia }})
     runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
         julia: ['1.12', '1.13']
         part: ['1/2']
-        workers: [1]
-    steps: *package-tests
-
-  test-macos-second:
-    needs: test-macos
-    if: ${{ !cancelled() }}
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        julia: ['1.12', '1.13']
-        part: ['2/2']
         workers: [1]
     steps: *package-tests
 
