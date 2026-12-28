@@ -589,6 +589,15 @@ Mesh 2;
     @test bad.mesh.coords==before.mesh.coords && bad.mesh.tris==before.mesh.tris
     @test bad.model.meshing.mesh_authority.carrier===bad.mesh
     @test _adapt_identities(bad)==_adapt_identities(before)
+    # After rollback the original CAD, classification and mesh must still
+    # support another regeneration in the same execution context.
+    retry=run("Levelset MathEval(4) = \"sqrt(x-0.05)\";\n" *
+              "AdaptMesh {6} {4} {{0.2,0.04,0.2}} {1,1};\n" * plane *
+              "AdaptMesh {6} {1} {{0.2,0.04,0.2}} {2,1};\nalgo=Mesh.Algorithm;\n")
+    @test retry.errors==bad.errors
+    @test retry.values["algo"]==6
+    @test retry.mesh.coords==m.coords && retry.mesh.tris==m.tris
+    @test _adapt_identities(retry)==(nodes,cells)
     cube=Tessella.execute_geo(_adapt_write_geo(
         "Levelset Plane(1) = {1,0,0,-0.5};\nAdaptMesh {6} {1} {{0.3,0.25,0.6}} {1,1};\n"))
     @test isempty(cube.errors) && isempty(cube.warnings)

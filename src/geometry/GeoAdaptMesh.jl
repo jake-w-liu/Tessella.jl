@@ -173,12 +173,24 @@ metric_at(f::_AdaptIsotropic,x,y,z,entity::Tuple{T,U}) where {T<:Integer,U<:Inte
 
 function _adapt_detach!(m::GeoModel)
     meshing=Model.ModelMeshingAttributes()
-    for name in fieldnames(Model.ModelMeshingAttributes)
-        setfield!(meshing,name,_adapt_shallow(getfield(m.meshing,name)))
+    for i in 1:fieldcount(Model.ModelMeshingAttributes)
+        setfield!(meshing,i,_adapt_shallow(getfield(m.meshing,i)))
     end
     m.meshing=meshing
     m.curve_params=copy(m.curve_params)
     return m
+end
+
+# Keep the exception path small. Iterating the tuple of every GeoModel
+# field name during unwinding crashed Julia 1.12 on Apple Silicon.
+@noinline function _adapt_restore!(m::GeoModel,original,context,saved)
+    for i in eachindex(original)
+        setfield!(m,i,original[i])
+    end
+    for (name,value) in saved
+        setfield!(context,name,value)
+    end
+    return nothing
 end
 
 # `GModel::adaptMesh` with `meshAll`: each pass builds the metric on the
@@ -195,17 +207,17 @@ function _geo_exec_adapt_mesh_all!(m::GeoModel,context::_GeoNumericContext,calle
         "Use meshAll = 0 to adapt their current simplices"))
     # Publication replaces the model fields. Detach the containers that
     # de-meshing empties in place so a failure can restore every reference.
-    original=Any[getfield(m,name) for name in fieldnames(GeoModel)]
-    _adapt_detach!(m)
+    original=Any[getfield(m,i) for i in 1:fieldcount(GeoModel)]
     saved=Dict{Symbol,Any}(name=>getfield(context,name) for name in
         (:mesh,:mesh_node_owner,:mesh_parts,:mesh_part_rows,:mesh_geometry_parts,
          :mesh_node_parametric,:mesh_node_max,:mesh_element_max,
          :native_element_lookup_receipt))
-    context.mesh_part_rows=copy(context.mesh_part_rows)
-    context.mesh_parts=copy(context.mesh_parts)
-    context.mesh_node_parametric=copy(context.mesh_node_parametric)
     options=copy(context.option_numbers)
     try
+        _adapt_detach!(m)
+        context.mesh_part_rows=copy(context.mesh_part_rows)
+        context.mesh_parts=copy(context.mesh_parts)
+        context.mesh_node_parametric=copy(context.mesh_node_parametric)
         previous=0
         for pass in 1:max(iterations,1)
             field=build_field(context.mesh)
@@ -224,12 +236,7 @@ function _geo_exec_adapt_mesh_all!(m::GeoModel,context::_GeoNumericContext,calle
             previous=count
         end
     catch
-        for (name,value) in zip(fieldnames(GeoModel),original)
-            setfield!(m,name,value)
-        end
-        for (name,value) in saved
-            setfield!(context,name,value)
-        end
+        _adapt_restore!(m,original,context,saved)
         rethrow()
     finally
         empty!(context.option_numbers)
