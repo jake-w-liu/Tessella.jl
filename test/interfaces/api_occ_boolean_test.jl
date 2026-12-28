@@ -129,6 +129,28 @@ end
     @test occ.get_entities(2) == [(2, 7)]
 end
 
+@testset "retained solid, complement, and a surrounding shell" begin
+    fresh()
+    occ.add_box(-1, -1, -1, 2, 2, 2)
+    occ.rotate(volumes(1:1), 0, 0, 0, 1, 0, 0, pi / 10)
+    occ.add_box(-2, -2, -2, 4, 4, 4)
+    occ.cut(volumes(2:2), volumes(1:1); removeTool=false)
+    occ.add_box(-3, -3, -3, 6, 6, 6)
+    occ.add_box(-2, -2, -2, 4, 4, 4)
+    occ.cut(volumes(3:3), volumes(4:4))
+    # The inner pair already share their wall. The other pair starts
+    # with distinct coincident walls. Both interfaces must be preserved.
+    occ.remove_all_duplicates()
+    @test masses(3) ≈ [8, 56, 152] rtol=1e-12
+    @test occ.fragment(volumes(1:3), []) == (volumes(1:3), [[(3, t)] for t in 1:3])
+    occ.synchronize()
+    @test counts() == [24, 36, 18, 3]
+    signed(t) = last.(A.model.get_boundary([(3, t)], false, true))
+    @test all(f -> -f in signed(2), signed(1))
+    @test length(intersect(signed(2), -signed(3))) == 6
+    @test length(A.model.get_boundary(volumes(1:3))) == 6
+end
+
 @testset "errors" begin
     fresh()
     occ.add_box(UNIT...); occ.add_box(CORNER...); p = occ.add_point(0, 0, 0)

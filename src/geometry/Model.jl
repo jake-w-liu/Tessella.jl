@@ -7036,6 +7036,29 @@ function _model_projection_volume_surface_faces!(
     return output
 end
 
+# A native volume can list its shells in any order. In a polyhedron
+# the lexicographically least vertex belongs to the exterior. Curved
+# shells use the kernel's exterior-first order.
+function _model_exterior_shell(m::GeoModel,shells)
+    length(shells)>1 || return 1
+    outer=1; low=(Inf,Inf,Inf)
+    for (i,sh) in pairs(shells), sf in get(m.surface_loops,sh,())
+        s=abs(sf)
+        _surface_type(m,s)===:plane && haskey(m.surfaces,s) || return 1
+        for loop in m.surfaces[s], sc in m.loops[loop]
+            c=abs(sc)
+            _curve_type(m,c)===:line || return 1
+            for tag in m.curves[c]
+                p=m.points[tag]
+                if isless(p,low)
+                    outer=i; low=p
+                end
+            end
+        end
+    end
+    return outer
+end
+
 # The Surfaces around a Volume, for `inner_walls` also those that a shell lists once in
 # each direction: its boundary in the sense of Gmsh names them, but they bound no cells.
 function _model_volume_boundary_surfaces(
@@ -7047,6 +7070,9 @@ function _model_volume_boundary_surfaces(
     # per surface, so a valid volume's literal shell cannot satisfy the merged
     # incidence certificate. The unmerged-sweep admission certifies it instead.
     unmerged=false
+    # Boolean pieces already carry the sign of each face in the result.
+    orient_cavities=orient_cavities && !haskey(m.booleans,volume)
+    outer=orient_cavities ? _model_exterior_shell(m,m.volumes[volume]) : 1
     for (shell_index,shell) in pairs(m.volumes[volume])
         haskey(m.surface_loops,shell) || throw(ArgumentError(
             "$caller: Volume[$volume] references unknown Surface Loop[$shell]"))
@@ -7061,7 +7087,7 @@ function _model_volume_boundary_surfaces(
                 unmerged || throw(ArgumentError("$caller: $fault"))
             end
         end
-        shell_sign=orient_cavities && shell_index>1 ? -1 : 1
+        shell_sign=orient_cavities && shell_index!=outer ? -1 : 1
         inner=inner_walls ? Set{Int}() : _inner_walls(surfaces)
         for signed_surface in surfaces
             surface=abs(signed_surface)

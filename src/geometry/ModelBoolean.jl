@@ -1223,7 +1223,8 @@ function _brep_extract(m::GeoModel,tag::Int,caller::AbstractString;listing=nothi
             push!(pts,m.points[p]);push!(ptags,p);length(pts)
         end
     end
-    for shell in m.volumes[tag]
+    outer=listing===nothing ? _model_exterior_shell(m,m.volumes[tag]) : 1
+    for (i,shell) in enumerate(m.volumes[tag])
         first_face=length(faces)+1
         for ssigned in m.surface_loops[shell]
             stag=abs(ssigned);orev=ssigned>0 ? 1 : -1
@@ -1271,7 +1272,7 @@ function _brep_extract(m::GeoModel,tag::Int,caller::AbstractString;listing=nothi
                 "$caller: Surface[$stag] has no boundary wires"))
             push!(faces,_BrepFace(sg,stag,orev,wires))
         end
-        _brep_orient_shell!(m,faces,first_face,edges)
+        _brep_orient_shell!(m,faces,first_face,edges,i!=outer)
     end
     isempty(faces) && throw(ArgumentError(
         "$caller: Volume[$tag] has no materialized boundary"))
@@ -1284,17 +1285,21 @@ end
 # positive volume. A shell holding such untyped faces is made consistent
 # here: faces sharing an edge must traverse it opposite ways, starting from
 # an OpenCASCADE face (whose use is trusted) or the first face, and an
-# all-planar shell enclosing a negative volume is turned inside out.
-function _brep_orient_shell!(m::GeoModel,faces,first_face::Int,edges)
+# all-planar shell uses its signed volume. The outer shell bounds material
+# from outside, each cavity bounds it from inside. Their common face
+# with a retained solid must carry opposite signs in the two volumes.
+function _brep_orient_shell!(m::GeoModel,faces,first_face::Int,edges,cavity::Bool)
     idx=first_face:length(faces)
     typed0(k)=hasproperty(get(m.surface_geometry,faces[k].stag,(;)),:occ)
-    all(typed0,idx) && return faces
+    alltyped=all(typed0,idx)
+    alltyped && !cavity && return faces
     # an all-planar shell is oriented by its enclosed volume alone (a
     # Plane Surface of the `.geo` kernel carries an OpenCASCADE plane record
     # whose normal follows its Curve Loop, not the solid); with curved
     # faces the OpenCASCADE faces' uses are trusted
     planar=all(k->faces[k].sg.occ===:plane,idx)
-    typed(k)=!planar && typed0(k)
+    alltyped && !planar && return faces
+    typed(k)=alltyped || (!planar && typed0(k))
     # each face's edges in the sense its boundary runs: a hole runs against the
     # outer wire, however its Curve Loop winds
     winding(wire)=sum(wire;init=0.0) do (eidx,sgn,pc)
@@ -1346,9 +1351,12 @@ function _brep_orient_shell!(m::GeoModel,faces,first_face::Int,edges)
             end
             origin===nothing && (origin=pts[1])
             p=_b3(pts[1],origin)
-            vol+=orev[k]*_b3dot(p,n)*area/outer_area
+            # On an already oriented planar face the chart normal can
+            # differ from the winding normal of its outer wire.
+            vol+=alltyped ? orev[k]*_b3dot(p,faces[k].sg.axis)*area :
+                orev[k]*_b3dot(p,n)*area/outer_area
         end
-        vol<0 && for k in idx
+        (cavity ? vol>0 : vol<0) && for k in idx
             orev[k]=-orev[k]
         end
     end

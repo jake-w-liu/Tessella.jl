@@ -143,6 +143,31 @@ end
     @test length(outer_shells)==2      # outer shell + cavity shell
     @test inner_surfs ⊆ outer_all      # cavity wall shares the inner faces
 
+    # The materialized pieces already include each face's sign. Repeating
+    # the operation keeps both volumes and their opposite uses of the wall.
+    images=Vector{Int}[]
+    @test boolean_volumes_multi!(m,:fragments,out,Int[];image_out=images)==out
+    @test images==[[21],[20]]
+    signed_faces(v)=last.(Tessella.Model.model_boundary(m,[(3,v)],false,true))
+    @test issubset(-signed_faces(20),signed_faces(21))
+
+    # An explicit polyhedral shell may be listed before its exterior.
+    # The filled region and its complement must keep separate images.
+    for reverse_order in (false,true), builtin in (false,true)
+        m=GeoModel()
+        a=add_box!(m,-1,-1,-1,2,2,2;tag=1,builtin)
+        b=add_box!(m,-2,-2,-2,4,4,4;tag=2,builtin)
+        shells=[only(m.volumes[b]),only(m.volumes[a])]
+        reverse_order && reverse!(shells)
+        c=add_volume!(m,shells;tag=3)
+        images=Vector{Int}[]
+        out=boolean_volumes_multi!(m,:fragments,[a,c],Int[];image_out=images)
+        @test out==[a,c]
+        @test images==[[a],[c]]
+        faces(v)=last.(Tessella.Model.model_boundary(m,[(3,v)],false,true))
+        @test issubset(-faces(a),faces(c))
+    end
+
     # a fused piece under an untouched disjoint tool — the tool is preserved
     # in place; Gmsh (tags 10,20,30): out=[(3,31),(3,30)]
     m=GeoModel()
