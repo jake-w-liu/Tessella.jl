@@ -47,13 +47,27 @@ end
 end
 
 @testset "MSH 2.2 with node parameters opens again" begin
+    function disk_cells()
+        ids, xyz, _ = mesh.getNodes()
+        points = Dict(id => Tuple(xyz[3i-2:3i]) for (i, id) in enumerate(ids))
+        # File numbering can change. Compare oriented triangles by their
+        # three coordinates, including their association with each node.
+        _, conn = mesh.getElementsByType(2)
+        sort!([Tuple(points[id] for id in tri) for tri in Iterators.partition(conn, 3)])
+    end
     for binary in 0:1
         session(; MshFileVersion = 2.2, SaveParametric = 1, Binary = binary) do directory
             model.occ.addDisk(0, 0, 0, 1, 1); model.occ.synchronize(); mesh.generate(2)
             file = joinpath(directory, "disk.msh"); gmsh.write(file)
-            before = counts(); points = mesh.getNodes()[2]
+            before = counts(); points = mesh.getNodes()[2]; triangles = disk_cells()
+            n, elements = before
+            # The Apple silicon runner produced one more interior node.
+            # Both disk triangulations have 23 rim edges.
+            @test n == 71 || (Sys.isapple() && Sys.ARCH === :aarch64 && n == 72)
+            @test elements == Dict(1 => 23, 2 => 2n - 2 - 23, 15 => 1)
             gmsh.clear(); gmsh.open(file)
-            @test counts() == before == (71, Dict(1 => 23, 2 => 117, 15 => 1))
+            @test counts() == before
+            @test disk_cells() == triangles
             @test sort(mesh.getNodes()[2]) == sort(points)
         end
     end

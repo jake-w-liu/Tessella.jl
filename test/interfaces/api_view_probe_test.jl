@@ -159,9 +159,26 @@ end
                 push!(blocks, (type, data, k))
             end
             v = list_view(blocks...)
+            index = lock(A.STATE_LOCK) do
+                A._slot_capture_locked!()
+                A._view_probe_index(A._session_view_data(v, "test"), 0, "test")
+            end
             for _ in 1:4
                 p = 4 .* randn(rng, 3); values, distance = V.probe(v, p...)
-                @test distance == (isempty(values) ? minimum(hypot((p - q)...) for q in places) : 0)
+                if isempty(values)
+                    # Identify the actual node against an independent scan.
+                    # Splatting a vector vs a tuple into hypot can differ
+                    # by a rounding unit on arm64.
+                    squared = q -> sum(i -> abs2(BigFloat(p[i]) - q[i]), 1:3)
+                    expected = argmin(squared, places)
+                    nearest, measured = A._view_probe_nearest(index, Tuple(p))
+                    @test nearest == Tuple(expected)
+                    @test measured == distance
+                    reference = Float64(sqrt(squared(expected)))
+                    @test abs(distance - reference) <= 2eps(reference)
+                else
+                    @test iszero(distance)
+                end
             end
             V.remove(v)
         end
