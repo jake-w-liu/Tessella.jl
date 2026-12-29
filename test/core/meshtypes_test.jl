@@ -116,6 +116,11 @@ end
         # Rounding before subtracting these vertices would collapse an edge.
         offset=Int64(1)<<60
         @test triangle_area((offset,0,0),(offset+1,0,0),(offset,1,0))==0.5
+        for side in (π, Base.MathConstants.e)
+            @test triangle_area((0,0,0),(side,0,0),(0,1,0)) == Float64(side)/2
+            @test triangle_area((offset,0,0),(offset+1,0,0),(offset,side,0)) == Float64(side)/2
+            @test triangle_area((0,0,0),(side,0,0),(1,0,0)) == 0.0
+        end
         # At this offset the first edge rounds to zero or to 256. The
         # second case still looks like a well-conditioned tetrahedron.
         for side in (1,300)

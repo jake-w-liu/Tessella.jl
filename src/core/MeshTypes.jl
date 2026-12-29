@@ -178,11 +178,16 @@ end
                               Float64(a[2])-Float64(b[2]),
                               Float64(a[3])-Float64(b[3]))
 
+# Preserve exact numeric coordinates. Other inputs, such as π, retain
+# their Float64 interpretation since they have no exact rational form.
+@inline _quality_coordinate(x::Union{Integer,Rational,AbstractFloat}) = x
+@inline _quality_coordinate(x) = Float64(x)
+
 """Unsigned area of triangle `(a,b,c)` (3-D points)."""
 function triangle_area(a, b, c)
     coords=(a...,b...,c...)
     all(isfinite,coords) || return NaN
-    if !(coords isa NTuple{9,Float64}) && any(x->Float64(x)!=x,coords)
+    if !(coords isa NTuple{9,Float64}) && any(x->Float64(x)!=_quality_coordinate(x),coords)
         return _triangle_area_big(a,b,c)
     end
     A=_measure_edge(b,a);B=_measure_edge(c,a)
@@ -222,8 +227,9 @@ end
 
 function _triangle_area_big(a,b,c)
     R=Rational{BigInt}
-    A=ntuple(i->R(b[i])-R(a[i]),3)
-    B=ntuple(i->R(c[i])-R(a[i]),3)
+    point(x)=R(_quality_coordinate(x))
+    A=ntuple(i->point(b[i])-point(a[i]),3)
+    B=ntuple(i->point(c[i])-point(a[i]),3)
     C=(A[2]*B[3]-A[3]*B[2],A[3]*B[1]-A[1]*B[3],A[1]*B[2]-A[2]*B[1])
     sq=C[1]^2+C[2]^2+C[3]^2
     sq==0&&return 0.0
@@ -346,10 +352,6 @@ function tet_radius_edge(a, b, c, d)
     return isfinite(result) ? result : _tet_circumradius_exact(a,b,c,d,true)
 end
 
-# Preserve exact numeric coordinates. Other inputs, such as π, retain
-# their Float64 interpretation since they have no exact rational form.
-@inline _quality_coordinate(x::Union{Integer,Rational,AbstractFloat}) = x
-@inline _quality_coordinate(x) = Float64(x)
 @inline _quality_exact_points(a,b,c,d) =
     ntuple(j->ntuple(i->Rational{BigInt}(_quality_coordinate((a,b,c,d)[j][i])),3),4)
 
