@@ -116,6 +116,16 @@ end
         # Rounding before subtracting these vertices would collapse an edge.
         offset=Int64(1)<<60
         @test triangle_area((offset,0,0),(offset+1,0,0),(offset,1,0))==0.5
+        # At this offset the first edge rounds to zero or to 256. The
+        # second case still looks like a well-conditioned tetrahedron.
+        for side in (1,300)
+            shifted=((offset,0,0),(offset+side,0,0),(offset,side,0),(offset,0,side))
+            @test tet_circumradius(shifted...) ≈ side*sqrt(3)/2
+            @test tet_radius_edge(shifted...) ≈ sqrt(3)/2
+            lo,hi=tet_dihedral_extrema(shifted...)
+            @test lo ≈ atan(sqrt(2))
+            @test hi ≈ pi/2
+        end
 
         # y*z rounds to two subnormal units instead of one and a half.
         # Multiplying by x restores the scale but cannot restore the lost bit.

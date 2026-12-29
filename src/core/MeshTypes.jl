@@ -251,12 +251,13 @@ end
     tet_dihedral_extrema(a,b,c,d) -> (min_angle, max_angle) in radians
 
 Min and max of the six dihedral angles of the tet. Slivers show a min near 0 or
-a max near π. Computed from normalized face normals, with exact-dyadic refinement
-when normalized arithmetic loses a face or a small angle.
+a max near π. Computed from normalized face normals, with exact refinement
+when conversion rounds a coordinate or normalization loses a face or a small angle.
 """
 function tet_dihedral_extrema(a, b, c, d)
     normalized=_normalized_quality_tet(a,b,c,d,"tet_dihedral_extrema")
     normalized===nothing && return (NaN,NaN)
+    normalized===:exact && return _tet_dihedral_exact(a,b,c,d)
     _,raw_points=normalized
     _,P=_relative_quality_tet(raw_points)
     # edges as vertex-index pairs and the two "apex" vertices of each edge
@@ -294,6 +295,7 @@ end
 function tet_circumradius(a, b, c, d)
     normalized=_normalized_quality_tet(a,b,c,d,"tet_circumradius")
     normalized===nothing && return Inf
+    normalized===:exact && return _tet_circumradius_exact(a,b,c,d,false)
     coordinate_scale,raw_points=normalized
     edge_scale,P=_relative_quality_tet(raw_points)
     radius=_tet_circumradius_normalized(P...)
@@ -330,6 +332,7 @@ end
 function tet_radius_edge(a, b, c, d)
     normalized=_normalized_quality_tet(a,b,c,d,"tet_radius_edge")
     normalized===nothing && return NaN
+    normalized===:exact && return _tet_circumradius_exact(a,b,c,d,true)
     _,raw_points=normalized
     _,P=_relative_quality_tet(raw_points)
     R=_tet_circumradius_normalized(P...)
@@ -343,8 +346,12 @@ function tet_radius_edge(a, b, c, d)
     return isfinite(result) ? result : _tet_circumradius_exact(a,b,c,d,true)
 end
 
+# Preserve exact numeric coordinates. Other inputs, such as π, retain
+# their Float64 interpretation since they have no exact rational form.
+@inline _quality_coordinate(x::Union{Integer,Rational,AbstractFloat}) = x
+@inline _quality_coordinate(x) = Float64(x)
 @inline _quality_exact_points(a,b,c,d) =
-    ntuple(j->ntuple(i->Rational{BigInt}(Float64((a,b,c,d)[j][i])),3),4)
+    ntuple(j->ntuple(i->Rational{BigInt}(_quality_coordinate((a,b,c,d)[j][i])),3),4)
 
 function _tet_circumradius_exact(a,b,c,d,relative::Bool)::Float64
     points=_quality_exact_points(a,b,c,d)
@@ -423,6 +430,17 @@ function _normalized_quality_tet(a,b,c,d,caller::AbstractString)
             err isa InterruptException && rethrow()
             throw(ArgumentError("$caller: point $j must be Float64-representable"))
         end
+    end
+    # Rounding before subtraction can collapse an edge or change its
+    # length. Native mesh coordinates are already Float64.
+    if !all(p->eltype(p)===Float64,points)
+        rounded=false
+        for j in 1:4,i in 1:3
+            x=_quality_coordinate(points[j][i])
+            isfinite(x) || return nothing
+            rounded |= converted[j][i]!=x
+        end
+        rounded && return :exact
     end
     all(isfinite,(converted[1]...,converted[2]...,converted[3]...,converted[4]...)) ||
         return nothing
