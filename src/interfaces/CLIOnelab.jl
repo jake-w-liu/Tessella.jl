@@ -30,15 +30,18 @@ function _run_onelab_geo(path,preludes,numeric_options)
     return path
 end
 
-const _ONELAB_CLI_BATCH_FLAGS=("-","-parse_and_exit","-1","-2","-3","-0","-run",
+const _ONELAB_CLI_BATCH_FLAGS=("-","-parse_and_exit","-1","-2","-3","-4","-0","-run","-convert",
     "-save","-refine","-check","-reclassify","-reparam","-barycentric_refine")
 
 function _onelab_cli_value_count(flag,tokens,index)
     flag in ("-setnumber","-setstring") && return 2
     if flag in ("-setlist","-setlistofnumbers")
         index+2<=length(tokens) || return 2
-        count=tryparse(Int,tokens[index+2])
-        return 2+(count===nothing ? 0 : clamp(count,0,length(tokens)))
+        # Match the integral Float64 count accepted by _run. A negative
+        # list value such as -1 must not select an ONELAB batch action.
+        count=tryparse(Float64,tokens[index+2])
+        count!==nothing && isinteger(count) && count>=0 || return 2
+        return 2+Int(min(count,length(tokens)-index-2))
     elseif flag in ("-part_weight","-partWeight")
         count=0
         while index+count+1<=length(tokens) && lowercase(tokens[index+count+1]) in

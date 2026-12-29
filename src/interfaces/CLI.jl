@@ -16,8 +16,8 @@ the writer. Geometry output supports `.step`, `.stp`, `.brep` and `.xao`
 and `.geo_unrolled` for the unrolled model script. `-convert` rewrites each listed
 file into its `_new` counterpart: binary MSH 4.1 for mesh inputs (`.msh`
 and the foreign formats the import layer reads), binary `.pos` 1.3 for
-post views, and for `.geo` inputs the accumulated views followed by binary
-MSH 4.1 when the script produced a mesh — geometry-only scripts create no
+post views without interpolation schemes, and for `.geo` inputs the accumulated
+views followed by binary MSH 4.1 when the script produced a mesh. Geometry-only scripts create no
 `_new`, exactly like upstream `OpenProject` + `PView::write` +
 `CreateOutputFile`. `-part` builds partition topology by default, like
 `API.mesh.partition`. Use `-part_no_topo` to omit the interface topology
@@ -357,6 +357,9 @@ const _REJECTED_FLAGS=Dict{String,String}(
     # pipelines do not implement dual-cell output.
     "-dual"=>"dual (Voronoi) mesh generation (Mesh.Dual) is not implemented",
     "-voronoi"=>"dual (Voronoi) mesh generation (Mesh.Voronoi) is not implemented",
+    "-autoex"=>"automatic geometry extrusion is not implemented",
+    "-quadlayout"=>"quadrilateral layout generation is not implemented",
+    "-size_field"=>"size field generation from layers per gap is not implemented",
     "-noview"=>"view visibility is GUI-only",
     "-nomesh"=>"mesh visibility is GUI-only",
     "-link"=>"view linking is GUI-only",
@@ -369,7 +372,7 @@ const _REJECTED_FLAGS=Dict{String,String}(
 # the `-help` listing; the accepted spelling is `-ignore_periodicity`).
 const _OBSOLETE_FLAGS=("-newreg","-newvol","-newsur","-post_pro","-clear",
     "-liststring","-listnumber","-min","-min0","-min1","-min2","-max",
-    "-view","-size_field","-quadlayout","-autoex","-openFile",
+    "-view","-openFile",
     "-claniso","-ignore_periocity")
 
 # Upstream flags that are consumed before option parsing and have no batch
@@ -664,26 +667,10 @@ const _POS_BINARY_COMP=Dict(1=>0,3=>1,9=>2)
 # component values) and the T2/T3 text payloads.
 function _convert_pos_view(io::Base.IO,view)
     caller="tessella: -convert"
-    # Upstream refuses old-POS export only for views carrying interpolation
-    # matrices (`haveInterpolationMatrices`); its own error text is kept.
-    isempty(view.interpolations) || throw(ArgumentError(
-        "$caller: cannot export datasets with interpolation matrices in " *
-        "old POS format: consider using the new mesh-based format instead, " *
-        "or select 'Adapt post-processing data' before exporting"))
     steps=length(view.time)
     buckets=[Float64[] for _ in 1:24]
     widths=zeros(Int,24)
     for element in view.elements
-        # Built-in order-2 records (suffixed names or the shared order-2
-        # scheme) serialize as ordinary wider records — upstream merges them
-        # into the first-order family on read. A non-order-2 element scheme
-        # cannot appear without stored matrices, but a programmatic PosView
-        # could carry one; it has no old-POS representation.
-        element.scheme===nothing ||
-            element.scheme===Post._pos_order2_scheme(element.kind) ||
-            throw(ArgumentError(
-                "$caller: cannot export scheme-bound records in old POS " *
-                "format"))
         kind=findfirst(==(element.kind),_POS_BINARY_KINDS)
         kind===nothing && throw(ArgumentError(
             "$caller: unsupported .pos element kind $(element.kind)"))
@@ -704,7 +691,9 @@ function _convert_pos_view(io::Base.IO,view)
             "$caller: .pos $(element.kind) records have mixed widths and " *
             "cannot round-trip in old POS format"))
         append!(buckets[slot],vec(transpose(element.coords)))
-        append!(buckets[slot],vec(permutedims(element.values,(3,2,1))))
+        # PosElement already stores components contiguously within each
+        # node, followed by the next node and then the next time step.
+        append!(buckets[slot],vec(element.values))
     end
     t2d=Float64[];t2c=UInt8[];t3d=Float64[];t3c=UInt8[]
     for text in view.texts
@@ -747,6 +736,16 @@ function _convert_pos_view(io::Base.IO,view)
 end
 
 function _convert_pos_views(path::String,views)
+    # Old POS has fixed record widths. Built-in quadratic elements also
+    # need interpolation matrices, even when the input omits them. Check
+    # every view before truncating a previous conversion.
+    for view in views
+        isempty(view.interpolations) && all(e->e.scheme===nothing,view.elements) ||
+            throw(ArgumentError(
+                "tessella: -convert: cannot export datasets with interpolation matrices in " *
+                "old POS format: consider using the new mesh-based format instead, " *
+                "or select 'Adapt post-processing data' before exporting"))
+    end
     open(path,"w") do io
         write(io,"\$PostFormat /* Gmsh 1.3, binary */\n")
         write(io,"1.3 1 8\n\$EndPostFormat\n")
@@ -789,6 +788,7 @@ end
 function _check_conversion_outputs(paths,auxiliary)
     names=Set{String}()
     files=Set{Tuple{UInt64,UInt64}}()
+    outputs=Dict{Tuple{UInt64,UInt64},String}()
     key(path)=Sys.iswindows() ? lowercase(abspath(path)) : abspath(path)
     for path in Iterators.flatten((paths,auxiliary))
         push!(names,key(path))
@@ -798,8 +798,15 @@ function _check_conversion_outputs(paths,auxiliary)
     for path in paths
         out=path*"_new"
         st=stat(out)
-        if key(out) in names || (ispath(st) && (st.device,st.inode) in files)
+        name=key(out)
+        id=(st.device,st.inode)
+        if name in names || (ispath(st) && id in files)
             throw(ArgumentError("tessella: -convert output '$out' must not alias an input"))
+        end
+        # Distinct existing destinations can be links to one file. Keep
+        # repeated requests for the same normalized output path valid.
+        if ispath(st) && st.inode!=0 && get!(outputs,id,name)!=name
+            throw(ArgumentError("tessella: -convert output '$out' must not alias another output"))
         end
     end
     return nothing
@@ -896,6 +903,8 @@ output is written.
 `-convert files...` rewrites each file to `file_new` (binary MSH 4.1 for
 mesh inputs, binary `.pos` for views; `.geo` inputs emit their accumulated
 views plus the in-script mesh when one exists) and must come last.
+Binary POS 1.3 cannot store interpolation schemes. Conversion rejects
+these views, including quadratic records, before writing the output file.
 `-run` executes a GEO metamodel and its actual ONELAB clients, preserving
 parameters for its second, `check` pass. `-onelab name address` connects this
 mesher to an ONELAB controller for live parameters, diagnostics and delegated
@@ -1398,11 +1407,9 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         end
     end
     isempty(files) && throw(ArgumentError("tessella: missing input file"))
-    # Upstream batch actions are mutually exclusive — the strict CLI rejects
-    # combinations instead of keeping only the last one. `-4` is not a batch
-    # action upstream: `opt_mesh_adapt3d(1)` merely flags the adaptive pass
-    # that runs after whatever generation action was requested, so `-2 -4`
-    # and even `-4` alone are accepted by Gmsh 4.15.2.
+    # The strict CLI rejects conflicting generation actions. Adaptive
+    # remeshing (-4) can follow generation or run alone. In either case
+    # it selects batch execution for an ONELAB connection.
     batch_actions=(dimension_seen ? 1 : 0)+(refine_seen ? 1 : 0)+
         (save_seen ? 1 : 0)+(reclassify===nothing ? 0 : 1)+
         (reparam===nothing ? 0 : 1)+(barycentric_seen ? 1 : 0)+

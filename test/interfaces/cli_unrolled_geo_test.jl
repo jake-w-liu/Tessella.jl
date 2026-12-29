@@ -184,6 +184,50 @@ endsolid t
     end
 end
 
+@testset "CLI -convert preserves step, node and component order in binary POS" begin
+    mktempdir() do dir
+        pos=joinpath(dir,"lines.pos")
+        for time in ([0.25],[0.25,1.5])
+            # Input lists are step-major, then node, then component. Write
+            # records out of family order and use distinct values throughout.
+            n=length(time)
+            open(pos,"w") do io
+                println(io,"View \"lines\" { TIME{",join(time,","),"};")
+                for (record,c) in (("TL",9),("VL",3),("SL",1))
+                    values=100c .+ (1:2c*n)
+                    println(io,record,"(1,2,3,4,5,6){",join(values,","),"};")
+                end
+                println(io,"};")
+            end
+            open(main(["-convert",pos]),"r") do io
+                for _ in 1:5;readline(io);end
+                @test read(io,Int32)==1
+                @test read!(io,similar(time))==time
+                for c in (1,3,9)
+                    @test read!(io,Vector{Float64}(undef,6))==[1,4,2,5,3,6]
+                    @test read!(io,Vector{Float64}(undef,2c*n))==100c .+ (1:2c*n)
+                end
+                @test strip(read(io,String))=="\$EndView"
+            end
+        end
+    end
+end
+
+@testset "Binary POS cannot encode a quadratic record as a linear one" begin
+    mktempdir() do dir
+        pos=joinpath(dir,"quadratic.pos")
+        write(pos,"""
+            View "first" { SP(0,0,0){1}; };
+            View "second" { SL2(0,0,0, 1,0,0, 0.5,0,0){1,2,3}; };
+            """)
+        @test_throws "interpolation matrices" main(["-convert",pos])
+        @test !ispath(pos*"_new")
+        write(pos*"_new","previous result")
+        @test_throws "interpolation matrices" main(["-convert",pos])
+        @test read(pos*"_new",String)=="previous result"
+    end
+end
+
 @testset "CLI -format/-o: foreign output payloads" begin
     mktempdir() do dir
         geo=joinpath(dir,"sq.geo")
@@ -256,7 +300,7 @@ end
             joinpath(dir,"sq.geo_unrolled")
         # `-hybrid` sets Recombine3DAll + ALGO_3D_RTREE + ALGO_2D_PACK_PRLGRMS
         # upstream; none has a native producer, so the named rejection stays.
-        for flag in ("-hybrid","-dual","-voronoi")
+        for flag in ("-hybrid","-dual","-voronoi","-autoex","-quadlayout","-size_field")
             err=try
                 main([geo,flag]); ""
             catch e;sprint(showerror,e);end

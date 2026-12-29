@@ -106,6 +106,17 @@ end
  @test ordinary==["-setstring","literal","-socket"]
  selected,ordinary=C._onelab_cli_flags(["-setstring","literal","-2","-socket","address"])
  @test !selected.batch && ordinary==["-setstring","literal","-2"]
+ for action in ("-4","-convert")
+  selected,ordinary=C._onelab_cli_flags(["-socket","address",action,"model.geo"])
+  @test selected.batch && ordinary==[action,"model.geo"]
+ end
+ for flag in ("-setlist","-setlistofnumbers"), count in ("1","1.0","1e0")
+  values=[flag,"list",count,"-1"]
+  selected,ordinary=C._onelab_cli_flags([values;"-socket";"address"])
+  @test !selected.batch && ordinary==values
+  selected,ordinary=C._onelab_cli_flags([values;"-2";"-socket";"address"])
+  @test selected.batch && ordinary==[values;"-2"]
+ end
  @test_throws ArgumentError C._onelab_cli_flags(["-socket","x","-onelab","y"])
  @test_throws ArgumentError C._onelab_cli_flags(["-socket"])
  cli_case(:tcp,false)

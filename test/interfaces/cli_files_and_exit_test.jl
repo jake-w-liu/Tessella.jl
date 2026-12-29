@@ -85,6 +85,16 @@ end
         @test !ispath(log)
         @test read(geo*"_new",String)=="x=1;"
         @test read(other,String)=="x=1;"
+        # A distinct second destination must not replace the first payload
+        # via a hard link. Neither a log nor a partial result may be written.
+        a,b=joinpath(dir,"a.pos"),joinpath(dir,"b.pos")
+        write(a,"View \"a\" { SP(0,0,0){1}; };")
+        write(b,"View \"b\" { SP(0,0,0){2}; };")
+        write(a*"_new","prior")
+        hardlink(a*"_new",b*"_new")
+        @test_throws "alias another output" Tessella.CLI.main(["-log",log,"-convert",a,b])
+        @test !ispath(log)
+        @test read(a*"_new",String)==read(b*"_new",String)=="prior"
         write(geo,"Printf(\"probe\");")
         @test Tessella.CLI.main(["-log",log,geo])==geo
         @test occursin("probe",read(log,String))
