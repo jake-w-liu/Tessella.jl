@@ -172,35 +172,46 @@ end
 @inline _scale(a, s) = (a[1]*s, a[2]*s, a[3]*s)
 @inline _add(a, b) = (a[1]+b[1], a[2]+b[2], a[3]+b[3])
 
+# Form edges in the precision assumed by the error bounds. Subtraction and
+# products in the caller's integer type can wrap before the norm is taken.
+@inline _measure_edge(a,b) = (Float64(a[1])-Float64(b[1]),
+                              Float64(a[2])-Float64(b[2]),
+                              Float64(a[3])-Float64(b[3]))
+
 """Unsigned area of triangle `(a,b,c)` (3-D points)."""
 function triangle_area(a, b, c)
-    all(isfinite,(a...,b...,c...)) || return NaN
-    A=_sub(b,a);B=_sub(c,a);C=_cross(A,B)
-    fast=0.5*_norm(C)
-    # Each cross component carries at most 16·eps·perm_i rounding error, so the
-    # norm is off by at most 16·eps·Σperm_i.  Certify the norm rather than each
-    # component: a component that is exactly zero with a nonzero permanent
-    # (triangles in diagonal planes) does not need the exact fallback.
-    permanent=(abs(A[2]*B[3])+abs(A[3]*B[2]))+(abs(A[3]*B[1])+abs(A[1]*B[3]))+
-              (abs(A[1]*B[2])+abs(A[2]*B[1]))
-    safe=isfinite(fast)&&fast>0&&isfinite(permanent)&&
-         (permanent==0 || _norm(C)>16eps(Float64)*permanent)
-    safe && return fast
+    coords=(a...,b...,c...)
+    all(isfinite,coords) || return NaN
+    if !(coords isa NTuple{9,Float64}) && any(x->Float64(x)!=x,coords)
+        return _triangle_area_big(a,b,c)
+    end
+    A=_measure_edge(b,a);B=_measure_edge(c,a)
+    twice_area=_norm(_cross(A,B))
+    # A sign bound alone can leave very few significant bits in the area.
+    # Check cancellation in the norm, allowing zero individual components.
+    if isfinite(twice_area) &&
+            twice_area>sqrt(eps(Float64))*_cross_permanent(A,B)+floatmin(Float64)
+        return 0.5twice_area
+    end
     return _triangle_area_big(a,b,c)
 end
 
 """Signed volume of tet `(a,b,c,d)` = det[b-a, c-a, d-a]/6 (sign = orientation)."""
 function tet_signed_volume(a, b, c, d)
     all(isfinite,(a...,b...,c...,d...)) || return NaN
-    A=_sub(b,a);B=_sub(c,a);C=_sub(d,a)
-    det=_dot(A,_cross(B,C));sgn=-orient3(a,b,c,d)
+    # orient3 also checks exact Float64 conversion of the input coordinates.
+    sgn=-orient3(a,b,c,d)
     sgn==0 && return 0.0
+    A=_measure_edge(b,a);B=_measure_edge(c,a);C=_measure_edge(d,a)
+    det=_dot(A,_cross(B,C))
     permanent=abs(A[1])*(abs(B[2]*C[3])+abs(B[3]*C[2]))+
               abs(A[2])*(abs(B[1]*C[3])+abs(B[3]*C[1]))+
               abs(A[3])*(abs(B[1]*C[2])+abs(B[2]*C[1]))
-    if isfinite(det)&&isfinite(permanent)&&abs(det)>32eps(Float64)*permanent
-        v=abs(det)/6
-        v>0 && return copysign(v,sgn)
+    # A subnormal product in B × C can lose bits that multiplication by
+    # a large A amplifies, even when the final determinant is normal.
+    pad=floatmin(Float64)*((abs(A[1])+abs(A[2]))+(abs(A[3])+1.0))
+    if isfinite(det) && abs(det)>sqrt(eps(Float64))*permanent+pad
+        return copysign(abs(det)/6,sgn)
     end
     v=_tet_volume_big(a,b,c,d)
     return sgn>0 ? v : -v
@@ -254,8 +265,9 @@ function tet_dihedral_extrema(a, b, c, d)
     @inbounds for e in edges
         i, j, k, l = e
         eij = _sub(P[j], P[i])
-        len = _norm(eij)
-        len == 0 && return _tet_dihedral_exact(a,b,c,d)
+        # Subtracting two vertices translated by a distant anchor may
+        # erase part of a short edge even when its length stays nonzero.
+        _norm(eij) > sqrt(eps(Float64)) || return _tet_dihedral_exact(a,b,c,d)
         vk = _sub(P[k], P[i]); vl = _sub(P[l], P[i])
         nk = _cross(eij, vk); nl = _cross(eij, vl)
         dk = _norm(nk); dl = _norm(nl)
@@ -302,12 +314,14 @@ function _tet_circumradius_normalized(a,b,c,d)
     permanent=abs(An[1])*(abs(Bn[2]*Cn[3])+abs(Bn[3]*Cn[2]))+
               abs(An[2])*(abs(Bn[1]*Cn[3])+abs(Bn[3]*Cn[1]))+
               abs(An[3])*(abs(Bn[1]*Cn[2])+abs(Bn[2]*Cn[1]))
-    abs(determinant)>sqrt(eps(Float64))*permanent || return Inf
+    # The largest normalized edge component has magnitude one. Even if
+    # the determinant itself is accurate, a tiny divisor can amplify
+    # cancellation in the center numerator for nearly coplanar vertices.
+    abs(determinant)>sqrt(eps(Float64))*max(1.0,permanent) || return Inf
     denom = 2.0 * determinant                 # normalized 12·signed volume
     la = _dot(An, An); lb = _dot(Bn, Bn); lc = _dot(Cn, Cn)
     O = _add(_add(_scale(_cross(Bn, Cn), la), _scale(_cross(Cn, An), lb)),
              _scale(_cross(An, Bn), lc))
-    # Dividing components avoids an overflowing reciprocal for thin right tets.
     O = (O[1]/denom,O[2]/denom,O[3]/denom)
     return scale*_norm(O)
 end

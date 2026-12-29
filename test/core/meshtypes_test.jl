@@ -97,6 +97,52 @@ end
         @test tet_signed_volume((0,0,0),(1,0,0),(2,0,0),(3,1,0)) == 0.0  # coplanar → 0
     end
 
+    @testset "measure precision under cancellation and range loss" begin
+        # The two products differ by 259, even though their Float64
+        # approximations differ by 260. The sign alone is unambiguous.
+        o=(0.,0.,0.)
+        n=2.0^27
+        a,b,c=(0.,0.,1.),(n+1,n,0.),(n+260,n+259,0.)
+        @test triangle_area(o,b,c)==259/2
+        @test tet_signed_volume(o,a,b,c)==259/6
+        @test tet_signed_volume(o,a,c,b)==-259/6
+
+        # The integer coordinates fit, but their products do not.
+        k=Int32(65_537)
+        z=Int32(0)
+        @test triangle_area((z,z,z),(k,z,z),(z,k,z))==Float64(k)^2/2
+        m=3_000_000
+        @test tet_signed_volume((0,0,0),(m,0,0),(0,m,0),(0,0,m))==4.5e18
+        # Rounding before subtracting these vertices would collapse an edge.
+        offset=Int64(1)<<60
+        @test triangle_area((offset,0,0),(offset+1,0,0),(offset,1,0))==0.5
+
+        # y*z rounds to two subnormal units instead of one and a half.
+        # Multiplying by x restores the scale but cannot restore the lost bit.
+        x,y,z=2.0^537,2.0^-537,1.5*2.0^-537
+        a,b,c=(x,0.,0.),(0.,y,0.),(0.,0.,z)
+        @test tet_signed_volume(o,a,b,c)==tet_signed_volume(o,b,c,a)==2.0^-539
+        # The center of this right tetrahedron is (1, 3/4, z)/2.
+        @test tet_circumradius(o,(1.,0.,0.),(0.,0.75,0.),(0.,0.,nextfloat(0.)))==5/8
+        # Lift one corner of a rectangle. The center is half the lifted
+        # diagonal despite cancellation in its third coordinate.
+        s,h=0.43,1e-18
+        points=(o,(1.,0.,0.),(0.,s,0.),(1.,s,h))
+        radius=hypot(1.,s,h)/2
+        @test tet_circumradius(points...) ≈ radius
+        @test tet_radius_edge(points...) ≈ radius/s
+
+        # Translating all points by the far vertex rounds h-1 to -1.
+        # The largest dihedral is on the short edge opposite that vertex.
+        h=1e-17
+        for tet in (((1.,0.,0.),o,(h,h,0.),(h,0.,h)),
+                    (o,(h,0.,h),(1.,0.,0.),(h,h,0.)))
+            lo,hi=tet_dihedral_extrema(tet...)
+            @test lo ≈ pi/4
+            @test hi ≈ acos(-sqrt(2/3))
+        end
+    end
+
     @testset "circumradius vs Cramer oracle + known values" begin
         @test tet_circumradius((0,0,0),(1,0,0),(0,1,0),(0,0,1)) ≈ sqrt(3)/2
         @test tet_circumradius((1,1,1),(1,-1,-1),(-1,1,-1),(-1,-1,1)) ≈ sqrt(3)
