@@ -14,12 +14,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Compiling the package image from scratch peaks at 7 to 12 GB (measured on
-# Julia 1.12 and 1.13 with four threads, 2026-11-22). A hosted Linux runner has
-# 16 GB and a macOS runner 7 GB: with several image threads the Linux runner
-# was lost mid-compile twice. One image thread lowers the peak on Julia 1.13
-# (about 3.3 GB locally) and the Linux jobs get swap for Julia 1.12, whose peak
-# does not depend on the thread count.
+# Limit package image compilation to one thread on all runners. On Linux,
+# leave swap available for large dependency builds. Julia 1.13 on Linux
+# also skips the optional Tessella workload.
 env:
   JULIA_IMAGE_THREADS: 1
 
@@ -97,6 +94,13 @@ jobs:
           test/fields/finite_difference_range_test.jl test/fields/metric_spectrum_certificate_test.jl
           test/fields/postview_compact_tolerance_test.jl test/fields/postview_nonpartition_geometry_test.jl
           test/fields/structured_extend_lonlat_range_test.jl
+      # A cold Julia 1.13 build on Linux reached 13.7 GiB before the two
+      # workers started. Let them compile the code they use. Julia 1.12
+      # on Linux and both versions on Windows and macOS keep the workload.
+      - name: Skip the optional precompile workload on Linux with Julia 1.13
+        if: runner.os == 'Linux' && matrix.julia == '1.13'
+        run: |
+          printf '[Tessella]\nprecompile_workload = false\n' > LocalPreferences.toml
       # The runner builds the image that its workers use; Pkg would build a
       # second one with other flags before it.
       - name: Run functional package tests
@@ -134,8 +138,7 @@ jobs:
     steps: *package-tests
 
   # Each part runs one worker. Compiling the full precompile workload
-  # with counters used over 8 GiB before the first test. Keep the normal
-  # package build in the functional jobs and instrument the tests here.
+  # with counters used over 8 GiB before the first test.
   coverage:
     runs-on: ubuntu-latest
     strategy:
