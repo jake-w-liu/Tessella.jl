@@ -253,6 +253,14 @@ end
             owner in (1,2) && append!(stored,values[1:min(owner,length(values))])
         end
         @test parameters==stored
+        # A point added after generation also belongs to each incident
+        # curve and surface closure. The cached rows alone would omit it.
+        extra=A.mesh.get_max_node_tag()+1
+        A.mesh.add_nodes(0,1,[extra],A.model.get_value(0,1,Float64[]))
+        expected=flat([A.mesh.get_nodes(dim,tag,true,false)
+                       for (dim,tag) in A.model.get_entities()])
+        @test count(==(extra),expected[1])>1
+        @test A.mesh.get_nodes(-1,-1,true)==expected
         # 144 surfaces, 312 curves, ~18k nodes. Before the one-pass
         # owners these took 19x (Curves) and 220x (every closure) a
         # getNodes() call, and getNodes(2,-1,true) allocated 45x its
@@ -265,6 +273,10 @@ end
         @test fastest(()->A.mesh.get_nodes(1,-1))<=8reference
         @test fastest(()->A.mesh.get_nodes(-1,-1,true,false))<=60reference
         payload(result)=sum(sizeof,result)
+        # Rebuilding the payload for every incident entity used over eight
+        # times the returned bytes, including duplicate boundary nodes.
+        every=A.mesh.get_nodes(-1,-1,true,false)
+        @test (@allocated A.mesh.get_nodes(-1,-1,true,false))<=4payload(every)
         # Ordered owners can be copied straight into the output arrays.
         # A per-entity gather used to allocate 22 times the curve payload.
         for dim in (1,2)

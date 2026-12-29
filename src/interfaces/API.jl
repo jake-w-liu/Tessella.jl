@@ -4219,16 +4219,28 @@ function _boundary_entities_gmsh_order(children::F,dim::Int,tag::Integer) where 
     return surfaces,curves,points
 end
 
+# Append a run of indexed rows without allocating a vector for each incidence.
+# A single-entity index can be missing owners added by the native topology.
+function _append_entity_rows!(rows,class,key,index)
+    if index===nothing || (!index.complete && !haskey(index.ids,key))
+        append!(rows,_mesh_entity_node_positions(class,key))
+    else
+        id=get(index.ids,key,0)
+        id==0 || append!(rows,@view index.rows[index.start[id]:index.start[id+1]-1])
+    end
+    return rows
+end
+
 # Ordered node indices for one entity: its own classified nodes first, then
 # its boundary entities' nodes in Gmsh's `includeBoundary` emission order.
 function _mesh_entity_nodes_with_boundary(class::_MeshClassification,
-                                          dim::Int,tag::Int32;node_index=nothing)
-    order=_mesh_entity_node_positions(class,(dim,tag);node_index)
+                                          dim::Int,tag::Int32;node_index=nothing,order=Int[])
+    _append_entity_rows!(order,class,(dim,tag),node_index)
     surfaces,curves,points=_boundary_entities_gmsh_order(dim,tag) do child_dim,child
         get(class.boundaries,(child_dim,Int32(child)),Int32[])
     end
     for (child_dim,tags) in ((2,surfaces),(1,curves),(0,points)), child in tags
-        append!(order,_mesh_entity_node_positions(class,(child_dim,Int32(child));node_index))
+        _append_entity_rows!(order,class,(child_dim,Int32(child)),node_index)
     end
     return order
 end
@@ -4995,6 +5007,33 @@ function _ordered_dimension_nodes(model,mesh,class::_MeshClassification,dim,para
     return tags,coords,values
 end
 
+# When every direct boundary matches the classification, visiting each
+# entity's classified closure already includes every native boundary node.
+# Check the incidences in order, including both ends of a closed curve.
+# Extra records and quadratic nodes still need the per-entity merge.
+function _classified_closure_nodes(model,mesh,class,index,entities)
+    isempty(model.discrete) && _high_order_overlay(mesh)===nothing &&
+        isempty(_discrete_mesh_records(model)) || return nothing
+    rows=Int[]
+    sizehint!(rows,length(class.node_entities))
+    empty=Int32[]
+    for (dim,tag) in entities
+        0<tag<=typemax(Int32) || return nothing
+        key=(dim,Int32(tag))
+        if dim>0
+            children=model_boundary(model,[(dim,tag)],false,false,false)
+            classified=get(class.boundaries,key,empty)
+            length(children)==length(classified) || return nothing
+            for i in eachindex(children)
+                children[i]==(dim-1,classified[i]) || return nothing
+            end
+        end
+        _mesh_entity_nodes_with_boundary(class,dim,key[2];node_index=index,order=rows)
+    end
+    tags,coords=_mesh_nodes_payload(mesh,rows)
+    return tags,coords,Float64[]
+end
+
 # `_get_nodes` on checked arguments. A query that visits several entities (a
 # dimension, a boundary closure, every entity) reads each entity's node rows
 # from one `_entity_node_index` built for the whole query.
@@ -5014,7 +5053,12 @@ function _get_nodes_locked(model,dimension::Int,entity::Int,boundary::Bool,
                 # vertices intentionally occur once per incident entity, as in
                 # Gmsh, including native entities with no owned record nodes.
                 index=class===nothing ? nothing : _entity_node_index(class)
-                for (entity_dim,entity_tag) in model_entities(model)
+                entities=model_entities(model)
+                if class!==nothing
+                    result=_classified_closure_nodes(model,cached,class,index,entities)
+                    result===nothing || return result
+                end
+                for (entity_dim,entity_tag) in entities
                     nt,co,_=_get_nodes_locked(model,entity_dim,Int(entity_tag),true,false,
                         caller;node_index=index)
                     append!(node_tags,nt);append!(coordinates,co)
