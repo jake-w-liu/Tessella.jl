@@ -20,6 +20,24 @@ const RC = Tessella.RecoverCDT
 const RB = Rational{BigInt}
 const RBv = NTuple{3,RB}
 
+@testset "Recovery samples between adjacent coordinates" begin
+    # Rounding the midpoint to the upper wall lost the entire prism.
+    x = 2.0^52 + 1
+    prism = recover_partition_cdt([box_surface(x, x+1, 0, 1, 0, 1)])
+    @test ntets(prism) == 6
+    @test all(==(1), prism.tet_tag)
+
+    # The exact centroid lies inside, but all three coordinates round to
+    # the origin of this translated unit cell, outside the tetrahedron.
+    offset = 2.0^52 + 128
+    surface = Mesh(offset .+ Float64[1 0 0 1; 0 1 0 1; 0 0 1 1];
+                   tris=Int32[1 1 2 1; 3 2 3 4; 2 4 4 3])
+    for m in (recover_boundary_cdt(surface), recover_partition_cdt([surface]))
+        @test ntets(m) == 1
+        @test tet_signed_volume((node(m, i) for i in m.tets)...) ≈ 1/3
+    end
+end
+
 _rsub3(a,b) = (a[1]-b[1], a[2]-b[2], a[3]-b[3])
 _det3(a,b,c) = a[1]*(b[2]*c[3]-b[3]*c[2]) -
                a[2]*(b[1]*c[3]-b[3]*c[1]) +

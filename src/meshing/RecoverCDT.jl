@@ -777,6 +777,12 @@ function _certify_partition_exact(surfaces,m,preimage,regions,
     (true,"conforming partition (exact preimage certificate)")
 end
 
+# These vertices are the exact preimages. Rounding their centroid can move it
+# outside a thin cell, even when all four vertices are representable.
+_tet_sample(pts, t) = Mesh3D._ray_sample(ntuple(3) do k
+    (pts[t[1]][k] + pts[t[2]][k] + pts[t[3]][k] + pts[t[4]][k]) / 4
+end)
+
 # Interior/exterior classification of the working triangulation: the same
 # centroid ray-cast `_finalize_partition` applies, factored so the recovery loop
 # can also test which tets — hence which crease subsegments — would survive.
@@ -785,11 +791,8 @@ function _partition_classify(surfaces,grids,bboxes,pts,etets,caller)
     sizehint!(keep,min(length(etets),1<<20))
     sizehint!(tags,min(length(etets),1<<20))
     for t in etets
-        c=((pts[t[1]][1]+pts[t[2]][1]+pts[t[3]][1]+pts[t[4]][1])/4,
-           (pts[t[1]][2]+pts[t[2]][2]+pts[t[3]][2]+pts[t[4]][2])/4,
-           (pts[t[1]][3]+pts[t[2]][3]+pts[t[3]][3]+pts[t[4]][3])/4)
-        cf=(Float64(c[1]),Float64(c[2]),Float64(c[3]))
-        (isfinite(cf[1])&&isfinite(cf[2])&&isfinite(cf[3])) ||
+        cf=_tet_sample(pts,t)
+        all(isfinite,cf) ||
             throw(ArgumentError("$caller: exact tetrahedron centroid is not finite in Float64"))
         for r in eachindex(surfaces)
             lo,hi=bboxes[r]
@@ -995,12 +998,13 @@ function _recover_prismatic_partition(surfaces,limits::_RecoveryLimits,
     sizehint!(tv,min(potential,tet_limit));sizehint!(tags,min(potential,tet_limit))
     for k in 1:nl-1,ti in axes(m2.tris,2)
         v=sort!(Int[m2.tris[1,ti],m2.tris[2,ti],m2.tris[3,ti]])
-        pce=((pre2[v[1]][1]+pre2[v[2]][1]+pre2[v[3]][1])/3,
-             (pre2[v[1]][2]+pre2[v[2]][2]+pre2[v[3]][2])/3)
-        pcent=(Float64(pce[1]),Float64(pce[2]));amid=Float64((levels[k]+levels[k+1])/2)
-        (isfinite(pcent[1])&&isfinite(pcent[2])&&isfinite(amid)) ||
+        pcent=((pre2[v[1]][1]+pre2[v[2]][1]+pre2[v[3]][1])/3,
+               (pre2[v[1]][2]+pre2[v[2]][2]+pre2[v[3]][2])/3)
+        amid=(levels[k]+levels[k+1])/2
+        p=Mesh3D._ray_sample(ax==1 ? (amid,pcent[1],pcent[2]) :
+                            (ax==2 ? (pcent[1],amid,pcent[2]) : (pcent[1],pcent[2],amid)))
+        all(isfinite,p) ||
             throw(ArgumentError("recover_partition_cdt: a prismatic classification point is not finite in Float64"))
-        p=ax==1 ? (amid,pcent[1],pcent[2]) : (ax==2 ? (pcent[1],amid,pcent[2]) : (pcent[1],pcent[2],amid))
         tag=0
         for r in eachindex(grids);Mesh3D._inside_grid(p,grids[r])&&(tag=r;break);end
         tag==0&&continue
@@ -1550,9 +1554,7 @@ function _recover(surface::Mesh,limits::_RecoveryLimits,caller::AbstractString;
             inside=0
             for ti in members
                 t=etets[ti]
-                cf=(Float64((pts[t[1]][1]+pts[t[2]][1]+pts[t[3]][1]+pts[t[4]][1])/4),
-                    Float64((pts[t[1]][2]+pts[t[2]][2]+pts[t[3]][2]+pts[t[4]][2])/4),
-                    Float64((pts[t[1]][3]+pts[t[2]][3]+pts[t[3]][3]+pts[t[4]][3])/4))
+                cf=_tet_sample(pts,t)
                 Mesh3D._inside_grid(cf,raygrid) && (inside+=1)
             end
             inside*2>length(members) && append!(keep,members)

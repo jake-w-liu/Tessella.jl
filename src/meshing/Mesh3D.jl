@@ -20,7 +20,7 @@ neighbours/tet, one opposite each vertex) plus a free list.
 """
 module Mesh3D
 
-using ..Predicates: orient3, insphere, orient2,
+using ..Predicates: orient3, insphere, orient2, _rat_det_sign,
                     _ThreadSlots, _thread_slot
 using ..MeshTypes: nnodes, Mesh, tet_dihedral_extrema, validate, is_closed_manifold, boundary_edges, boundary_faces, tet_signed_volume,
                    _tet_tables, _tet_tables_faces!, _sort_face_bucket!
@@ -380,9 +380,6 @@ end
     return _inside_sphere(T, _vert(T,t,1), _vert(T,t,2), _vert(T,t,3), _vert(T,t,4), vid)
 end
 
-@inline _subn(a,b) = (a[1]-b[1], a[2]-b[2], a[3]-b[3])
-@inline _dot(a,b) = a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
-@inline _cross(a,b) = (a[2]*b[3]-a[3]*b[2], a[3]*b[1]-a[1]*b[3], a[1]*b[2]-a[2]*b[1])
 @inline function _unitn(a)
     l = hypot(a[1], a[2], a[3])
     (isfinite(l) && l > 0) || throw(ArgumentError("Mesh3D: direction must have finite positive length"))
@@ -3280,27 +3277,11 @@ function tets_per_region(m::Mesh)
 end
 
 # ── projected-plane grid index for point-in-surface parity classification ─────────
-# Every parity ray-cast uses ONE fixed generic direction, so a triangle can be hit
-# by a ray from p only if p projects (⊥ dir) into that triangle's 2-D bbox. We index
-# the surface triangles in a uniform grid over that projection and, per query, test
-# only the query cell's candidates with the SAME Möller–Trumbore `_ray_hits_tri`.
-# This turns the O(n_tets·n_faces) classifier into O(n_faces build + O(1)/query).
-#
-# Correctness (why `_inside_grid` == `_inside_surface` bit-for-bit): a ray hit point
-# q = p + s·dir satisfies proj(q) = proj(p) (dir is annihilated) and proj(q) ∈
-# proj(Tri) (an affine map preserves barycentric membership), so proj(p) ∈ bbox of
-# proj(Tri). Any triangle whose 2-D bbox excludes proj(p) is therefore never hit and
-# dropping it cannot change the crossing parity. Each triangle is bucketed into every
-# cell its bbox overlaps plus a 1-cell halo (which absorbs any float rounding at cell
-# boundaries), so the query cell's candidate list is a conservative SUPERSET of the
-# truly-hittable triangles ⇒ identical crossing count ⇒ identical parity.
-const _CLASSIFY_DIR = _unitn((1.0, 0.3141592653589793, 0.01720209895))
+# A +z ray can hit only triangles whose xy bounds contain its origin's
+# projection. Store those candidates in a uniform grid and use the same
+# crossing test as the direct search, including the rule for ties.
 
 struct _RayGrid
-    dir::NTuple{3,Float64}
-    u::NTuple{3,Float64}
-    v::NTuple{3,Float64}
-    origin::NTuple{3,Float64}
     smin::Float64; tmin::Float64
     sspan::Float64; tspan::Float64
     nx::Int; ny::Int
@@ -3310,22 +3291,19 @@ struct _RayGrid
     coords::Matrix{Float64}
 end
 
-@inline _gridproj(p,o,a)=_dot(_subn(p,o),a)
 @inline function _gridcell(q, qmin, qspan, n)
     qspan == 0 && return 0
-    r=(q-qmin)/qspan
-    isfinite(r) || throw(ArgumentError("Mesh3D classifier: non-finite projected grid coordinate"))
-    return clamp(floor(Int,r*n),0,n-1)
+    isfinite(q) || throw(ArgumentError("Mesh3D classifier: non-finite projected grid coordinate"))
+    # A query in a different region can be many grid widths away.
+    r = clamp(q - qmin, 0.0, qspan) / qspan
+    return min(floor(Int,r*n),n-1)
 end
 
 # 2-D cell span [i0,i1]×[j0,j1] of triangle f's projected bbox, +1-cell halo.
-@inline function _tri_cellspan(origin,smin,tmin,sspan,tspan,nx,ny,u,v,tris,coords,f)
+@inline function _tri_cellspan(smin,tmin,sspan,tspan,nx,ny,tris,coords,f)
     a = tris[1, f]; b = tris[2, f]; c = tris[3, f]
-    pa = (coords[1, a], coords[2, a], coords[3, a])
-    pb = (coords[1, b], coords[2, b], coords[3, b])
-    pc = (coords[1, c], coords[2, c], coords[3, c])
-    sa=_gridproj(pa,origin,u);sb=_gridproj(pb,origin,u);sc=_gridproj(pc,origin,u)
-    ta=_gridproj(pa,origin,v);tb=_gridproj(pb,origin,v);tc=_gridproj(pc,origin,v)
+    sa, sb, sc = coords[1,a], coords[1,b], coords[1,c]
+    ta, tb, tc = coords[2,a], coords[2,b], coords[2,c]
     smn = min(sa, sb, sc); smx = max(sa, sb, sc)
     tmn = min(ta, tb, tc); tmx = max(ta, tb, tc)
     i0=clamp(_gridcell(smn,smin,sspan,nx)-1,0,nx-1)
@@ -3335,27 +3313,20 @@ end
     return (i0, i1, j0, j1)
 end
 
-function _raygrid(surface::Mesh, dir::NTuple{3,Float64}=_CLASSIFY_DIR)
+function _raygrid(surface::Mesh)
     tris = surface.tris; coords = surface.coords
     nf = size(tris, 2); nc = size(coords, 2)
     nf <= typemax(Int32) ||
         throw(ArgumentError("Mesh3D classifier: $nf triangles exceed the Int32 CSR limit"))
-    ndir=_unitn(dir)
-    a = abs(ndir[1]) < 0.9 ? (1.0, 0.0, 0.0) : (0.0, 1.0, 0.0)
-    u = _unitn(_cross(ndir, a)); v = _cross(ndir, u)   # v is unit: dir⊥u, both unit
-    origin=nc==0 ? (0.0,0.0,0.0) :
-        (coords[1,1],coords[2,1],coords[3,1])
     if nf == 0 || nc == 0
-        return _RayGrid(ndir,u,v,origin,0.0,0.0,0.0,0.0,1,1,Int32[1,1],Int32[],tris,coords)
+        return _RayGrid(0.0,0.0,0.0,0.0,1,1,Int32[1,1],Int32[],tris,coords)
     end
     smin = Inf; smax = -Inf; tmin = Inf; tmax = -Inf
     @inbounds for i in 1:nc
         p = (coords[1, i], coords[2, i], coords[3, i])
         (isfinite(p[1])&&isfinite(p[2])&&isfinite(p[3])) ||
             throw(ArgumentError("Mesh3D classifier: node $i has a non-finite coordinate"))
-        s=_gridproj(p,origin,u);t=_gridproj(p,origin,v)
-        (isfinite(s)&&isfinite(t)) ||
-            throw(ArgumentError("Mesh3D classifier: projected coordinate overflowed Float64"))
+        s, t = p[1], p[2]
         s < smin && (smin = s); s > smax && (smax = s)
         t < tmin && (tmin = t); t > tmax && (tmax = t)
     end
@@ -3369,7 +3340,7 @@ function _raygrid(surface::Mesh, dir::NTuple{3,Float64}=_CLASSIFY_DIR)
     while true
         nx=ncell;ny=ncell;totalrefs=0;fits=true
         @inbounds for f in 1:nf
-            i0,i1,j0,j1=_tri_cellspan(origin,smin,tmin,sspan,tspan,nx,ny,u,v,tris,coords,f)
+            i0,i1,j0,j1=_tri_cellspan(smin,tmin,sspan,tspan,nx,ny,tris,coords,f)
             add=(i1-i0+1)*(j1-j0+1)
             if add>maxrefs-totalrefs;fits=false;break;end
             totalrefs+=add
@@ -3381,7 +3352,7 @@ function _raygrid(surface::Mesh, dir::NTuple{3,Float64}=_CLASSIFY_DIR)
     ncells=_checked_mul3("Mesh3D classifier","grid cell",nx,ny)
     cnt=zeros(Int32,ncells)
     @inbounds for f in 1:nf
-        i0,i1,j0,j1=_tri_cellspan(origin,smin,tmin,sspan,tspan,nx,ny,u,v,tris,coords,f)
+        i0,i1,j0,j1=_tri_cellspan(smin,tmin,sspan,tspan,nx,ny,tris,coords,f)
         for j in j0:j1,i in i0:i1;cnt[j*nx+i+1]+=Int32(1);end
     end
     off = Vector{Int32}(undef, ncells + 1)
@@ -3393,21 +3364,21 @@ function _raygrid(surface::Mesh, dir::NTuple{3,Float64}=_CLASSIFY_DIR)
     items = Vector{Int32}(undef,totalrefs)
     cur = copy(off)
     @inbounds for f in 1:nf
-        i0,i1,j0,j1=_tri_cellspan(origin,smin,tmin,sspan,tspan,nx,ny,u,v,tris,coords,f)
+        i0,i1,j0,j1=_tri_cellspan(smin,tmin,sspan,tspan,nx,ny,tris,coords,f)
         for j in j0:j1, i in i0:i1
             c = j * nx + i + 1
             items[cur[c]] = Int32(f); cur[c] += Int32(1)
         end
     end
-    return _RayGrid(ndir,u,v,origin,smin,tmin,sspan,tspan,nx,ny,off,items,tris,coords)
+    return _RayGrid(smin,tmin,sspan,tspan,nx,ny,off,items,tris,coords)
 end
 
 # parity ray-cast via the grid: identical crossing count to `_inside_surface`.
 @inline function _inside_grid(p, g::_RayGrid)
     isempty(g.items) && return false
-    s=_gridproj(p,g.origin,g.u);t=_gridproj(p,g.origin,g.v)
-    ci=_gridcell(s,g.smin,g.sspan,g.nx)
-    cj=_gridcell(t,g.tmin,g.tspan,g.ny)
+    q = Float64.(p)
+    ci=_gridcell(q[1],g.smin,g.sspan,g.nx)
+    cj=_gridcell(q[2],g.tmin,g.tspan,g.ny)
     c = cj * g.nx + ci + 1
     crossings = 0
     tris = g.tris; coords = g.coords
@@ -3417,9 +3388,16 @@ end
         pa = (coords[1, a], coords[2, a], coords[3, a])
         pb = (coords[1, b], coords[2, b], coords[3, b])
         pc = (coords[1, cc], coords[2, cc], coords[3, cc])
-        _ray_hits_tri(p, g.dir, pa, pb, pc) && (crossings += 1)
+        _ray_hits_tri(p, pa, pb, pc, q) && (crossings += 1)
     end
     return isodd(crossings)
+end
+
+# A rounded centroid can leave a very thin tetrahedron. Use the exact
+# average for that cell, retaining the same grid and edge tie rule.
+function _exact_centroid_inside(T, t, g)
+    p = ntuple(k -> sum(i -> Rational{BigInt}(_pt(T, _vert(T,t,i))[k]), 1:4) / 4, 3)
+    return _inside_grid(p, g)
 end
 
 function _classify_by_centroid(T::Triangulation3, surface::Mesh)
@@ -3431,42 +3409,63 @@ function _classify_by_centroid(T::Triangulation3, surface::Mesh)
         cx=(T.x[a]+T.x[b]+T.x[c]+T.x[d])/4
         cy=(T.y[a]+T.y[b]+T.y[c]+T.y[d])/4
         cz=(T.z[a]+T.z[b]+T.z[c]+T.z[d])/4
-        keep[t] = _inside_grid((cx,cy,cz), g)
+        p = (cx,cy,cz)
+        interior = all(isfinite, p) && all(1:4) do k
+            i, j, l = _face(T,t,k)
+            orient3(_pt(T,i), _pt(T,j), _pt(T,l), p) < 0
+        end
+        keep[t] = interior ? _inside_grid(p, g) : _exact_centroid_inside(T, t, g)
     end
     return keep
 end
 
 # ray-cast parity test: is p inside the closed surface?
-function _inside_surface(p, dir, surface::Mesh)
+function _inside_surface(p, surface::Mesh, faces=axes(surface.tris, 2))
+    q = Float64.(p)
     crossings = 0
-    @inbounds for f in 1:size(surface.tris, 2)
+    @inbounds for f in faces
         a=surface.tris[1,f]; b=surface.tris[2,f]; c=surface.tris[3,f]
         pa=(surface.coords[1,a],surface.coords[2,a],surface.coords[3,a])
         pb=(surface.coords[1,b],surface.coords[2,b],surface.coords[3,b])
         pc=(surface.coords[1,c],surface.coords[2,c],surface.coords[3,c])
-        _ray_hits_tri(p, dir, pa, pb, pc) && (crossings += 1)
+        _ray_hits_tri(p, pa, pb, pc, q) && (crossings += 1)
     end
     return isodd(crossings)
 end
 
-# Möller–Trumbore ray/triangle intersection for t > 0 (positive ray direction).
-@inline function _ray_hits_tri(o, d, v0, v1, v2)
-    e1 = _subn(v1, v0); e2 = _subn(v2, v0)
-    pv = _cross(d, e2); det = _dot(e1, pv)
-    det == 0.0 && return false                  # ray parallel to triangle plane
-    inv = 1.0/det
-    tv = _subn(o, v0)
-    u = _dot(tv, pv)*inv
-    (u < 0.0 || u > 1.0) && return false
-    qv = _cross(tv, e1)
-    v = _dot(d, qv)*inv
-    (v < 0.0 || u+v > 1.0) && return false
-    t = _dot(e2, qv)*inv
-    # Centroids/cell centres classified by this module are strictly off the input
-    # surface, so the scale-independent geometric condition is simply t>0.  An
-    # absolute floor incorrectly classified every solid smaller than that floor as
-    # exterior (e.g. a valid 1e-15 box returned no tetrahedra).
-    return t > 0.0
+# Keep the fast ray predicates when conversion preserves the sample exactly.
+function _ray_sample(p::NTuple{3,Rational{BigInt}})
+    q = Float64.(p)
+    return q == p ? q : p
+end
+
+@inline _ray_sign(p, v...) = length(v) == 2 ? orient2(v..., p) : orient3(v..., p)
+function _ray_sign(p::NTuple{3,Rational{BigInt}}, v...)
+    return _rat_det_sign([Rational{BigInt}(a[k]) - p[k] for a in v, k in eachindex(v)])
+end
+
+# Resolve a ray on a projected edge by the exact side of (x+ε, y+ε²)
+# for infinitesimal ε > 0. At an edge or vertex every incident triangle
+# sees the same perturbation, so a crossing counts once and a graze is even.
+@inline function _ray_side(a, b, p)
+    s = _ray_sign(p, a, b)
+    s != 0 && return s
+    return a[2] == b[2] ? cmp(b[1], a[1]) : cmp(a[2], b[2])
+end
+
+@inline function _ray_hits_tri(p, a, b, c, q=Float64.(p))
+    # A rounded sample can land exactly on the upper bound from below.
+    # Keep those candidates and use the original p for all crossing signs.
+    below = p isa NTuple{3,Rational{BigInt}} ? (<=) : (<)
+    below(q[3], max(a[3], b[3], c[3])) || return false
+    for k in 1:2
+        min(a[k], b[k], c[k]) <= q[k] && below(q[k], max(a[k], b[k], c[k])) || return false
+    end
+    # The ray points along +z. Its origin is below the triangle's plane
+    # precisely when the 3D sign agrees with the projected winding.
+    s = orient2(a, b, c)
+    return s != 0 && _ray_side(a, b, p) == s && _ray_side(b, c, p) == s &&
+           _ray_side(c, a, p) == s && _ray_sign(p, a, b, c) == s
 end
 
 """
@@ -4060,7 +4059,7 @@ end
 #   • GENERAL-POSITION inputs (e.g. box × cylinder) -> Cork/libigl-style tri-tri path:
 #        exact orient3 tri-tri intersection with Rational{BigInt} endpoints (bit-identical
 #        shared seam) -> coplanar-region grouping -> per-region Mesh2D CDT retriangulation
-#        with the intersection chords as constraints -> centroid ray-cast classification
+#        with the intersection chords as constraints -> interior ray-cast classification
 #        vs the ORIGINAL opposite closed solid -> per-op assembly.  Any non-general-position
 #        degeneracy in this path is an explicit THROW, never a wrong surface.
 # The assembled result is verified watertight+manifold before return.
@@ -4069,21 +4068,14 @@ end
 
 # ── SECTION A — oracles: divergence-theorem volume + watertight/manifold gate ──────
 
-# Signed volume of a closed, consistently outward-oriented triangle surface by the
-# divergence theorem: V = (1/6) Σ_faces v0·(v1×v2). Positive for outward normals.
-function _bool_signed_volume(m::Mesh)
-    V = 0.0
-    @inbounds for f in 1:size(m.tris,2)
-        a=m.tris[1,f]; b=m.tris[2,f]; c=m.tris[3,f]
-        v0=(m.coords[1,a],m.coords[2,a],m.coords[3,a])
-        v1=(m.coords[1,b],m.coords[2,b],m.coords[3,b])
-        v2=(m.coords[1,c],m.coords[2,c],m.coords[3,c])
-        cx = v1[2]*v2[3]-v1[3]*v2[2]
-        cy = v1[3]*v2[1]-v1[1]*v2[3]
-        cz = v1[1]*v2[2]-v1[2]*v2[1]
-        V += v0[1]*cx + v0[2]*cy + v0[3]*cz
+# Use a vertex of the closed surface as the reference point. Products of
+# absolute coordinates can reverse the sign of a small translated solid.
+function _bool_signed_volume(m::Mesh, faces)
+    origin = _pt3(m, m.tris[1,first(faces)])
+    return sum(faces) do f
+        a, b, c = ntuple(i -> _pt3(m, m.tris[i,f]), 3)
+        tet_signed_volume(origin, a, b, c)
     end
-    return V/6.0
 end
 
 # (watertight, manifold): watertight ⇔ no boundary edge; manifold ⇔ max edge
@@ -4123,18 +4115,39 @@ function _bool_clean(m::Mesh)
     return Mesh(C; tris=tm)
 end
 
-# Ensure outward orientation: if the divergence-theorem signed volume is negative,
-# flip every triangle's winding. Returns an outward-oriented Mesh and its |volume|.
-function _bool_orient_outward(m::Mesh)
-    v = _bool_signed_volume(m)
-    isfinite(v) || throw(ArgumentError("mesh_boolean: input surface signed volume is non-finite"))
-    v == 0 && throw(ArgumentError("mesh_boolean: input surface has zero signed volume (not a closed solid)"))
-    if v < 0
-        tm = copy(m.tris)
-        @inbounds for f in 1:size(tm,2); tm[2,f],tm[3,f] = tm[3,f],tm[2,f]; end
-        return Mesh(copy(m.coords); tris=tm), -v
+# A rounded centroid can leave the face, even crossing into another solid.
+@inline _bool_face_sample(a, b, c) = (a .+ b .+ c) ./ 3
+
+# Each edge-connected shell has consistent winding, but two shells can
+# have opposite signs. Orient the private mesh returned by _bool_clean.
+function _bool_orient_outward!(m::Mesh)
+    uf = _rbuf(size(m.tris, 2))
+    owner = Dict{NTuple{2,Int32},Int}()
+    for (f, (a,b,c)) in enumerate(eachcol(m.tris))
+        for edge in (minmax(a,b), minmax(b,c), minmax(c,a))
+            other = get!(owner, edge, f)
+            other == f || _rbunion(uf, f, other)
+        end
     end
-    return m, v
+    shells = Dict{Int,Vector{Int}}()
+    for f in axes(m.tris, 2)
+        push!(get!(Vector{Int}, shells, _rbfind(uf, f)), f)
+    end
+    for faces in values(shells)
+        v = _bool_signed_volume(m, faces)
+        isfinite(v) || throw(ArgumentError("mesh_boolean: input surface signed volume is non-finite"))
+        v == 0 && throw(ArgumentError("mesh_boolean: input surface has zero signed volume (not a closed solid)"))
+        # A point inside a face avoids vertices shared by touching shells.
+        # A cavity lies inside an odd number of other shells.
+        a, b, c = ntuple(i -> _pt3(m, m.tris[i,first(faces)]), 3)
+        p = _ray_sample(_bool_face_sample(_bl_rat(a), _bl_rat(b), _bl_rat(c)))
+        cavity = isodd(count(s -> s !== faces && _inside_surface(p, m, s), values(shells)))
+        (v < 0) == cavity && continue
+        for f in faces
+            m.tris[2,f], m.tris[3,f] = m.tris[3,f], m.tris[2,f]
+        end
+    end
+    return m
 end
 
 function _bool_prepare(m::Mesh, name::AbstractString)
@@ -4143,8 +4156,7 @@ function _bool_prepare(m::Mesh, name::AbstractString)
     wt, mf, nb, mx = _bool_watertight(c)
     wt || throw(ArgumentError("mesh_boolean: input $name is not watertight ($nb boundary edges)"))
     mf || throw(ArgumentError("mesh_boolean: input $name is not manifold (max edge incidence $mx)"))
-    o, _ = _bool_orient_outward(c)
-    return o
+    return _bool_orient_outward!(c)
 end
 
 # ── SECTION B — exact plane-arrangement Boolean for AXIS-ALIGNED solids ─────────────
@@ -4213,13 +4225,12 @@ function _bool_axis_aligned_boolean(A::Mesh, B::Mesh, op::Symbol)
     zs = sort!(unique(canon.(vcat(A.coords[3,:], B.coords[3,:]))))
     nx=length(xs)-1; ny=length(ys)-1; nz=length(zs)-1
     _checked_mul3("mesh_boolean","axis-aligned classification cell",nx,ny,nz)
-    dir = _unitn((1.0, 0.3141592653589793, 0.01720209895))       # generic ray, avoids grazing
     keep = falses(nx,ny,nz)
     @inbounds for i in 1:nx, j in 1:ny, k in 1:nz
         cx=_midpoint3(xs[i],xs[i+1]);cy=_midpoint3(ys[j],ys[j+1]);cz=_midpoint3(zs[k],zs[k+1])
         (xs[i]<cx<xs[i+1]&&ys[j]<cy<ys[j+1]&&zs[k]<cz<zs[k+1]) ||
             throw(ArgumentError("mesh_boolean: adjacent axis planes are below Float64 midpoint resolution"))
-        inA=_inside_surface((cx,cy,cz),dir,A); inB=_inside_surface((cx,cy,cz),dir,B)
+        inA=_inside_surface((cx,cy,cz),A); inB=_inside_surface((cx,cy,cz),B)
         keep[i,j,k]=_bool_keep(op,inA,inB)
     end
     @inline kept(i,j,k) = (1<=i<=nx && 1<=j<=ny && 1<=k<=nz) ? keep[i,j,k] : false
@@ -4397,9 +4408,8 @@ function _bl_merge_collinear(R::_BLReg, reg::_BLRegion, chords::Vector{NTuple{2,
 end
 
 # 2-D crossing-number point-in-polygon over the region boundary loop — keeps only
-# sub-triangles whose centroid is inside a (possibly non-convex) region. A float test
-# suffices here: sub-triangle centroids sit well away from the boundary edges.
-function _bl_pip(cx, cy, bnd2::Vector{NTuple{4,Float64}})
+# sub-triangles whose interior sample is inside a (possibly non-convex) region.
+function _bl_pip(cx, cy, bnd2)
     cnt=0
     for (x1,y1,x2,y2) in bnd2
         ((y1>cy) != (y2>cy)) || continue
@@ -4424,7 +4434,7 @@ function _bl_retri_region(R::_BLReg, reg::_BLRegion, faces::Vector{NTuple{3,Int3
     ids = unique(ids)
     an = (abs(Nrat[1]),abs(Nrat[2]),abs(Nrat[3]))
     drop = an[1]>=an[2] ? (an[1]>=an[3] ? 1 : 3) : (an[2]>=an[3] ? 2 : 3)
-    proj(i) = begin p=_bl_pt(R,i); drop==1 ? (p[2],p[3]) : (drop==2 ? (p[1],p[3]) : (p[1],p[2])) end
+    proj(i) = _rbproj2(_bl_pt(R,i), drop)
     edgeseg = NTuple{2,Int32}[]
     for (ci,cj) in reg.bnd
         pci=R.RAT[ci]; pcj=R.RAT[cj]; d=_bl_sub(pcj,pci); L=_bl_dot(d,d)
@@ -4448,13 +4458,12 @@ function _bl_retri_region(R::_BLReg, reg::_BLRegion, faces::Vector{NTuple{3,Int3
     for (p,q) in edgeseg; push!(segs,(g2local[p],g2local[q])); end
     for (p,q) in chords;  push!(segs,(g2local[p],g2local[q])); end
     T=constrained_delaunay(xs,ys,segs); m2=to_mesh(T)
-    bnd2=NTuple{4,Float64}[]
-    for (a,b) in reg.bnd; pa=proj(a); pb=proj(b); push!(bnd2,(pa[1],pa[2],pb[1],pb[2])); end
+    bnd2=[(_rbproj2(R.RAT[a],drop)..., _rbproj2(R.RAT[b],drop)...) for (a,b) in reg.bnd]
     Nf=(Float64(Nrat[1]),Float64(Nrat[2]),Float64(Nrat[3]))
     out=NTuple{3,Int32}[]
     for f in 1:size(m2.tris,2)
         gs=ntuple(k->begin nd=m2.tris[k,f]; back[(m2.coords[1,nd],m2.coords[2,nd])] end, 3)
-        pc=((proj(gs[1])[1]+proj(gs[2])[1]+proj(gs[3])[1])/3, (proj(gs[1])[2]+proj(gs[2])[2]+proj(gs[3])[2])/3)
+        pc=_rbproj2(_bool_face_sample(R.RAT[gs[1]], R.RAT[gs[2]], R.RAT[gs[3]]), drop)
         _bl_pip(pc[1],pc[2],bnd2) || continue        # drop triangles outside a non-convex region
         p0=_bl_pt(R,gs[1]); p1=_bl_pt(R,gs[2]); p2=_bl_pt(R,gs[3])
         n=_bl_cross(_bl_sub(_bl_rat(p1),_bl_rat(p0)), _bl_sub(_bl_rat(p2),_bl_rat(p0)))
@@ -4519,12 +4528,9 @@ function _bool_general_boolean(A::Mesh, B::Mesh, op::Symbol)
         if !cutB[ri]; for fi in rg.faces; push!(subB, faceB[fi]); end
         else; append!(subB, _bl_retri_region(R, rg, faceB, chordsB[ri], origset)); end
     end
-    dir = _unitn((1.0, 0.3141592653589793, 0.01720209895))
-    cen(t) = ((_bl_pt(R,t[1])[1]+_bl_pt(R,t[2])[1]+_bl_pt(R,t[3])[1])/3,
-              (_bl_pt(R,t[1])[2]+_bl_pt(R,t[2])[2]+_bl_pt(R,t[3])[2])/3,
-              (_bl_pt(R,t[1])[3]+_bl_pt(R,t[2])[3]+_bl_pt(R,t[3])[3])/3)
-    inB = [ _inside_surface(cen(t), dir, B) for t in subA ]     # classify vs ORIGINAL solids
-    inA = [ _inside_surface(cen(t), dir, A) for t in subB ]
+    sample(t) = _ray_sample(_bool_face_sample(R.RAT[t[1]], R.RAT[t[2]], R.RAT[t[3]]))
+    inB = [ _inside_surface(sample(t), B) for t in subA ]     # classify vs ORIGINAL solids
+    inA = [ _inside_surface(sample(t), A) for t in subB ]
     keptA = NTuple{3,Int32}[]; keptB = NTuple{3,Int32}[]
     if op === :union
         for (i,t) in enumerate(subA); inB[i] || push!(keptA,t); end

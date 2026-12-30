@@ -308,15 +308,20 @@ end
 end
 
 @testset "inside or outside: the ray grid decides as the plain search" begin
-    direction = Mesh3D._CLASSIFY_DIR
+    # A vertical ray through the box centre meets the shared diagonal of
+    # the two top triangles. Through the cavity it meets two such pairs.
+    @test Mesh3D._inside_grid((0.5, 0.5, 0.5), Mesh3D._raygrid(CUBE))
+    @test !Mesh3D._inside_grid((3.0, 3.0, 3.0), Mesh3D._raygrid(SHELL))
+    tiny = Mesh3D._raygrid(box_surface(0, 1e-20, 0, 1e-20, 0, 1e-20))
+    @test !Mesh3D._inside_grid((1.0, 1.0, 1.0), tiny)
     next = uniform(20260812)
     for surface in (box_surface(0, 3, 0, 2, 0, 1), cylinder_surface((0.3, -0.2, 0.1), (0.2, 0.3, 1.0), 0.8, 5.0; nθ=40, nz=6), TUNNEL)
-        grid = Mesh3D._raygrid(surface, direction)
+        grid = Mesh3D._raygrid(surface)
         low, high = extrema(surface.coords; dims=2) |> e -> (first.(e), last.(e))
         points = [Tuple(low + (1.3 .* [next(), next(), next()] .- 0.15) .* (high - low)) for _ in 1:3000]
         append!(points, Tuple.(eachcol(surface.coords)))
         append!(points, [reduce(.+, corners(surface, t)) ./ 3 for t in eachcol(surface.tris)])
-        @test all(p -> Mesh3D._inside_surface(p, direction, surface) == Mesh3D._inside_grid(p, grid), points)
+        @test all(p -> Mesh3D._inside_surface(p, surface) == Mesh3D._inside_grid(p, grid), points)
     end
 end
 

@@ -121,6 +121,52 @@ end
 end
 
 @testset "mesh_boolean" begin
+    # A ray from the first box's centre used to hit two faces along their
+    # shared edge, silently dropping that entire component from the union.
+    h = π / 10
+    first_box = box_surface(0, 1, 0, h, 0, 1)
+    second_box = box_surface(2, 4, 0, h, 0, 1)
+    @test enclosed(mesh_boolean(first_box, second_box, :union)) ≈ 3h
+
+    # The general path retains the input winding. A large translation used
+    # to turn the unit cube inside out and subtract it from the tetrahedron.
+    o = 1_000_000_013.0
+    cube = box_surface(o, o+1, o, o+1, o, o+1)
+    tetrahedron(x) = Mesh(Float64[0 1 0 0; 0 0 1 0; 0 0 0 1] .+ x;
+                          tris=Int32[1 1 2 1; 3 2 3 4; 2 4 4 3])
+    signed_volume(m, x=0.0) = sum(tet_signed_volume((x,x,x), corners(m, f)...) for f in eachcol(m.tris))
+    @test signed_volume(mesh_boolean(cube, tetrahedron(o+2), :union), o) ≈ 1 + 1/6
+
+    # Each shell can arrive with either winding. The cavity subtracts
+    # volume while a solid inside it contributes positive volume again.
+    box(a, b) = box_surface(a, b, a, b, a, b)
+    flipped(m) = Mesh(m.coords; tris=reverse(m.tris; dims=1))
+    separate = merged(box(0, 2), flipped(box(3, 4)))
+    nested = merged(box(0, 4), merged(box(1, 3), flipped(box(1.5, 2.5))))
+    @test signed_volume(mesh_boolean(separate, tetrahedron(6), :union)) ≈ 8 + 1 + 1/6
+    @test signed_volume(mesh_boolean(nested, tetrahedron(6), :union)) ≈ 64 - 8 + 1 + 1/6
+
+    # Summing each face's x coordinates before dividing by three rounded
+    # every sample to x+1, on the wall of the disjoint box.
+    x = 6_755_399_441_055_746.0
+    thin = Mesh(Float64[x-1 x x x; 0 1 0 0; 0 0 1 0];
+                tris=Int32[2 3 4 2; 1 1 1 3; 3 4 2 4])
+    neighbour = box_surface(x+1, x+5, -1, 2, -1, 2)
+    @test ntris(mesh_boolean(thin, neighbour, :union)) == 16
+    @test ntris(mesh_boolean(thin, neighbour, :difference)) == 4
+    @test_throws "intersection of the two solids is empty" mesh_boolean(thin, neighbour, :intersection)
+
+    # In coordinates relative to the offset, 2x + 3y + 4z = 1 separates
+    # the solids. An interior sample of the first can round into the second.
+    offset = 2.0^52 + 128
+    faces = Int32[1 1 2 1; 3 2 3 4; 2 4 4 3]
+    small = Mesh(offset .+ Float64[1 0 0 1; 0 1 0 1; 0 0 1 1]; tris=faces)
+    large = Mesh(offset .+ Float64[0 -3 2 -2; -1 1 3 -2; 1 1 -3 -2]; tris=faces)
+    joined = mesh_boolean(small, large, :union)
+    @test ntris(joined) == 8
+    @test signed_volume(joined, offset) ≈ 13
+    @test_throws "intersection of the two solids is empty" mesh_boolean(small, large, :intersection)
+
     A = box_surface(0, 4, 0, 4, 0, 4)
     bore = cylinder_surface((2.0, 2.0, -1.0), (0.0, 0.0, 1.0), 1.0, 6.0; nθ=16)
     # A thin bore through the wall of a case.
