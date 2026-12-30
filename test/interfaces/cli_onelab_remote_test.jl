@@ -106,6 +106,11 @@ end
  @test ordinary==["-setstring","literal","-socket"]
  selected,ordinary=C._onelab_cli_flags(["-setstring","literal","-2","-socket","address"])
  @test !selected.batch && ordinary==["-setstring","literal","-2"]
+ partition=["in.msh","-part","2","-o","out.msh"]
+ selected,ordinary=C._onelab_cli_flags(["-socket";"address";partition])
+ @test selected.batch && ordinary==partition
+ selected,ordinary=C._onelab_cli_flags(["-socket","address","-setstring","literal","-part"])
+ @test !selected.batch && ordinary==["-setstring","literal","-part"]
  for action in ("-4","-convert")
   selected,ordinary=C._onelab_cli_flags(["-socket","address",action,"model.geo"])
   @test selected.batch && ordinary==[action,"model.geo"]

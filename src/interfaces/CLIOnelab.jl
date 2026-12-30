@@ -31,7 +31,7 @@ function _run_onelab_geo(path,preludes,numeric_options)
 end
 
 const _ONELAB_CLI_BATCH_FLAGS=("-","-parse_and_exit","-1","-2","-3","-4","-0","-run","-convert",
-    "-save","-refine","-check","-reclassify","-reparam","-barycentric_refine")
+    "-save","-refine","-check","-reclassify","-reparam","-barycentric_refine","-part")
 
 function _onelab_cli_value_count(flag,tokens,index)
     flag in ("-setnumber","-setstring") && return 2
