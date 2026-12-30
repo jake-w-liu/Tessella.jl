@@ -3163,7 +3163,18 @@ function _region_of_point(surfaces::AbstractVector{Mesh})
         all(k->boxes[r][1][k]<=c[k]<=boxes[r][2][k],1:3) && _inside_grid(c,grids[r])
     end
 end
-_tet_centroid(m,t)=ntuple(k->sum(m.coords[k,m.tets[i,t]] for i in 1:4)/4,3)
+
+# Rounding can move the centroid outside a thin cell. The four barycentric
+# numerators must have the same nonzero sign, for either tet orientation.
+function _tet_centroid(a, b, c, d)
+    p = ntuple(k -> (a[k] + b[k] + c[k] + d[k]) / 4, 3)
+    if all(isfinite, p)
+        s = orient3(p, b, c, d)
+        s != 0 && s == orient3(a, p, c, d) == orient3(a, b, p, d) == orient3(a, b, c, p) && return p
+    end
+    return ntuple(k -> sum(v -> Rational{BigInt}(v[k]), (a,b,c,d)) / 4, 3)
+end
+_tet_centroid(m, t) = _tet_centroid(ntuple(i -> _pt3(m, m.tets[i,t]), 4)...)
 
 # The cells between the triangles of all regions, which they keep, with the region of
 # each; `nothing` when a triangle cannot be kept.
@@ -3393,28 +3404,13 @@ end
     return isodd(crossings)
 end
 
-# A rounded centroid can leave a very thin tetrahedron. Use the exact
-# average for that cell, retaining the same grid and edge tie rule.
-function _exact_centroid_inside(T, t, g)
-    p = ntuple(k -> sum(i -> Rational{BigInt}(_pt(T, _vert(T,t,i))[k]), 1:4) / 4, 3)
-    return _inside_grid(p, g)
-end
-
 function _classify_by_centroid(T::Triangulation3, surface::Mesh)
     keep = falses(length(T.alive))
     g = _raygrid(surface)
     @inbounds for t in eachindex(T.alive)
         (T.alive[t] && !_is_ghost_tet(T,t)) || continue
-        a=_vert(T,t,1);b=_vert(T,t,2);c=_vert(T,t,3);d=_vert(T,t,4)
-        cx=(T.x[a]+T.x[b]+T.x[c]+T.x[d])/4
-        cy=(T.y[a]+T.y[b]+T.y[c]+T.y[d])/4
-        cz=(T.z[a]+T.z[b]+T.z[c]+T.z[d])/4
-        p = (cx,cy,cz)
-        interior = all(isfinite, p) && all(1:4) do k
-            i, j, l = _face(T,t,k)
-            orient3(_pt(T,i), _pt(T,j), _pt(T,l), p) < 0
-        end
-        keep[t] = interior ? _inside_grid(p, g) : _exact_centroid_inside(T, t, g)
+        p = _tet_centroid(ntuple(i -> _pt(T, _vert(T,t,i)), 4)...)
+        keep[t] = _inside_grid(p, g)
     end
     return keep
 end

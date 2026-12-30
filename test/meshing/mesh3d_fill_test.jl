@@ -111,6 +111,16 @@ end
 end
 
 @testset "several bodies" begin
+    # The small component's centroid rounds outside it. Keeping the other
+    # component alone still gives this region a positive cell count.
+    offset = 2.0^52 + 128
+    vertices = Float64[1 0 0 1; 0 1 0 1; 0 0 1 1]
+    small = Mesh(offset .+ vertices; tris=ONE_TET.tris)
+    large = Mesh(offset .+ 8 .* vertices .+ [64,0,0]; tris=ONE_TET.tris)
+    m = tetrahedralize_conforming([merged(small, large)])
+    @test ntets(m) == 2
+    @test volume(m, 1) ≈ 171
+
     # A pin through a tunnel and the gap between them, each meshed on its own.
     pin = box_surface(2.4, 3.6, 2.4, 3.6, 0, 4)
     case = box_tunnel_surface(1, 5, 1, 5, 1, 3, 2, 4, 2, 4)
