@@ -3192,7 +3192,6 @@ function _joint_surface_fill(surfaces::AbstractVector{Mesh},combined::Mesh)
     region=[t==0 ? nothing : region_of(_tet_centroid(m,t)) for t in largest]
     keep=findall(c->region[c]!==nothing,result.component)
     out=Mesh(m.coords;tets=m.tets[:,keep],tet_tag=Int32[region[result.component[t]] for t in keep])
-    validate(out;touching=true).ok || return nothing
     return _regions_fault3(surfaces,out)===nothing ? out : nothing
 end
 
@@ -3208,43 +3207,43 @@ function _joint_delaunay(surfaces::AbstractVector{Mesh},points)
         r===nothing || (push!(keep,t);push!(tags,Int32(r)))
     end
     out=Mesh(m.coords;tets=m.tets[:,keep],tet_tag=tags)
-    validate(out;touching=true).ok || return nothing
     return _regions_fault3(surfaces,out)===nothing ? out : nothing
 end
 
 # What keeps the cells of `m` from filling each region of `surfaces`, or `nothing`.
 function _regions_fault3(surfaces::AbstractVector{Mesh},m::Mesh)
+    d=validate(m;touching=true)
+    d.ok || return "invalid partition — " * join(d.messages,"; ")
     combined=_combined_surface3(surfaces)
     Px,Py,Pz,facets=_rb_dedup_surface(combined)
     regions=_rb_build_regions(Px,Py,Pz,facets);triangles=RBTriangles(regions,Px,Py,Pz)
+    mid,Px2,Py2,Pz2=_rb_point_ids(m,Px,Py,Pz)
+    missing=copy(triangles.keys)
     @inbounds for r in eachindex(surfaces)
         count_r=count(==(Int32(r)),m.tet_tag)
         count_r>0 || return "effective region $r received no tetrahedra"
-        tm=Matrix{Int32}(undef,4,count_r);j=0
-        for t in axes(m.tets,2)
-            m.tet_tag[t]==Int32(r) || continue
-            j+=1
-            for k in 1:4;tm[k,j]=m.tets[k,t];end
-        end
-        part=Mesh(m.coords;tets=tm)
-        d=validate(part;touching=true)
-        d.ok || return "effective region $r is not a tetrahedral manifold — " *
-                                  join(d.messages,"; ")
-        coord2pid=Dict{NTuple{3,Float64},Int32}()
-        for i in eachindex(Px);coord2pid[(Px[i],Py[i],Pz[i])]=Int32(i);end
-        Px2=copy(Px);Py2=copy(Py);Pz2=copy(Pz)
-        for i in axes(part.coords,2)
-            k=(part.coords[1,i],part.coords[2,i],part.coords[3,i])
-            if !haskey(coord2pid,k)
-                length(Px2)<typemax(Int32) || return "certificate node count exceeds Int32"
-                push!(Px2,k[1]);push!(Py2,k[2]);push!(Pz2,k[3]);coord2pid[k]=Int32(length(Px2))
+        part=m
+        if count_r!=size(m.tets,2)
+            tm=Matrix{Int32}(undef,4,count_r);j=0
+            for t in axes(m.tets,2)
+                m.tet_tag[t]==Int32(r) || continue
+                j+=1
+                for k in 1:4;tm[k,j]=m.tets[k,t];end
             end
+            part=Mesh(m.coords;tets=tm)
+            d=validate(part;touching=true)
+            d.ok || return "effective region $r is not a tetrahedral manifold — " *
+                                      join(d.messages,"; ")
         end
-        _,mid=_rb_present_edges(part,coord2pid)
-        ok,bad=_rb_boundary_in_surface(mid,part,regions,triangles,Px2,Py2,Pz2)
+        ok,bad=_rb_boundary_in_surface(mid,part,regions,triangles,Px2,Py2,Pz2,missing)
         ok || return "effective region $r has boundary face $bad outside every input PLC"
     end
-    return nothing
+    # A whole component can disappear without leaving a stray boundary face.
+    # When a triangle is absent, allow a new diagonal or subdivision only
+    # after checking the input creases and crossings on the full partition.
+    isempty(missing) && return nothing
+    ok,_,reason=_rb_gate(m,mid,regions,triangles,Px2,Py2,Pz2,facets)
+    return ok ? nothing : reason
 end
 
 function _combined_surface3(surfaces::AbstractVector{Mesh})
@@ -3631,10 +3630,6 @@ function RBTriangles(regions::Vector{RBRegion},Px,Py,Pz)
                        Set(_sort3t(tri...) for tri in tris))
 end
 
-function _rb_crease_segments(regions::Vector{RBRegion})
-    S=Set{NTuple{2,Int32}}(); for r in regions, e in r.bnd_edges; push!(S,e); end; S
-end
-
 # On which side of the plane a Float64 point is, exact: 1 on the side that the
 # normal (b-a)x(c-a) points to, which is where `orient3(a,b,c,x)` is negative.
 @inline _rb_side_float(pl::RBPlane, x::NTuple{3,Float64})::Int =
@@ -3717,25 +3712,35 @@ function _rb_subsegments(points::BoxTree,Px,Py,Pz,u::Int32,v::Int32)
     return [(chain[i],chain[i+1]) for i in 1:length(chain)-1]
 end
 
-# present undirected edges of a Mesh's tets, mapped to P ids (coord match)
-function _rb_present_edges(m::Mesh, coord2pid::Dict{NTuple{3,Float64},Int32})
+# Every part of a joint fill shares the same vertex rows. Map them to the
+# input points once, adding any vertices introduced by recovery.
+function _rb_point_ids(m,Px,Py,Pz)
+    coord2pid=Dict{NTuple{3,Float64},Int32}()
+    for i in eachindex(Px);coord2pid[(Px[i],Py[i],Pz[i])]=Int32(i);end
+    Px2=copy(Px);Py2=copy(Py);Pz2=copy(Pz)
     mid=Vector{Int32}(undef,size(m.coords,2))
-    for i in 1:size(m.coords,2)
-        mid[i]=coord2pid[(m.coords[1,i],m.coords[2,i],m.coords[3,i])]
+    for i in axes(m.coords,2)
+        k=(m.coords[1,i],m.coords[2,i],m.coords[3,i])
+        mid[i]=get!(coord2pid,k) do
+            length(Px2)<typemax(Int32) || throw(ArgumentError("certificate node count exceeds Int32"))
+            push!(Px2,k[1]);push!(Py2,k[2]);push!(Pz2,k[3])
+            Int32(length(Px2))
+        end
     end
+    return mid,Px2,Py2,Pz2
+end
+
+# present undirected edges of a Mesh's tets, mapped to P ids (coord match)
+function _rb_present_edges(m::Mesh,mid)
     E=Set{NTuple{2,Int32}}()
     for t in 1:size(m.tets,2)
         vs=(mid[m.tets[1,t]],mid[m.tets[2,t]],mid[m.tets[3,t]],mid[m.tets[4,t]])
         for i in 1:4,j in i+1:4; push!(E,_rbekey(vs[i],vs[j])); end
     end
-    return E, mid
+    return E
 end
 
-function _rb_present_edges(m::MixedMesh, coord2pid::Dict{NTuple{3,Float64},Int32})
-    mid=Vector{Int32}(undef,size(m.coords,2))
-    for i in 1:size(m.coords,2)
-        mid[i]=coord2pid[(m.coords[1,i],m.coords[2,i],m.coords[3,i])]
-    end
+function _rb_present_edges(m::MixedMesh,mid)
     E=Set{NTuple{2,Int32}}()
     for block in m.blocks
         block isa ElementBlock || continue
@@ -3745,7 +3750,7 @@ function _rb_present_edges(m::MixedMesh, coord2pid::Dict{NTuple{3,Float64},Int32
             push!(E,_rbekey(mid[block.nodes[i,c]],mid[block.nodes[j,c]]))
         end
     end
-    return E, mid
+    return E
 end
 
 # Is the Float64 triangle with P-id vertices (u,v,w) inside some closed input
@@ -3763,7 +3768,7 @@ end
 
 # every boundary face of the kept tet mesh must lie in some input region (on-plane +
 # inside): certifies tet-mesh boundary ⊆ input surface (no exterior bulge). P ids.
-function _rb_boundary_in_surface(mid, m::Mesh, regions::Vector{RBRegion}, triangles::RBTriangles, Px,Py,Pz)
+function _rb_boundary_in_surface(mid, m::Mesh, regions::Vector{RBRegion}, triangles::RBTriangles, Px,Py,Pz,missing=nothing)
     inc=Dict{NTuple{3,Int32},Int}()
     for t in 1:size(m.tets,2)
         v1=mid[m.tets[1,t]];v2=mid[m.tets[2,t]];v3=mid[m.tets[3,t]];v4=mid[m.tets[4,t]]
@@ -3773,6 +3778,7 @@ function _rb_boundary_in_surface(mid, m::Mesh, regions::Vector{RBRegion}, triang
     end
     for (f,c) in inc
         c==1 || continue
+        missing===nothing || delete!(missing,f)
         a,b,cc=f
         _rb_tri_in_regions(regions,triangles,Px,Py,Pz,a,b,cc) || return (false, f)
     end
@@ -3835,23 +3841,12 @@ function _rb_centroid_in_triangle_closed(plane::RBPlane, (x,y,z)::NTuple{3,Int32
     return !(haspos && hasneg)
 end
 
-# ---- the exact geometric conformity + validity gate ----
-# returns (ok, nrecovered, reason). nrecovered = #input facets in conforming regions.
-function _rb_gate(surface::Mesh, m, regions::Vector{RBRegion}, S, Px,Py,Pz, facets)
-    v = validate(m)
-    v.ok || return (false, 0, "invalid tet mesh: $(join(v.messages, "; "))")
-    # `validate` already runs the complete vertex-link manifold audit.  Repeating
-    # `is_closed_manifold` here would rebuild all topology records and double the
-    # peak work of every PLC certificate.
-    coord2pid=Dict{NTuple{3,Float64},Int32}()
-    for i in 1:length(Px); coord2pid[(Px[i],Py[i],Pz[i])]=Int32(i); end
-    Px2=copy(Px);Py2=copy(Py);Pz2=copy(Pz)
-    for i in 1:size(m.coords,2)
-        k=(m.coords[1,i],m.coords[2,i],m.coords[3,i])
-        haskey(coord2pid,k) || (push!(Px2,k[1]);push!(Py2,k[2]);push!(Pz2,k[3]);coord2pid[k]=Int32(length(Px2)))
-    end
-    E,mid = _rb_present_edges(m, coord2pid)
-    points=_rb_point_tree(Px2,Py2,Pz2); triangles=RBTriangles(regions,Px,Py,Pz)
+# The same geometric test applies to one solid and the union of all cells
+# of a partition. Shared interfaces can have cells on both sides.
+# Returns (ok, number of input facets in conforming regions, reason).
+function _rb_gate(m,mid,regions,triangles,Px2,Py2,Pz2,facets)
+    E=_rb_present_edges(m,mid)
+    points=_rb_point_tree(Px2,Py2,Pz2)
     # A singly-incident quad face's 1-3 fold diagonal is a PLC triangulation
     # artifact, not a real surface edge — the exact-coplanarity region union
     # can split on ulp-level interpolation noise there, minting a phantom
@@ -3892,8 +3887,6 @@ function _rb_gate(surface::Mesh, m, regions::Vector{RBRegion}, S, Px,Py,Pz, face
         bad=findfirst(!isempty,reasons)
         return (false, nrec, "facet $(facets[first(regions[bad].facets)]) (region $(bad)) not conforming: $(reasons[bad])")
     end
-    binok, badface = _rb_boundary_in_surface(mid, m, regions, triangles, Px2,Py2,Pz2)
-    binok || return (false, nrec, "tet-mesh boundary face $(badface) lies outside the input surface")
     return (true, nrec, "ok")
 end
 
@@ -4032,9 +4025,15 @@ function _certify_surface_fill(surface::Mesh, m)
     isempty(facets) && return (false, "input has no non-degenerate facets")
     regions = _rb_build_regions(Px, Py, Pz, facets)
     isempty(regions) && return (false, "input has no non-degenerate surface regions")
-    gate = _rb_gate(surface, m, regions, _rb_crease_segments(regions),
-                    Px, Py, Pz, facets)
-    return (gate[1], gate[3])
+    v = validate(m)
+    v.ok || return (false, "invalid tet mesh: $(join(v.messages, "; "))")
+    mid, Px2, Py2, Pz2 = _rb_point_ids(m, Px, Py, Pz)
+    triangles = RBTriangles(regions, Px, Py, Pz)
+    ok, _, reason = _rb_gate(m, mid, regions, triangles, Px2, Py2, Pz2, facets)
+    ok || return (false, reason)
+    binok, badface = _rb_boundary_in_surface(mid, m, regions, triangles, Px2, Py2, Pz2)
+    binok || return (false, "tet-mesh boundary face $(badface) lies outside the input surface")
+    return (true, "ok")
 end
 
 # ═══════════════════════════════════════════════════════════════════════════════════

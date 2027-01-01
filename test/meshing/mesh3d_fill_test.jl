@@ -110,7 +110,33 @@ end
     end
 end
 
+@testset "a component missed by every Delaunay centroid" begin
+    # The lower tetrahedron cuts the circumsphere of the upper one.
+    # No cell of the joint Delaunay mesh has its centroid in the upper
+    # body, even though all of these coordinates and centroids are exact.
+    upper = Mesh(Float64[0 2 0 0.5; 0 0 2 0.5; 0 0 0 0.125]; tris=ONE_TET.tris)
+    lower = Mesh(Float64[0 1 0 0; 0 0 1 0; -1.25 -1.25 -1.25 -1]; tris=ONE_TET.tris)
+    pair = merged(upper, lower)
+    m = tetrahedralize_conforming([pair])
+    @test volume(m, 1) ≈ 1/12 + 1/24
+    @test first(Mesh3D._certify_surface_fill(pair, m))
+
+    # All vertices are used when the space around both bodies is filled.
+    # Crossing the upper body's base would give its volume to the enclosure.
+    outer = Mesh(32 .* ONE_TET.coords .- 8; tris=ONE_TET.tris)
+    m = tetrahedralize_conforming([pair, outer])
+    @test volume(m, 1) ≈ 1/8
+    @test volume(m, 2) ≈ 32^3/6 - 1/8
+    @test first(Mesh3D._certify_surface_fill(pair, Mesh(m.coords; tets=m.tets[:,m.tet_tag .== 1])))
+end
+
 @testset "several bodies" begin
+    # Contact at a vertex is allowed in a partition.
+    touching = [ONE_TET, Mesh(-ONE_TET.coords; tris=ONE_TET.tris)]
+    m = tetrahedralize_conforming(touching)
+    @test validate(m; touching=true).ok
+    @test [volume(m, r) for r in 1:2] ≈ [1/6, 1/6]
+
     # The small component's centroid rounds outside it. Keeping the other
     # component alone still gives this region a positive cell count.
     offset = 2.0^52 + 128
