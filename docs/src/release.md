@@ -1,7 +1,7 @@
 # What changed in 0.3
 
 Tessella 0.3 adds meshing algorithms and file formats to the Julia
-implementation. The minimum Julia version remains 1.12. The mesher runs
+implementation. Starting with Tessella 0.3.3, Julia 1.13 or later is required. The mesher runs
 without a Gmsh, Netgen or MMG executable or library.
 
 ## Choosing a method

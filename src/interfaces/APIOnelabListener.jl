@@ -354,20 +354,9 @@ function _onelab_unix_listener(path)
                 "ONELAB listener: socket pathname changed while binding"))
             identity[]=_onelab_socket_identity(path_record)
         end
-        server[]=Sockets.PipeServer()
         Base.disable_sigint() do
-            # PipeServer(fd) was added after Julia 1.12. Use its public
-            # libuv adoption operation directly, without a Base extension.
-            Base.iolock_begin()
-            try
-                open_result=GC.@preserve server ccall(:uv_pipe_open,Cint,
-                    (Ptr{Cvoid},Cint),server[].handle,descriptor)
-                Base.uv_error("ONELAB listener: pipe_open",open_result)
-                adopted[]=true
-                server[].status=Base.StatusOpen
-            finally
-                Base.iolock_end()
-            end
+            server[]=Sockets.PipeServer(Base.RawFD(descriptor))
+            adopted[]=true
         end
         Sockets.listen(server[])
         return server[],path,path,identity[]
