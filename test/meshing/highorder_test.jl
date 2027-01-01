@@ -566,6 +566,12 @@ end
             tri = P2TriMesh(offset .+ h .* p.coords, p.tri6)
             @test p2_tri_area(tri) ≈ h^2/2 rtol=1e-12
         end
+        # Four quarters of a square whose total area is the smallest
+        # positive Float64. Rounding each triangle first loses all four.
+        h = 2.0^-537
+        fan = Mesh(h .* [0.0 1 1 0 0.5; 0 0 1 1 0.5; 0 0 0 0 0];
+                   tris=Int32[1 2 3 4; 2 3 4 1; 5 5 5 5])
+        @test p2_tri_area(p2_trimesh(fan)) == nextfloat(0.0)
         gap = 2.0^-44
         thin = Mesh([0.0 1 1; 0 1 1+gap; 0 0 0]; tris=flat.tris)
         @test p2_tri_area(p2_trimesh(thin)) ≈ gap/2 rtol=1e-12

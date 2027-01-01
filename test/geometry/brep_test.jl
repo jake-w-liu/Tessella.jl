@@ -325,6 +325,14 @@ END-ISO-10303-21;
         @test_throws ArgumentError Tessella.BRep._as_int(true,"test","count")
 
         curve=NURBSCurve(1,[0,0,1,1],[(0.0,0.0,0.0),(1.0,0.0,0.0)])
+        mktempdir() do dir
+            target=mkdir(joinpath(dir,"part.igs"))
+            marker=joinpath(target,"keep")
+            write(marker,"existing data")
+            @test_throws ArgumentError export_iges_nurbs(target,[curve])
+            @test isfile(marker) && read(marker,String)=="existing data"
+            @test readdir(dir)==["part.igs"]
+        end
         mktemp() do path,io
             write(io,"preserve-me"); close(io)
             @test_throws ArgumentError export_iges_nurbs(path,[curve,42])

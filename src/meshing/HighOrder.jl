@@ -802,7 +802,7 @@ function write_msh_p2(path, p::P2Mesh; tet_tag=p.tet_tag)
             println(io)
         end
         println(io, "\$EndElements")
-        flush(io);close(io);mv(tmp,target;force=true)
+        flush(io);close(io);Base.rename(tmp,target)
     end
     return path
 end
@@ -1175,7 +1175,7 @@ end
 # barycentric monomials times 2^(fmin-2). Use these exact coefficients to
 # avoid cancellation in translated or thin elements. Keep the common power
 # of two outside the square root so the squared metric need not fit Float64.
-function _p2_integrate_metric(T, fmin, terms, weights)
+function _p2_accumulate_metric(total, tiny, T, fmin, terms, weights)
     # For large integers retain at least 512 leading bits of the largest
     # coefficient. Every monomial at these interior nodes exceeds 2^-50,
     # so the discarded bits cannot affect the integral at Float64 precision.
@@ -1189,7 +1189,14 @@ function _p2_integrate_metric(T, fmin, terms, weights)
         end
         element += weights[q] * sqrt(g)
     end
-    return ldexp(element, shift + fmin ÷ 2 - 1)
+    power = shift + fmin ÷ 2 - 1
+    # Several elements smaller than one Float64 subnormal can have a
+    # representable sum. Keep an extra 128 exponent bits for small terms,
+    # more than the bit width of the element count.
+    if power < -960
+        return total, tiny + ldexp(element, power + 128)
+    end
+    return total + ldexp(element, power), tiny
 end
 
 # The economical rule samples outside the triangle, where the certified
@@ -1220,13 +1227,14 @@ function p2_tri_area(p::P2TriMesh)
     _require_p2tri_structure(p, "p2_tri_area")
     ntris(p) == 0 && return 0.0
     terms, weights = _P2_TRI_AREA_RULE
-    total = 0.0
+    total, tiny = 0.0, 0.0
     @inbounds for t in 1:ntris(p)
         T, fmin = _p2tri_bernstein_coeffs(p.coords, p.tri6, t)
         all(>(0), T) || throw(ArgumentError(
             "p2_tri_area: triangle $t lacks a global positive-Jacobian certificate"))
-        total += _p2_integrate_metric(T, fmin, terms, weights)
+        total, tiny = _p2_accumulate_metric(total, tiny, T, fmin, terms, weights)
     end
+    total += ldexp(tiny, -128)
     (isfinite(total) && total > 0) || throw(ArgumentError(
         "p2_tri_area: total area is not representable as a positive Float64"))
     return total
@@ -1390,7 +1398,7 @@ function write_msh_p2(path, p::P2TriMesh; tri_tag=p.tri_tag)
             println(io)
         end
         println(io, "\$EndElements")
-        flush(io);close(io);mv(tmp,target;force=true)
+        flush(io);close(io);Base.rename(tmp,target)
     end
     return path
 end
@@ -1714,13 +1722,14 @@ function p2_seg_length(p::P2SegMesh)
     _require_p2seg_structure(p, "p2_seg_length")
     nsegs(p) == 0 && return 0.0
     terms, weights = _P2_SEG_LENGTH_RULE
-    total = 0.0
+    total, tiny = 0.0, 0.0
     @inbounds for s in 1:nsegs(p)
         T, fmin = _p2seg_bernstein_coeffs(p.coords, p.seg3, s)
         all(>(0), T) || throw(ArgumentError(
             "p2_seg_length: segment $s lacks a global positive-speed certificate"))
-        total += _p2_integrate_metric(T, fmin, terms, weights)
+        total, tiny = _p2_accumulate_metric(total, tiny, T, fmin, terms, weights)
     end
+    total += ldexp(tiny, -128)
     (isfinite(total) && total > 0) || throw(ArgumentError(
         "p2_seg_length: total length is not representable as a positive Float64"))
     return total
@@ -1870,7 +1879,7 @@ function write_msh_p2(path, p::P2SegMesh; seg_tag=p.seg_tag)
             println(io)
         end
         println(io, "\$EndElements")
-        flush(io);close(io);mv(tmp,target;force=true)
+        flush(io);close(io);Base.rename(tmp,target)
     end
     return path
 end

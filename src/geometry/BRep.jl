@@ -4091,6 +4091,8 @@ function _write_iges(path, records)
     target=abspath(path); parent=dirname(target)
     isdir(parent) || throw(ArgumentError(
         "export_iges_nurbs: parent directory does not exist: $parent"))
+    isdir(target) && throw(ArgumentError(
+        "export_iges_nurbs: destination is a directory: $target"))
     entities=_iges_output_entities(records)
     chunks=[_iges_parameter_chunks(entity.record) for entity in entities]
     parameter_starts=Int[]; next_parameter=1
@@ -4127,7 +4129,7 @@ function _write_iges(path, records)
                _iges_count_field('P',parameter_sequence-1)
         println(io,_iges_section_line(counts,'T',1))
         flush(io); close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
