@@ -1064,7 +1064,9 @@ const _B2TRI_WEIGHT = (1,1,1,2,2,2)
 const _B4TRI_MULTI = Tuple((a,b,4-a-b) for a in 0:4 for b in 0:4-a)
 const _B4TRI_WEIGHT = Tuple(24 ÷ (factorial(g[1])*factorial(g[2])*factorial(g[3]))
                             for g in _B4TRI_MULTI)
-const _B4TRI_PAIRS = Tuple(Tuple((i,j) for i in 1:6 for j in 1:6
+# In the square, each off-diagonal product occurs twice.
+const _B4TRI_PAIRS = Tuple(Tuple((i, j, (i == j ? 1 : 2)*_B2TRI_WEIGHT[i]*_B2TRI_WEIGHT[j])
+    for i in 1:6 for j in i:6
     if _B2TRI_MULTI[i][1]+_B2TRI_MULTI[j][1]==g[1] &&
        _B2TRI_MULTI[i][2]+_B2TRI_MULTI[j][2]==g[2] &&
        _B2TRI_MULTI[i][3]+_B2TRI_MULTI[j][3]==g[3])
@@ -1122,8 +1124,8 @@ function _p2tri_bernstein_coeffs(coords, tri6, t::Integer)
         shift = 2*f[c] - fmin
         for gidx in 1:15
             s = zero(BigInt)
-            for (i, j) in _B4TRI_PAIRS[gidx]
-                s += _B2TRI_WEIGHT[i]*_B2TRI_WEIGHT[j]*U[i][c]*U[j][c]
+            for (i, j, weight) in _B4TRI_PAIRS[gidx]
+                s += weight*U[i][c]*U[j][c]
             end
             T[gidx] += s << shift
         end
@@ -1169,17 +1171,38 @@ end
     return dr, ds
 end
 
-# g(r,s) = |∂x/∂r × ∂x/∂s|² evaluated in Float64 at one reference point.
-function _p2tri_detJ2(coords, tri6, t::Integer, r::Float64, s::Float64)
-    dr, ds = _p2tri_grads(r, s)
-    jrx=jry=jrz=jsx=jsy=jsz=0.0
-    @inbounds for k in 1:6
-        v=tri6[k,t]; x=coords[1,v]; y=coords[2,v]; z=coords[3,v]
-        jrx+=x*dr[k]; jry+=y*dr[k]; jrz+=z*dr[k]
-        jsx+=x*ds[k]; jsy+=y*ds[k]; jsz+=z*ds[k]
+# Both certificates already give the squared metric as a sum of positive
+# barycentric monomials times 2^(fmin-2). Use these exact coefficients to
+# avoid cancellation in translated or thin elements. Keep the common power
+# of two outside the square root so the squared metric need not fit Float64.
+function _p2_integrate_metric(T, fmin, terms, weights)
+    # For large integers retain at least 512 leading bits of the largest
+    # coefficient. Every monomial at these interior nodes exceeds 2^-50,
+    # so the discarded bits cannot affect the integral at Float64 precision.
+    shift = max(0, ndigits(maximum(T); base=2) ÷ 2 - 256)
+    coeffs = shift == 0 ? Float64.(T) : [Float64(t >> (2shift)) for t in T]
+    element = 0.0
+    @inbounds for q in eachindex(weights)
+        g = 0.0
+        for i in eachindex(coeffs)
+            g += coeffs[i] * terms[q][i]
+        end
+        element += weights[q] * sqrt(g)
     end
-    cx=jry*jsz-jrz*jsy; cy=jrz*jsx-jrx*jsz; cz=jrx*jsy-jry*jsx
-    return cx*cx+cy*cy+cz*cz
+    return ldexp(element, shift + fmin ÷ 2 - 1)
+end
+
+# The economical rule samples outside the triangle, where the certified
+# Jacobian can change sign. The tensor rule stays inside the simplex.
+const _P2_TRI_AREA_RULE = let
+    points, weights = mesh_integration_points(2, "CompositeGauss16")
+    terms = map(eachindex(weights)) do q
+        r, s = points[3q-2], points[3q-1]
+        map(_B4TRI_MULTI) do (a,b,c)
+            (1-r-s)^a * r^b * s^c
+        end
+    end
+    terms, weights
 end
 
 """
@@ -1196,20 +1219,13 @@ triangle this reduces to its linear corner-triangle area.
 function p2_tri_area(p::P2TriMesh)
     _require_p2tri_structure(p, "p2_tri_area")
     ntris(p) == 0 && return 0.0
-    points, weights = mesh_integration_points(2, "Gauss16")
-    nq = length(weights)
+    terms, weights = _P2_TRI_AREA_RULE
     total = 0.0
     @inbounds for t in 1:ntris(p)
-        _p2tri_bernstein_bound(p.coords, p.tri6, t)[1] || throw(ArgumentError(
+        T, fmin = _p2tri_bernstein_coeffs(p.coords, p.tri6, t)
+        all(>(0), T) || throw(ArgumentError(
             "p2_tri_area: triangle $t lacks a global positive-Jacobian certificate"))
-        element = 0.0
-        for q in 1:nq
-            g = _p2tri_detJ2(p.coords, p.tri6, t, points[3q-2], points[3q-1])
-            g > 0 || throw(ArgumentError(
-                "p2_tri_area: triangle $t has a nonpositive sampled Gram determinant"))
-            element += weights[q]*sqrt(g)
-        end
-        total += element
+        total += _p2_integrate_metric(T, fmin, terms, weights)
     end
     (isfinite(total) && total > 0) || throw(ArgumentError(
         "p2_tri_area: total area is not representable as a positive Float64"))
@@ -1673,20 +1689,14 @@ function p2_seg_min_jacobian(p::P2SegMesh)
     return mn
 end
 
-@inline function _p2seg_grad(xi::Float64)
-    # dN/dξ on [-1,1]: N1=ξ(ξ-1)/2, N2=ξ(ξ+1)/2, N3=1-ξ².
-    return (xi - 0.5, xi + 0.5, -2.0*xi)
-end
-
-# g(ξ) = |∂x/∂ξ|² evaluated in Float64 at one reference point.
-function _p2seg_detJ2(coords, seg3, s::Integer, xi::Float64)
-    g = _p2seg_grad(xi)
-    vx=vy=vz=0.0
-    @inbounds for k in 1:3
-        v=seg3[k,s]
-        vx+=coords[1,v]*g[k]; vy+=coords[2,v]*g[k]; vz+=coords[3,v]*g[k]
+const _P2_SEG_LENGTH_RULE = let
+    points, weights = mesh_integration_points(1, "Gauss16")
+    terms = map(eachindex(weights)) do q
+        xi = points[3q-2]
+        a, b = (1-xi)/2, (1+xi)/2
+        (a*a, a*b, b*b)
     end
-    return vx*vx+vy*vy+vz*vz
+    terms, weights
 end
 
 """
@@ -1703,20 +1713,13 @@ length.
 function p2_seg_length(p::P2SegMesh)
     _require_p2seg_structure(p, "p2_seg_length")
     nsegs(p) == 0 && return 0.0
-    points, weights = mesh_integration_points(1, "Gauss16")
-    nq = length(weights)
+    terms, weights = _P2_SEG_LENGTH_RULE
     total = 0.0
     @inbounds for s in 1:nsegs(p)
-        _p2seg_bernstein_bound(p.coords, p.seg3, s)[1] || throw(ArgumentError(
+        T, fmin = _p2seg_bernstein_coeffs(p.coords, p.seg3, s)
+        all(>(0), T) || throw(ArgumentError(
             "p2_seg_length: segment $s lacks a global positive-speed certificate"))
-        element = 0.0
-        for q in 1:nq
-            g = _p2seg_detJ2(p.coords, p.seg3, s, points[3q-2])
-            g > 0 || throw(ArgumentError(
-                "p2_seg_length: segment $s has a nonpositive sampled squared speed"))
-            element += weights[q]*sqrt(g)
-        end
-        total += element
+        total += _p2_integrate_metric(T, fmin, terms, weights)
     end
     (isfinite(total) && total > 0) || throw(ArgumentError(
         "p2_seg_length: total length is not representable as a positive Float64"))

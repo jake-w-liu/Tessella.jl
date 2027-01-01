@@ -560,6 +560,23 @@ end
         @test p2_tri_area(p) ≈ 0.5
         @test validate(p).ok
 
+        # All midpoints are exactly representable, even after translation.
+        # The area can fit in Float64 while the squared Jacobian cannot.
+        for (offset,h) in ((2.0^48,1.0), (0.0,2.0^350), (0.0,2.0^-350))
+            tri = P2TriMesh(offset .+ h .* p.coords, p.tri6)
+            @test p2_tri_area(tri) ≈ h^2/2 rtol=1e-12
+        end
+        gap = 2.0^-44
+        thin = Mesh([0.0 1 1; 0 1 1+gap; 0 0 0]; tris=flat.tris)
+        @test p2_tri_area(p2_trimesh(thin)) ≈ gap/2 rtol=1e-12
+
+        # x = r² + δr, y = s has Jacobian 2r + δ on the simplex.
+        # Extrapolating outside it can reverse the sign of the Jacobian.
+        δ = 0.002
+        curved = copy(p.coords)
+        curved[1,:] .= curved[1,:].^2 .+ δ .* curved[1,:]
+        @test p2_tri_area(P2TriMesh(curved, p.tri6)) ≈ 1/3 + δ/2 rtol=1e-12
+
         # two-tri square: shared edge gets ONE shared mid-node
         sq = Mesh(Float64[0 1 1 0; 0 0 1 1; 0 0 0 0];
                   tris=Int32[1 2; 2 3; 3 4], tri_tag=Int32[7,8])
@@ -720,6 +737,11 @@ end
         @test p2_seg_min_jacobian(p) == 0.25         # (length/2)² for length 1
         @test p2_seg_length(p) ≈ 1.0
         @test validate(p).ok
+
+        for (offset,h) in ((2.0^48,1.0), (0.0,2.0^650), (0.0,2.0^-650))
+            seg = P2SegMesh(offset .+ h .* p.coords, p.seg3)
+            @test p2_seg_length(seg) ≈ h rtol=1e-12
+        end
 
         # polygon chain: every seg gets its own mid-node
         nseg = 8
