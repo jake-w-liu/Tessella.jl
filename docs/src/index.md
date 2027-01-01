@@ -2,8 +2,8 @@
 
 Tessella generates meshes in Julia, with exact geometric predicates, CAD
 modeling, size fields, and boundary recovery. Production meshing requires no
-external mesher or CAD executable. Tessella requires Julia 1.12 or later. CI tests
-Julia 1.12 and 1.13 on Linux, Windows, and macOS.
+external mesher or CAD executable. Tessella requires Julia 1.13 or later. CI tests
+the latest stable Julia 1.x release on Linux, Windows, and macOS.
 
 The [0.3 release guide](release.md) covers adaptive sizing, curved
 quadrangles, tetrahedron generation, mesh exchange and changes affecting

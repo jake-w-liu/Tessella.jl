@@ -2492,7 +2492,7 @@ _model_occ_get_center_of_mass(m,dim,tag)=last(
 # I = tr(Qc)I₃ − Qc with Qc = ∫(r-c)⊗(r-c)dμ (public 4.15.2 control: a unit
 # box is diag(1/6), not the origin-moment diag(2/3) with −1/4 products).
 # Curves and faces integrate the centered tensor per record — closed forms
-# for line/circle, the plane fan or conic boundary 1-forms, and GL8 panels
+# for lines and wide arcs, the plane fan or conic boundary 1-forms, and GL8 panels
 # for the quadrature families (the canonical quadric domain, NURBS knot
 # spans). Solids reuse the measure split: compact `primitive` records in
 # closed form (sphere 2mr²/5·I, cylinder/cone axial forms through the
@@ -2502,13 +2502,37 @@ _model_occ_get_center_of_mass(m,dim,tag)=last(
 # `get_center_of_mass`; non-1:3 dims and empty shells report the
 # empty-GProp zero matrix.
 
+# At the arc midpoint the radial coordinate is even and the tangent
+# coordinate odd. Their centered product integrates to zero.
+function _occ_arc_moments(r,Δ)
+    L=r*Δ
+    if Δ<=1.0
+        # The radial variance is O(r²Δ⁴). Measure from the midpoint with
+        # 1-cos(t) = 2sin²(t/2) so its two terms stay on that same scale.
+        # Symmetry pairs the GL8 nodes. At one radian the rule's relative
+        # error in the radial moment is below 5e-16.
+        xmean=xx=yy=0.0
+        for k in eachindex(_OCC_GL_T)
+            s,c=_gm_sincos(Δ*_OCC_GL_T[k]/4)
+            w=_OCC_GL_W[k]
+            x=2*(r*s)*s; y=2*(r*s)*c
+            xmean+=w*x; xx+=w*x*x; yy+=w*y*y
+        end
+        return L*(xx-xmean*xmean),L*yy
+    end
+    # Mean cosine and mean squared sine over [-Δ/2, Δ/2].
+    s,c=_gm_sincos(Δ/2)
+    u=s/(Δ/2); v=(1-u*c)/2
+    return r*(r*(L*(1-v-u*u))),r*(r*(L*v))
+end
+
 function _model_occ_curve_moment2(kernel,id)
     rec=kernel.shapes[id].geometry.geometry
     rec.occ in (:line,:circle,:degenerate) ||
         return _model_occ_curve_stats(rec;want_second=true).second
     m=zeros(3,3)
-    _,centroid=_model_occ_curve_measure(kernel,id)
     if rec.occ===:line
+        _,centroid=_model_occ_curve_measure(kernel,id)
         # About the parameter midpoint tm the odd moment vanishes:
         # ∫(e+(t−tm)d)⊗(e+(t−tm)d)|d|dt = |d|L·e⊗e + |d|L³/12·d⊗d, with
         # e = origin + tm·d − centroid (rounding only). Expanded about the
@@ -2524,17 +2548,12 @@ function _model_occ_curve_moment2(kernel,id)
         end
         return m
     elseif rec.occ===:circle
-        lo,hi=minmax(rec.t0,rec.t1); Δ=hi-lo
-        s0,c0=_gm_sincos(lo); s1,c1=_gm_sincos(hi)
-        Su=s1-s0; Cv=c0-c1
-        C2=(Δ+s1*c1-s0*c0)/2; S2=(Δ-s1*c1+s0*c0)/2
-        CS=(s1*s1-s0*s0)/2
-        C=_occ3_sub(rec.center,centroid)
-        X,Y,r=rec.X,rec.Y,rec.r
+        radial,tangent=_occ_arc_moments(rec.r,abs(rec.t1-rec.t0))
+        s,c=_gm_sincos((rec.t0+rec.t1)/2)
+        u=_occ3_add(_occ3_scale(rec.X,c),_occ3_scale(rec.Y,s))
+        v=_occ3_sub(_occ3_scale(rec.Y,c),_occ3_scale(rec.X,s))
         for i in 1:3,j in 1:3
-            m[i,j]=r*(C[i]*C[j]*Δ +
-                r*(C[i]*(X[j]*Su+Y[j]*Cv)+(X[i]*Su+Y[i]*Cv)*C[j]) +
-                r*r*(C2*X[i]*X[j]+CS*(X[i]*Y[j]+Y[i]*X[j])+S2*Y[i]*Y[j]))
+            m[i,j]=radial*(u[i]*u[j])+tangent*(v[i]*v[j])
         end
         return m
     elseif rec.occ===:degenerate
@@ -2965,8 +2984,9 @@ function _model_occ_get_matrix_of_inertia(m,dim,tag)
     else
         zeros(3,3)
     end
-    tr=Q[1,1]+Q[2,2]+Q[3,3]
-    return Float64[tr-Q[1,1],-Q[1,2],-Q[1,3],
-                   -Q[2,1],tr-Q[2,2],-Q[2,3],
-                   -Q[3,1],-Q[3,2],tr-Q[3,3]]
+    # Subtracting the dominant moment from the trace loses the small
+    # inertia about a short arc's tangent.
+    return Float64[Q[2,2]+Q[3,3],-Q[1,2],-Q[1,3],
+                   -Q[2,1],Q[1,1]+Q[3,3],-Q[2,3],
+                   -Q[3,1],-Q[3,2],Q[1,1]+Q[2,2]]
 end

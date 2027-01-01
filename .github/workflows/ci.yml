@@ -15,8 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 # Limit package image compilation to one thread on all runners. On Linux,
-# leave swap available for large dependency builds. Julia 1.13 on Linux
-# also skips the optional Tessella workload.
+# leave swap available for large dependency builds and skip the optional workload.
 env:
   JULIA_IMAGE_THREADS: 1
 
@@ -25,13 +24,12 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        julia: ['1.12', '1.13']
         extension: [Gridap, HDF5]
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: ${{ matrix.julia }}
+          version: '1'
       - uses: julia-actions/cache@v3
         with:
           delete-old-caches: 'false'
@@ -54,20 +52,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        workers: [2]
-        julia: ['1.12', '1.13']
-        # Windows 1.12 exceeded the six-hour budget in the functional suite.
-        # Use the same two single-worker parts as on the smaller Mac runners.
+        # A single Mac runner executes both halves in separate processes.
         include:
-          - {os: windows-latest, julia: '1.12', part: '1/2', workers: 1}
-          - {os: windows-latest, julia: '1.12', part: '2/2', workers: 1}
-          - {os: windows-latest, julia: '1.13'}
-    steps: &package-tests
+          - {os: ubuntu-latest, workers: 2}
+          - {os: windows-latest}
+          - {os: macos-latest, workers: 1, part: '1/2'}
+    steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: ${{ matrix.julia }}
+          version: '1'
       - uses: julia-actions/cache@v3
         with:
           delete-old-caches: 'false'
@@ -84,7 +78,6 @@ jobs:
       # Without a package image: building one for these flags took 25 to 45
       # minutes, compiling only what the nine files use takes a few.
       - name: Run optimized numerical and public contract tests
-        if: matrix.part != '2/2'
         run: >-
           julia --project=. --startup-file=no --compiled-modules=no --check-bounds=yes -O2
           -e 'foreach(include,ARGS)'
@@ -94,11 +87,9 @@ jobs:
           test/fields/finite_difference_range_test.jl test/fields/metric_spectrum_certificate_test.jl
           test/fields/postview_compact_tolerance_test.jl test/fields/postview_nonpartition_geometry_test.jl
           test/fields/structured_extend_lonlat_range_test.jl
-      # A cold Julia 1.13 build on Linux reached 13.7 GiB before the two
-      # workers started. Let them compile the code they use. Julia 1.12
-      # on Linux and both versions on Windows and macOS keep the workload.
-      - name: Skip the optional precompile workload on Linux with Julia 1.13
-        if: runner.os == 'Linux' && matrix.julia == '1.13'
+      # A cold build on Linux reached 13.7 GiB before the workers started.
+      - name: Skip the optional precompile workload on Linux
+        if: runner.os == 'Linux'
         run: |
           printf '[Tessella]\nprecompile_workload = false\n' > LocalPreferences.toml
       # The runner builds the image that its workers use; Pkg would build a
@@ -123,20 +114,6 @@ jobs:
           using Pkg
           Pkg.test()
 
-  # A second request for a Mac runner repeatedly expired before checkout.
-  # Keep each version on its first runner. The two single-worker test
-  # processes finish separately so the second starts with a fresh heap.
-  test-macos:
-    name: Run both parts on macOS (Julia ${{ matrix.julia }})
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        julia: ['1.12', '1.13']
-        part: ['1/2']
-        workers: [1]
-    steps: *package-tests
-
   # Each part runs one worker. Compiling the full precompile workload
   # with counters used over 8 GiB before the first test.
   coverage:
@@ -149,7 +126,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: '1.13'
+          version: '1'
       - uses: julia-actions/cache@v3
         with:
           delete-old-caches: 'false'
@@ -217,7 +194,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: '1.13'
+          version: '1'
       - uses: julia-actions/cache@v3
         with:
           delete-old-caches: 'false'

@@ -377,6 +377,39 @@ const GROUPED_V4 = """
 \$EndElements
 """
 
+@testset "MSH 2.2 group copies need an owner for every node" begin
+    mktempdir() do dir
+        source = joinpath(dir, "source.msh")
+        out = joinpath(dir, "out.msh")
+        # Node 4 still belongs to the surface after removing its second triangle.
+        text = replace(GROUPED_V4, "1 2 1 2\n2 1 2 2\n1 1 2 3\n2 2 4 3" =>
+                                   "1 1 1 1\n2 1 2 1\n1 1 2 3")
+        write(source, text)
+        mesh = E.read_mixed_msh(source)
+        @test E.validate(mesh).ok
+        @test size(mesh.coords, 2) == 4 && only(mesh.blocks).nodes[:, 1] == [1, 2, 3]
+        write(out, "keep")
+        for binary in (false, true), preserve_numbering in (false, true)
+            @test_throws "unused nodes" E.write_mixed_msh(
+                out, mesh; version = 2.2, binary, preserve_numbering)
+            @test read(out, String) == "keep"
+        end
+        for binary in (false, true)
+            E.write_mixed_msh(out, mesh; version = 4.1, binary)
+            @test E.mixed_crc(E.read_mixed_msh(out)) == E.mixed_crc(mesh)
+        end
+        # One reversed membership changes the node order but needs no copies.
+        write(source, replace(text, "2 3 8 0" => "1 -3 0"))
+        single = E.read_mixed_msh(source)
+        for binary in (false, true)
+            E.write_mixed_msh(out, single; version = 2.2, binary)
+            back = E.read_mixed_msh(out)
+            @test back.coords == single.coords
+            @test only(back.blocks).nodes[:, 1] == [1, 3, 2]
+        end
+    end
+end
+
 @testset "MSH 2.2 per-group copies read as one cell with all memberships" begin
     mktempdir() do dir
         source = joinpath(dir, "grouped.msh"); write(source, GROUPED_V4)

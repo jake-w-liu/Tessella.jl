@@ -155,6 +155,27 @@ end
     @test abs(inertia(1, c)[1]) <= 1e-24
 end
 
+@testset "centroidal inertia of short circular arcs" begin
+    fresh()
+    # The first arc had negative polar inertia. The second has very little
+    # inertia about y. Check that entry separately from the larger moments.
+    for (angle1, angle2, radius) in ((1.0, 1.00001, 1e5), (0.0, 1e-5, 1e5),
+                                    (0.0, 1.0, 1.0), (0.0, 1.001, 1.0))
+        arc = occ.add_circle(0, 0, 0, radius; angle1, angle2)
+        # Integrate the Cartesian coordinates between the original endpoints
+        # in high precision, then shift the moments to the centroid.
+        a, b, r = BigFloat(angle1), BigFloat(angle2), BigFloat(radius)
+        Δ = b - a
+        dx, dy = sin(b) - sin(a), cos(a) - cos(b)
+        d = (sin(2b) - sin(2a)) / 4
+        xx = Δ / 2 + d - dx^2 / Δ
+        yy = Δ / 2 - d - dy^2 / Δ
+        xy = (sin(b)^2 - sin(a)^2) / 2 - dx * dy / Δ
+        expected = Float64.(r^3 .* tensor(yy, xx, xx + yy, -xy))
+        @test all(isapprox.(inertia(1, arc), expected; rtol=1e-12))
+    end
+end
+
 @testset "revolved polygon by $φ" for φ in (2π, π / 3)
     # L profile [1,3]×[0,1] ∪ [1,2]×[1,3]: tensor from ∬ r^a z^b dr dz.
     # Gmsh's diagonal for the full turn: 119.006521711 (twice), 172.787595947.

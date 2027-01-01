@@ -7897,6 +7897,9 @@ MSH v2.2 stores one physical tag per element record. With entity metadata,
 ordinary meshes emit one copy per group of the entity, in the order of its
 groups, and the copy for a group that holds the entity reversed has the nodes
 of the reversed cell. Each element data row refers to its cell's first copy.
+When a cell needs several records, every node must belong to an emitted
+cell so the reader can reconstruct its owner while merging the records.
+Use MSH 4.1 to keep unused nodes together with multiple memberships.
 Set `preserve_numbering=true` to keep stored external element and node tags
 when available. All group copies then share the original element number.
 Meshes with special element blocks use a single record per cell with its
@@ -7938,7 +7941,8 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
                           size_t_bytes=8,preserve_numbering=false,
                           parametric::Bool=false,topology::Bool=false,
                           ungrouped::Bool=false,parts::Int=0,partitions=nothing,
-                          first_tags=(1,1),repeated_cells::Bool=false)
+                          first_tags=(1,1),repeated_cells::Bool=false,
+                          check_group_nodes::Bool=!repeated_cells)
     version isa Real || throw(ArgumentError(
         "write_mixed_msh: version must be real"))
     _elements_reject_bool(version,"write_mixed_msh: version")
@@ -7952,7 +7956,7 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
     if !(value in (2.2,4.1))
         return _through_newer_msh(path,value,binary) do base,file
             _write_mixed_msh(file,m,group_lists;version=base,gmsh_compatible,size_t_bytes,preserve_numbering,
-                parametric=parametric && base==4.1,ungrouped,parts,partitions,first_tags)
+                parametric=parametric && base==4.1,ungrouped,parts,partitions,first_tags,check_group_nodes)
         end
     end
     gmsh_compatible isa Bool || throw(ArgumentError(
@@ -8042,6 +8046,9 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
     v2=value==2.2 ? _mixed_v2_layout(m,preserve_numbering,group_lists;
         partitions=partitions===nothing ? _msh2_partitions(m) : partitions,
         split=parts>0,ungrouped,first_tags) : nothing
+    if check_group_nodes && parts==0 && v2!==nothing && v2.nel>length(v2.order)
+        _v2_assert_group_nodes(m,v2.order)
+    end
     if parts>0
         value==2.2 && v2.partitions!==nothing || throw(ArgumentError(
             "write_mixed_msh: a split MSH 2.2 file needs a partitioned mesh"))
@@ -8596,6 +8603,22 @@ function _v2_node_tags(m::MixedMesh)
     all(tag->1<=tag<=typemax(Int32),tags) || throw(ArgumentError(
         "write_mixed_msh: a preserved node tag is outside 1:$(typemax(Int32))"))
     return Int32.(tags)
+end
+
+# The direct reader merges group copies into an entity table, which needs
+# an owner for every node. Only cells actually written can supply owners.
+function _v2_assert_group_nodes(m::MixedMesh,order)
+    used=falses(size(m.coords,2))
+    for ref in order
+        block=m.blocks[ref.block]
+        for i in 1:_cell_arity(block,ref.cell)
+            used[_cell_node(block,ref.cell,i)]=true
+        end
+    end
+    all(used) || throw(ArgumentError(
+        "write_mixed_msh: MSH 2.2 cannot reconstruct multiple memberships " *
+        "with unused nodes; write MSH 4.1"))
+    return nothing
 end
 
 # A kept view section must not have a row for a cell that is left out.

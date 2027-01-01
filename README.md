@@ -3,7 +3,7 @@
 Tessella is a Julia-native mesh generator with exact geometric predicates,
 conforming boundary recovery, CAD modeling, and explicit failure diagnostics.
 Production meshing runs in Julia without an external mesher or CAD executable.
-Tessella requires Julia 1.12 or later. CI covers Julia 1.12 and 1.13.
+Tessella requires Julia 1.13 or later. CI runs on the latest stable Julia 1.x release.
 
 Tessella follows Gmsh 4.15.2 conventions, with support varying by geometry and
 operation. The [feature reference](docs/src/reference/index.md) describes supported

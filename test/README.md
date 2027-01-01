@@ -60,5 +60,5 @@ julia --project=. --check-bounds=yes -O2 -e 'foreach(include, ARGS)' \
     test/core/gmsh_windows_power_test.jl test/core/public_contract_test.jl
 ```
 
-CI runs the suite on Linux, Windows and macOS with Julia 1.12 and 1.13, once
-more with coverage counters, and fails if fewer than 85% of the source lines run.
+CI uses the latest stable Julia 1.x release on Linux, Windows and macOS. A separate
+coverage run fails if fewer than 85% of the source lines run.
