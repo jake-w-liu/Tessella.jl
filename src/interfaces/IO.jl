@@ -19913,6 +19913,8 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0,groups_of_nodes::Int
 end
 
 # ── X3D ─────────────────────────────────────────────────────────────────────
+_x3d_launcher(path)=string(splitext(path)[1],"_x3d.html")
+
 """
     write_x3d(path, mesh)
 
@@ -19939,7 +19941,7 @@ function write_x3d(path,input_mesh;scaling_factor::Real=1.0,surfaces::Bool=true,
     surface_corners=surfaces ?
         [_surface_deck_corners(block,caller,true) for block in m.blocks] : Int[]
     target,parent=_foreign_target(path,caller)
-    htmlname,_=_foreign_target(string(splitext(target)[1],"_x3d.html"),caller)
+    htmlname,_=_foreign_target(_x3d_launcher(target),caller)
     FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
         println(io,"<!DOCTYPE X3D PUBLIC \"ISO//Web3D//DTD X3D 3.3//EN\" " *

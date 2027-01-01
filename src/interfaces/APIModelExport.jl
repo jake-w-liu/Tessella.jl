@@ -11,6 +11,7 @@ const _MODEL_EXPORT_OPTIONS=Dict{String,Float64}(
     "Mesh.SaveAll"=>0.0,"Mesh.MshFileVersion"=>4.1,"Mesh.Binary"=>0.0,
     "Mesh.ScalingFactor"=>1.0,"Mesh.PreserveNumberingMsh2"=>0.0,
     "Mesh.SaveParametric"=>0.0,"Mesh.SaveTopology"=>0.0,"Mesh.UnvStrictFormat"=>1.0,
+    "Mesh.HighOrderSavePeriodic"=>0.0,
     "Mesh.PartitionTopologyFile"=>0.0,"Mesh.PartitionSplitMeshFiles"=>0.0,
     "Mesh.StlOneSolidPerSurface"=>0.0,
     "Mesh.SaveElementTagType"=>1.0,"Mesh.SaveGroupsOfElements"=>1.0,
@@ -83,7 +84,6 @@ end
 # that came with a file keeps all pairs.
 function _model_export_corner_pairs!(links,model,blocks,count)
     isempty(links) && return links
-    iszero(OPTIONS["Mesh.HighOrderSavePeriodic"]) || return links
     corner=_mesh_primary_node_mask(blocks,count)
     all(corner) && return links
     return map!(links,links) do link
@@ -167,10 +167,12 @@ end
 # the model, for an MSH file.
 function _model_export_mesh(state::_ModelExportState,version,save_all,caller;geometry=false)
     model=state.model
+    save_higher=_model_export_flag(state,"Mesh.HighOrderSavePeriodic")
     source,class=_dim01_actual_cache(state.mesh,state.class;
         physical_names=Model._model_projection_physical_names(model))
     if source isa MixedMesh && !isempty(model.meshing.periodic_uid_history)
-        source,class=_periodic_uid_history_source(model,source,class,caller)
+        source,class=_periodic_uid_history_source(model,source,class,caller;
+            include_high_order=save_higher)
     end
     complete=_native_view_writer_mesh((model=model,mesh=source,class=class),caller)
     data=complete.entity_data
@@ -242,7 +244,7 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller;geo
         cell_map=Int32[get(cell_positions,uid,0) for uid in source_tags.cells]
     end
     links=_model_export_periodic(source,node_map,caller)
-    _model_export_corner_pairs!(links,model,blocks,length(rows))
+    save_higher || _model_export_corner_pairs!(links,model,blocks,length(rows))
     _model_export_discrete_periodic!(links,model,metadata.external_node_tags)
     # A relation between entities whose meshes do not correspond has no pairs.
     linked=Set((Int(link.dim),Int(link.slave_entity)) for link in links)

@@ -52,6 +52,22 @@ const CURVES="""
         highlink=only(filter(link->link.dim==1,elevated.periodic_links))
         @test length(highlink.slave_nodes)==5
 
+        # Each Save reads the running script's current option.
+        write(quadratic,CURVES * """
+            Mesh.ElementOrder = 2;
+            Mesh 1;
+            Mesh.HighOrderSavePeriodic = 0;
+            Save "corners.msh";
+            Mesh.HighOrderSavePeriodic = 1;
+            Save "complete.msh";
+            """)
+        @test isempty(Tessella.execute_geo(quadratic).errors)
+        for (file,pairs) in (("corners.msh",3),("complete.msh",5))
+            saved=E.read_mixed_msh(joinpath(directory,file))
+            relation=only(link for link in saved.periodic_links if link.dim==1)
+            @test length(relation.slave_nodes)==pairs
+        end
+
         for format in ("msh2","msh4")
             binary_path=joinpath(directory,format*".msh")
             @test Tessella.CLI.main([source,"-1","-format",format,"-bin","-o",binary_path])==binary_path

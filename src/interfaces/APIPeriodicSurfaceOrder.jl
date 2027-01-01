@@ -11,7 +11,11 @@ function _periodic_surface_stencil(corners,coordinate,order,family)
         for i in eachindex(corners) if weights[i]!=0];by=first))
 end
 
-function _periodic_surface_catalog(mesh,class,surface,caller)
+function _periodic_surface_catalog(mesh,class,surface,caller;partition=nothing)
+    # Partition cells belong to child entities. The declared relation still
+    # names the two original surfaces, excluding interfaces born in volumes.
+    surfaces=partition===nothing ? (surface,) : union(Set([surface]),
+        (tag for ((dim,tag),entity) in partition.entities if dim==2 && entity.parent==(2,surface)))
     stencils=Dict{Int32,Tuple}()
     rows_by_stencil=Dict{Tuple,Int32}()
     primary=Set{Int32}()
@@ -20,7 +24,7 @@ function _periodic_surface_catalog(mesh,class,surface,caller)
     for (msh,dim,_,cells,owners) in _cache_catalog(mesh,class)
         dim==2 || continue
         spec=msh_spec(msh)
-        any(==(surface),owners) || continue
+        any(in(surfaces),owners) || continue
         spec.family in (:tri,:qua) || throw(ArgumentError(
             "$caller: periodic Surface[$surface] has unsupported cell topology"))
         coordinates=Elements._CELL_MONOMIALS[spec.family](spec.order,spec.serendipity)
@@ -28,7 +32,7 @@ function _periodic_surface_catalog(mesh,class,surface,caller)
             "$caller: periodic Surface[$surface] has invalid interpolation slots"))
         nprimary=Elements._msh_primary_nodes(spec.family)
         for column in axes(cells,2)
-            owners[column]==surface || continue
+            owners[column] in surfaces || continue
             corners=Int32[cells[i,column] for i in 1:nprimary]
             length(unique(corners))==nprimary || throw(ArgumentError(
                 "$caller: periodic Surface[$surface] has repeated primary identities"))

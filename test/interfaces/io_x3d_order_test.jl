@@ -190,6 +190,22 @@ end
             "-setnumber","Print.X3dVertices","1","-o",output])==output
         body=read(output,String)
         @test !occursin("<TriangleSet",body) && occursin("<PointSet",body)
+        payload=joinpath(dir,"scene.dat")
+        @test Tessella.CLI.main([source,"-save","-format","x3d","-o",payload])==payload
+        @test occursin("<X3D ",read(payload,String))
+        @test occursin("scene.dat",read(joinpath(dir,"scene_x3d.html"),String))
+        for (name,flags) in (("direct.x3d",String[]),("override.dat",["-format","x3d"]))
+            target=joinpath(dir,name)
+            launcher=splitext(target)[1]*"_x3d.html"
+            write(launcher,"prior")
+            args=[source,"-save","-o",target,flags...]
+            @test_throws "alias" Tessella.CLI.main([args;"-log";launcher])
+            @test read(launcher,String)=="prior" && !ispath(target)
+            rm(launcher)
+            hardlink(source,launcher)
+            @test_throws "alias" Tessella.CLI.main(args)
+            @test !ispath(target)
+        end
         @test read(source)==held
     end
 end

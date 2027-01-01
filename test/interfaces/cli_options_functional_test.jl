@@ -144,6 +144,25 @@ end
         @test_throws ArgumentError Tessella.CLI.main([source,"-2","-bgm"])
         @test_throws ArgumentError Tessella.CLI.main(
             [output,"-check","-bgm",pos])
+        # A session installs the field just once, including after the input.
+        unrolled=joinpath(directory,"bg.geo_unrolled")
+        @test Tessella.CLI.main([source,"-save","-bgm",pos,"-o",unrolled])==unrolled
+        @test count(endswith(" = PostView;"),readlines(unrolled))==1
+        # A session save uses the mesh made by the script itself.
+        write(source,SQUARE*"""
+            If (PostProcessing.NbViews != 1)
+              Error("Expected one background view before meshing");
+            EndIf
+            Mesh 2;
+            """)
+        @test Tessella.CLI.main([source,"-save","-bgm",pos,"-o",output])==output
+        @test size(E.read_mixed_msh(output).coords,2)>10*size(baseline.coords,2)
+        # A prior file's coarse view must not become the background.
+        coarse=joinpath(directory,"coarse.pos")
+        write(coarse,replace(BGM_POS,"0.1"=>"1.0"))
+        write(source,SQUARE*"Mesh 2;")
+        @test Tessella.CLI.main([coarse,"-merge",source,"-save","-bgm",pos,"-o",output])==output
+        @test size(E.read_mixed_msh(output).coords,2)>10*size(baseline.coords,2)
     end
 end
 end

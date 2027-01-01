@@ -191,6 +191,8 @@ end
             @test Tessella.gmsh.isInitialized()==0
         end
         write(geo,"Exit 0;")
+        @test Tessella.CLI.main([geo,"-1","-o",output])==geo
+        @test read(output,String)=="prior"
         @test Tessella.CLI.main([next,"-merge",geo,"-save","-o",output])==geo
         @test read(output,String)=="prior"
         write(geo,"Exit 2;")

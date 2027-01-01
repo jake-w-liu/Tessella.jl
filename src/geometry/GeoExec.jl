@@ -1223,6 +1223,8 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
             "execute_geo: Exit $code (script requested a nonzero exit)"))
         # `exit(0)` leaves before the end-of-parse errorstate check.
         empty!(context.exec_errors)
+        # Keep any in-script mesh and skip automatic generation after Exit.
+        dim=0
     end
     # Statement-level diagnostics (`Error   : ...`) do not fail the run —
     # upstream reports them and continues; they surface on

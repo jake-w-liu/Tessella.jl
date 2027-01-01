@@ -148,6 +148,28 @@ end
                     if data.block_entities[index][column]==region)
                 @test recovered==current[(3,region)]
             end
+            function saved_pairs()
+                A.write(path)
+                mesh=E.read_mixed_msh(path)
+                tags=mesh.entity_data.external_node_tags
+                return Dict(link.slave_entity=>Dict(zip(tags[link.master_nodes],tags[link.slave_nodes]))
+                    for link in mesh.periodic_links if link.dim==2)
+            end
+            A.option("Mesh.HighOrderSavePeriodic",1)
+            @test saved_pairs()==expected
+            # A changed UID and the partition's new row and entity numbers
+            # must leave exactly the same live interpolation vertices paired.
+            middle=first(setdiff(values(expected[2]),values(original[2])))
+            replacement=A.mesh.get_max_node_tag()+UInt64(1)
+            all_nodes=first(A.mesh.get_nodes())
+            A.mesh.renumber_nodes(all_nodes,replace(all_nodes,middle=>replacement))
+            master=only(k for (k,v) in expected[2] if v==middle)
+            expected[2][master]=replacement
+            @test saved_pairs()==expected
+            A.mesh.partition(2)
+            @test saved_pairs()==expected
+            A.option("Mesh.HighOrderSavePeriodic",0)
+            @test saved_pairs()==original
         end
     finally
         A.finalize()

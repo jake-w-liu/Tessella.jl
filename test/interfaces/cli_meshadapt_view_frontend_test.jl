@@ -117,7 +117,7 @@ end
         coarse_mesh=E.read_mixed_msh(coarse);combined_mesh=E.read_mixed_msh(combined)
         @test Tessella.validate(combined_mesh).ok
         @test count2(combined_mesh)>count2(coarse_mesh)
-        # A BGM file merged after the input can lose its old tag during
+        # A BGM file merged before the input can lose its old tag during
         # combination; its actual combined source must remain usable.
         write(source,square*"\nMesh.Algorithm=1;")
         bgm_output=joinpath(dir,"bgm.msh")

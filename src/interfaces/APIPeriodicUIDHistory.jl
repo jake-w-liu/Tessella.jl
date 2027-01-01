@@ -1,6 +1,7 @@
 # The current-row mesh link certifies cell interpolation. The model record
 # separately keeps native pair events whose vertex identities can be retired.
-function _periodic_uid_history_source(m,mesh::MixedMesh,class,caller)
+function _periodic_uid_history_source(m,mesh::MixedMesh,class,caller;
+        include_high_order::Bool=false)
     histories=m.meshing.periodic_uid_history
     isempty(histories) && return mesh,class
     tags=_dim01_periodic_public_tags(mesh,class)
@@ -15,6 +16,10 @@ function _periodic_uid_history_source(m,mesh::MixedMesh,class,caller)
         (haskey(m.periodic,key) || (history.affine!==nothing &&
             !haskey(m.surfaces,key[2]) && haskey(m.discrete,key))))
     isempty(active) && return mesh,class
+    partition=mesh.partition_data
+    if partition===nothing && m.meshing.imported_num_partitions>0
+        partition=_model_part_records(m)
+    end
     links=Elements.MixedPeriodicLink[link for link in mesh.periodic_links
         if !((Int(link.dim),Int(link.slave_entity)) in active)]
     for key in sort!(collect(active))
@@ -24,8 +29,8 @@ function _periodic_uid_history_source(m,mesh::MixedMesh,class,caller)
             constraint.affine==history.affine ||
             throw(ArgumentError("$caller: periodic history changed its declared CAD relation"))
         isempty(history.primary) && continue
-        slave=_periodic_surface_catalog(mesh,class,key[2],caller)
-        master=_periodic_surface_catalog(mesh,class,history.master,caller)
+        slave=_periodic_surface_catalog(mesh,class,key[2],caller;partition)
+        master=_periodic_surface_catalog(mesh,class,history.master,caller;partition)
         pairs=Pair{Int32,Int32}[]
         for event in history.primary
             event.slave_live && event.master_live || continue
@@ -39,6 +44,17 @@ function _periodic_uid_history_source(m,mesh::MixedMesh,class,caller)
         Set(keys(roots))==slave.primary && Set(values(roots))==master.primary &&
             length(roots)==length(pairs)==length(unique(values(roots))) ||
             throw(ArgumentError("$caller: periodic history lacks actual cell primary identities"))
+        if include_high_order
+            # Export only live interpolation vertices of the current cells.
+            # A reused tag alone cannot revive a retired pair.
+            for event in history.higher
+                event.slave_live && event.master_live || continue
+                s=get(positions,event.slave,Int32(0));t=get(positions,event.master,Int32(0))
+                haskey(slave.stencils,s) && haskey(master.stencils,t) || continue
+                (s in slave.primary || t in master.primary) && continue
+                push!(pairs,s=>t)
+            end
+        end
         push!(links,Elements.MixedPeriodicLink(2,key[2],history.master,
             Int32[first(pair) for pair in pairs],Int32[last(pair) for pair in pairs];
             affine=history.affine))

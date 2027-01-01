@@ -489,6 +489,8 @@ function _prepare_cli_outputs(inputs,log_path,statreport,destination=nothing;
             end
         elseif format==".geo_unrolled"
             _check_cli_output(destination*".xao",protected)
+        elseif format==".x3d"
+            _check_cli_output(IO._x3d_launcher(destination),protected)
         elseif format===nothing || format in _MESH_OUTPUT_EXTENSIONS
             _check_cli_partition_outputs(destination,protected,parts,topology)
             # GEO can enable either output through a prelude, Include or
@@ -619,6 +621,16 @@ end
 _prelude_statement(prelude::String)=prelude
 _prelude_statement((name,value)::Tuple{String,Float64})="$name = $value;"
 _prelude_statement((name,value)::Tuple{String,String})="$name = \"$value\";"
+
+function _prepend_bgm!(lines,bgm_specs,view_base=0)
+    isempty(bgm_specs) && return lines
+    statements=String[]
+    for (path,index) in bgm_specs
+        push!(statements,"Merge $(_escape_geo_string(replace(path,'\\'=>'/'),"-bgm"));")
+        push!(statements,"Background Mesh View[$(view_base+index)];")
+    end
+    return prepend!(lines,statements)
+end
 
 # Take the options of unrolled scripts from a run of the input script.
 _print_recorder(options)=(family,member,value)->begin
@@ -1029,9 +1041,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
     # occurrence wins like upstream's `createAppendMeshStatReport` store.
     statreport=nothing
     # `-bgm` files, in argument order: `(path, index of the file's last view)`.
-    # The index is a 0-based position in the merged view list — only the
-    # views these flags merge precede it, since the injected `Merge`s run
-    # before every other prelude and before the script body.
+    # The 0-based index is relative to the start of the background views.
     bgm_specs=Tuple{String,Int}[]
     bgm_view_base=0;bgm_seen=false
     i=1
@@ -1483,16 +1493,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             get(numeric_options,"Mesh.MeshSizeMax",1e22) || throw(ArgumentError(
                 "tessella: minimum mesh size exceeds maximum"))
         # Background views precede all parser input, including for -0.
-        injected=preludes
-        if !isempty(bgm_specs)
-            statements=String[]
-            for (bgm_path,bgm_index) in bgm_specs
-                push!(statements,"Merge $(_escape_geo_string(
-                    replace(bgm_path,'\\'=>'/'),"-bgm"));")
-                push!(statements,"Background Mesh View[$bgm_index];")
-            end
-            injected=vcat(statements,preludes)
-        end
+        injected=_prepend_bgm!(preludes,bgm_specs)
         if unroll_seen
             # `-0` writes the model's unrolled `.geo` script — the geometry
             # executes without meshing, and the default destination is the
@@ -1704,7 +1705,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         refine=refine_seen,adapt=adapt_seen,barycentric=barycentric_seen,save=save_seen,
         combine=combine_seen,
         statreport,output_format,
-        unroll=unroll_seen,bgm=[path for (path,_) in bgm_specs],
+        unroll=unroll_seen,bgm_specs,
         reclassify,reparam,part,part_topo,part_ghosts,part_split,
         part_physicals,part_weights,_reuse_session)
 end
@@ -2197,7 +2198,7 @@ function _session_main(files,preludes,numeric_options;
                        dim,outfile,version,binary,output_flags,refine,save,
                        reclassify,reparam,part,part_topo,part_ghosts,part_split,
                        part_physicals,part_weights=nothing,
-                       adapt=false,barycentric=false,unroll=false,bgm=String[],combine=false,
+                       adapt=false,barycentric=false,unroll=false,bgm_specs=Tuple{String,Int}[],combine=false,
                        statreport=nothing,output_format=nothing,_reuse_session=false)
     need_output=dim>0 || refine || adapt || barycentric || unroll || save ||
         reclassify!==nothing ||
@@ -2268,8 +2269,15 @@ function _session_main(files,preludes,numeric_options;
         for prelude in preludes
             prelude isa Tuple && _set_session_option(prelude...)
         end
+        script_bgm=false
         for (index,(file,file_marker)) in enumerate(files)
-            before=index==1 && first_is_geo ? String[_prelude_statement(line) for line in lines] : nothing
+            before=index==1 && first_is_geo ? lines : nothing
+            # A script can mesh or save while it runs. Merge the background
+            # once, before its first statement, after any earlier file views.
+            if !script_bgm && !isempty(bgm_specs) && isfile(file) && IO._import_kind(file)==".geo"
+                before=_prepend_bgm!(lines,bgm_specs,length(API.view.get_tags()))
+                script_bgm=true
+            end
             # `-new` creates a fresh current model before its file merges —
             # merging into an empty model is an open. `-open` opens; the
             # default and `-merge` merge.
@@ -2283,11 +2291,10 @@ function _session_main(files,preludes,numeric_options;
         remote=_reuse_session ? API._onelab_remote_current() : nothing
         remote===nothing || API._onelab_remote_model_info!(remote;path=API.model.get_file_name())
         input_errors=copy(API.SESSION_INPUT_ERRORS[])
-        # `-bgm`: merge the `.pos` views and point a `PostView` background
-        # field at each file's last view — the same semantics the standalone
-        # path's `Merge` + `Background Mesh View[i]` prelude expresses.
+        # Non-script inputs need the corresponding API operations. A script
+        # already merged the views and installed its fields in the prelude.
         background_views=Tuple{Int,String}[]
-        for bgm_path in bgm
+        for (bgm_path,_) in (script_bgm ? () : bgm_specs)
             API.merge(bgm_path)
             tags=API.view.get_tags()
             isempty(tags) && continue
@@ -2380,6 +2387,9 @@ function _session_main(files,preludes,numeric_options;
                 end
                 # The MSH writer needs the final stem for the numbered files
                 # and the topology file even when -format overrides the name.
+                API._model_export_write(destination;extension=effective_format)
+            elseif effective_format==".x3d"
+                # The companion HTML file names the final X3D payload.
                 API._model_export_write(destination;extension=effective_format)
             elseif output_format!==nothing &&
                    out_extension!=output_format
