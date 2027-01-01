@@ -2880,8 +2880,10 @@ coordinate bit pattern, Gmsh type/dimension/order, oriented local connectivity,
 special parent/domain link, physical tag, and physical name. When present,
 lossless MSH4 entity records, MSH2 elementary-entity tags, classification,
 parametric coordinates, external tags, surface-embedded curve relations, and
-periodic entity/node relations are also included. An `elementary_entities` copy
-equal to MSH4 cell classification is redundant and does not change the digest.
+periodic entity/node relations are also included. Both ordinary and partitioned
+MSH4 entities retain the sign of each physical membership in the digest.
+An `elementary_entities` copy equal to MSH4 cell classification is redundant
+and does not change the digest.
 Cell and block iteration order do not affect the digest; reversing a cell does.
 Empty meshes have a finite zero bounding box.
 """
@@ -2944,8 +2946,8 @@ function mixed_crc(m::MixedMesh)
             for value in entity.bbox
                 _sha_u64!(ctx,buf8,reinterpret(UInt64,value))
             end
-            _sha_u64!(ctx,buf8,UInt64(length(entity.physical_tags)))
-            for physical in entity.physical_tags
+            _sha_u64!(ctx,buf8,UInt64(length(entity.signed_physical_tags)))
+            for physical in entity.signed_physical_tags
                 _sha_i32!(ctx,buf4,physical)
             end
             _sha_u64!(ctx,buf8,UInt64(length(entity.boundaries)))
@@ -3018,8 +3020,8 @@ function mixed_crc(m::MixedMesh)
             for value in entity.bbox
                 _sha_u64!(ctx,buf8,reinterpret(UInt64,value))
             end
-            _sha_u64!(ctx,buf8,UInt64(length(entity.physical_tags)))
-            for physical in entity.physical_tags
+            _sha_u64!(ctx,buf8,UInt64(length(entity.signed_physical_tags)))
+            for physical in entity.signed_physical_tags
                 _sha_i32!(ctx,buf4,physical)
             end
             _sha_u64!(ctx,buf8,UInt64(length(entity.boundaries)))
@@ -3493,6 +3495,13 @@ const _REVERSED_CORNERS=(lin=(2,1),tri=(1,3,2),qua=(1,4,3,2),tet=(2,1,3,4),
 const _TRANSPOSED_CORNERS=(tet=(1,3,2,4),pyr=(1,4,3,2,5),pri=(1,3,2,4,6,5),
                            hex=(1,4,3,2,5,8,7,6))
 
+function _reverse_corners(spec::ElementSpec)
+    spec.nnodes==1 && return (1,)
+    family=spec.family
+    transposed=haskey(_TRANSPOSED_CORNERS,family) && spec.order>(family===:pyr ? 1 : 2)
+    return transposed ? _TRANSPOSED_CORNERS[family] : _REVERSED_CORNERS[family]
+end
+
 # The nodes of a cell of type `msh` in the order of `MElement::reverse`. All
 # nodes follow the reflection of the reference cell that moves its corners, so
 # a curved cell keeps its geometry. Each type's list is worked out once and
@@ -3504,10 +3513,8 @@ _mixed_reverse_permutation(msh)::Vector{Int}=lock(_REVERSE_PERMUTATIONS_LOCK) do
 end
 function _reverse_permutation(msh::Int)::Vector{Int}
     spec=msh_spec(msh);family=spec.family
-    spec.nnodes==1 && return [1]
-    spec.order==1 && return collect(_REVERSED_CORNERS[family])
-    transposed=haskey(_TRANSPOSED_CORNERS,family) && spec.order>(family===:pyr ? 1 : 2)
-    corners=transposed ? _TRANSPOSED_CORNERS[family] : _REVERSED_CORNERS[family]
+    corners=_reverse_corners(spec)
+    spec.order<=1 && return collect(corners)
     nodes=lagrange_nodes(msh);ends=lagrange_nodes(msh_type(family,1))
     span=Matrix{Float64}(I,3,3);image=copy(span)
     for (axis,corner) in enumerate(_SPANNING_CORNERS[family])
@@ -3762,7 +3769,7 @@ classification, parametric coordinate, and external node/element tag.
 whenever the file declares a positive entity (and retains all tags needed by
 periodic relations), while
 `periodic_links` retains standard MSH2/MSH4 entity transforms and node pairs.
-For MSH2, consecutive copies of a cell for different physical groups are
+For MSH2, consecutive copies of a cell for distinct signed memberships are
 merged when all cells of each elementary entity agree on their memberships
 and the file can represent those entities without losing view rows. The
 merged mesh retains all memberships in `entity_data`. Session imports keep
@@ -6811,11 +6818,10 @@ function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64},joined=no
     # Pass 1: mark the copies. A file without them costs a few comparisons
     # per record and allocates nothing per cell.
     marks=Vector{Union{Nothing,Vector{Int8}}}(nothing,length(ordered))
-    run=Int32[]
     any_copy=false
     for (bi,(etype,bucket)) in pairs(ordered)
         haskey(_MSH_CATALOG_LOOKUP,etype) || return nothing
-        ok,mark=_msh2_mark_copies(bucket,Int(etype),run)
+        ok,mark=_msh2_mark_copies(bucket,Int(etype))
         ok || return nothing
         marks[bi]=mark;any_copy|=mark!==nothing
     end
@@ -6886,38 +6892,54 @@ end
 
 # The copies in one bucket: records after a run's first one with its type,
 # nodes in the same order (1) or in that of the reversed cell (-1), elementary
-# entity and partition and a physical tag the run does not have yet; 0 marks
+# entity and partition and a signed membership the run does not have yet; 0 marks
 # the other records. `(false, nothing)` when a cell has no elementary entity
 # (nothing can be merged then).
-function _msh2_mark_copies(bucket::_MixedReadBucket,etype::Int,run::Vector{Int32})
+function _msh2_mark_copies(bucket::_MixedReadBucket,etype::Int)
     tags=bucket.tags;entities=bucket.entities;partitions=bucket.partitions
-    nodes=bucket.nodes;count=length(tags);width=Int(msh_spec(etype).nnodes)
+    spec=msh_spec(etype);nodes=bucket.nodes;count=length(tags);width=spec.nnodes
+    # Reversal swaps the first or second corner with another corner. Test
+    # this pair before looking up a high-order permutation for adjacent cells.
+    corners=_reverse_corners(spec)
+    a=width>1 && corners[1]==1 ? 2 : 1
+    b=corners[a]::Int
     marks=nothing;reversal=nothing;head=0
-    empty!(run)
     @inbounds for j in 1:count
         entities[j]>0 || return false,marks
         tag=tags[j]
-        if head>0 && entities[j]==entities[head] && partitions[j]==partitions[head] &&
-           !(tag in run)
-            mark=Int8(1)
-            for i in 1:width
-                nodes[(j-1)*width+i]==nodes[(head-1)*width+i] || (mark=Int8(0);break)
-            end
-            if mark==0
+        if head>0 && entities[j]==entities[head] && partitions[j]==partitions[head]
+            mark=Int8(0)
+            offset=(j-1)*width;base=(head-1)*width
+            if nodes[offset+a]==nodes[base+a]
+                mark=Int8(1)
+                for i in 1:width
+                    nodes[offset+i]==nodes[base+i] || (mark=Int8(0);break)
+                end
+            elseif nodes[offset+a]==nodes[base+b] && nodes[offset+b]==nodes[base+a]
                 reversal===nothing && (reversal=_mixed_reverse_permutation(etype))
                 mark=Int8(-1)
                 for i in 1:width
-                    nodes[(j-1)*width+i]==nodes[(head-1)*width+reversal[i]] ||
-                        (mark=Int8(0);break)
+                    nodes[offset+i]==nodes[base+reversal[i]] || (mark=Int8(0);break)
+                end
+            end
+            # A group can hold the same entity in both directions. The
+            # record carries its absolute number and the nodes give the sign.
+            # Check the original records only for candidate copies. Most
+            # cells have a single membership and need no list of tags.
+            if mark!=0
+                signed_tag=mark<0 ? -tag : tag
+                for k in head:j-1
+                    prior=marks!==nothing && marks[k]<0 ? -tags[k] : tags[k]
+                    prior==signed_tag && (mark=Int8(0);break)
                 end
             end
             if mark!=0
                 marks===nothing && (marks=zeros(Int8,count))
-                marks[j]=mark;push!(run,tag)
+                marks[j]=mark
                 continue
             end
         end
-        head=j;empty!(run);push!(run,tag)
+        head=j
     end
     return true,marks
 end
@@ -6944,7 +6966,7 @@ function _msh2_check_memberships!(memberships,referenced::BitVector,point_node,
                 (known=memberships[key]=Int32[signed(r) for r in j:stop if tags[r]>0])
             list=known;current=entity
         end
-        # The run's tags are distinct. Tag 0 stands for no group.
+        # The run's signed memberships are distinct. Tag 0 stands for no group.
         members=0
         for r in j:stop
             tags[r]>0 || continue
@@ -7008,11 +7030,11 @@ end
 # reversed one, or `nothing` when the file has no such records.
 function _msh2_join_repeated!(ordered)
     any(((_,bucket),)->bucket.repeated,ordered) || return nothing
-    joined=Dict{Tuple{Int,Int},Vector{Int32}}();run=Int32[]
+    joined=Dict{Tuple{Int,Int},Vector{Int32}}()
     for (etype,bucket) in ordered
         bucket.repeated || continue
         dim=msh_dimension(etype);tags=bucket.external_tags
-        ok,copies=_msh2_mark_copies(bucket,Int(etype),run)
+        ok,copies=_msh2_mark_copies(bucket,Int(etype))
         marks=zeros(Int8,length(tags))
         for j in 2:length(tags)
             tags[j]==tags[j-1] || continue
@@ -7876,11 +7898,11 @@ ordinary meshes emit one copy per group of the entity, in the order of its
 groups, and the copy for a group that holds the entity reversed has the nodes
 of the reversed cell. Each element data row refers to its cell's first copy.
 Set `preserve_numbering=true` to keep stored external element and node tags
-when available. This option and meshes with special element blocks both use a
-single record per cell with its first group. The format has no partition
-entities: each cell of a partitioned mesh names the entity that was
-partitioned, its partition and the partitions with a ghost copy of it, and the
-cells between partitions are left out. By default,
+when available. All group copies then share the original element number.
+Meshes with special element blocks use a single record per cell with its
+first group. MSH2 has no partition entities. Each cell of a partitioned mesh
+names the entity that was partitioned, its partition and the partitions with
+a ghost copy of it. Cells between partitions are left out. By default,
 element tags that pinned Gmsh 4.15.2 cannot safely consume through its normal
 lifecycle, and quoted or line-breaking names that Gmsh cannot preserve, are
 explicit blockers. Backslashes and tabs are standard literal characters. Set

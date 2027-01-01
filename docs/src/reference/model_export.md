@@ -158,8 +158,9 @@ overrides this option for one write.
 
 For MSH 2.2, `API.option("Mesh.PreserveNumberingMsh2", 1)` keeps the stored
 node and element tags, which must fit in a positive signed 32-bit integer.
-Each element then has one record, with its first group. Prefer MSH 4.1 when
-preserving element data or multiple physical memberships.
+For ordinary elements, the copies for different group memberships share the
+original element tag. Special element blocks use only the first group. Prefer
+MSH 4.1 to preserve element data or multiple physical memberships.
 
 If selection would omit a node in a retained periodic pair or a node or
 element referenced by a data section, export fails. Try `Mesh.SaveAll = 1`

@@ -2683,6 +2683,61 @@ function write_partitioned_v4(path;binary::Bool=false,wide::Bool=true,
     return path
 end
 
+@testset "MSH4 regression records retain physical group orientation" begin
+    mktempdir() do directory
+        for partitioned in (false,true)
+            path=write_partitioned_v4(joinpath(directory,"curve.msh");
+                partitioned_entities=partitioned,ghost_elements=partitioned)
+            forward=ElementsUnderTest.read_mixed_msh(path)
+            # The same curve belongs to group 5 in either orientation.
+            # Change only its membership sign, keeping the parent unchanged.
+            write(path,replace(read(path,String),"1 5 2 21 -22"=>"1 -5 2 21 -22"))
+            reversed=ElementsUnderTest.read_mixed_msh(path)
+            data=partitioned ? reversed.partition_data : reversed.entity_data
+            curve=data.entities[(1,21)]
+            @test curve.signed_physical_tags==Int32[-5]
+            @test curve.physical_tags==Int32[5]
+            @test only(reversed.blocks).tags==only(forward.blocks).tags
+            crc=ElementsUnderTest.mixed_crc(reversed)
+            @test crc.sha!=ElementsUnderTest.mixed_crc(forward).sha
+            for binary in (false,true)
+                ElementsUnderTest.write_mixed_msh(path,reversed;binary)
+                back=ElementsUnderTest.read_mixed_msh(path)
+                @test ElementsUnderTest.mixed_crc(back)==crc
+            end
+        end
+    end
+end
+
+@testset "MSH2 copies of a curve in both directions of one physical group" begin
+    mktempdir() do directory
+        path=write_partitioned_v4(joinpath(directory,"curve.msh");
+            partitioned_entities=false,ghost_elements=false)
+        write(path,replace(read(path,String),"1 5 2 21 -22"=>"2 5 -5 2 21 -22"))
+        source=ElementsUnderTest.read_mixed_msh(path)
+        for binary in (false,true), preserve_numbering in (false,true)
+            ElementsUnderTest.write_mixed_msh(path,source;version=2.2,binary,preserve_numbering)
+            back=ElementsUnderTest.read_mixed_msh(path)
+            @test ElementsUnderTest.validate(back).ok
+            @test only(back.blocks).nodes==only(source.blocks).nodes
+            @test back.entity_data.entities[(1,21)].signed_physical_tags==Int32[5,-5]
+            binary && continue
+            # The second record for the first line must reverse its nodes.
+            # Repeating the same membership in the same direction is invalid.
+            reversed,duplicate=preserve_numbering ? ("5 21 30 10","5 21 10 30") :
+                                                    ("5 21 3 1","5 21 1 3")
+            text=read(path,String)
+            @test occursin(reversed,text)
+            write(path,replace(text,reversed=>duplicate))
+            if preserve_numbering
+                @test_throws "duplicate element tag 101" ElementsUnderTest.read_mixed_msh(path)
+            else
+                @test !ElementsUnderTest.validate(ElementsUnderTest.read_mixed_msh(path)).ok
+            end
+        end
+    end
+end
+
 @testset "MSH4 partition metadata round trips" begin
     directory=mktempdir()
     for binary in (false,true),wide in (true,false)
