@@ -3,6 +3,22 @@ using Test,Tessella
 const A=Tessella.API
 const C=Tessella.CLI
 
+@testset "CLI protects the ONELAB database and option inputs" begin
+    mktempdir() do directory
+        path=joinpath(directory,"case.geo")
+        database=joinpath(directory,"case.db")
+        log=joinpath(directory,"case.log")
+        write(path,"Point(1)={0,0,0,1};")
+        write(database,"h=1;")
+        write(log,"prior log")
+        @test_throws "alias" C.main([path,"-run","-log",database])
+        @test read(database,String)=="h=1;"
+        @test_throws "alias" C.main([path,"-run","-option",database,"-log",log])
+        @test read(database,String)=="h=1;"
+        @test read(log,String)=="prior log"
+    end
+end
+
 @testset "CLI ONELAB metamodel action lifecycle" begin
     @test C.main(["-run"])==""
     @test_throws ArgumentError C.main(["-run","-run"])

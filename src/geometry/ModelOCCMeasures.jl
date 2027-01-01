@@ -222,18 +222,31 @@ end
 # Area and first moments of the segment that the chord ab cuts from the conic with the
 # centre `o`, the direction `x` and the radii `ra` and `rb`, between two angles.
 function _occ_conic_segment(o,x,ra,rb,origin,a,b,t0,t1)::NTuple{3,Float64}
-    o=_occ2_sub(o,origin)
     Δ=t1-t0
+    h=Δ/2
+    s,c=_gm_sincos((t0+t1)/2)
+    radial=(ra*c*x[1]-rb*s*x[2],ra*c*x[2]+rb*s*x[1])
+    if abs(h)<=0.125
+        # On the unit circle the signed area A=h-sin(h)cos(h) and the
+        # first moment about the chord midpoint 2sin³(h)/3-A*cos(h)
+        # start at h³ and h⁵. Subtracting the sector and triangle can
+        # put the centroid outside the segment. Scale both series to the ellipse.
+        z=h*h
+        scale=(ra*h)*(rb*h)*h
+        area=scale*evalpoly(z,(2/3,-2/15,4/315,-2/2835,4/155925,-4/6081075))
+        moment=scale*z*evalpoly(z,(2/15,-11/315,17/3780,-461/1247400,
+            8303/389188800,-24911/27243216000))
+        return area,area*((a[1]+b[1])/2)+moment*radial[1],
+                    area*((a[2]+b[2])/2)+moment*radial[2]
+    end
+    o=_occ2_sub(o,origin)
     sec_area=ra*rb*Δ/2
     tri_area=_occ2_cross(_occ2_sub(a,o),_occ2_sub(b,o))/2
-    θm=(t0+t1)/2
     # Sector centroid distance 4·sin(Δθ/2)/(3·Δθ) along the
     # mid-parameter direction, affine-scaled per semi-axis; the
     # 2-D frame's derived YDirection is (−x.y, x.x).
-    du=abs(Δ)>1e-7 ? 4.0*sin(Δ/2)/(3*Δ) : 2.0/3
-    s,c=_gm_sincos(θm)
-    sec_c=(o[1]+du*(ra*c*x[1]-rb*s*x[2]),
-           o[2]+du*(ra*c*x[2]+rb*s*x[1]))
+    du=4.0*sin(h)/(3*Δ)
+    sec_c=(o[1]+du*radial[1],o[2]+du*radial[2])
     tri_c=((o[1]+a[1]+b[1])/3,(o[2]+a[2]+b[2])/3)
     return sec_area-tri_area,sec_area*sec_c[1]-tri_area*tri_c[1],sec_area*sec_c[2]-tri_area*tri_c[2]
 end

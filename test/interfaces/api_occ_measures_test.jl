@@ -176,6 +176,26 @@ end
     end
 end
 
+@testset "plane segments bounded by a short conic arc and its chord" begin
+    for (a, b, angle) in ((1e6, 1e6, 1e-5), (5e5, 2e5, 2e-5), (3.0, 2.0, 0.25))
+        fresh()
+        arc = a == b ? occ.add_circle(0, 0, 0, a; angle2=angle) :
+                       occ.add_ellipse(0, 0, 0, a, b; angle2=angle)
+        face = occ.add_plane_surface([occ.add_wire([arc, occ.add_line(2, 1)])])
+        # The unit circular segment has its centroid on the bisector.
+        # Stretch that segment to the ellipse after computing its moments.
+        h = BigFloat(angle) / 2
+        s, c = sincos(h)
+        area = h - s * c
+        radius = 2s^3 / (3area)
+        @test mass(2, face) ≈ Float64(a * b * area) rtol = 1e-10
+        @test center(2, face) ≈ Float64.([a * c * radius, b * s * radius, 0]) rtol = 0 atol = 64eps(a)
+        u2 = h / 4 - sin(4h) / 16 - area * radius^2
+        v2 = h / 4 - sin(2h) / 6 + sin(4h) / 48
+        @test inertia(2, face)[1] ≈ Float64(a * b^3 * (s^2 * u2 + c^2 * v2)) rtol = 1e-5
+    end
+end
+
 @testset "revolved polygon by $φ" for φ in (2π, π / 3)
     # L profile [1,3]×[0,1] ∪ [1,2]×[1,3]: tensor from ∬ r^a z^b dr dz.
     # Gmsh's diagonal for the full turn: 119.006521711 (twice), 172.787595947.

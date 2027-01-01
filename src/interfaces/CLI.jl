@@ -759,7 +759,13 @@ end
 # `-convert` reads every mesh-bearing input the import layer supports and
 # rewrites it as binary MSH 4.1 — the same `OpenProject` + `CreateOutputFile`
 # pipeline upstream runs for foreign formats.
+function _convert_surface_mesh(path)
+    caller="tessella: -convert"
+    labels,coords,records,_=IO._read_foreign_records(path,caller)
+    return first(IO._foreign_mesh_result(caller,labels,coords,records;surface=1))
+end
 const _CONVERT_MESH_READERS=Dict{String,Function}(
+    (ext=>_convert_surface_mesh for ext in IO._SURFACE_EXTENSIONS)...,
     (ext=>IO._read_hdf_mesh for ext in IO._HDF_MESH_EXTENSIONS)...,
     ".unv"=>p->IO.read_unv(p).mesh,
     ".mesh"=>p->IO.read_mesh(p).mesh,
@@ -1391,7 +1397,10 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
          combine_seen || unroll_seen || reclassify!==nothing || reparam!==nothing ||
          part!==nothing || bgm_seen || statreport!==nothing) && throw(ArgumentError(
             "tessella: -run cannot be combined with other batch actions or output options"))
-        _prepare_cli_outputs(vcat(first.(files),auxiliary_inputs),log_path,nothing)
+        # The script can load the database before the check pass and save
+        # it afterwards. Reserve its path before opening a log.
+        database=length(files)==1 ? _onelab_database_path(first(only(files))) : nothing
+        _prepare_cli_outputs(vcat(first.(files),auxiliary_inputs),log_path,nothing,database;format=".db")
         return _run_onelab_cli(files,preludes,numeric_options)
     end
     if isempty(files) && _reuse_session

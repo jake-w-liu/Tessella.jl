@@ -12641,6 +12641,7 @@ end
 
 function _foreign_mesh_result(caller::AbstractString,node_labels::Vector{Int64},
         coords::Vector{Float64},records::Vector{_TextMeshCell};
+        surface::Union{Nothing,Int}=nothing,
         physical_names::Dict{Tuple{Int,Int},String}=Dict{Tuple{Int,Int},String}())
     nn=length(node_labels)
     C=reshape(coords,3,nn)
@@ -12666,8 +12667,19 @@ function _foreign_mesh_result(caller::AbstractString,node_labels::Vector{Int64},
         push!(blocks,ElementBlock(msh,nodes,tags))
         push!(owners,ents);push!(element_tags,uids)
     end
+    node_tags=UInt64.(node_labels)
+    if surface!==nothing && nn>0
+        # Match the single discrete surface used by OpenFile. PLY can
+        # retain nonconsecutive labels and OFF can retain isolated vertices.
+        bounds=(ntuple(i->minimum(@view C[i,:]),3)...,ntuple(i->maximum(@view C[i,:]),3)...)
+        key=(2,surface)
+        data=MixedEntityData(Dict(key=>Elements.MixedEntity(2,surface,bounds));
+            node_entities=fill(key,nn),node_parametric=fill(nothing,nn),
+            external_node_tags=node_tags,block_entities=owners,external_element_tags=element_tags)
+        return MixedMesh(C,blocks;entity_data=data),node_tags,element_tags
+    end
     mesh=MixedMesh(C,blocks;elementary_entities=owners,physical_names=physical_names)
-    return mesh,UInt64.(node_labels),element_tags
+    return mesh,node_tags,element_tags
 end
 
 """

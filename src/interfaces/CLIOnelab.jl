@@ -1,6 +1,8 @@
 # ONELAB batch execution keeps its parameter server while the metamodel's
 # geometry is read afresh for each action. Client commands run through the
 # same owned process/socket engine as OnelabRun and API.onelab.run.
+_onelab_database_path(path)=splitext(path)[1]*".db"
+
 function _run_onelab_geo(path,preludes,numeric_options)
     runner=API._onelab_geo_runner()
     solver_options=Dict{String,Float64}()
@@ -8,7 +10,7 @@ function _run_onelab_geo(path,preludes,numeric_options)
         family=="Solver" && (solver_options[member]=Float64(value))
         return nothing
     end
-    database=splitext(path)[1]*".db"
+    database=_onelab_database_path(path)
     for action in ("","check")
         if action=="check" && !iszero(get(solver_options,"AutoLoadDatabase",0.)) && isfile(database)
             API._onelab_database_load!(runner.store,database)

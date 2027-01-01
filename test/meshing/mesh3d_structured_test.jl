@@ -75,10 +75,25 @@ end
         @test boundary_euler(m) == 2
     end
     zero, up = (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+    # A rounded subnormal axis norm doubled this prism's volume.
+    reference = mesh_cylinder(zero, (1., 1., 0.), 1., 1.; hmax=5.)
+    for d in (nextfloat(0.), floatmax(Float64))
+        m = mesh_cylinder(zero, (d, d, 0.), 1., 1.; hmax=5.)
+        @test m.coords == reference.coords
+        @test volume(m) ≈ 3sqrt(3) / 4
+    end
     # Rounding two slice vertices onto the same radius used to drop
     # three tetrahedra while leaving a topologically valid partial mesh.
     @test ntets(mesh_cylinder(zero, up, 0.75, 0.5; hmax=1.68)) == 15
     @test_throws ArgumentError mesh_cylinder((0., 2.0^52 + 16, 0.), up, 0.75, 0.5; hmax=1.68)
+    # No tet collapses when the height rounds to 1, or when the two
+    # off-axis y offsets round to ±1. Both changes distort the prism.
+    offset = 2.0^52 + 16
+    for base in ((0., 0., offset), (0., offset, 0.))
+        @test_throws "volume distorted" mesh_cylinder(base, up, 0.75, 0.51; hmax=5.)
+    end
+    check(mesh_cylinder((1e8, 1e8, 1e8), up, 0.75, 0.51; hmax=5.),
+        3sqrt(3) / 4 * 0.75^2 * 0.51; edge=5., rtol=1e-7)
     for (base, axis, radius, height, hmax) in ((zero, up, 0.0, 1.0, 0.5), (zero, up, 1.0, 1.0, 0.0), (zero, (Inf, 0.0, 0.0), 1.0, 1.0, 1.0),
             (zero, zero, 1.0, 1.0, 0.5), ((true, 0, 0), (0, 0, 1), 1, 1, 1), ((0, 0, 0), (0, 0, 1), true, 1, 1))
         @test_throws ArgumentError mesh_cylinder(base, axis, radius, height; hmax)

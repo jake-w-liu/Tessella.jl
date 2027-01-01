@@ -15,6 +15,37 @@ function rejected(path)
     end
 end
 
+@testset "CLI converts surface inputs to binary MSH 4.1" begin
+    mktempdir() do dir
+        triangle=VERTICES*"3 0 1 2\n"
+        for (ext,body) in (("off","OFF 3 1 0\n"*triangle),
+                           ("obj","v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+                           ("ply",PLY_HEADER*triangle),("ply2","3\n1\n"*triangle))
+            path=joinpath(dir,"surface."*ext)
+            write(path,body)
+            dest=path*"_new"
+            @test Tessella.CLI.main(["-convert",path])==dest
+            @test read(path,String)==body
+            open(dest) do stream
+                @test readline(stream)=="\$MeshFormat"
+                @test readline(stream)=="4.1 1 8"
+            end
+            mesh=Tessella.Elements.read_mixed_msh(dest)
+            @test mesh.coords==[0. 1. 0.;0. 0. 1.;0. 0. 0.]
+            cell=only(mesh.blocks)
+            @test cell.msh==2 && vec(cell.nodes)==[1,2,3]
+        end
+        ply=joinpath(dir,"unused.ply2")
+        write(ply,"4\n1\n2 0 0\n"*VERTICES*"3 1 2 3\n")
+        converted=Tessella.Elements.read_mixed_msh(Tessella.CLI.main(["-convert",ply]))
+        @test converted.entity_data.external_node_tags==[2,3,4]
+        off=joinpath(dir,"isolated.off")
+        write(off,"OFF 3 0 0\n"*VERTICES)
+        cloud=Tessella.Elements.read_mixed_msh(Tessella.CLI.main(["-convert",off]))
+        @test cloud.entity_data.node_entities==fill((2,1),3)
+    end
+end
+
 @testset "OFF separated headers, comments, face counts and indices" begin
     mktempdir() do dir
         path=joinpath(dir,"records.off")

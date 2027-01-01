@@ -28,6 +28,7 @@ import ..InitialTet, ..TetgenBR
 using ..Elements: MixedMesh, ElementBlock,
                   _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES
 using ..MeshPointLocation: BoxTree, any_box_hit
+using ..Transform: _unit_axis
 using ..Mesh2D: constrained_delaunay, to_mesh
 using ..SizeField: AbstractSizeField, opaque_field, ConstantSize, metric_edge_length,
                    directional_size, DistanceField, field_value
@@ -378,12 +379,6 @@ end
         t = _nbr(T, t, gs)
     end
     return _inside_sphere(T, _vert(T,t,1), _vert(T,t,2), _vert(T,t,3), _vert(T,t,4), vid)
-end
-
-@inline function _unitn(a)
-    l = hypot(a[1], a[2], a[3])
-    (isfinite(l) && l > 0) || throw(ArgumentError("Mesh3D: direction must have finite positive length"))
-    return (a[1]/l,a[2]/l,a[3]/l)
 end
 
 # ── construction ────────────────────────────────────────────────────────────────
@@ -3021,8 +3016,7 @@ function mesh_cylinder(center, axis, radius::Real, height::Real; hmax::Real)
         _finite3(axis[3],"mesh_cylinder","axis[3]"))
     (R > 0 && H > 0) || throw(ArgumentError("mesh_cylinder: radius and height must be positive (got R=$R, H=$H)"))
     hm > 0 || throw(ArgumentError("mesh_cylinder: hmax must be positive (got $hmax)"))
-    hypot(av...) > 0 ||
-        throw(ArgumentError("mesh_cylinder: axis must be a nonzero direction vector (got $((axis[1],axis[2],axis[3])))"))
+    ez=_unit_axis(av,"mesh_cylinder")
     a = hm/sqrt(3.0)
     (isfinite(a) && a > 0) || throw(ArgumentError("mesh_cylinder: hmax is below Float64 spacing resolution"))
     nr=_ceil_count3(R/a,"mesh_cylinder","radial intervals")
@@ -3037,11 +3031,10 @@ function mesh_cylinder(center, axis, radius::Real, height::Real; hmax::Real)
     ntcandidate=_checked_mul3("mesh_cylinder","candidate tetrahedron",6,nr,nθ,nz)
     ntcandidate <= typemax(Int32) ||
         throw(ArgumentError("mesh_cylinder: $ntcandidate candidate tetrahedra exceed the Int32 working limit"))
-    ez=_unitn(av)
     axc = abs(ez[1])<=abs(ez[2]) ? (abs(ez[1])<=abs(ez[3]) ? (1.0,0.0,0.0) : (0.0,0.0,1.0)) :
                                    (abs(ez[2])<=abs(ez[3]) ? (0.0,1.0,0.0) : (0.0,0.0,1.0))
     d=axc[1]*ez[1]+axc[2]*ez[2]+axc[3]*ez[3]
-    ex=_unitn((axc[1]-d*ez[1], axc[2]-d*ez[2], axc[3]-d*ez[3]))
+    ex=_unit_axis((axc[1]-d*ez[1], axc[2]-d*ez[2], axc[3]-d*ez[3]),"mesh_cylinder")
     ey=(ez[2]*ex[3]-ez[3]*ex[2], ez[3]*ex[1]-ez[1]*ex[3], ez[1]*ex[2]-ez[2]*ex[1])
     @inline function pos(i,k,j)
         r=R*i/nr; θ=2π*(mod(k,nθ))/nθ; z=H*j/nz; rc=r*cos(θ); rs=r*sin(θ)
@@ -3060,22 +3053,38 @@ function mesh_cylinder(center, axis, radius::Real, height::Real; hmax::Real)
     end
     tets=NTuple{4,Int32}[]
     sizehint!(tets,ntcandidate)
+    # A radial cell is the difference of two triangular prisms with radii
+    # (i+1)R/nr and iR/nr. Separate exponents so squaring the radial step
+    # cannot overflow or underflow before multiplying by the axial step.
+    dr,er=frexp(R/nr)
+    dz,eh=frexp(H/nz)
+    power=2*er+eh
+    # Leave headroom for adding six large volumes without scaling tiny ones down.
+    weight=power>0 ? 0.125 : 1.0
+    prism=weight*dr*dr*dz*sin(2π/nθ)/2
     @inbounds for j in 0:nz-1, k in 0:nθ-1, i in 0:nr-1
         crn(a1,a2,a3)=id(i+a1, k+a2, j+a3)
         v0=crn(0,0,0); v7=crn(1,1,1)
+        volume=0.0
         for (s1,s2) in ((( 1,0,0),(1,1,0)), ((1,0,0),(1,0,1)), ((0,1,0),(1,1,0)),
                         (( 0,1,0),(0,1,1)), ((0,0,1),(1,0,1)), ((0,0,1),(0,1,1)))
             v1=crn(s1...); v2=crn(s2...)
             (v0==v1||v0==v2||v0==v7||v1==v2||v1==v7||v2==v7) && continue   # drop axis-collapsed degenerates
             p0=coords[v0]; p1=coords[v1]; p2=coords[v2]; p3=coords[v7]
-            sv=_signed_vol6(p0,p1,p2,p3)
+            sv=tet_signed_volume(p0,p1,p2,p3)
             # Repeated vertex ids above account for all intentional axis
             # collapses. Losing any other tet can open an entire angular
             # sector, even when the remaining mesh passes a topology check.
             sv == 0.0 && throw(ArgumentError(
                 "mesh_cylinder: a non-axis cell collapsed at Float64 coordinate resolution"))
+            volume+=weight*abs(sv)
             push!(tets, sv>=0 ? (v0,v1,v2,v7) : (v0,v1,v7,v2))
         end
+        # A large translation can change the height or radius substantially
+        # while leaving all tets positive and every edge shorter than hmax.
+        expected=ldexp((2i+1)*prism,power)
+        isapprox(volume,expected;rtol=1e-6,atol=6*nextfloat(0.0)) || throw(ArgumentError(
+            "mesh_cylinder: cell volume distorted at Float64 coordinate resolution"))
     end
     isempty(tets) && throw(ErrorException("mesh_cylinder: produced no tets (degenerate parameters)"))
     C=Matrix{Float64}(undef,3,length(coords))
@@ -4043,7 +4052,7 @@ end
 # included before Mesh3D in Tessella.jl, so `..Mesh2D` / `..MeshTypes` resolve):
 #     using ..Mesh2D: constrained_delaunay, to_mesh
 #     using ..MeshTypes: boundary_edges
-# (orient3 is already imported; _inside_surface, _unitn are Mesh3D internals.)
+# (orient3 is already imported and _inside_surface is a Mesh3D internal.)
 # Add `mesh_boolean` to the module's `export` list.
 #
 # Two exact engines, dispatched automatically:
